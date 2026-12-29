@@ -46,6 +46,9 @@ pub enum Move {
     /// Like Pause, but a turn doesn't get to finish its calls.
     Stop,
     Cancel,
+    /// The sweeper ends an old task by itself, if nothing has happened in it since. Over, but not for
+    /// good: a message or "start" lets it go on.
+    Close { quiet_since: u64, report: str },
 }
 
 const MOST_CRASHES: u64 = 3
@@ -58,6 +61,11 @@ pub fn unfinished() -> sql.Query { sql"phase IN ('queued', 'starting', 'running'
 
 /// A turn exists.
 pub fn in_turn() -> sql.Query { sql"phase IN ('running', 'waiting')" }
+
+/// Nothing has happened in it since then.
+pub fn untouched(before: u64) -> sql.Query {
+    sql"created < $before AND coalesce((SELECT at FROM events WHERE task = tasks.id ORDER BY id DESC LIMIT 1), 0) < $before AND NOT EXISTS (SELECT 1 FROM messages WHERE task = tasks.id AND at >= $before)"
+}
 
 /// Makes a move, if the task is in a phase that allows it; in one statement, so that nobody can come
 /// in between. False: it isn't, and nothing has changed.
@@ -85,6 +93,8 @@ pub fn advance(chat: str, m: Move) -> bool needs { World } fails { std.sys.IoErr
         .End { outcome, report } => (sql"phase IN ('new', 'running', 'waiting')", sql"active = 0, pause_after = 0, state = CASE WHEN pause_after = 1 AND state = '' THEN 'paused' ELSE state END, outcome = $outcome, report = ${clip(report, 20000)}, wake = CASE WHEN wake = 2 THEN 2 WHEN active = 1 AND EXISTS (SELECT 1 FROM messages WHERE task = tasks.id) THEN 1 ELSE 0 END, $idle"),
         // With a turn at work, the outcome comes from End, once that is gone. What is over stays as it ended.
         .Stop => (sql"phase <> 'cancelled'", sql"state = 'paused', wake = 0, queued = '', outcome = CASE WHEN phase IN ('queued', 'starting') THEN 'stopped' ELSE outcome END"),
+        // The user may have answered just now, and the turn hasn't seen it yet.
+        .Close { quiet_since, report } => (sql"phase IN ('queued', 'waiting', 'paused', 'failed', 'stopped') AND ${untouched(quiet_since)} AND NOT EXISTS (SELECT 1 FROM decisions d WHERE d.task = tasks.id AND NOT EXISTS (SELECT 1 FROM events WHERE task = d.task AND ref = d.id AND kind IN ('answer', 'approval')))", sql"active = 0, wake = 0, start_now = 0, pause_after = 0, queued = '', held_until = 0, holds = 0, state = '', outcome = 'stopped', report = ${clip(report, 20000)}, $idle"),
         .Cancel => (sql"phase <> 'cancelled'", sql"state = 'cancelled', wake = 0, queued = '', outcome = CASE active WHEN 1 THEN outcome ELSE 'cancelled' END"),
     }
     change(sql"UPDATE tasks SET $columns WHERE id = $chat AND ($from)")? > 0
@@ -223,6 +233,7 @@ test "every move from every phase" {
             (.End { outcome: "done", report: "" }, "done - - done done - - - - -"),
             (.Stop, "paused paused paused running waiting paused paused paused paused -"),
             (.Cancel, "cancelled cancelled cancelled running waiting cancelled cancelled cancelled cancelled -"),
+            (.Close { quiet_since: 5, report: "" }, "- stopped - - stopped stopped - stopped stopped -"),
         ]
         for (m, row) in table {
             let want = row.split(" ")
@@ -257,6 +268,12 @@ test "every move from every phase" {
         assert advance("c1", .End { outcome: "done", report: "" })? && meta_of("c1")?.phase == "starting" && !advance("c1", .Settle)?
         let _ = change(sql"DELETE FROM messages")?
         assert advance("c1", .Queue { why: "full" })? && advance("c1", .Settle)? && meta_of("c1")?.phase == "done"
+        // What somebody has touched isn't closed, nor what the user has just answered.
+        put_in("waiting")
+        let _ = change(sql"INSERT INTO decisions (id, task, answer) VALUES ('q1', 'c1', 'blue')")?
+        assert !advance("c1", .Close { quiet_since: 5, report: "" })?
+        let _ = change(sql"INSERT INTO events (task, kind, ref, at) VALUES ('c1', 'answer', 'q1', 7)")?
+        assert !advance("c1", .Close { quiet_since: 7, report: "" })? && advance("c1", .Close { quiet_since: 8, report: "" })?
         // Resumed before the turn noticed that it should pause.
         put_in("running")
         assert advance("c1", .Pause)? && advance("c1", .Resume)? && advance("c1", .End { outcome: "done", report: "" })? && meta_of("c1")?.phase == "starting"

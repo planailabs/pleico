@@ -60,7 +60,7 @@ Every chat is a task. You can write to it while it works, and it reads your mess
 
 - **Cron entries, triggers and webhooks** start tasks by the clock, from a script that looks now and then or watches all the time, or from a call to `POST /hook/PROJECT/NAME` with the secret shown under Triggers in the project. Behind a proxy, only `/hook/` has to be reachable from outside.
 - **Git sync** keeps a project's folder level with its remote; a task sorts out conflicts.
-- **Services** keep a project's commands running, and start a task to repair one that keeps failing. The **sweeper** proposes what to do with old unfinished tasks.
+- **Services** keep a project's commands running, and start a task to repair one that keeps failing. The **sweeper** looks through old unfinished tasks: it closes what a newer task has taken over or nobody needs any more, which you can bring back, and proposes what to do with the rest. It can also be set to only propose.
 
 - **Locks** are names for what must not happen twice at a time, such as a deploy. Tasks, cron entries, triggers, syncs and merges can need some, and wait, skip or fail when one is busy. Under Locks in the project you say which there are, what is usual here, and which are held while a branch is merged.
 
@@ -68,7 +68,7 @@ Scripts that a task wrote or that came with a repository run only after you have
 
 ## Library
 
-**Templates** are prompts with fields, from `.agents/templates` or kept by pleico. **Plugins** are git repositories whose skills, rules and templates every task gets; add only what you trust. **Design a prompt** works a rough goal out with you, and proposes a task, or also cron entries, triggers and skills. **Docs** explain pleico, to you and to the agent.
+**Templates** are prompts with fields, from `.agents/templates` or kept by pleico. **Plugins** are git repositories whose skills, rules and templates every task gets; add only what you trust. **Design a prompt** works a rough goal out with you, and proposes a task, or also cron entries, triggers and skills; you change what you like, tick what you want, and create it in one go. **Docs** explain pleico, to you and to the agent.
 
 ## Notifications and secrets
 

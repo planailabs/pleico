@@ -133,6 +133,7 @@ pub fn library_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/design", 170)?
     b.add(.Get, "/api/design/{id}", 171)?
     b.add(.Post, "/api/skills", 172)?
+    b.add(.Post, "/api/design/create", 173)?
 }
 
 pub fn library_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -175,6 +176,13 @@ pub fn library_route(req: http.Request) -> http.Response needs { World } fails {
             return json_response(200, proposal_json(id)?)
         }
         172 => save_skill(body<SkillForm>(req)?)?,
+        173 => {
+            let c = body<DesignChoice>(req)?
+            if !is_id(c.task) || !task_exists(c.task)? { return error_response(404, "there is no such chat") }
+            let made = create_items(c.task, c.items, "")?
+            tend_now()
+            return json_response(200, std.json.encode(made))
+        }
         _ => return error_response(404, "not found"),
     }
     json_response(200, "{}")

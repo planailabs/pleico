@@ -89,7 +89,7 @@ pub fn services_run(chat: str, workspace: str, ask: Ask, call: Call) -> Option<(
         "lock_acquire" => return .Some(lock_acquire(chat, project, call.input)?),
         "lock_release" => return .Some((true, lock_release(chat, project, arg_str(call.input, "name")?)?)),
         "lock_list" => return .Some((true, lock_list(project)?)),
-        "sweep_read" | "sweep_propose" => return .Some((true, sweep_run(chat, call)?)),
+        "sweep_read" | "sweep_close" | "sweep_propose" => return .Some((true, sweep_run(chat, call)?)),
         _ => if !call.name.starts_with("service_") { return .None },
     }
     if project.is_empty() { fail Fault { message: "only a project has services, and this task is in none" } }
@@ -134,7 +134,7 @@ pub fn services_run(chat: str, workspace: str, ask: Ask, call: Call) -> Option<(
 /// Whether a call needs no approval. `None`: no opinion.
 pub fn services_is_free(chat: str, workspace: str, project: Project, call: Call) -> Option<bool> needs { World } {
     let _ = (chat.len(), workspace.len(), project.id.len())
-    if one_of(call.name, ["lock_acquire", "lock_list", "lock_release", "service_list", "service_logs", "sweep_read", "sweep_propose"]) { .Some(true) } else { .None }
+    if one_of(call.name, ["lock_acquire", "lock_list", "lock_release", "service_list", "service_logs", "sweep_read", "sweep_close", "sweep_propose"]) { .Some(true) } else { .None }
 }
 
 /// Routes 130 to 159.
@@ -150,12 +150,14 @@ pub fn services_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/sweeper", 138)?
     b.add(.Post, "/api/sweeper/run", 139)?
     b.add(.Post, "/api/sweeper/decide", 140)?
+    b.add(.Post, "/api/sweeper/reopen", 141)?
 }
 
 @derive(std.Json, std.JsonSchema) struct PostedDaemon { project: str, service: NewDaemon }
 @derive(std.Json, std.JsonSchema) struct DaemonAction { project: str, name: str, action: str = "", digest: str = "" }
 @derive(std.Json, std.JsonSchema) struct LockName { project: str, name: str }
 @derive(std.Json, std.JsonSchema) struct SweepDecision { id: i64, accept: bool, message: str = "" }
+@derive(std.Json, std.JsonSchema) struct SweptIds { ids: Vec<i64> }
 @derive(sql.Row, std.Json) struct DaemonRun { id: str, started: u64, up: u64, ended: u64, how: str }
 
 fn services_json() -> str needs { World } fails { Fault, std.sys.IoError } {
@@ -206,6 +208,7 @@ pub fn services_route(req: http.Request) -> http.Response needs { World } fails 
             let d = body<SweepDecision>(req)?
             decide_sweep_item(d.id, d.accept, d.message)?
         }
+        141 => reopen_swept(body<SweptIds>(req)?.ids)?,
         _ => return error_response(404, "not found"),
     }
     tend_now()

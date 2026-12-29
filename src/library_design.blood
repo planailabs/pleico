@@ -1,6 +1,6 @@
 /// The designer: a task that only reads and asks, and ends with a proposal for a goal: a task, or also
 /// what makes tasks start by themselves, and the skills they share. The user changes and creates each
-/// item, by the same routes as what they enter themselves; a task that asked for it gets it as the
+/// item, and what they create is checked like what they enter themselves; a task that asked for it gets it as the
 /// report of a subtask. A task is one by its origin, `design`.
 namespace pleico
 
@@ -10,9 +10,9 @@ const DESIGNER: str = r#"You are the designer: a guide more than a writer of pro
 2. Ask with the tool ask what changes the result and what you can't find out: one question at a time, each with two to four likely answers. Point out what the user may not have thought of: risks, checks that show it is done, what must not change. Ten questions at most, fewer if you can. If they tell you to decide, or to propose now, do so. If the goal came from another task, ask only what neither it nor the project tells you.
 3. End with a short note on what you assumed, and then the proposal as the last ```json block of your answer:
 
-{"items": [{"type": "task", "title": "a few words", "prompt": "the whole prompt", "kind": "", "profile": "", "skills": [], "budget": {"tokens": 0, "cost": 0, "minutes": 0}}]}
+{"note": "what you assumed, and how the items fit together", "items": [{"type": "task", "title": "a few words", "prompt": "the whole prompt", "kind": "", "profile": "", "skills": [], "budget": {"tokens": 0, "cost": 0, "minutes": 0}, "why": "one line"}]}
 
-Usually one task is all it takes. If the goal is something that comes up again, propose what starts it by itself instead, and a skill for a procedure that several of them share:
+Always that object, also for a single item, and a why for each. Usually one task is all it takes. If the goal is something that comes up again, propose what starts it by itself instead, and a skill for a procedure that several of them share:
 
 - {"type": "cron", "expr": "0 7 * * 1-5", "tz": "Europe/Vienna", "title", "prompt", "overlap": "skip", and kind, profile, skills and budget as above} starts a task by the clock.
 - {"type": "trigger", "name": "ci", "mode": "poll" with "every": "5m", or "webhook", "script", "title", "prompt", "description"} starts one from what a script finds. Load the skill pleico-automation before you propose one: it says what the script prints. The user reads the script before it runs, so keep it short and plain.
@@ -30,6 +30,31 @@ pub fn start_design(goal: str, project: str, workspace: str, profile: str, paren
     create_task(NewTask { title: "Design: ${one_line(goal, 60)}", prompt: goal.clone(), project: project.clone(), workspace: workspace.clone(), profile: profile.clone() }, "design", parent)?
 }
 
+/// Whether something looks like a thing to make, also without its type.
+fn is_item(v: std.json.Value) -> bool {
+    for key in ["prompt", "script", "body"] { if !word(v, key).trim().is_empty() { return true } }
+    !word(v, "name").is_empty() && !word(v, "text").trim().is_empty()
+}
+
+fn has_item(list: std.json.Value) -> bool {
+    for i in 0..list.len() { if is_item(list.at(i) catch { _ => continue }) { return true } }
+    false
+}
+
+/// `{note, items}`, a bare list of items, or a single one with the note in it: models write all of these.
+fn is_proposal(v: std.json.Value) -> bool {
+    if v.is_array() { return has_item(v) }
+    if v.get_view("items") is .Some(list) { return list.is_array() && (list.len() == 0 || has_item(list)) }
+    is_item(v)
+}
+
+/// What an item is, by what it has if it doesn't say.
+fn type_of(v: std.json.Value) -> str {
+    if !word(v, "type").is_empty() { return word(v, "type") }
+    for x in [("expr", "cron"), ("mode", "trigger"), ("script", "trigger"), ("body", "skill"), ("prompt", "task"), ("text", "skill")] { if !word(v, x.0).is_empty() { return x.1.clone() } }
+    "task"
+}
+
 /// The last ```json block with a proposal in it. The JSON is read to its own end, because a prompt may
 /// have fences of its own.
 pub fn find_proposal(text: str) -> Option<std.json.Value> {
@@ -41,61 +66,167 @@ pub fn find_proposal(text: str) -> Option<std.json.Value> {
         let bytes = std.bytes.of_str(text[at + fence.len()..text.len()])
         let raw = std.json.Cursor.new(bytes.view_of()).raw() catch { _ => continue }
         let v = std.json.Value.parse_bytes(raw) catch { _ => continue }
-        if !word(v, "prompt").trim().is_empty() || ((v.get("items") ?? .Null).is_array() && (v.get("items") ?? .Null).len() > 0) { return .Some(v) }
+        if is_proposal(v) { return .Some(v) }
     }
     .None
 }
 
 /// One thing that a design proposes. `def` is what its route takes; `problem` says why it can't be made as it is.
-pub struct DesignItem { type: str, name: str, def: str, problem: str = "" }
+/// `key` is the digest of the item as it was written. `made`: what it became, once it was created.
+pub struct DesignItem { type: str, name: str, def: str, problem: str = "", why: str = "", key: str = "", made: str = "", made_type: str = "" }
 
-/// `{"project": ..., "items": [{"type", "name", "problem", "def"}]}`
+/// `found`: there is one that can be read. `old`: it isn't in the last answer, but in one before.
+pub struct Design { found: bool = false, old: bool = false, note: str = "", items: Vec<DesignItem> = [] }
+
+/// `{"project", "found", "old", "note", "items": [{"key", "type", "name", "why", "problem", "made", "made_type", "def"}]}`
 pub fn proposal_json(chat: str) -> str needs { World } fails { Fault, std.sys.IoError } {
-    let items = proposal_of(chat)?.map({ i => "{\"type\":${js(i.type)},\"name\":${js(i.name)},\"problem\":${js(i.problem)},\"def\":${i.def}}" })
-    "{\"project\":${js(meta_of(chat)?.project)},\"items\":[${std.text.join(items, ",")}]}"
+    let d = proposal_of(chat)?
+    let items = d.items.map({ i => "{\"key\":${js(i.key)},\"type\":${js(i.type)},\"name\":${js(i.name)},\"why\":${js(i.why)},\"problem\":${js(i.problem)},\"made\":${js(i.made)},\"made_type\":${js(i.made_type)},\"def\":${i.def}}" })
+    "{\"project\":${js(meta_of(chat)?.project)},\"found\":${d.found},\"old\":${d.old},\"note\":${js(d.note)},\"items\":[${std.text.join(items, ",")}]}"
 }
 
 fn broken(b: std.json.Bad) -> Fault { Fault { message: "the proposal can't be read: ${b.format()}" } }
 
-/// Makes one thing of a proposal for the command line, and says what came of it. A trigger waits to be
-/// allowed, because nobody was shown its script.
-pub fn make_item(chat: str, i: DesignItem) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
-    if !i.problem.is_empty() { fail Fault { message: "${i.name}: ${i.problem}" } }
+/// One item to create: as it was proposed, or with a `def` as the user wants it, maybe of another type or name.
+@derive(std.Json, std.JsonSchema) pub struct DesignPick { key: str, type: str = "", name: str = "", def: std.json.Value = .Null }
+@derive(std.Json, std.JsonSchema) pub struct DesignChoice { task: str, items: Vec<DesignPick> }
+
+/// What became of it: `made` is its id or name, or `error` says why there is none.
+@derive(std.Json) pub struct DesignMade { key: str, type: str, name: str, made: str = "", error: str = "" }
+
+/// Creates items of a design's latest proposal, skills first, because the others may name them. One that
+/// fails doesn't keep the others from being made.
+pub fn create_items(chat: str, picks: Vec<DesignPick>, origin: str) -> Vec<DesignMade> needs { World } fails { Fault, std.sys.IoError } {
+    let all = proposal_of(chat)?.items
+    let out: Vec<DesignMade> = []
+    for skills in [true, false] {
+        for p in picks {
+            // By its digest: the design may have written another proposal since this one was looked at.
+            let found = all.find({ i => i.key == p.key })
+            let i = found ?? DesignItem { type: p.type.clone(), name: p.name.clone(), def: "{}", problem: "it isn't in the latest proposal; look at that again" }
+            if !p.type.is_empty() { i.type = p.type.clone() }
+            if !p.name.is_empty() { i.name = p.name.clone() }
+            if (i.type == "skill") != skills { continue }
+            let own = found.is_some() && p.def.is_object()
+            if own {
+                i.def = p.def.encode()
+                i.problem = ""
+            }
+            let m = DesignMade { key: p.key.clone(), type: i.type.clone(), name: i.name.clone() }
+            try { m.made = create_item(chat, i, own, origin)? } catch {
+                Fault { message, .. } => m.error = message,
+                std.sys.IoError { kind, path } => m.error = "${kind.message()}: $path",
+                std.Malformed { .. } => m.error = "a file is not valid UTF-8",
+            }
+            out.push(m)
+        }
+    }
+    out
+}
+
+/// Creates one item, once. It is noted before, so that two who do it at the same time don't both; a note
+/// that nobody finished counts for a minute.
+fn create_item(chat: str, i: DesignItem, own: bool, origin: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    if !i.problem.is_empty() { fail Fault { message: i.problem.clone() } }
+    let now = now_ms()
+    if change(sql"INSERT INTO design_made (task, item, type, made, at) VALUES ($chat, ${i.key}, ${i.type}, '', $now) ON CONFLICT (task, item) DO UPDATE SET type = excluded.type, at = excluded.at WHERE made = '' AND at < ${now - 60000}")? == 0 { fail Fault { message: "it was created already" } }
+    let forget = sql"DELETE FROM design_made WHERE task = $chat AND item = ${i.key}"
+    let made = make_item(chat, i, own, origin) catch {
+        Fault { message, .. } => {
+            let _ = change(forget)?
+            fail Fault { message }
+        }
+        std.sys.IoError { kind, path } => {
+            let _ = change(forget)?
+            fail std.sys.IoError { kind, path }
+        }
+        std.Malformed { at } => {
+            let _ = change(forget)?
+            fail std.Malformed { at }
+        }
+    }
+    let _ = change(sql"UPDATE design_made SET made = $made WHERE task = $chat AND item = ${i.key}")?
+    made
+}
+
+/// `own`: whoever creates it sent the whole definition along, so they know what it says, and a trigger's
+/// script is allowed by that, like one they enter themselves. Otherwise it waits to be allowed.
+fn make_item(chat: str, i: DesignItem, own: bool, origin: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     let project = read_project(meta_of(chat)?.project)?
     match i.type {
         "cron" => save_cron(project, "", std.json.decode<CronDef>(i.def) catch { b => fail broken(b) }, "")?,
         "trigger" => {
             if find_trigger(project.id, i.name)?.is_some() { fail Fault { message: "there already is a trigger called ${i.name}" } }
-            save_trigger(project, i.name, std.json.decode<TriggerDef>(i.def) catch { b => fail broken(b) }, "task:$chat")?
+            save_trigger(project, i.name, std.json.decode<TriggerDef>(i.def) catch { b => fail broken(b) }, if own { "" } else { "task:$chat" })?
             i.name.clone()
         }
         "skill" => {
             save_skill(std.json.decode<SkillForm>(i.def) catch { b => fail broken(b) })?
             i.name.clone()
         }
-        _ => create_task(std.json.decode<NewTask>(i.def) catch { b => fail broken(b) }, "cli", "")?,
+        "task" => {
+            let t = std.json.decode<NewTask>(i.def) catch { b => fail broken(b) }
+            if t.prompt.trim().is_empty() { fail Fault { message: "it has no prompt" } }
+            create_task(t, origin, "")?
+        }
+        _ => fail Fault { message: "there is nothing called ${i.type} to make" },
     }
 }
 
 /// A skill as it is proposed and saved.
 @derive(std.Json, std.JsonSchema) pub struct SkillForm { project: str = "", name: str, description: str, text: str }
 
+@derive(sql.Row) struct MadeRow { item: str, type: str, made: str }
+
+/// The answers of a task. One that was cut off at the output limit goes on in the next event.
+fn answers_of(events: Vec<Event>) -> Vec<str> {
+    let out: Vec<str> = []
+    let cut = false
+    for e in events {
+        if e.kind == "user" { cut = e.name == CUT }
+        if e.kind != "assistant" || e.text.is_empty() || !e.calls.is_empty() { continue }
+        let before = if cut { out.pop() ?? "" } else { "" }
+        out.push("$before${e.text}")
+        cut = false
+    }
+    out
+}
+
 /// A design task's latest proposal, ready to use; what it names but doesn't exist is left out.
-pub fn proposal_of(chat: str) -> Vec<DesignItem> needs { World } fails { Fault, std.sys.IoError } {
+pub fn proposal_of(chat: str) -> Design needs { World } fails { Fault, std.sys.IoError } {
     let m = meta_of(chat)?
     if m.origin != "design" { fail Fault { message: "this task designs nothing" } }
     let found: Option<std.json.Value> = .None
-    for e in read_events(chat)? { if e.kind == "assistant" && find_proposal(e.text) is .Some(v) { found = .Some(v) } }
-    let v = found ?? fail Fault { message: "there is no proposal yet; ask the task to end with one" }
+    let old = false
+    for text in answers_of(read_events(chat)?) {
+        let here = find_proposal(text)
+        old = here.is_none()
+        if here.is_some() { found = here }
+    }
+    let v = found ?? return Design {}
     let items: Vec<std.json.Value> = []
-    if v.get_view("items") is .Some(list) { for i in 0..list.len() { items.push(list.at(i) catch { _ => continue }) } } else { items.push(v) }
+    let list = if v.is_array() { v.clone() } else { v.get("items") ?? .Null }
+    if list.is_array() { for i in 0..list.len() { items.push(list.at(i) catch { _ => continue }) } } else { items.push(v.clone()) }
     let config = read_config()?
     let known = find_skills(m.workspace, read_project(m.project)?).map({ k => k.name.clone() })
-    for i in items { if word(i, "type") == "skill" { known.push(word(i, "name")) } }
+    for i in items { if type_of(i) == "skill" { known.push(word(i, "name")) } }
     let out: Vec<DesignItem> = []
     // Skills first, because the rest can only name those that are there.
-    for skills in [true, false] { for i in items { if (word(i, "type") == "skill") == skills { out.push(proposed(i, m, config, known)) } } }
-    out
+    let made = rows<MadeRow>(sql"SELECT item, type, made FROM design_made WHERE task = $chat AND made <> ''")?
+    for skills in [true, false] {
+        for i in items {
+            if (type_of(i) == "skill") != skills { continue }
+            let d = proposed(i, m, config, known)
+            d.why = word(i, "why")
+            d.key = std.text.to_hex(std.crypto.sha256(std.bytes.of_str(i.encode()).view_of())[0..16].to_vec())
+            if made.find({ x => x.item == d.key }) is .Some(x) {
+                d.made = x.made.clone()
+                d.made_type = x.type.clone()
+            }
+            out.push(d)
+        }
+    }
+    Design { found: true, old, note: word(v, "note"), items: out }
 }
 
 fn proposed(v: std.json.Value, m: Meta, config: Config, known: Vec<str>) -> DesignItem {
@@ -103,10 +234,12 @@ fn proposed(v: std.json.Value, m: Meta, config: Config, known: Vec<str>) -> Desi
     skills.retain({ s => known.contains(s) })
     let kind = if config.kind(word(v, "kind")).name.is_empty() { "" } else { word(v, "kind") }
     let profile = if (try config.profile(word(v, "profile"))) is .Ok(_) { word(v, "profile") } else { "" }
-    let type = if word(v, "type").is_empty() { "task" } else { word(v, "type") }
+    let type = type_of(v)
     let text = v.encode()
     try {
         for x in [("kind", js(kind)), ("profile", js(profile)), ("skills", std.json.encode(skills))] { text = patch(text, x.0, x.1)? }
+        if !(v.get("budget") ?? .Null).is_object() { text = patch(text, "budget", "{}")? }
+        if type == "skill" && word(v, "text").is_empty() { text = patch(text, "text", js(word(v, "body")))? }
         match type {
             "task" => {
                 let t = std.json.decode<NewTask>(text)?
@@ -118,6 +251,7 @@ fn proposed(v: std.json.Value, m: Meta, config: Config, known: Vec<str>) -> Desi
                 t.values = .Null
                 t.locks = []
                 t.on_busy = ""
+                t.unlimited = []
                 DesignItem { type, name: t.title.clone(), def: std.json.encode(t), problem: if t.prompt.trim().is_empty() { "it has no prompt" } else { "" } }
             }
             "cron" => {
@@ -157,6 +291,13 @@ test "a proposal is found whatever its text holds, and the last one counts" {
     let text = "I looked.\n```json\n{\"prompt\": \"old\"}\n```\nBetter:\n```json\n{\"title\": \"T\", \"prompt\": \"Run\\n```sh\\nx\\n```\\nor\\n```json\\n{}\\n```\"}\n```\nLike this:\n```json\n{\"a\": 1}\n```"
     let v = find_proposal(text) ?? .Null
     assert word(v, "title") == "T" && word(v, "prompt").contains("```sh\nx\n```")
+    // Models also write a bare list, or leave the types out.
+    let list = find_proposal("```json\n[{\"expr\": \"0 4 * * *\", \"prompt\": \"p\"}, {\"name\": \"ci\", \"script\": \"x\", \"prompt\": \"p\"}, {\"name\": \"s\", \"body\": \"b\"}, {\"prompt\": \"p\"}]\n```\nand\n```json\n[1, {\"a\": 1}]\n```") ?? .Null
+    assert list.len() == 4
+    for x in [(0u64, "cron"), (1, "trigger"), (2, "skill"), (3, "task")] { assert type_of(list.at(x.0)?) == x.1 }
+    assert find_proposal("```json\n{\"note\": \"nothing to do\", \"items\": []}\n```").is_some()
+    let parts = answers_of([Event { kind: "assistant", text: "a" }, Event { kind: "user", name: CUT.clone() }, Event { kind: "assistant", text: "b" }, Event { kind: "user" }, Event { kind: "assistant", text: "c" }])
+    assert parts == ["ab", "c"]
     assert find_proposal("none").is_none() && find_proposal("```json\nnot json\n```").is_none() && find_proposal("```json").is_none()
 }
 

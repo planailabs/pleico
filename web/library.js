@@ -88,40 +88,104 @@ export function designForm({ project = "", workspace = "" }) {
 }
 
 const TYPES = { task: "Task", cron: "Task by the clock", trigger: "Trigger", skill: "Skill" };
-// ponytail: what was made is only known until the page is loaded again; the server refuses a trigger or a skill twice.
-const made = new Set();
+const LONG = ["prompt", "script", "text"];
+/** What the user changed or ticked off, and what went wrong, by task and item. What was created, the server knows. */
+const drafts = new Map();
 
-/** The proposal of a design task: to change and create each part of it. */
-export async function openProposal(chat) {
-  const { items } = await api(`/design/${chat}`);
-  if (items.length === 1 && items[0].type === "task" && !items[0].problem) editTask(items[0].def); else go(`proposal/${chat}`);
+/** Every setting an item has, because creating it allows all of it. */
+function facts(def, before = "") {
+  return Object.entries(def).flatMap(([k, v]) => {
+    if (before === "" && ["title", "name", "description", "project", "workspace", ...LONG].includes(k)) return [];
+    const name = `${before}${k.replaceAll("_", " ")}`;
+    if (v && typeof v === "object" && !Array.isArray(v)) return facts(v, `${name} `);
+    if (typeof v === "boolean") return [`${name}: ${v ? "yes" : "no"}`];
+    return v && v.length !== 0 ? [`${name}: ${Array.isArray(v) ? v.join(", ") : v}`] : [];
+  });
 }
 
+const some = (def, keys) => Object.fromEntries(keys.filter((k) => def[k] !== undefined).map((k) => [k, def[k]]));
+const SHARED = ["title", "prompt", "kind", "profile", "skills", "budget"];
+
+/** The proposal of a design task: to look at, change and create each part of it, or several at once. */
 addPage("proposal", async (box, chat) => {
-  const { project, items } = await api(`/design/${chat}`), where = { id: project, name: projects.find((p) => p.id === project)?.name ?? project };
-  box.append(el("h1", "", "The proposal"), el("p", "note", "Nothing of it exists yet. Look at each part, change what you like, and create it."), link("Back to the task", `task/${chat}`));
-  items.forEach((item, n) => {
-    const key = `${chat} ${n}`, r = row(item.name || TYPES[item.type] || item.type, [TYPES[item.type], item.def.expr, item.def.every && `every ${item.def.every}`, item.def.description].filter(Boolean).join(" · "), item.problem && el("div", "bad", item.problem));
-    const done = () => { made.add(key); go(`proposal/${chat}`); };
-    if (made.has(key)) r.append(el("span", "note", "Created"));
-    else if (!item.problem) r.append(named(button("Look at it", () => ({
-      task: () => editTask(item.def, () => made.add(key)), cron: () => editCron(where, null, item.def, done),
-      trigger: () => editTrigger(where, null, item, done), skill: () => editSkill(item.def, done),
-    })[item.type](), "main"), `Look at ${item.name}`));
-    box.append(r);
-  });
+  const body = el("div"), said = el("p", "note"), alert = el("p", "bad");
+  said.setAttribute("role", "status"); alert.setAttribute("role", "alert");
+  box.append(el("h1", "", "The proposal"), link("Back to the task", `task/${chat}`), body, said, alert);
+
+  const draw = async () => {
+    const { project, found, old, note, items } = await api(`/design/${chat}`);
+    const where = { id: project, name: projects.find((p) => p.id === project)?.name ?? project };
+    if (!found) return body.replaceChildren(el("p", "note", "There is no proposal that can be read."));
+    const intro = [el("p", "note", "Nothing is created before you say so. Read what you tick: by creating a trigger here you also allow its script.")];
+    if (old) intro.push(el("p", "bad", "The task's last answer has no proposal that can be read; this is the one before."));
+    if (note) intro.push(markdown(note));
+    if (!items.length) intro.push(el("p", "note", "It proposes to create nothing."));
+
+    const ticks = [], create = button("Create the ticked ones", async () => {
+      const picked = ticks.filter(([tick]) => tick.checked).map(([, item]) => item);
+      said.textContent = alert.textContent = "";
+      if (!picked.length) { alert.textContent = "Nothing is ticked."; return; }
+      create.disabled = true;
+      try {
+        const made = await api("/design/create", { task: chat, items: picked.map(({ key, type, name, def }) => ({ key, type, name, def })) });
+        for (const m of made) drafts.set(`${chat} ${m.key}`, { ...drafts.get(`${chat} ${m.key}`), error: m.error });
+        const failed = made.filter((m) => m.error).length;
+        if (items.length === 1 && !failed && made[0].type === "task") return go(`task/${made[0].made}`);
+        await draw();
+        said.textContent = `${made.length - failed} created${failed ? `, ${failed} not` : ""}.`;
+      } catch (e) { alert.textContent = e.message; } finally { create.disabled = false; }
+    }, "main");
+
+    const cards = items.map((proposed) => {
+      const id = `${chat} ${proposed.key}`, draft = drafts.get(id) ?? {}, item = { ...proposed, ...draft.item }, { def } = item;
+      const card = el("div", "card"), head = el("label", "check"), name = item.name || TYPES[item.type] || item.type;
+      const keep = (change) => { drafts.set(id, { ...drafts.get(id), item: { type: item.type, name: item.name, def, problem: "", ...change }, off: false, error: "" }); return draw(); };
+      card.append(head);
+      if (proposed.made) {
+        const type = proposed.made_type, what = `Created: ${TYPES[type].toLowerCase()} `;
+        head.append(el("strong", "", name));
+        card.append(type === "task" ? link("Created: open the task", `task/${proposed.made}`) : type === "skill" ? el("p", "note", what + proposed.made) : link(what + (type === "cron" ? name : proposed.made), `project/${project}/${type === "cron" ? "cron" : "triggers"}`));
+        return card;
+      }
+      const tick = el("input");
+      tick.type = "checkbox"; tick.disabled = !!item.problem; tick.checked = !item.problem && !draft.off;
+      tick.setAttribute("aria-label", `Create ${name}`);
+      tick.onchange = () => drafts.set(id, { ...drafts.get(id), off: !tick.checked });
+      ticks.push([tick, item]);
+      head.append(tick, " ", el("strong", "", name));
+      card.append(el("div", "note", [TYPES[item.type] ?? item.type, def.title && def.title !== name && `title: ${def.title}`, ...facts(def)].filter(Boolean).join(" · ")));
+      if (def.description) card.append(el("div", "", def.description));
+      if (item.why) card.append(el("div", "note", `Why: ${item.why}`));
+      for (const k of LONG) if (def[k]) card.append(el("div", "note", { prompt: "Prompt", script: "Script", text: "Instructions" }[k]), el("pre", "", def[k]));
+      if (item.problem || draft.error) card.append(el("p", "bad", item.problem || draft.error));
+      const act = (label, f) => named(button(label, f), `${label} ${name}`), buttons = el("div", "row-inline");
+      const change = {
+        task: () => editTask(def, (d) => keep({ def: d, name: d.title })),
+        cron: () => editCron(where, null, def, (d) => keep({ def: d, name: d.title })),
+        trigger: () => editTrigger(where, null, item, (n, d) => keep({ def: d, name: n })),
+        skill: () => editSkill(def, (d) => keep({ def: d, name: d.name })),
+      }[item.type];
+      if (change && Object.keys(def).length) buttons.append(act("Change", change));
+      if (item.type === "task" && project && def.prompt) buttons.append(act("Make it a cron entry", () => editCron(where, null, { expr: "0 7 * * 1-5", tz: Intl.DateTimeFormat().resolvedOptions().timeZone, catch_up: true, ...some(def, SHARED) }, (d) => keep({ type: "cron", def: d, name: d.title }))));
+      if (item.type === "cron" && def.prompt) buttons.append(act("Make it a single task", () => keep({ type: "task", def: { project, ...some(def, SHARED) } })));
+      card.append(buttons);
+      return card;
+    });
+    body.replaceChildren(...intro, ...cards, ...(ticks.length ? [create] : []));
+  };
+  await draw();
 });
 
-function editSkill(skill, done) {
-  editItem("New skill", [
+function editSkill(skill, keep) {
+  editItem("The proposed skill", [
     { key: "name", label: "Name", required: true, hint: "Lowercase letters, digits and dashes" },
     { key: "description", label: "When to use it", required: true, hint: "Tasks choose skills by this" },
     { key: "text", label: "Instructions", type: "textarea", rows: 16, hint: skill.project ? "It is written to .agents/skills of the project, for you to commit" : "It is kept in pleico's folder, for every task" },
-  ], skill, async (out) => { await api("/skills", out); await done(); }, { save: "Create" });
+  ], skill, keep, { save: "Keep the changes" });
 }
 
-function editTask(task, done = () => {}) {
-  editItem("The proposal", [
+function editTask(task, keep) {
+  editItem("The proposed task", [
     { key: "title", label: "Title" },
     { key: "kind", label: "Kind of work", type: "select", options: [["", "Any work"], ...config.kinds.map((k) => k.name)] },
     { key: "profile", label: "Model profile", type: "select", options: [["", "The default"], ...config.profiles.map((x) => x.name)] },
@@ -132,11 +196,9 @@ function editTask(task, done = () => {}) {
     { key: "prompt", label: "Prompt", type: "textarea", rows: 14 },
   ], task, async (out) => {
     if (!out.prompt.trim()) throw new Error("The prompt is empty.");
-    const { id } = await api("/chats", out);
-    done();
-    go(`task/${id}`);
+    await keep(out);
   }, {
-    save: "Start",
+    save: "Keep the changes",
     label: "Keep as a template",
     run: async (values) => {
       const out = values(), name = (out.title || "designed").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60) || "designed";

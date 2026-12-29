@@ -270,17 +270,30 @@ pub fn kill_noted(path: str) needs { World } fails { std.sys.IoError } {
 /// Ends the turn, and what the task was about to do. Only the user gets it going again.
 pub fn stop_task(chat: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } { end_by_hand(chat, .Stop, "stopped", "Stopped.")? }
 
+/// Ends the turn's process, if there is one, and gives its open calls a result.
+fn kill_turn(chat: str) -> bool needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    if !is_running(chat) { return false }
+    // First the turn: once it is gone, nothing new can start.
+    kill_noted(run_file(chat, "pid"))?
+    kill_noted(run_file(chat, "child"))?
+    kill_jobs_of(chat, false)?
+    close_calls(chat)?
+    true
+}
+
+/// Ends a task for the sweeper, if nothing has happened in it since then. It can go on any time.
+pub fn close_task(chat: str, quiet_since: u64, report: str) -> bool needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    if !advance(chat, .Close { quiet_since, report: report.clone() })? { return false }
+    let _ = kill_turn(chat)?
+    cancel_reviews(chat)?
+    append_event(chat, Event { kind: "notice", text: report.clone() })?
+    true
+}
+
 fn end_by_hand(chat: str, how: Move, outcome: str, said: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     let was = meta_of(chat)?.phase
     if !advance(chat, how)? { return }
-    // Kills the turn first: once it is gone, nothing new can start.
-    if is_running(chat) {
-        kill_noted(run_file(chat, "pid"))?
-        kill_noted(run_file(chat, "child"))?
-        kill_jobs_of(chat, false)?
-        close_calls(chat)?
-        append_event(chat, Event { kind: "notice", text: said.clone() })?
-    }
+    if kill_turn(chat)? { append_event(chat, Event { kind: "notice", text: said.clone() })? }
     cancel_reviews(chat)?
     match was {
         "running" | "waiting" => end_task(chat, outcome, "")?,

@@ -196,7 +196,7 @@ test("the designer", { concurrency: true }, async (t) => {
       assert.equal(status, 201);
       let events;
       for (let i = 0; i < 200; i++) { events = (await s.get(`/api/chats/${id}/events/0`)).events; if (events.at(-1)?.kind === "question") break; await sleep(50); }
-      assert.equal((await s.get(`/api/design/${id}`)).error, "there is no proposal yet; ask the task to end with one");
+      assert.deepEqual([(await s.get(`/api/design/${id}`)).found, (await s.post("/api/design/create", { task: id, items: [{ key: "x" }] })).status], [false, 200]);
       await s.post(`/api/chats/${id}/answer`, { id: events.at(-1).id, text: "The page's" });
       events = await finished(s, id);
       assert.match(results(events)[0], /no tool called shell/);
@@ -221,7 +221,7 @@ test("the designer", { concurrency: true }, async (t) => {
       const items = [
         { type: "cron", title: "Morning", expr: "0 7 * * *", prompt: "Look.", skills: ["look-well", "made-up"] },
         { type: "trigger", name: "ci", title: "CI", every: "5m", prompt: "Fix {{key}}.", script: "echo '{\"key\":\"1\"}'", profile: "made-up" },
-        { type: "task", title: "Now", prompt: "Go.", worktree: "w", locks: ["deploy"], template: "x" },
+        { type: "task", title: "Now", prompt: "Go.", worktree: "w", locks: ["deploy"], unlimited: ["cost"], template: "x" },
         { type: "rocket", name: "r" },
         { type: "cron", title: "No time", prompt: "Look." },
         { type: "skill", name: "look-well", description: "Use it to: look", text: "# Look\n\nWell." },
@@ -237,7 +237,7 @@ test("the designer", { concurrency: true }, async (t) => {
       assert.deepEqual([r.project, r.items.map((i) => i.type)], ["p", ["skill", "cron", "trigger", "task", "rocket", "cron"]]);
       assert.match(rocket.problem, /nothing called rocket/);
       assert.match(bad.problem, /can't be read/);
-      assert.deepEqual([cron.def.skills, trigger.def.profile, trigger.name, task.def.worktree, task.def.locks, task.def.template], [["look-well"], "", "ci", "", [], ""]);
+      assert.deepEqual([cron.def.skills, trigger.def.profile, trigger.name, task.def.worktree, task.def.locks, task.def.unlimited, task.def.template], [["look-well"], "", "ci", "", [], [], ""]);
       // Nothing is there before the user makes it, and then it is what they enter themselves.
       assert.ok(!existsSync(path.join(folder, ".agents")));
       assert.equal((await s.post("/api/crons", { project: "p", id: "", def: cron.def })).status, 400);
@@ -254,6 +254,43 @@ test("the designer", { concurrency: true }, async (t) => {
       symlinkSync(path.join(s.root, "elsewhere"), path.join(folder, ".agents"));
       await no({}, /leads out/);
       assert.deepEqual(readdirSync(path.join(s.root, "elsewhere")), []);
+    }),
+
+    t.test("several items are made in one go, once, and only what was read is allowed", async () => {
+      const list = [
+        { title: "Now", prompt: "WORK", skills: ["look-well"], budget: null, why: "it is due" },
+        { name: "ci", every: "5m", title: "CI", prompt: "Fix {{key}}.", script: "echo hi" },
+        { name: "own", every: "5m", title: "Own", prompt: "Fix {{key}}.", script: "echo hi" },
+        { expr: "never", title: "Bad", prompt: "Look." },
+        { name: "look-well", description: "Look", body: "Well." },
+        { title: "Later", prompt: "WORK LATER" },
+      ];
+      let answer = anthropic({ text: "Later." });
+      const p = await fakeProvider((body) => (body.system[0].text.includes("You are the designer") ? answer : anthropic({ text: "worked" })));
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off" });
+      const { id } = await s.post("/api/design", { goal: "watch", project: "p" });
+      await finished(s, id);
+      assert.equal((await s.get(`/api/design/${id}`)).found, false);
+      const says = async (text) => { answer = anthropic({ text }); await s.post(`/api/chats/${id}/messages`, { text: "again" }); await finished(s, id); return s.get(`/api/design/${id}`); };
+      const { items } = await says("```json\n" + JSON.stringify(list) + "\n```"), at = (name) => items.find((i) => i.name === name);
+      assert.deepEqual(items.map((i) => [i.type, i.name, i.problem]), [["skill", "look-well", ""], ["task", "Now", ""], ["trigger", "ci", ""], ["trigger", "own", ""], ["cron", "Bad", ""], ["task", "Later", ""]]);
+      assert.equal(at("Now").why, "it is due");
+      const create = (...picks) => s.post("/api/design/create", { task: id, items: picks }).then((r) => Object.values(r).filter((x) => x.key));
+      const made = await create({ key: at("Now").key }, { key: at("ci").key, def: { ...at("ci").def, script: "echo mine" } }, { key: at("own").key }, { key: at("Bad").key }, { key: at("look-well").key }, { key: "gone" });
+      assert.deepEqual(made.map((m) => [m.name, !m.error]), [["look-well", true], ["Now", true], ["ci", true], ["own", true], ["Bad", false], ["", false]]);
+      assert.match(made[4].error, /never/);
+      assert.match(made[5].error, /isn't in the latest proposal/);
+      const { triggers, crons } = (await s.get("/api/automation"))[0];
+      assert.deepEqual(triggers.map((t) => [t.name, t.waits, t.def.script]).sort(), [["ci", false, "echo mine"], ["own", true, "echo hi"]]);
+      assert.equal((await finished(s, made[1].made)).at(-1).text, "worked");
+      // It is known afterwards, and not made twice, also if the design writes the same again. A task can become a cron entry.
+      const twice = await create({ key: at("Now").key }, { key: at("Later").key, type: "cron", name: "Daily", def: { expr: "0 7 * * *", title: "Daily", prompt: "WORK LATER" } });
+      assert.deepEqual([twice[0].error, twice[1].error, twice[1].type, crons.length, (await s.get("/api/automation"))[0].crons[0].def.title], ["it was created already", "", "cron", 0, "Daily"]);
+      const next = await says("```json\n" + JSON.stringify({ note: "Changed.", items: [list[0], { ...list[3], expr: "0 7 * * *" }] }) + "\n```");
+      assert.deepEqual([next.note, next.old, next.items.map((i) => [i.name, i.made, i.made_type])], ["Changed.", false, [["Now", made[1].made, "task"], ["Bad", "", ""]]]);
+      const broken = await says("Now like this:\n```json\n{\"items\": [\n```");
+      assert.deepEqual([broken.found, broken.old, broken.items.length], [true, true, 2]);
     }),
 
     t.test("a task has a prompt designed and gets the proposal", async () => {
