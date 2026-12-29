@@ -1,5 +1,4 @@
-// The page in a real browser, spoken to over the DevTools protocol. Uses PLEICO_CHROMIUM, or a
-// Chromium or Chrome on PATH. `nix flake check` always runs it.
+// The page in a real browser. `nix flake check` always runs it.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";

@@ -1,0 +1,215 @@
+/// Named locks: what may not happen at the same time, such as two deploys. A lock belongs to a
+/// project (`deploy`) or to all of them (`global:staging`), and is held alone or shared
+/// (`db:shared`). It is held by a whole tree of tasks, in the name of the one at the top.
+namespace pleico
+
+@derive(std.Json, Eq)
+pub struct WantedLock { project: str, name: str, shared: bool }
+
+@derive(sql.Row) struct LockRow { project: str, name: str, holder: str, shared: bool, since: u64 }
+@derive(sql.Row) struct WantedRow { project: str, name: str, shared: bool }
+
+pub fn lock_label(project: str, name: str, shared: bool) -> str { "${if project.is_empty() { "global:" } else { "" }}$name${if shared { ":shared" } else { "" }}" }
+
+/// Reads `deploy`, `db:shared`, `global:staging` or `global:staging:shared`.
+pub fn parse_lock(project: str, text: str) -> WantedLock fails { Fault } {
+    let name = text.trim().clone()
+    let global = name.starts_with("global:")
+    if global { name = name[7..name.len()].clone() }
+    let shared = name.ends_with(":shared")
+    if shared { name = name[0..name.len() - 7].clone() }
+    let ok = !name.is_empty() && name.len() <= 60
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/') { ok = false }
+    }
+    if !ok { fail Fault { message: "\"${clip(text, 100)}\" is not a lock: it is a name of letters, digits and . _ - /, with global: before it if all projects share it and :shared after it if others may share it" } }
+    if !global && project.is_empty() { fail Fault { message: "without a project there are only locks that all projects share, such as global:$name" } }
+    WantedLock { project: if global { "" } else { project.clone() }, name, shared }
+}
+
+pub fn parse_locks(project: str, texts: Vec<str>) -> Vec<WantedLock> fails { Fault } {
+    let out: Vec<WantedLock> = []
+    for t in texts {
+        let l = parse_lock(project, t)?
+        // Asked for both ways, it is needed alone.
+        if out.find_index({ o => o.project == l.project && o.name == l.name }) is .Some(i) { out[i].shared = out[i].shared && l.shared } else { out.push(l) }
+    }
+    out
+}
+
+/// Notes what a new task needs before it may start.
+pub fn want_locks(chat: str, locks: Vec<WantedLock>) needs { sql.Db } fails { std.sys.IoError } {
+    for l in locks { let _ = change(sql"INSERT INTO task_locks (task, project, name, shared) VALUES ($chat, ${l.project}, ${l.name}, ${l.shared})")? }
+}
+
+fn locks_needed(chat: str) -> Vec<WantedLock> needs { sql.Db } fails { std.sys.IoError } {
+    rows<WantedRow>(sql"SELECT project, name, shared FROM task_locks WHERE task = $chat ORDER BY project, name")?.map({ r => WantedLock { project: r.project.clone(), name: r.name.clone(), shared: r.shared } })
+}
+
+pub fn wanted_locks(chat: str) -> Vec<str> needs { sql.Db } fails { std.sys.IoError } { locks_needed(chat)?.map({ l => lock_label(l.project, l.name, l.shared) }) }
+
+fn top_task(chat: str) -> str needs { sql.Db } fails { std.sys.IoError } {
+    text_of(sql"WITH RECURSIVE up (id, parent) AS (SELECT id, parent FROM tasks WHERE id = $chat UNION SELECT t.id, t.parent FROM tasks t JOIN up ON t.id = up.parent) SELECT id AS value FROM up WHERE parent IS NULL")? ?? chat.clone()
+}
+
+/// Takes all of them or none, in one statement, so that nobody can come in between.
+fn take_locks(holder: str, wanted: Vec<WantedLock>) -> bool needs { World } fails { std.sys.IoError } {
+    if wanted.is_empty() { return true }
+    let list = std.json.encode(wanted)
+    change(sql"INSERT INTO locks (project, name, holder, shared, since) SELECT w.value ->> 'project', w.value ->> 'name', $holder, w.value ->> 'shared', ${now_ms()} FROM json_each($list) w WHERE NOT EXISTS (SELECT 1 FROM json_each($list) x JOIN locks l ON l.project = x.value ->> 'project' AND l.name = x.value ->> 'name' WHERE l.holder <> $holder AND NOT (l.shared AND x.value ->> 'shared')) ON CONFLICT (project, name, holder) DO UPDATE SET shared = min(shared, excluded.shared)")? > 0
+}
+
+fn stands_in_way(l: LockRow, holder: str, project: str, name: str, shared: bool) -> bool { l.project == project && l.name == name && l.holder != holder && !(l.shared && shared) }
+
+fn who_holds(holder: str, wanted: Vec<WantedLock>) -> str needs { sql.Db } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let held = rows<LockRow>(sql"SELECT project, name, holder, shared, since FROM locks ORDER BY since")?
+    for w in wanted { for l in held { if stands_in_way(l, holder, w.project, w.name, w.shared) { out.push("${lock_label(l.project, l.name, l.shared)}, held by \"${title_of(l.holder)?}\" (${l.holder})") } } }
+    std.text.join(out, "; ")
+}
+
+fn title_of(chat: str) -> str needs { sql.Db } fails { std.sys.IoError } { text_of(sql"SELECT title AS value FROM tasks WHERE id = $chat")? ?? "a task that is gone" }
+
+fn start_waiting(chat: str, holder: str, wanted: Vec<WantedLock>) needs { World } fails { std.sys.IoError } {
+    for w in wanted { let _ = change(sql"INSERT INTO lock_waits (task, project, name, holder, shared, since) VALUES ($chat, ${w.project}, ${w.name}, $holder, ${w.shared}, ${now_ms()}) ON CONFLICT DO NOTHING")? }
+}
+
+fn stop_waiting(chat: str) needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"DELETE FROM lock_waits WHERE task = $chat")? }
+
+/// Takes what a task needs before it starts. Empty: it may; else why not.
+pub fn locks_wait(chat: str) -> str needs { World } fails { std.sys.IoError } {
+    let wanted = locks_needed(chat)?
+    if wanted.is_empty() { return "" }
+    let holder = top_task(chat)?
+    if take_locks(holder, wanted)? {
+        stop_waiting(chat)?
+        // How its last turn ended no longer counts, or the locks would be freed before this one begins.
+        set_task(chat, sql"outcome = ''")?
+        return ""
+    }
+    start_waiting(chat, holder, wanted)?
+    "it needs a lock: ${who_holds(holder, wanted)?}"
+}
+
+/// Whether somebody in the way of `holder` waits, maybe through others, for something `holder` has.
+fn closes_circle(held: Vec<LockRow>, waits: Vec<LockRow>, holder: str) -> bool {
+    let seen: Vec<str> = []
+    let next: Vec<str> = [holder.clone()]
+    while (try next.pop()) is .Ok(who) {
+        for w in waits {
+            if w.holder != who { continue }
+            for l in held {
+                if !stands_in_way(l, who, w.project, w.name, w.shared) { continue }
+                if l.holder == holder { return true }
+                if !seen.contains(l.holder) {
+                    seen.push(l.holder.clone())
+                    next.push(l.holder.clone())
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Takes a lock for a task, and waits for it if it has to.
+pub fn lock_acquire(chat: str, project: str, input: str) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
+    let l = parse_lock(project, arg_str(input, "name")?)?
+    if arg_bool(input, "shared", false)? { l.shared = true }
+    let label = lock_label(l.project, l.name, l.shared)
+    let holder = top_task(chat)?
+    let wanted: Vec<WantedLock> = [l]
+    let end = now_ms() + (if arg_bool(input, "wait", true)? { std.num.clamp(arg_u64(input, "timeout_s", 600)?, 1, 3600) * 1000 } else { 0 })
+    while true {
+        if take_locks(holder, wanted)? {
+            stop_waiting(chat)?
+            return (true, "You hold $label now, until your task ends or you release it.")
+        }
+        let why = if now_ms() >= end { "It is busy" } else if user_wrote(chat)? { "Stopped waiting, because the user wrote. It is busy" } else { "" }
+        if why.is_empty() {
+            start_waiting(chat, holder, wanted)?
+            let held = rows<LockRow>(sql"SELECT project, name, holder, shared, since FROM locks")?
+            let waits = rows<LockRow>(sql"SELECT project, name, holder, shared, since FROM lock_waits")?
+            if closes_circle(held, waits, holder) { why = "Waiting would never end: whoever holds it waits for a lock that you hold. Release that one first" }
+        }
+        if !why.is_empty() {
+            let busy = who_holds(holder, wanted)?
+            stop_waiting(chat)?
+            return (false, "Not taken. $why: $busy")
+        }
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+    (false, "")
+}
+
+pub fn lock_release(chat: str, project: str, name: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let l = parse_lock(project, name)?
+    if change(sql"DELETE FROM locks WHERE project = ${l.project} AND name = ${l.name} AND holder = ${top_task(chat)?}")? == 0 { fail Fault { message: "you don't hold ${lock_label(l.project, l.name, false)}" } }
+    "released"
+}
+
+// --- What there is ---
+
+@derive(sql.Row, std.Json) struct LockUse { project: str, name: str, task: str, title: str, shared: bool, since: u64, waits: bool }
+
+/// Everybody who holds or waits for a lock, the holders first.
+fn lock_uses() -> Vec<LockUse> needs { sql.Db } fails { std.sys.IoError } {
+    rows<LockUse>(sql"SELECT u.project, u.name, u.task, t.title, u.shared, u.since, u.waits FROM (SELECT project, name, holder AS task, shared, since, 0 AS waits FROM locks UNION ALL SELECT project, name, task, shared, since, 1 AS waits FROM lock_waits) u JOIN tasks t ON t.id = u.task ORDER BY u.project, u.name, u.waits, u.since")?
+}
+
+pub fn lock_list(project: str) -> str needs { World } fails { std.sys.IoError } {
+    let out = ""
+    for u in lock_uses()? {
+        if !u.project.is_empty() && u.project != project { continue }
+        out.push("${lock_label(u.project, u.name, u.shared)}: \"${u.title}\" (${u.task}) ${if u.waits { "waits for it" } else { "holds it" }} since ${(now_ms() - std.num.min(u.since, now_ms())) / 1000} seconds\n")
+    }
+    if out.is_empty() { "Nobody holds a lock." } else { out }
+}
+
+// --- Letting go ---
+
+@derive(sql.Row) struct TreeTask { id: str, live: bool }
+
+/// Whether nothing in a tree of tasks is at work, about to start, or paused.
+fn tree_over(top: str) -> bool needs { World } fails { std.sys.IoError } {
+    for t in rows<TreeTask>(sql"WITH RECURSIVE tree (id) AS (SELECT $top UNION SELECT t.id FROM tasks t JOIN tree ON t.parent = tree.id) SELECT t.id, (t.state <> 'cancelled' AND (t.active = 1 OR t.wake > 0 OR t.state = 'paused' OR t.outcome = '')) AS live FROM tasks t JOIN tree ON t.id = tree.id")? {
+        if t.live || is_running(t.id) { return false }
+    }
+    true
+}
+
+/// Frees the locks of trees that are over, and forgets waits whose task was stopped.
+pub fn tidy_locks() needs { World } fails { std.sys.IoError } {
+    let _ = change(sql"DELETE FROM lock_waits WHERE task IN (SELECT id FROM tasks WHERE active = 0 AND (wake = 0 OR state <> ''))")?
+    for h in rows<IdRow>(sql"SELECT DISTINCT holder AS id FROM locks")? { if tree_over(h.id)? { let _ = change(sql"DELETE FROM locks WHERE holder = ${h.id}")? } }
+}
+
+/// The user takes a lock away from whoever holds it, and they are told.
+pub fn break_lock(project: str, name: str) needs { World } fails { Fault, std.sys.IoError } {
+    let holders = rows<IdRow>(sql"SELECT holder AS id FROM locks WHERE project = $project AND name = $name")?
+    if holders.is_empty() { fail Fault { message: "nobody holds this lock any more" } }
+    let _ = change(sql"DELETE FROM locks WHERE project = $project AND name = $name")?
+    for h in holders {
+        // A cancelled task has no use for the message.
+        if meta_of(h.id)?.state != "cancelled" { post_message(h.id, "The user released your lock ${lock_label(project, name, false)}. You don't hold it any more; take it again with lock_acquire if you still need it.", "pleico")? }
+    }
+}
+
+test "locks are written as names, for all projects, and shared" {
+    let a = parse_lock("p", " deploy ")?
+    let b = parse_lock("p", "global:staging:shared")?
+    assert a.project == "p" && a.name == "deploy" && !a.shared && b.project == "" && b.name == "staging" && b.shared && lock_label(b.project, b.name, b.shared) == "global:staging:shared"
+    for bad in ["", "two words", ":shared", "global:", "ä"] { assert (try parse_lock("p", bad)).is_err() }
+    assert (try parse_lock("", "deploy")).is_err() && (try parse_lock("", "global:deploy")).is_ok()
+    let both = parse_locks("p", ["db:shared", "db"])?
+    assert both.len() == 1 && !both[0].shared
+}
+
+priv fn at(holder: str, name: str, shared: bool) -> LockRow { LockRow { project: "p", name: name.clone(), holder: holder.clone(), shared, since: 0 } }
+
+test "a wait that could never end is seen, also through a third" {
+    let held: Vec<LockRow> = [at("a", "x", false), at("b", "y", false), at("c", "z", true), at("a", "z", true)]
+    assert closes_circle(held, [at("a", "y", false), at("b", "x", false)], "a")
+    assert !closes_circle(held, [at("a", "y", false)], "a") && !closes_circle(held, [at("a", "z", true), at("c", "x", false)], "a")
+    assert closes_circle(held, [at("b", "z", false), at("c", "x", false), at("a", "y", false)], "b")
+}

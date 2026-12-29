@@ -130,7 +130,7 @@ fn compact(chat: str, workspace: str, config: Config, project: Project, kind: Ki
     if context_tokens(events) == 0 || events[events.len() - 1].kind == "compact" { fail Fault { message: "There is nothing to compact yet." } }
     append_event(chat, Event { kind: "notice", text: "Compacting the conversation…" })?
     let by = if config.compaction_profile.is_empty() { profile.clone() } else { config.profile(config.compaction_profile)? }
-    let answer = ask_once(config, by, events, workspace, system_prompt(source_dir(), kind), SUMMARY_REQUEST, tools_for(kind, profile)?)?
+    let answer = ask_once(config, by, events, workspace, system_prompt(source_dir(), kind), SUMMARY_REQUEST, sweep_tools(meta_of(chat)?, tools_for(kind, profile)?))?
     if answer.text.trim().is_empty() { fail Fault { message: "The model returned an empty summary, so nothing was compacted." } }
     append_event(chat, Event { kind: "compact", text: answer.text.clone(), raw: recent_tail(events, profile.context_window), cost: answer.cost })?
     if !project.id.is_empty() {
@@ -162,7 +162,7 @@ fn work(chat: str, compact_only: bool) needs { World } fails { std.sys.IoError, 
                 false
             } else {
                 if needs_compaction(read_events(chat)?, profile.context_window) { compact(chat, workspace, config, project, kind, profile)? }
-                let ask = Ask { config: config.clone(), profile: profile.clone(), project: project.clone(), chat: chat.clone(), system: system_prompt(source_dir(), kind), tools: tools_for(kind, profile)?, live: true }
+                let ask = Ask { config: config.clone(), profile: profile.clone(), project: project.clone(), chat: chat.clone(), system: system_prompt(source_dir(), kind), tools: sweep_tools(meta, tools_for(kind, profile)?), live: true }
                 one_step(chat, workspace, ask, mut stand_in)?
             }
         } catch {

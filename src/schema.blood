@@ -102,11 +102,52 @@ ALTER TABLE projects ADD COLUMN checks TEXT NOT NULL DEFAULT 'refuse';
 CREATE TABLE templates (id INTEGER PRIMARY KEY, project TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, text TEXT NOT NULL, UNIQUE (project, name)) STRICT;
 "#
 
+const SERVICES: str = r#"
+-- Commands of a project that always run. source: db, or repo for one read from .agents/services.
+-- approved: the digest of the text the user has allowed to run. run: the process that looks after it now.
+CREATE TABLE services (
+    project TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE, name TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'db', made_by TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
+    script TEXT NOT NULL, health TEXT NOT NULL DEFAULT '', worktree TEXT NOT NULL DEFAULT '', devshell INTEGER NOT NULL DEFAULT 1,
+    interval INTEGER NOT NULL DEFAULT 30, ready_timeout INTEGER NOT NULL DEFAULT 60, stop_timeout INTEGER NOT NULL DEFAULT 10,
+    enabled INTEGER NOT NULL DEFAULT 1, approved TEXT NOT NULL DEFAULT '', restart INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT '', since INTEGER NOT NULL DEFAULT 0, run TEXT NOT NULL DEFAULT '', failures INTEGER NOT NULL DEFAULT 0,
+    next_start INTEGER NOT NULL DEFAULT 0, last_error TEXT NOT NULL DEFAULT '', repair TEXT NOT NULL DEFAULT '', PRIMARY KEY (project, name)
+) STRICT;
+CREATE TABLE service_runs (
+    id TEXT PRIMARY KEY, project TEXT NOT NULL, name TEXT NOT NULL, started INTEGER NOT NULL, up INTEGER NOT NULL DEFAULT 0,
+    ended INTEGER NOT NULL DEFAULT 0, how TEXT NOT NULL DEFAULT '', FOREIGN KEY (project, name) REFERENCES services (project, name) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX service_runs_service ON service_runs (project, name, id);
+
+-- An empty project: a lock that all projects share. holder: the top task of the tree that has it.
+CREATE TABLE locks (
+    project TEXT NOT NULL, name TEXT NOT NULL, holder TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+    shared INTEGER NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (project, name, holder)
+) STRICT;
+CREATE TABLE lock_waits (
+    task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, project TEXT NOT NULL, name TEXT NOT NULL,
+    holder TEXT NOT NULL, shared INTEGER NOT NULL, since INTEGER NOT NULL, PRIMARY KEY (task, project, name)
+) STRICT;
+-- What a task has to hold before it may start.
+CREATE TABLE task_locks (
+    task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, project TEXT NOT NULL, name TEXT NOT NULL, shared INTEGER NOT NULL,
+    PRIMARY KEY (task, project, name)
+) STRICT;
+
+-- What a sweep proposes. action: close, resume or drop_worktree. decided: what became of it; empty until the user has decided.
+CREATE TABLE sweep_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, sweep TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+    action TEXT NOT NULL, message TEXT NOT NULL, why TEXT NOT NULL, decided TEXT NOT NULL DEFAULT ''
+) STRICT;
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
         sql.Migration { version: 2, name: "worktrees", up: WORKTREES },
         sql.Migration { version: 3, name: "library", up: LIBRARY },
+        sql.Migration { version: 4, name: "services", up: SERVICES },
     ]
     let _ = sql.migrate(all.view_of()) catch {
         sql.Error.MigrationMismatch { version } => fail std.sys.IoError { kind: .Invalid, path: "pleico.db: migration $version is not the one that was applied" },

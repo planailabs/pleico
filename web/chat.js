@@ -244,7 +244,7 @@ export async function openChat(id) { await loadChats(); select(id); }
 let templates = [], filled = () => ({});
 
 const newDialog = dialog("new-dialog", async (form) => {
-  const { id } = await api("/chats", { ...filled(), workspace: form.workspace.value, profile: form.profile.value, kind: form.kind.value, project: form.project.value, worktree: form.worktree.value, budget: { tokens: Number(form.tokens.value), cost: Number(form.cost.value), minutes: Number(form.minutes.value) } });
+  const { id } = await api("/chats", { ...filled(), workspace: form.workspace.value, profile: form.profile.value, kind: form.kind.value, project: form.project.value, worktree: form.worktree.value, locks: form.locks.value.split(",").map((l) => l.trim()).filter(Boolean), budget: { tokens: Number(form.tokens.value), cost: Number(form.cost.value), minutes: Number(form.minutes.value) } });
   form.reset();
   await loadChats();
   select(id);

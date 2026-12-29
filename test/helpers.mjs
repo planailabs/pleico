@@ -94,17 +94,27 @@ export async function start(env, change) {
   const port = await freePort(), state = env.PLEICO_DATA ?? path.join(root, "state");
   const child = spawn(bin, ["serve"], {
     env: { PATH: process.env.PATH, HOME: root, PLEICO_DATA: path.join(root, "state"), PLEICO_SHARE: share, PLEICO_PORT: String(port), ANTHROPIC_API_KEY: "secret-a", OPENAI_API_KEY: "secret-o", ...env },
-    stdio: ["ignore", "ignore", process.env.DEBUG ? "inherit" : "ignore"],
+    stdio: ["ignore", "ignore", "pipe"],
   });
-  cleanups.push(() => { child.kill("SIGKILL"); endAll(state); rmSync(root, { recursive: true, force: true }); });
+  let said = "";
+  child.stderr.on("data", (d) => { said = (said + d).slice(-4000); if (process.env.DEBUG) process.stderr.write(d); });
+  cleanups.push(() => { child.kill("SIGKILL"); endAll(state); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
   const base = `http://127.0.0.1:${port}`;
+  // A bare "fetch failed" says nothing: name the reason, and how the server is.
+  const request = async (p, options) => {
+    try { return await fetch(base + p, options); } catch (e) {
+      throw new Error(`${options?.method ?? "GET"} ${p}: ${e.cause?.code ?? ""} ${e.cause?.message ?? e.message}; the server ${child.exitCode ?? child.signalCode ?? "runs"}, and said: ${said}`, { cause: e });
+    }
+  };
   for (let i = 0; ; i++) {
+    // Else the one that answers could be another test's, which got the port first.
+    if (child.exitCode !== null) assert.fail(`the server ended with ${child.exitCode}: ${said}`);
     try { if ((await fetch(`${base}/healthz`)).ok) break; } catch {}
     if (i > 100) assert.fail("the server did not start");
     await sleep(50);
   }
   const get = async (p) => {
-    const r = await (await fetch(base + p)).json();
+    const r = await (await request(p)).json();
     // Where a task works and where to read about pleico is told to every one of them; few tests are about that.
     if (r.task && r.events) r.events = r.events.filter((e) => e.name !== "Where you work" && e.name !== "About pleico");
     // A message waits in the inbox for a moment; a turn that is about to start counts as running.
@@ -112,7 +122,7 @@ export async function start(env, change) {
     return r;
   };
   const post = async (p, body = {}) => {
-    const r = await fetch(base + p, { method: "POST", headers: { "x-pleico": "1" }, body: JSON.stringify(body) });
+    const r = await request(p, { method: "POST", headers: { "x-pleico": "1" }, body: JSON.stringify(body) });
     return { status: r.status, ...(await r.json()) };
   };
   const configure = async (f) => {
