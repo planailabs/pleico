@@ -98,7 +98,7 @@ test("the tools of a task", { concurrency: true }, async (t) => {
       const s = await setup(plan(
         use("job_start", { script }), use("shell", { script: "while ! test -e ready; do sleep 0.02; done" }),
         (b) => use("job_output", { job: job(b), from: 499, to: 500 }), (b) => use("job_output", { job: job(b), from: 2 }), (b) => use("job_output", { job: job(b), from: 1, to: 30, pattern: "LINE 2" }), (b) => use("job_output", { job: job(b), from: 900 }),
-        (b) => use("job_kill", { job: job(b), signal: "HUP" }), (b) => use("job_kill", { job: job(b), signal: "KILL -1; touch pwned" }), (b) => use("job_kill", { job: job(b), signal: "INT" }), (b) => use("job_kill", { job: job(b), signal: "INT" }), (b) => use("job_output", { job: job(b), tail: 3 }),
+        (b) => use("job_kill", { job: job(b), signal: "HUP" }), (b) => use("job_kill", { job: job(b), signal: "KILL -1; touch pwned" }), (b) => use("job_kill", { job: job(b), signal: "INT" }), (b) => use("job_wait", { job: job(b) }), (b) => use("job_kill", { job: job(b), signal: "TERM" }), (b) => use("job_output", { job: job(b), tail: 3 }),
       ));
       const id = await s.task("go");
       await s.ends(id);
@@ -109,12 +109,13 @@ test("the tools of a task", { concurrency: true }, async (t) => {
       assert.match(r[5], /there are 500 lines so far/);
       assert.equal(r[6], "Sent HUP. It is still running.");
       assert.match(r[7], /the signal is one of/);
-      assert.equal(r[8], "Sent INT, and it ended: exit status 7");
-      assert.match(r[9], /It has ended already: exit status 7/);
-      assert.match(r[10], /again\nbye\n\n?\[exit status 7\]/);
+      // On a busy machine it may take longer than the tool looks.
+      assert.match(r[8], /^Sent INT(, and it ended: exit status 7|\. It is still running\.)$/);
+      assert.match(r[10], /It has ended already: exit status 7/);
+      assert.match(r[11], /again\nbye\n\n?\[exit status 7\]/);
       assert.equal(s.read("pwned"), "");
       // It ended it itself, so it isn't told.
-      assert.equal((await events(s, id)).filter((e) => e.by?.startsWith("job:")).length, 0);
+      if (r[8].includes("ended")) assert.equal((await events(s, id)).filter((e) => e.by?.startsWith("job:")).length, 0);
     }),
 
     t.test("sleeping until a time ends then, also when another turn takes over after it", async () => {

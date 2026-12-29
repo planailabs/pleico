@@ -75,7 +75,7 @@ export async function open(url) {
   const button = (label) => `[...([...document.querySelectorAll("dialog[open]")].at(-1) ?? document).querySelectorAll("button, a")].find((b) => b.textContent === ${JSON.stringify(label)} && b.checkVisibility() && !b.disabled)`;
   const page = {
     js, until, send, problems,
-    see: (text) => until(JSON.stringify(text), `document.body.innerText.includes(${JSON.stringify(text)})`),
+    see: (text) => until(JSON.stringify(text), `!!document.body?.innerText.includes(${JSON.stringify(text)})`),
     click: async (label) => { await until(`a button or link "${label}"`, `!!${button(label)}`); await js(`${button(label)}.click()`); },
     type: async (selector, text) => {
       const field = `document.querySelector(${JSON.stringify(selector)})`;
