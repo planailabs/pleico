@@ -282,7 +282,8 @@ test("an outside agent starts a task, decides what it asks, and reads how it wen
 });
 
 test("waiting doesn't hold up the server, ends in time, and before a restart", async () => {
-  const p = await fakeProvider((body) => (body.messages.at(-1).content.at(-1).type === "tool_result" ? anthropic({ text: "done" }) : anthropic({ tool: { name: "sleep", input: { seconds: 60 } } })));
+  // Always at it again: a task that ends before the restart would be a proper answer.
+  const p = await fakeProvider((body, n) => anthropic({ tool: { id: `sleep${n}`, name: "sleep", input: { seconds: 60 } } }));
   const s = await start({ ANTHROPIC_BASE_URL: p.url, PLEICO_SUPERVISED: "1" });
   const { call, state } = await connect(s, "laptop");
   const { task } = await call("task_start", { prompt: "Sleep", workspace: s.workspace });

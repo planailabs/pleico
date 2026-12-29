@@ -5,6 +5,8 @@
 # PLEICO_TEST_JOBS: how many files run at once.
 set -u
 cd "$(dirname "$0")/.."
+# In memory where there is some: hundreds of small databases, and each waits for the disk with every write.
+[ -n "${TMPDIR-}" ] || ! [ -w /dev/shm ] || export TMPDIR=/dev/shm
 out=$(mktemp -d)
 trap 'rm -r "$out"' EXIT
 export out PLEICO_BIN=$out/pleico

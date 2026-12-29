@@ -234,6 +234,7 @@ pub fn all_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/jobs/{id}/kill", 62)?
     b.add(.Post, "/api/jobs/{id}/background", 63)?
     b.add(.Post, "/api/jobs/{id}/resize", 64)?
+    live_routes(mut b)?
 }
 
 pub layer Web: http.App needs { World, Caller } {
@@ -243,7 +244,7 @@ pub layer Web: http.App needs { World, Caller } {
         if http.unmatched_response(req) is .Some(answer) { return answer }
         // The one route for other machines: any host name, no header, no session. The trigger's secret lets a call in.
         if req.route_id() == HOOK_ROUTE { return hook(req) }
-        let trusted = is_trusted(req.header("host") ?? "", env_or("PLEICO_HOST", ""), req.method() is .Get || is_for_programs(req.route_id()), req.header("x-pleico") ?? "")
+        let trusted = is_trusted(req.header("host") ?? "", env_or("PLEICO_HOST", ""), (req.method() is .Get && req.route_id() != LIVE) || is_for_programs(req.route_id()), req.header("x-pleico") ?? "")
         if !trusted { return error_response(403, "This server only answers its own page. Set PLEICO_HOST to allow another host name.") }
         try {
             if refuse(req)? is .Some(answer) { answer } else { route(req)? }
@@ -510,6 +511,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
             resize_terminal(req.param(0) ?? "", z.rows, z.cols)?
             json_response(200, "{}")
         }
+        65 | 66 => live_route(req)?,
         18 => asset(req.param(0) ?? "")?,
         _ => error_response(404, "not found"),
     }

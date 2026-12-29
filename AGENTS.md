@@ -33,6 +33,7 @@ What is easiest to break:
 - Command output goes through `mask` before a model, the log or the page gets it.
 - A committed migration never changes, and leaves the release before it working.
 - Nothing slow in the server's tick or a route.
+- Live output leaves the server only through `piece_of` in `src/live.blood`, or a secret split between two pieces gets out.
 - Text on the page is `textContent`, or goes through `markdown()`. Nothing else makes HTML of it.
 - A new field in a trigger's definition is left out while empty (`omit_empty`), or every allowed trigger waits for approval again.
 - A new command goes into `CLI_VERBS`, so that a task can't run it unasked.

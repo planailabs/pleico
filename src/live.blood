@@ -1,0 +1,350 @@
+/// What a job prints, sent to the page while it happens: one response that stays open, with a line of
+/// JSON for each thing that is new. The page reads it with `fetch` and says how far it has got when it
+/// has to begin again, so the server keeps nothing between two connections. Input goes the way it
+/// always went (`/api/jobs/ID/input`).
+///
+/// The lines:
+/// - `from`: forget what was shown; the output that follows starts there in the log.
+/// - `state`, `name`, `rows`, `cols`: how the job stands, first of all and when it changes.
+/// - `text`, `at`: output, and how far into the log that goes.
+/// - `live`: what was there when the connection began has been sent; the rest is happening now.
+/// - `skipped`: the reader was too slow for a flood, and some output of a terminal is left out.
+/// - `ended`: that was all. `error`: so was that.
+/// - an empty line: the connection still works.
+namespace pleico
+
+pub const LIVE: u32 = 65
+const EARLIER: u32 = 66
+
+/// The header by which `live_route` tells `Site` to go on. It never gets out.
+const LIVE_MARK: str = "x-pleico-live"
+
+const MAX_VIEWERS: u64 = 64
+/// How long the server sleeps at most while somebody watches.
+const LOOK_NS: u64 = 20000000
+/// Written as JSON, one piece has to fit into the 256 KB that `http` queues, whatever is in it.
+const PIECE: u64 = 30000
+/// A viewer that is further behind than this skips ahead.
+const BEHIND: u64 = 2000000
+/// What a terminal's screen is made from again.
+/// ponytail: a program that has printed more than this since it set up its screen is only asked to
+/// draw it again; keep an emulator in the job's runner if that isn't enough.
+const REPLAYED: u64 = 1000000
+/// How many pieces the server sends at most before it looks after the rest, for all viewers together.
+const BURST: u64 = 8
+const LINES: u64 = 1000
+const LINES_BYTES: u64 = 400000
+
+struct Viewer {
+    conn: u64, from: http.Request, job: str, terminal: bool,
+    /// How far into the log it has got.
+    at: u64,
+    /// The page has nothing yet, or nothing that fits.
+    fresh: bool,
+    size: u64 = 0,
+    /// When the log last grew.
+    grown: u64 = 0,
+    next: u64 = 0, look: u64 = 0, sign: u64 = 0,
+    /// The last line about the job's state.
+    told: str = "",
+    /// `live` was sent.
+    live: bool = false,
+    running: bool = true,
+    /// How many pieces it got in a row.
+    burst: u64 = 0,
+}
+
+// --- Pieces of a log, without secrets ---
+
+pub struct Piece { text: str, next: u64 }
+
+/// Where in `bytes` secrets are, in order and not overlapping.
+fn secret_spans(hidden: Vec<str>, bytes: [u8]) -> Vec<(u64, u64)> {
+    let found: Vec<(u64, u64)> = []
+    for t in hidden {
+        let needle = std.bytes.of_str(t)
+        let at: u64 = 0
+        while at + t.len() <= bytes.len() {
+            at = std.bytes.find(bytes, at, bytes.len(), needle.view_of())
+            if at + t.len() > bytes.len() { break }
+            found.push((at, at + t.len()))
+            at += t.len()
+        }
+    }
+    found.sort_by({ a, b => a.0.cmp(b.0) })
+    let out: Vec<(u64, u64)> = []
+    for s in found {
+        let n = out.len()
+        if n > 0 && s.0 < out[n - 1].1 { out[n - 1] = (out[n - 1].0, std.num.max(out[n - 1].1, s.1)) } else { out.push((s.0, s.1)) }
+    }
+    out
+}
+
+/// How many bytes at the end may be the beginning of a secret.
+fn secret_begun(hidden: Vec<str>, bytes: [u8]) -> u64 {
+    let most: u64 = 0
+    for t in hidden {
+        let whole = std.bytes.of_str(t)
+        let n = std.num.min(t.len() - 1, bytes.len())
+        while n > most {
+            if std.bytes.ends_with(bytes, whole.view_range(0, n)) { most = n } else { n -= 1 }
+        }
+    }
+    most
+}
+
+/// `end`, or the beginning of the character that it would cut.
+fn whole_characters(bytes: [u8], from: u64, end: u64) -> u64 {
+    let i = end
+    while i > from && end - i < 3 {
+        i -= 1
+        let b = bytes[i]
+        if b >= 128 && b < 192 { continue }
+        let len: u64 = if b >= 240 { 4 } else if b >= 224 { 3 } else if b >= 192 { 2 } else { 1 }
+        return if i + len > end { i } else { end }
+    }
+    end
+}
+
+/// What may be shown of `[from, to)` of a text, of which `bytes` is the part from `start` on. More of
+/// it on both sides lets a secret be found that lies across an end. `open`: more may follow on `bytes`.
+/// Then the beginning of a secret at the very end is held back until it is clear what it is; if nothing
+/// has come for a while (`quiet`), three letters of it are shown, or a typed letter would seem lost.
+fn piece_of(hidden: Vec<str>, bytes: [u8], start: u64, from: u64, to: u64, open: bool, quiet: bool) -> Piece {
+    let begin = std.num.min(from - start, bytes.len())
+    let end = std.num.clamp(to - start, begin, bytes.len())
+    if open {
+        let begun = secret_begun(hidden, bytes)
+        end = std.num.clamp(bytes.len() - begun + (if quiet { std.num.min(begun, 3) } else { 0 }), begin, end)
+    }
+    if !(quiet || !open) || end < bytes.len() { end = whole_characters(bytes, begin, end) }
+    let out = ""
+    let at = begin
+    for s in secret_spans(hidden, bytes) {
+        if s.1 <= at { continue }
+        if s.0 >= end { break }
+        if s.0 > at { out.push(std.text.from_utf8_lossy(bytes[at..s.0])) }
+        out.push("***")
+        at = s.1
+    }
+    if at < end {
+        out.push(std.text.from_utf8_lossy(bytes[at..end]))
+        at = end
+    }
+    Piece { text: out, next: start + at }
+}
+
+fn read_range(fd: std.os.Fd, from: u64, to: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let into = std.bytes.Bytes.new()
+    while from + into.len() < to {
+        if std.sys.Fs.read_at(fd, from + into.len(), to - from - into.len(), mut into)? == 0 { break }
+    }
+    into
+}
+
+/// `[from, to)` of a job's output. `running`: more may come.
+fn log_piece(fd: std.os.Fd, project: str, from: u64, to: u64, size: u64, running: bool, quiet: bool) -> Piece needs { std.sys.Fs, std.sys.Env, sql.Db } fails { Fault, std.sys.IoError } {
+    let hidden = hidden_texts(project)?
+    let extra = if hidden.is_empty() { 0 } else { hidden[0].len() }
+    let start = from - std.num.min(from, extra)
+    let end = std.num.min(to + extra, size)
+    let bytes = read_range(fd, start, end)?
+    piece_of(hidden, bytes.view_of(), start, from, to, running && end == size, quiet)
+}
+
+/// Where the last `lines` lines before `end` begin, or as many as fit into `most` bytes.
+fn lines_before(fd: std.os.Fd, end: u64, lines: u64, most: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = end - std.num.min(end, most)
+    let bytes = read_range(fd, start, end)?
+    let view = bytes.view_of()
+    let left = lines
+    // The line break at the very end begins no line.
+    let i = view.len() - std.num.min(view.len(), 1)
+    let first = view.len()
+    while i > 0 {
+        i -= 1
+        if view[i] != '\n' { continue }
+        first = i + 1
+        left -= 1
+        if left == 0 { return start + first }
+    }
+    // At a line's beginning, unless all of it is one long line.
+    if start == 0 || first == view.len() { start } else { start + first }
+}
+
+/// The lines before `at`, for the page and `/mcp`.
+pub fn earlier_output(j: Job, at: u64, lines: u64, most: u64) -> (u64, str) needs { World } fails { Fault, std.sys.IoError } {
+    let fd = std.sys.Fs.open(job_log(j.id), .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    let to = std.num.min(at, size)
+    let from = lines_before(fd, to, lines, most)?
+    (from, log_piece(fd, j.project, from, to, size, false, true)?.text)
+}
+
+// --- The routes ---
+
+pub fn live_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/jobs/{id}/live/{at}", LIVE)?
+    b.add(.Get, "/api/jobs/{id}/before/{at}", EARLIER)?
+}
+
+/// Whether the request is from a page of somebody else. Browsers say so by themselves.
+fn is_foreign(req: http.Request) -> bool needs { std.sys.Env } {
+    let origin = req.header("origin") ?? return false
+    (try redirect_for(origin, host_seen(origin, req.header("host") ?? ""))) is .Err(_)
+}
+
+pub fn live_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError } {
+    let id = req.param(0) ?? ""
+    let at = req.param(1) ?? ""
+    let j = read_job(id)?
+    if req.route_id() == EARLIER {
+        if j.terminal { fail Fault { message: "a terminal's output is not made of lines" } }
+        let (from, text) = earlier_output(j, std.num.parse_u64(at) catch { _ => fail Fault { message: "a place in the log is a number" } }, LINES, LINES_BYTES)?
+        return json_response(200, "{\"from\":$from,\"text\":${js(text)}}")
+    }
+    if is_foreign(req) { return error_response(403, "Only pleico's own page can watch a job.") }
+    json_response(200, "").with_header(LIVE_MARK, "$id ${j.terminal} $at")
+}
+
+/// The viewer that `live_route` let in.
+fn viewer_of(mark: str, conn: u64, from: http.Request) -> Viewer needs { std.sys.Clock } {
+    let p = mark.split(" ")
+    // `new`, from a page that has nothing yet.
+    let at: Option<u64> = try std.num.parse_u64(p[2])
+    Viewer { conn, from: from.clone(), job: p[0].clone(), terminal: p[1] == "true", at: at ?? 0, fresh: at.is_none(), sign: now_ms() + 15000 }
+}
+
+fn live_head() -> http.ResponseHead {
+    let head = http.ResponseHead.new(200)
+    for h in [("Content-Type", "application/x-ndjson"), ("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"), ("X-Accel-Buffering", "no")] { head = head.with_header(h.0, h.1) ?? http.ResponseHead.new(200) }
+    head
+}
+
+// --- Going on ---
+
+/// What is new for a viewer. It is quick: a look at the size of a file, and a piece of it if it grew.
+fn live_step(mut v: Viewer, mut out: std.bytes.Bytes) -> http.PullStep needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let now = now_ms()
+    let j = Job { chat: "", name: "", script: "", cwd: "" }
+    let looks = now >= v.look
+    if looks {
+        v.look = now + 400
+        // Logged out meanwhile, or the server is about to end; the page asks the next one.
+        if refuse(v.from)?.is_some() || (env_or("PLEICO_SUPERVISED", "") == "1" && !get_setting("restart")?.is_empty()) { return .Done }
+    }
+    // The state is read before the size, so that at the end nothing is left out.
+    if looks || v.fresh {
+        j = read_job(v.job)?
+        v.running = job_state(j) == "running"
+    }
+    let fd = std.sys.Fs.open(job_log(v.job), .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if size != v.size {
+        v.size = size
+        v.grown = now
+    }
+    if v.fresh || v.at > size || size - v.at > BEHIND {
+        let skips = v.terminal && !v.fresh && v.at <= size
+        v.at = if v.terminal { lines_before(fd, size, LINES * 1000, if skips { PIECE } else { REPLAYED })? } else { lines_before(fd, size, LINES, LINES_BYTES)? }
+        v.fresh = false
+        out.push_str(if skips { "{\"skipped\":true}\n" } else { "{\"from\":${v.at}}\n" })
+    }
+    if looks {
+        let state = "{\"state\":${js(job_state(j))},\"name\":${js(j.name)},\"rows\":${j.rows},\"cols\":${j.cols}"
+        if state != v.told {
+            v.told = state.clone()
+            out.push_str("$state}\n")
+        }
+    }
+    let more = v.at + PIECE < size
+    if v.at < size {
+        let p = log_piece(fd, project_of_job(v.job)?, v.at, std.num.min(v.at + PIECE, size), size, v.running, now > v.grown + 200)?
+        v.at = p.next
+        if !p.text.is_empty() { out.push_str("{\"text\":${js(p.text)},\"at\":${p.next}}\n") }
+    }
+    if !more && !v.live {
+        v.live = true
+        out.push_str("{\"live\":true}\n")
+    }
+    if !v.running && v.at >= size {
+        out.push_str("{\"ended\":true}\n")
+        return .Done
+    }
+    if out.len() > 0 { v.sign = now + 15000 } else if now >= v.sign {
+        v.sign = now + 15000
+        out.push_str("\n")
+    }
+    if more { .More } else { .Wait }
+}
+
+fn project_of_job(job: str) -> str needs { sql.Db } fails { std.sys.IoError } { text_of(sql"SELECT project AS value FROM jobs WHERE id = $job")? ?? "" }
+
+/// The same, with whatever goes wrong told to the page.
+fn live_pull(mut v: Viewer, mut out: std.bytes.Bytes) -> http.PullStep needs { World } {
+    let problem = try { return live_step(mut v, mut out)? } catch {
+        Fault { message, .. } => message,
+        std.sys.IoError { kind, path } => "${kind.message()}: $path",
+        std.Malformed { .. } => "a file is not valid UTF-8",
+    }
+    out.clear()
+    out.push_str("{\"error\":${js(problem)}}\n")
+    .Done
+}
+
+/// The server only wakes up for requests and for its tick. While somebody watches a job, it also does
+/// so by itself; else nothing changes.
+pub layer Wakeful(watching: std.sync.Shared<std.sync.Atomic<i32>>): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let limit: Option<u64> = if noted(watching) > 0 { .Some(std.num.min(timeout_ns ?? LOOK_NS, LOOK_NS)) } else { timeout_ns }
+        std.sys.Poll.wait(mut p, mut out, limit)?
+    }
+    ..
+}
+
+test "a secret is hidden, however the output is cut" {
+    let hidden: Vec<str> = ["hunter2-and-more", "hunter2", "äß-secret"]
+    let text = "ä hunter2 hunter2-and-more hunt äß-secret hunter ü\u{1b}[31mhunterhunter2"
+    let bytes = std.bytes.of_str(text)
+    let whole = "ä *** *** hunt *** hunter ü\u{1b}[31mhunter***"
+    for size in 1u64..40 {
+        for quiet in [false, true] {
+            // The file grows by `size` bytes each time.
+            let out = ""
+            let at: u64 = 0
+            let have: u64 = 0
+            while have < bytes.len() {
+                have = std.num.min(have + size, bytes.len())
+                let start = at - std.num.min(at, 16)
+                let p = piece_of(hidden, bytes.view_range(start, have), start, at, have, have < bytes.len(), quiet && have < bytes.len())
+                out.push(p.text)
+                assert p.next >= at && p.next <= have
+                at = p.next
+            }
+            assert at == bytes.len() && !out.contains("hunter2") && !out.contains("er2") && !out.contains("cret")
+            if !quiet { assert out == whole }
+            // And read in pieces of `size` bytes from a file that is complete.
+            let read = ""
+            at = 0
+            while at < bytes.len() {
+                let start = at - std.num.min(at, 16)
+                let p = piece_of(hidden, bytes.view_range(start, std.num.min(at + size + 19, bytes.len())), start, at, at + size + 3, false, true)
+                read.push(p.text)
+                at = p.next
+            }
+            assert read == whole
+        }
+    }
+}
+
+test "a log is cut at lines" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/log", "one\ntwo\nthree\nfour\n")?
+        let fd = std.sys.Fs.open("/log", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert lines_before(fd, 19, 2, 100)? == 8 && lines_before(fd, 8, 1, 100)? == 4 && lines_before(fd, 19, 9, 100)? == 0
+        assert lines_before(fd, 19, 9, 8)? == 14 && lines_before(fd, 19, 9, 3)? == 16 && lines_before(fd, 0, 9, 9)? == 0
+    }
+}

@@ -33,7 +33,7 @@ Start it with `systemctl --user enable --now pleico`; `loginctl enable-linger` k
 - **Inbox:** what waits for you (approvals, questions, merges, scripts to allow, failed tasks), what goes on, and what is new.
 - **Quick prompt** starts a task for any project. **Search** looks through every task's conversation.
 - **Projects:** each has its tasks, templates, worktrees, git sync, cron entries, triggers, services, locks, policy, memory, skills, MCP servers, secrets and settings in tabs.
-- **A task** shows what it waits for on top, then how it stands, its reports, todo list and subtasks, and in tabs the transcript, jobs, terminals, changes and working memory. ↓ follows the end of the page.
+- **A task** shows what it waits for on top, then how it stands, its reports, todo list and subtasks, and in tabs the transcript, jobs, terminals, changes and working memory. Terminals are real ones, with colours, full-screen programs and the size of the window; a job's output shows as it comes, the last 1000 lines first. ↓ follows the end of the page.
 - **Settings** has what counts for every project.
 
 ## Projects

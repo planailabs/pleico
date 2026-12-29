@@ -19,7 +19,10 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprot
 export function createDatabase(dir) {
   const source = readFileSync(new URL("../src/schema.blood", import.meta.url), "utf8");
   const db = new DatabaseSync(path.join(dir, "pleico.db"));
+  // At once, or the disk is waited for after each statement.
+  db.exec("BEGIN");
   for (const [, sql] of source.matchAll(/^const [A-Z_0-9]+: str = r#"(.*?)"#/gms)) db.exec(sql);
+  db.exec("COMMIT");
   return db;
 }
 

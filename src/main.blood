@@ -60,8 +60,10 @@ fn serve(p: u16, honor_restart: bool) -> u8 needs { World, std.sys.Signals, std.
     std.sys.Stdio.eprintln("pleico: http://127.0.0.1:$p")
     let last = std.sync.Shared.new_atomic<i32>(-1)
     defer std.sync.Shared.release<std.sync.Atomic<i32>>(move last)
-    provide { LastNoted(last), http.WorkerLane.None, http.PipeLane.None, http.SseHub.None, Web, Site, Ticks(honor_restart) } {
-        provide { Noting(last) } { server.run_on_signals(signals)? }
+    let watching = std.sync.Shared.new_atomic<i32>(0)
+    defer std.sync.Shared.release<std.sync.Atomic<i32>>(move watching)
+    provide { LastNoted(last), http.WorkerLane.None, http.PipeLane.None, http.SseHub.None, Web, Site(watching), Ticks(honor_restart) } {
+        provide { Noting(last), Wakeful(watching) } { server.run_on_signals(signals)? }
     }
     let restart = honor_restart && !get_setting("restart")?.is_empty()
     if restart { RESTART } else { 0 }

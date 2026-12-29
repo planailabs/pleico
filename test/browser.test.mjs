@@ -235,10 +235,10 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.click("Terminals");
       await page.see("No terminals.");
       await page.click("New terminal");
-      await page.until("the prompt", `document.getElementById("job-screen").textContent.trim().length > 0 && document.activeElement.id === "job-screen"`);
+      await page.until("the prompt", `document.querySelector("#job-screen .xterm-rows")?.textContent.includes("$") && document.activeElement.getAttribute("aria-label")?.startsWith("Terminal bash")`);
       for (const c of "echo $((6*7))x") await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: c, text: c });
       await page.enter();
-      await page.until("the result", `document.getElementById("job-screen").textContent.includes("\\n42x")`);
+      await page.until("the result", `[...document.querySelectorAll("#job-screen .xterm-rows > div")].some((l) => l.textContent.trim() === "42x")`);
       await page.js(`document.querySelector('[aria-label="End bash"]').click()`);
       await page.until("the end", `/bash: (killed|exit)/.test(document.getElementById("job-title").textContent)`);
       page.close();
