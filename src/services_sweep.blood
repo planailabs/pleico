@@ -177,7 +177,8 @@ fn sweep_read(id: str, pattern: str) -> str needs { World } fails { Fault, std.s
     let out = "\"${m.title}\", ${state_of(m)}, in ${m.workspace}\n"
     if !m.branch.is_empty() {
         let how = try {
-            let s = standing(m.workspace, m.base)?
+            if !m.machine.is_empty() && !is_here(m.machine)? { fail Fault { message: "${m.machine} is away" } }
+            let s = look_at(m, "", false)?
             "${s.ahead} commits that ${m.base} doesn't have, uncommitted: ${if s.dirty.is_empty() { "nothing" } else { "\n${clip(s.dirty, 2000)}" }}"
         } catch {
             Fault { message, .. } => "it can't be read: $message",
@@ -322,7 +323,7 @@ fn apply_item(p: Proposed, from: str) needs { World } fails { Fault, std.sys.IoE
             cancel_task(p.task)?
             set_task(p.task, sql"report = ${"Closed after a sweep: ${p.why}"}")?
         }
-        "drop_worktree" => discard_worktree(p.task)?,
+        "drop_worktree" => { let _ = discard_worktree(p.task)? },
         _ => {
             if open_question(p.task)? is .Some(q) && m.active { return decide_for_user(p.task, q.id, p.message.trim())? }
             if !p.message.trim().is_empty() { post_message(p.task, p.message, from)? }

@@ -108,6 +108,7 @@ enum WorktreeCli {
         @cli.Command(help: "Its branch, made if it isn't there [default: the name]") branch: Option<str>,
         @cli.Command(help: "The branch it starts from and goes back to [default: the project folder's]") base: Option<str>,
         @cli.Command(help: "Only one task at a time may work in it") exclusive: bool,
+        @cli.Command(help: "One of your other machines, where it is to be") machine: Option<str>,
     },
     @cli.Command(help: "Keep one that git knows already")
     Adopt {
@@ -116,6 +117,7 @@ enum WorktreeCli {
         @cli.Command(help: "Its project") project: str,
         @cli.Command(help: "The branch it goes back to [default: the project folder's]") base: Option<str>,
         @cli.Command(help: "Only one task at a time may work in it") exclusive: bool,
+        @cli.Command(help: "One of your other machines, where it is to be") machine: Option<str>,
     },
     @cli.Command(help: "Say whether only one task at a time may work in it")
     Share {
@@ -144,23 +146,31 @@ fn worktree_command(c: WorktreeCli) needs { World } fails { std.sys.IoError, std
         .List(l) => {
             let found = Found {}
             for p in chosen_projects(l.project)? {
-                for w in list_worktrees(p.id)? {
+                let all = list_worktrees(p.id)?
+                // Each machine is asked once, if it is there.
+                let far: Vec<(str, Vec<str>)> = []
+                for c in checkouts_of(p.id)? { if server_answers()? && is_here(c.machine)? && all.find_index({ w => w.machine == c.machine }).is_some() { far.push((c.machine.clone(), awaited(p.id, trees_there(p, c.machine)?)?.words.clone())) } }
+                for w in all {
                     let j = worktree_json(w)?
-                    let line = "${w.name}  ${w.branch}  ${event_text(parsed(j)?, "standing")}${if w.exclusive { ", one task at a time" } else { "" }}  ${w.path}${label(p, l.project)}"
+                    let how = event_text(parsed(j)?, "standing")
+                    if !w.machine.is_empty() {
+                        let nth = all.filter({ x => x.machine == w.machine }).find_index({ x => x.name == w.name }) ?? 0
+                        how = if far.find({ f => f.0 == w.machine }) is .Some(f) && nth < f.1.len() { "${f.1[nth]}, on ${w.machine}" } else { "on ${w.machine}, which is away" }
+                    }
+                    let line = "${w.name}  ${w.branch}  $how${if w.exclusive { ", one task at a time" } else { "" }}  ${w.path}${label(p, l.project)}"
                     found.add(in_project(p, j), line)
                 }
             }
             put_found(found, l.json, "No worktrees.")?
         }
-        .Add { name, project, branch, base, exclusive } => add_worktree(own_project(project)?, Worktree { project: project.clone(), name: name.clone(), path: "", branch: branch.clone() ?? "", base: base.clone() ?? "", exclusive })?,
-        .Adopt { name, path, project, base, exclusive } => {
+        .Add { name, project, branch, base, exclusive, machine } => { let _ = awaited(project, add_worktree(own_project(project)?, Worktree { project: project.clone(), name: name.clone(), path: "", branch: branch.clone() ?? "", base: base.clone() ?? "", exclusive, machine: machine.clone() ?? "" })?)? }
+        .Adopt { name, path, project, base, exclusive, machine } => {
             if path.is_empty() { fail Fault { message: "name the worktree's folder" } }
-            add_worktree(own_project(project)?, Worktree { project: project.clone(), name: name.clone(), path: path.clone(), branch: "", base: base.clone() ?? "", exclusive })?
+            let _ = awaited(project, add_worktree(own_project(project)?, Worktree { project: project.clone(), name: name.clone(), path: path.clone(), branch: "", base: base.clone() ?? "", exclusive, machine: machine.clone() ?? "" })?)?
         }
         .Share { name, project, exclusive } => share_worktree(own_project(project)?, name, exclusive)?,
         .Diff(n) => {
-            let w = find_worktree(own_project(n.project)?.id, n.name)?
-            put_line(change_of(w.path, w.base, false)?)?
+            put_line(awaited(n.project, kept_diff(own_project(n.project)?, n.name)?)?.text)?
         }
         .Merge { name, project, strategy } => {
             let (commit, waits) = ask_merge(own_project(project)?, name, strategy)?
@@ -169,10 +179,12 @@ fn worktree_command(c: WorktreeCli) needs { World } fails { std.sys.IoError, std
                 mention_server()?
             } else { put_line(commit)? }
         }
-        .Remove { name, project, force } => remove_worktree(own_project(project)?, name, force) catch {
-            Fault { message, .. } => fail Fault { message: if message.contains("uncommitted") { "$message\n--force removes it all the same" } else { message } },
-            _ => ?,
-        },
+        .Remove { name, project, force } => {
+            let _ = try { awaited(project, remove_worktree(own_project(project)?, name, force)?)? } catch {
+                Fault { message, .. } => fail Fault { message: if message.contains("uncommitted") { "$message\n--force removes it all the same" } else { message } },
+                _ => ?,
+            }
+        }
     }
 }
 

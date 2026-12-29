@@ -38,7 +38,7 @@ This page is the plan. What is built moves to DESIGN.md.
 - [x] File tools, search and the context (AGENTS.md, rules, skills) there; approval by the machine's real paths
 - [x] Commands, background jobs and terminals there, also across a lost connection
 - [ ] Their terminals and job logs live on the page
-- [ ] A task's worktree, merge reviews and persistent worktrees there
+- [x] A task's worktree, merge reviews and persistent worktrees there; planners
 - [ ] The page: machines, checkouts, where a task works, a machine that is away
 - [ ] `install`, `uninstall`, `stop` and `update`
 - [ ] The terminal interface

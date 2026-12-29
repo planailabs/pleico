@@ -9,7 +9,7 @@ function watch(id) {
   stop();
   const box = el("div");
   $("job-screen").replaceChildren(box);
-  stop = (terminals ? showTerminal : showLog)(box, id, { attempt, title: (text) => { $("job-title").textContent = text; }, ended: list });
+  stop = (terminals ? showTerminal : showLog)(box, id, { attempt, title: (text) => { if ($("job-title")) $("job-title").textContent = text; }, ended: list });
 }
 
 async function list() {

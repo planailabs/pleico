@@ -91,6 +91,9 @@ fn recover_calls(chat: str, ask: Ask, open: Vec<Call>) -> bool needs { World } f
             // The log doesn't have the value of a new secret, so that can't be made up for.
         } else if (c.id != cut_off && c.name != "secret_set") || one_of(meant(c).name, REPEATABLE.to_vec()) {
             if handle_call(chat, meta_of(chat)?.workspace, ask, c)?.moved { moved = true }
+        } else if c.name.starts_with("worktree_") && !machine_of_task(chat)?.is_empty() {
+            // What the machine was asked for already isn't asked for twice (`was_asked`).
+            if handle_call(chat, meta_of(chat)?.workspace, ask, c)?.moved { moved = true }
         } else if c.name == "worktree_merge" && !meta_of(chat)?.branch.is_empty() {
             // Up to the merge itself nothing has an effect, and once it is made there is nothing left to merge.
             if handle_call(chat, meta_of(chat)?.workspace, ask, c)?.moved { moved = true }

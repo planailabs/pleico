@@ -634,7 +634,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 set_task(chat, sql"title = $title")?
                 (true, "renamed")
             }
-            "worktree_start" => (true, worktree_start(chat, ask.project, arg_str(call.input, "branch") ?? "")?),
+            "worktree_start" => (true, worktree_start(chat, ask.project, arg_str(call.input, "branch") ?? "", call.id)?),
             "worktree_status" => (true, worktree_status(chat)?),
             "worktree_diff" => (true, worktree_diff(chat, arg_bool(call.input, "stat", false)?)?),
             "worktree_merge" => worktree_merge(chat, ask, arg_str(call.input, "strategy") ?? "merge", arg_str(call.input, "message")?)?,

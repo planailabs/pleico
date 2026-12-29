@@ -243,13 +243,20 @@ fn start_runs() needs { World } fails { Fault, std.sys.IoError, std.Malformed } 
         }
         if !may { continue }
         if !r.watch { room -= 1 }
-        let log: std.sys.Stream = .File { path: run_file(r.id, "log"), append: true }
-        let options = std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true }
-        // In a group of its own, which is noted, so that one that hangs can be ended.
-        let bash = std.sys.spawn_io(command("bash", ["-c", "echo $$$$ > \"$$1\"; shift; \"$$@\" &", "bash", run_file(r.id, "pid"), std.sys.Process.self_path()?, "automation", r.id.clone()]), options)?
-        let _ = bash.wait()?
+        start_run(r.id)?
     }
 }
+
+fn start_run(id: str) needs { World } fails { std.sys.IoError } {
+    let log: std.sys.Stream = .File { path: run_file(id, "log"), append: true }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true }
+    // In a group of its own, which is noted, so that one that hangs can be ended.
+    let bash = std.sys.spawn_io(command("bash", ["-c", "echo $$$$ > \"$$1\"; shift; \"$$@\" &", "bash", run_file(id, "pid"), std.sys.Process.self_path()?, "automation", id.clone()]), options)?
+    let _ = bash.wait()?
+}
+
+/// The machine that a run's merge happens on; empty for all others.
+fn machine_of_run(r: AutomationRun) -> str needs { sql.Db } fails { std.sys.IoError } { if r.kind == "merge" { text_of(sql"SELECT machine AS value FROM worktrees WHERE project = ${r.project} AND name = ${r.name}")? ?? "" } else { "" } }
 
 /// What a run holds while it works, and what happens when that is busy.
 struct RunNeeds { locks: Vec<WantedLock> = [], on_busy: str = "wait", longest_ms: u64 = 0 }
@@ -271,6 +278,9 @@ fn needs_of(r: AutomationRun) -> RunNeeds needs { World } fails { Fault, std.sys
 
 /// Marks a run as started, with its locks. When one is busy it stays in the queue, or is over.
 fn may_run(r: AutomationRun) -> bool needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    // It waits here, and not in a process that takes the place of others.
+    let machine = machine_of_run(r)?
+    if !machine.is_empty() && is_machine(machine)? && !is_here(machine)? { return false }
     let n = needs_of(r)?
     let busy = who_holds(r.id, n.locks)?
     if busy.is_empty() {
@@ -283,7 +293,7 @@ fn may_run(r: AutomationRun) -> bool needs { World } fails { Fault, std.sys.IoEr
     let why = "it needs a lock that is busy: $busy"
     match n.on_busy {
         "wait" => {
-            if r.phase == "queued" {
+            if r.phase == "queued" || (r.waits == "[]" && !n.locks.is_empty()) {
                 let _ = advance_run(r.id, .Wait { locks: n.locks.clone() })?
                 if r.kind == "sync" { let _ = advance_sync(r.project, r.name, .Wait { why: why.clone() })? }
             } else if n.longest_ms > 0 && now_ms() > r.waits_since + n.longest_ms { fail_run(r, "It waited ${n.longest_ms / 60000} minutes, but $why")? }
@@ -315,6 +325,11 @@ fn collect_runs() needs { World } fails { Fault, std.sys.IoError, std.Malformed 
         if is_locked(run_file(r.id, "lock")) {
             // A script has its own time limit; this is for git.
             if r.kind == "sync" && now_ms() > r.started + LONGEST_ROUND_MS { kill_noted(run_file(r.id, "pid"))? }
+            continue
+        }
+        if !machine_of_run(r)?.is_empty() {
+            // The machine may be at it, or done. Asked again, it says so.
+            start_run(r.id)?
             continue
         }
         fail_run(r, "The run ended unexpectedly or took too long.")?

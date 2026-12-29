@@ -166,10 +166,10 @@ export async function start(env, change, behindLogin = false) {
   return { state, base, get, post, configure, id, events, until, idle, say, workspace, root, child };
 }
 
-/** Runs a command of pleico: its exit status and what it printed. */
+/** Runs a command of pleico: its exit status and what it printed. Nobody listens on port 1, so that it never talks to a pleico that isn't the test's. */
 export function pleico(state, args, { input = "", env = {}, cwd } = {}) {
   return new Promise((resolve) => {
-    const p = execFile(bin, args, { cwd, env: { PATH: process.env.PATH, HOME: path.dirname(state), PLEICO_DATA: state, ...env } }, (e, out, err) => resolve({ code: e ? e.code : 0, out, err }));
+    const p = execFile(bin, args, { cwd, env: { PATH: process.env.PATH, HOME: path.dirname(state), PLEICO_DATA: state, PLEICO_PORT: "1", ...env } }, (e, out, err) => resolve({ code: e ? e.code : 0, out, err }));
     p.stdin.on("error", () => {});
     p.stdin.end(input);
   });

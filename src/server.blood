@@ -12,7 +12,7 @@ namespace pleico
 @derive(std.Json, std.JsonSchema) struct JobInput { text: str = "", close: bool = false }
 @derive(std.Json, std.JsonSchema) struct PauseAfterTurn { off: bool = false }
 @derive(std.Json, std.JsonSchema) struct EditedMessage { id: str, text: str }
-@derive(std.Json, std.JsonSchema) struct WorktreeAction { project: str, name: str = "", path: str = "", branch: str = "", base: str = "", exclusive: bool = false, strategy: str = "merge", force: bool = false }
+@derive(std.Json, std.JsonSchema) struct WorktreeAction { project: str, name: str = "", path: str = "", branch: str = "", base: str = "", exclusive: bool = false, strategy: str = "merge", force: bool = false, machine: str = "" }
 @derive(std.Json, std.JsonSchema) struct Size { rows: u64, cols: u64 }
 
 fn json_response(status: u16, move body: str) -> http.Response {
@@ -233,6 +233,7 @@ pub fn all_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/worktrees/remove", 73)?
     b.add(.Post, "/api/worktrees/diff", 74)?
     b.add(.Post, "/api/worktrees/share", 75)?
+    b.add(.Post, "/api/worktrees/there", 76)?
     automation_routes(mut b)?
     services_routes(mut b)?
     library_routes(mut b)?
@@ -462,11 +463,10 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         50 => {
             let m = meta_of(chat)?
             if m.branch.is_empty() { fail Fault { message: "this task has no worktree of its own" } }
-            json_response(200, "{\"text\":${js(clip(change_of(m.workspace, m.base, false)?, 400000))}}")
+            soon_response("tree_look", tree_soon("", m.machine, project_or_none(m.project)?, "tree_look", TreeAsk { tree: tree_of(m), change: "full" })?)?
         }
         51 => {
-            discard_worktree(chat)?
-            json_response(200, "{}")
+            soon_response("tree_discard", discard_worktree(chat)?)?
         }
         70 => {
             let project = read_project(body<WorktreeAction>(req)?.project)?
@@ -474,19 +474,18 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
             for w in list_worktrees(project.id)? { all.push(worktree_json(w)?) }
             // Such as a folder that isn't in a git repository.
             let problem = ""
-            let more = try { adoptable(project)?.map({ c => "{\"path\":${js(c.path)},\"branch\":${js(c.branch)}}" }) } catch {
+            let more = try { adoptable(project, taken_on("")?)?.map({ c => "{\"path\":${js(c.path)},\"branch\":${js(c.branch)}}" }) } catch {
                 Fault { message, .. } => {
                     problem = message
                     []
                 }
                 std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
             }
-            json_response(200, "{\"worktrees\":[${std.text.join(all, ",")}],\"adoptable\":[${std.text.join(more, ",")}],\"problem\":${js(problem)}}")
+            json_response(200, "{\"worktrees\":[${std.text.join(all, ",")}],\"adoptable\":[${std.text.join(more, ",")}],\"problem\":${js(problem)},\"machines\":[${std.text.join(checkouts_of(project.id)?.map({ c => "{\"name\":${js(c.machine)},\"here\":${is_here(c.machine)?}}" }), ",")}]}")
         }
         71 => {
             let a = body<WorktreeAction>(req)?
-            add_worktree(read_project(a.project)?, Worktree { project: a.project.clone(), name: a.name.clone(), path: a.path.clone(), branch: a.branch.clone(), base: a.base.clone(), exclusive: a.exclusive })?
-            json_response(200, "{}")
+            soon_response("tree_add", add_worktree(read_project(a.project)?, Worktree { project: a.project.clone(), name: a.name.clone(), path: a.path.clone(), branch: a.branch.clone(), base: a.base.clone(), exclusive: a.exclusive, machine: a.machine.clone() })?)?
         }
         72 => {
             let a = body<WorktreeAction>(req)?
@@ -495,8 +494,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         }
         73 => {
             let a = body<WorktreeAction>(req)?
-            remove_worktree(read_project(a.project)?, a.name, a.force)?
-            json_response(200, "{}")
+            soon_response("tree_remove", remove_worktree(read_project(a.project)?, a.name, a.force)?)?
         }
         75 => {
             let a = body<WorktreeAction>(req)?
@@ -505,8 +503,11 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         }
         74 => {
             let a = body<WorktreeAction>(req)?
-            let w = find_worktree(a.project, a.name)?
-            json_response(200, "{\"text\":${js(clip(change_of(w.path, w.base, false)?, 400000))}}")
+            soon_response("tree_look", kept_diff(read_project(a.project)?, a.name)?)?
+        }
+        76 => {
+            let a = body<WorktreeAction>(req)?
+            soon_response("tree_list", trees_there(read_project(a.project)?, a.machine)?)?
         }
         60 => {
             let id = req.param(0) ?? ""

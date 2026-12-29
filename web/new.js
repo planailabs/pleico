@@ -118,7 +118,7 @@ export async function newTask(box, { fixed, project: first, template }) {
       fill(from, [["", "Nothing"], ...templates.map((t, i) => [String(i), `${t.name}${t.project && t.project !== id ? ` (${t.project})` : ""}: ${t.problem ? "broken" : t.description}`])]);
       const at = templates.findIndex((t) => t.name === wanted);
       if (at >= 0) from.value = String(at);
-      if (places.length) { fill(worktree, [["", "The project's folder"], ...places.map((w) => [w.name, `${w.name} (${w.branch})${w.exclusive ? ", one task at a time" : ""}`])]); rows.worktree.hidden = false; }
+      if (places.length) { fill(worktree, [["", "The project's folder"], ...places.map((w) => [w.name, `${w.name} (${w.branch}${w.machine && `, on ${w.machine}`})${w.exclusive ? ", one task at a time" : ""}`])]); rows.worktree.hidden = false; }
       skills.set(know.skills);
       await choose();
     } catch (e) { alert.textContent = e.message; }

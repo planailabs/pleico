@@ -1,0 +1,449 @@
+/// What git has to do for a worktree, each as one operation that runs where the repository is: here, or
+/// on the machine that a task works on (`do_call` in local.blood). It is given all that it needs and
+/// knows nothing of tasks; what comes of it is written down by `tree_apply`, always on the server.
+///
+/// On a machine an operation may be begun a second time, if the computer went down in the middle. So
+/// those that change something note how far they are (`note_call`), or find what is made already.
+namespace pleico
+
+/// A worktree and what it goes back to. `home`: the folder that its task came from.
+@derive(std.Json) struct Tree { path: str = "", home: str = "", branch: str = "", base: str = "" }
+
+@derive(std.Json)
+struct TreeAsk {
+    tree: Tree = Tree {},
+    /// Of a kept worktree or a check; of a new branch.
+    name: str = "", title: str = "",
+    head: str = "", strategy: str = "", message: str = "",
+    /// How much of the change to show: nothing, stat or full; and whether the commits.
+    change: str = "", log: bool = false,
+    force: bool = false, exclusive: bool = false, adopted: bool = false,
+    /// It is a planner's, with a checkout for checks that goes along.
+    planner: bool = false,
+    /// For a check: the commit, and what to run there, if anything.
+    commit: str = "", script: str = "",
+    /// Worktrees to look at, and folders that nobody may adopt.
+    others: Vec<Tree> = [], taken: Vec<str> = [],
+}
+
+@derive(std.Json)
+struct TreeSays {
+    tree: Tree = Tree {},
+    text: str = "",
+    ahead: u64 = 0, behind: u64 = 0, dirty: str = "", head: str = "", log: str = "", commit: str = "",
+    /// There is no such folder, though git and the machine are there to say so.
+    gone: bool = false,
+    /// The worktree was given up, and its task is back home.
+    left: bool = false,
+    /// How a command ended.
+    how: str = "",
+    /// How each of `others` stands, and what could be adopted.
+    words: Vec<str> = [], free: Vec<Tree> = [],
+}
+
+/// Operations that only look, or prepare what nobody else uses. All others take effect, so they are done
+/// in their order, are never broken off, and their answers count even if nobody waits for them any more.
+fn is_look(op: str) -> bool { !op.starts_with("tree_") || one_of(op, ["tree_look", "tree_list", "tree_check"]) }
+
+/// How far a call has come that takes effect. Without a call there is nobody who would go on with it.
+fn note_call(call: str, how: str) needs { sql.Db } fails { std.sys.IoError } { if !call.is_empty() { let _ = change(sql"UPDATE machine_calls SET begun = $how WHERE id = $call")? } }
+
+fn note_of(call: str) -> str needs { sql.Db } fails { std.sys.IoError } { if call.is_empty() { "" } else { text_of(sql"SELECT begun AS value FROM machine_calls WHERE id = $call")? ?? "" } }
+
+/// The beginning and the end of a text, without a part of a line: half a secret would not be recognized.
+fn up_to_a_line(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let head = text.floor_char_boundary(max / 2)
+    let from = text.floor_char_boundary(text.len() - max / 2)
+    let end = std.text.rfind(text[0..head], "\n") ?? 0
+    let start = std.text.find_from(text, "\n", from) ?? text.len()
+    "${text[0..end]}\n[... ${start - end} bytes left out ...]${text[start..text.len()]}"
+}
+
+/// How a worktree stands to its base, in words.
+fn stands(s: Standing, base: str) -> str { "${s.ahead} commits ahead of $base, ${s.behind} behind${if s.dirty.is_empty() { "" } else { ", with uncommitted changes" }}" }
+
+fn tree_op(project: Project, chat: str, op: str, a: TreeAsk, call: str) -> TreeSays needs { World } fails { std.sys.IoError, Fault } {
+    let t = a.tree
+    let r = TreeSays { tree: t.clone() }
+    match op {
+        "tree_look" => {
+            if !exists(t.path) {
+                r.gone = true
+                return r
+            }
+            if t.base.is_empty() {
+                // Only whether there are commits, and where they are.
+                let h = git(t.path, ["rev-parse", "HEAD"])?
+                if h.ok { r.head = h.out }
+                return r
+            }
+            let s = standing(t.path, t.base)?
+            r.ahead = s.ahead
+            r.behind = s.behind
+            r.dirty = up_to_a_line(s.dirty, 200000)
+            r.head = s.head.clone()
+            if a.log { r.log = up_to_a_line(must(t.path, ["log", "--format=%h %s", "refs/heads/${t.base}..HEAD"])?, 200000) }
+            if !a.change.is_empty() { r.text = up_to_a_line(change_of(t.path, t.base, a.change == "stat")?, 1000000) }
+        }
+        "tree_list" => {
+            for o in a.others {
+                let how = try { stands(standing(o.path, o.base)?, o.base) } catch {
+                    Fault { message, .. } => message,
+                    std.sys.IoError { path, .. } => "not readable: $path",
+                }
+                r.words.push(how)
+            }
+            for c in adoptable(project, a.taken)? { r.free.push(Tree { path: c.path.clone(), branch: c.branch.clone() }) }
+        }
+        "tree_start" => {
+            let made = start_tree(project, chat, a)?
+            r.tree = made
+            r.dirty = up_to_a_line(must(t.path, ["status", "--porcelain"])?, 200000)
+        }
+        "tree_merge" => {
+            let begun = note_of(call)?
+            r.commit = if begun.starts_with("merged ") { begun["merged ".len()..begun.len()].clone() } else { merge_branch(t.home, t.path, t.branch, t.base, a.head, a.strategy, a.message, call)? }
+            note_call(call, "merged ${r.commit}")?
+            r.head = must(t.home, ["rev-parse", "refs/heads/${t.base}"])?
+            r.text = take_down(project, chat, a)?
+            r.left = true
+        }
+        "tree_leave" => {
+            r.left = true
+            // Somebody removed the folder. The branch may have commits, so it stays.
+            if !exists(t.path) && note_of(call)?.is_empty() {
+                r.text = "The worktree's folder was gone already. You are back in ${t.home}; the branch ${t.branch} is ${if is_branch(t.home, t.branch)? { "still there" } else { "gone as well" }}."
+                drop_check_place(project, chat, a)?
+                let _ = git(t.home, ["worktree", "prune"])?
+                return r
+            }
+            note_call(call, "leaving")?
+            r.text = take_down(project, chat, a)?
+        }
+        "tree_discard" => {
+            r.text = take_down(project, chat, a)?
+            r.left = true
+        }
+        "tree_release" => {
+            // They may still be writing there.
+            kill_jobs_of(chat, true)?
+            drop_check_place(project, chat, a)?
+            if note_of(call)?.is_empty() {
+                if exists(t.path) {
+                    let s = standing(t.path, t.base)?
+                    if s.ahead > 0 || !s.dirty.is_empty() {
+                        r.text = "${s.ahead} commits on ${t.branch}${if s.dirty.is_empty() { "" } else { " and uncommitted changes" }} aren't in ${t.base}"
+                        return r
+                    }
+                } else if is_branch(t.home, t.branch)? {
+                    r.text = "its folder is gone, but the branch ${t.branch} is still there"
+                    return r
+                }
+                note_call(call, "leaving")?
+            }
+            r.text = take_down(project, chat, a)?
+            r.left = true
+        }
+        "tree_add" => r.tree = add_tree(project, a)?,
+        "tree_keep" => r.commit = merge_tree(project, a, call)?,
+        "tree_remove" => {
+            if exists(t.path) {
+                if !a.force {
+                    let dirty = must(t.path, ["status", "--porcelain"])?
+                    if !dirty.is_empty() { fail Fault { message: "it has uncommitted files, which would be lost:\n$dirty" } }
+                }
+                let _ = must(project.folder, ["worktree", "remove", "--force", t.path.clone()])?
+            } else { let _ = git(project.folder, ["worktree", "prune"])? }
+        }
+        "tree_check" => {
+            // Left by a turn that died: it would get in the way of this one.
+            if !a.script.is_empty() { kill_jobs(rows<Job>(sql"SELECT * FROM jobs WHERE task = $chat AND name = ${a.name} AND ended = ''")?)? }
+            r.tree.path = clean_checkout(project, chat, t.path, a.commit)?
+            if !a.script.is_empty() { run_check_job(project, chat, a, mut r)? }
+        }
+        _ => fail Fault { message: "there is no operation $op here; an update of pleico may help" },
+    }
+    r
+}
+
+/// Makes a task's own worktree, on a new branch from the one its folder is on.
+fn start_tree(project: Project, chat: str, a: TreeAsk) -> Tree needs { World } fails { std.sys.IoError, Fault } {
+    let from_dir = a.tree.path
+    let repo = top_of(from_dir)?
+    let from = branch_of(from_dir)?
+    let name = if a.name.is_empty() { "pleico/${slug(a.title)}-${chat[chat.len() - 6..chat.len()]}" } else { a.name.clone() }
+    check_ref(name)?
+    let path = worktree_place(project, chat)?
+    // Made already, but nobody heard of it: the task's, on this branch, and nothing was done in it yet.
+    let there = real_path(path)
+    let made = checkouts(repo)?.find_index({ c => c.path == there && c.branch == name }).is_some() && exists(path) && must(path, ["status", "--porcelain"])?.is_empty() && number(path, "refs/heads/$from..HEAD")? == 0
+    if !made {
+        if exists(path) { path = "$path-${now_ms()}" }
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        let _ = must(repo, ["worktree", "add", "-b", name.clone(), path.clone(), "refs/heads/$from"])?
+    }
+    path = std.sys.Fs.resolve(path)?
+    // The project may be a folder inside the repository.
+    let inside = must(from_dir, ["rev-parse", "--show-prefix"])?
+    if inside.ends_with("/") && exists(std.path.join(path, inside)) { path = std.path.join(path, inside[0..inside.len() - 1].clone()) }
+    Tree { path, home: from_dir.clone(), branch: name, base: from }
+}
+
+/// Removes a task's worktree and branch. Whether anything is lost by that was settled before.
+fn take_down(project: Project, chat: str, a: TreeAsk) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let t = a.tree
+    drop_check_place(project, chat, a)?
+    let there = exists(t.path)
+    let root = if there { top_of(t.path)? } else { t.path.clone() }
+    let r = git(t.home, if there { ["worktree", "remove", "--force", root.clone()] } else { ["worktree", "prune"] })?
+    // Squashed commits don't count as merged for git, so the branch goes by force.
+    let _ = git(t.home, ["branch", "-D", t.branch.clone()])?
+    if r.ok { "The worktree is gone, and you are back in ${t.home}." } else { "You are back in ${t.home}. The worktree's folder $root could not be removed: ${clip(r.said(), 500)}" }
+}
+
+/// Makes a worktree that a project keeps, or takes on one that git knows already when a path is given.
+fn add_tree(project: Project, a: TreeAsk) -> Tree needs { World } fails { std.sys.IoError, Fault } {
+    let w = a.tree.clone()
+    let repo = top_of(project.folder)?
+    if w.base.is_empty() { w.base = branch_of(project.folder)? }
+    if !is_branch(repo, w.base)? { fail Fault { message: "there is no branch ${w.base} to start from and merge into" } }
+    if a.adopted {
+        let real = std.sys.Fs.resolve(w.path) catch { _ => fail Fault { message: "there is no folder ${w.path}" } }
+        if !exists(real) { fail Fault { message: "there is no folder ${w.path}" } }
+        let found = adoptable(project, a.taken)?.find({ c => c.path == real }) ?? fail Fault { message: "git knows no worktree of this project at $real that is on a branch and not in use" }
+        w.path = real
+        w.branch = found.branch.clone()
+    } else if w.branch.is_empty() { w.branch = a.name.clone() }
+    check_ref(w.branch)?
+    if w.branch == w.base { fail Fault { message: "a worktree needs another branch than ${w.base}, which it is merged into" } }
+    if !a.adopted {
+        w.path = worktree_place(project, "persistent-${a.name}")?
+        let there = real_path(w.path)
+        // Made already, but the answer was lost.
+        if checkouts(repo)?.find_index({ c => c.path == there && c.branch == w.branch }).is_none() || !exists(there) {
+            std.sys.Fs.make_dir_all(std.path.parent(w.path) ?? "/")?
+            let _ = must(repo, if is_branch(repo, w.branch)? { ["worktree", "add", w.path.clone(), w.branch.clone()] } else { ["worktree", "add", "-b", w.branch.clone(), w.path.clone(), "refs/heads/${w.base}"] })?
+        }
+        w.path = std.sys.Fs.resolve(w.path)?
+    }
+    w
+}
+
+/// Merges a kept worktree, which goes on.
+fn merge_tree(project: Project, a: TreeAsk, call: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let w = a.tree
+    let begun = note_of(call)?
+    let commit = if begun.starts_with("merged ") { begun["merged ".len()..begun.len()].clone() } else {
+        // What was begun has been looked at already, and may look different by now.
+        let head = if begun.is_empty() { mergeable(w)?.head } else { begun[first_word(begun).len()..begun.len()].trim().clone() }
+        merge_branch(project.folder, w.path, w.branch, w.base, head, a.strategy, "Merge ${w.branch}", call)?
+    }
+    note_call(call, "merged $commit")?
+    if a.strategy == "squash" {
+        // git doesn't know that the squashed commit is the branch's work. Told so, it won't find
+        // conflicts between the two when the branch goes on and is merged again.
+        let r = git(w.path, joined(committer(w.path)?, ["merge", "--no-edit", "refs/heads/${w.base}"]))?
+        if !r.ok {
+            let _ = git(w.path, ["merge", "--abort"])?
+            fail Fault { message: "merged into ${w.base} as $commit, but ${w.base} could not be merged back into ${w.branch}: ${clip(r.said(), 1000)}" }
+        }
+    }
+    commit
+}
+
+/// Fails if a kept worktree can't be merged as it is.
+fn mergeable(w: Tree) -> Standing needs { World } fails { std.sys.IoError, Fault } {
+    let s = standing(w.path, w.base)?
+    if !s.dirty.is_empty() { fail Fault { message: "it has uncommitted changes:\n${s.dirty}" } }
+    if s.ahead == 0 { fail Fault { message: "there is nothing to merge: ${w.base} has all commits of ${w.branch}" } }
+    s
+}
+
+// --- Checks of a planner's goals ---
+
+fn check_place(project: Project, chat: str) -> str needs { World } fails { std.sys.IoError, Fault } { worktree_place(project, "$chat-check")? }
+
+/// A checkout of a commit with nothing else in it but what git ignores, so that packages and builds of
+/// earlier checks can be used again. Without a commit it is the folder itself.
+fn clean_checkout(project: Project, chat: str, workspace: str, commit: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    if commit.is_empty() { return workspace.clone() }
+    let place = check_place(project, chat)?
+    if !exists(place) {
+        let _ = git(workspace, ["worktree", "prune"])?
+        let _ = must(workspace, ["worktree", "add", "--detach", place.clone(), commit.clone()])?
+    }
+    let _ = must(place, ["checkout", "--detach", "--force", commit.clone()])?
+    let _ = must(place, ["clean", "-fdq"])?
+    let inside = must(workspace, ["rev-parse", "--show-prefix"])?
+    let path = std.sys.Fs.resolve(place)?
+    if inside.ends_with("/") { std.path.join(path, inside[0..inside.len() - 1].clone()) } else { path }
+}
+
+/// Removes the checkout that the checks of a planner ran in.
+fn drop_check_place(project: Project, chat: str, a: TreeAsk) needs { World } fails { std.sys.IoError, Fault } {
+    if !a.planner || a.tree.home.is_empty() { return }
+    let place = check_place(project, chat)?
+    if exists(place) { drop_checkout(a.tree.home, place) }
+}
+
+/// Runs a check's command in the checkout made for it, and says how it ended.
+fn run_check_job(project: Project, chat: str, a: TreeAsk, mut r: TreeSays) needs { World } fails { std.sys.IoError, Fault } {
+    let id = start_job(Job { chat: chat.clone(), name: a.name.clone(), script: a.script.clone(), cwd: r.tree.path.clone(), project: project.id.clone() }, false)?
+    let end = now_ms() + CHECK_SECONDS * 1000
+    r.how = "running"
+    while r.how == "running" {
+        std.sys.Clock.sleep(std.time.millis(100))
+        r.how = job_state(read_job(id)?)
+        if r.how == "running" && now_ms() > end {
+            kill_job(id)?
+            r.how = TOO_LONG.clone()
+        }
+    }
+    r.text = last_lines(job_output(id, project.id, 100000)?)
+}
+
+const TOO_LONG: str = "too long"
+
+// --- Having them done ---
+
+/// Has an operation done where the repository is, and waits for it. With a `key` it is the same one each
+/// time, also for a turn that takes over.
+fn tree_do(chat: str, machine: str, project: Project, op: str, a: TreeAsk, key: str) -> TreeSays needs { World } fails { std.sys.IoError, Fault } {
+    if machine.is_empty() {
+        let r = tree_op(project, chat, op, a, "")?
+        tree_apply(chat, "", project.id, op, a, r)?
+        return r
+    }
+    let (ok, text) = ask_there(machine, chat, project.id, op, std.json.encode(a), key)?
+    if !ok { fail Fault { message: mask(project.id, text)? } }
+    says_of(project.id, text)?
+}
+
+/// What a machine said, without the project's secrets.
+fn says_of(project: str, text: str) -> TreeSays needs { World } fails { std.sys.IoError, Fault } {
+    let r = std.json.decode<TreeSays>(text) catch { _ => fail Fault { message: "the machine sent an answer this version can't read; `pleico local update` may help" } }
+    let hidden = hidden_texts(project)?
+    TreeSays { text: mask_texts(hidden, r.text), dirty: mask_texts(hidden, r.dirty), log: mask_texts(hidden, r.log), ..r }
+}
+
+/// An operation for somebody who must not wait: done, or asked of a machine under this id.
+enum Soon { Done(TreeSays), Asked { id: str, machine: str } }
+
+fn tree_soon(chat: str, machine: str, project: Project, op: str, a: TreeAsk) -> Soon needs { World } fails { std.sys.IoError, Fault } {
+    if machine.is_empty() { return .Done(tree_do(chat, "", project, op, a, "")?) }
+    // What the page wanted to see some time ago nobody looks at any more.
+    let _ = change(sql"DELETE FROM machine_calls WHERE task = '' AND op IN ('tree_look', 'tree_list') AND at < ${now_ms() - 600000}")?
+    .Asked { id: post_call(machine, chat, project.id, op, std.json.encode(a), "")?, machine: machine.clone() }
+}
+
+/// For the command line, which can wait.
+fn awaited(project: str, s: Soon) -> TreeSays needs { World } fails { std.sys.IoError, Fault } {
+    match s {
+        .Done(r) => r.clone(),
+        .Asked { id, machine } => {
+            need_server()?
+            if !is_here(machine)? { tell("$machine is away. This waits until it is back.") }
+            let (ok, text) = await_call(id, machine, "")?
+            if !ok { fail Fault { message: mask(project, text)? } }
+            says_of(project, text)?
+        }
+    }
+}
+
+/// What the page gets of an operation.
+fn soon_json(op: str, r: TreeSays) -> str {
+    match op {
+        "tree_look" => if r.gone { "{\"text\":${js("The folder ${r.tree.path} is gone.")}}" } else { "{\"text\":${js(clip(r.text, 400000))}}" },
+        "tree_list" => "{\"standing\":${std.json.encode(r.words)},\"adoptable\":${std.json.encode(r.free)}}",
+        _ => "{}",
+    }
+}
+
+fn soon_response(op: str, s: Soon) -> http.Response needs { World } fails { std.sys.IoError, Fault } {
+    match s {
+        .Done(r) => json_response(200, soon_json(op, r)),
+        .Asked { id, machine } => asked_response(op, id, machine)?,
+    }
+}
+
+/// A machine does it: the page asks for the answer by this id, and knows whether there will be one soon.
+fn asked_response(op: str, id: str, machine: str) -> http.Response needs { World } fails { std.sys.IoError, Fault } {
+    let away = if is_look(op) { "$machine is away, so this can't be shown now." } else { "$machine is away. This is done once it is back." }
+    json_response(202, "{\"call\":${js(id)},\"machine\":${js(machine)},\"here\":${is_here(machine)?},\"away\":${js(away)}}")
+}
+
+@derive(sql.Row) struct AskedCall { machine: str, task: str, project: str, op: str, state: str, ok: bool, answer: str }
+
+/// What became of something that was asked of a machine for the page.
+fn asked_answer(id: str) -> http.Response needs { World } fails { std.sys.IoError, Fault } {
+    let c = row<AskedCall>(sql"SELECT machine, task, project, op, state, ok, answer FROM machine_calls WHERE id = $id AND substr(op, 1, 5) = 'tree_'")? ?? fail Fault { message: "nothing is known of this any more; ask again" }
+    if one_of(c.state, ["waiting", "taken"]) { return asked_response(c.op, id, c.machine)? }
+    if c.state == "dropped" { fail Fault { message: "this was taken back" } }
+    if !c.ok { fail Fault { message: mask(c.project, c.answer)? } }
+    json_response(200, soon_json(c.op, says_of(c.project, c.answer)?))
+}
+
+// --- What comes of them ---
+
+/// Writes down what an operation has changed. For a machine this happens as its answer comes in, whether
+/// anybody still waits for it or not, and maybe a second time.
+fn tree_apply(chat: str, machine: str, project: str, op: str, a: TreeAsk, r: TreeSays) needs { World } fails { std.sys.IoError, Fault } {
+    // What the machine says about the worktree only matters for a new one.
+    let t = if one_of(op, ["tree_start", "tree_add"]) { r.tree } else { a.tree }
+    match op {
+        "tree_start" => {
+            set_task(chat, sql"home = ${t.home}, workspace = ${t.path}, branch = ${t.branch}, base = ${t.base}, reminded = ''")?
+            // Cancelled while it was made.
+            if !machine.is_empty() && meta_of(chat)?.phase == "cancelled" { release_worktree(chat)? }
+        }
+        "tree_merge" | "tree_leave" | "tree_discard" | "tree_release" => {
+            // Heard before.
+            if meta_of(chat)?.branch != t.branch { return }
+            if op == "tree_merge" { let _ = change(sql"UPDATE plans SET head = ${r.head} WHERE task IN (SELECT id FROM tasks WHERE machine = $machine AND workspace = ${t.home} AND branch = ${t.base})")? }
+            if r.left {
+                set_task(chat, sql"workspace = home, home = '', branch = '', base = '', reminded = ''")?
+                // Subtasks that worked there, and what cancelled ones left on branches that started there.
+                let _ = change(sql"UPDATE tasks SET workspace = ${t.home} WHERE workspace = ${t.path} AND machine = $machine")?
+                let _ = change(sql"UPDATE tasks SET home = ${t.home}, base = ${t.base} WHERE home = ${t.path} AND machine = $machine")?
+            }
+            if op == "tree_discard" { append_event(chat, Event { kind: "notice", text: "You discarded the branch ${t.branch}. ${r.text}" })? }
+            if op == "tree_release" && !r.left { stays(chat, t, r.text)? }
+        }
+        "tree_add" => {
+            if number_of(sql"SELECT count(*) AS value FROM worktrees WHERE project = $project AND name = ${a.name} AND path = ${t.path} AND machine = $machine")? > 0 { return }
+            if number_of(sql"SELECT count(*) AS value FROM worktrees WHERE project = $project AND name = ${a.name}")? > 0 { fail Fault { message: "there already is a worktree called ${a.name}" } }
+            let _ = change(sql"INSERT INTO worktrees (project, name, path, branch, base, exclusive, adopted, created, machine) VALUES ($project, ${a.name}, ${t.path}, ${t.branch}, ${t.base}, ${a.exclusive}, ${a.adopted}, ${now_ms()}, $machine)")?
+        }
+        "tree_remove" => {
+            // Its tasks can go on in the project's folder.
+            let home = if machine.is_empty() { read_project(project)?.folder } else { text_of(sql"SELECT folder AS value FROM checkouts WHERE project = $project AND machine = $machine")? ?? t.path }
+            let _ = change(sql"UPDATE tasks SET workspace = $home WHERE workspace = ${t.path} AND machine = $machine")?
+            let _ = change(sql"UPDATE tasks SET home = $home WHERE home = ${t.path} AND machine = $machine")?
+            let _ = change(sql"DELETE FROM worktrees WHERE project = $project AND name = ${a.name} AND machine = $machine AND path = ${t.path}")?
+        }
+        _ => {}
+    }
+}
+
+/// Says in the log why a cancelled task's worktree is still there.
+fn stays(chat: str, t: Tree, why: str) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } { append_event(chat, Event { kind: "notice", text: "Its worktree ${t.path} stays: $why. Look at it under Changes, where you can also discard it." })? }
+
+/// Takes in a machine's answer; what the caller of the operation gets as its result.
+fn tree_answered(c: WaitingCall, machine: str, ok: bool, text: str) -> (bool, str) needs { World } fails { std.sys.IoError } {
+    let a = std.json.decode<TreeAsk>(c.input) catch { _ => return (ok, text.clone()) }
+    try {
+        if ok {
+            let r = says_of(c.project, text)?
+            tree_apply(c.task, machine, c.project, c.op, a, r)?
+        } else {
+            let why = mask(c.project, text)?
+            if c.op == "tree_release" { stays(c.task, a.tree, why)? }
+            if c.op == "tree_discard" { append_event(c.task, Event { kind: "notice", text: "The branch ${a.tree.branch} was not discarded: $why" })? }
+        }
+        (ok, text.clone())
+    } catch {
+        Fault { message, .. } => (false, message),
+        _ => ?,
+    }
+}

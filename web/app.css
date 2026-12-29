@@ -185,6 +185,7 @@ dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
 .goal.proven { border-left: 4px solid light-dark(#2c7a39, #6cc47a); }
 .goal.blocked, .goal.disproven { border-left: 4px solid var(--bad); }
 .goal.dropped { opacity: .75; }
+.row-inline + div > .goal:first-child { margin-top: 12px; }
 .criteria { padding-left: 20px; }
 .criteria li { margin-bottom: 8px; }
 /* Dictating. */
