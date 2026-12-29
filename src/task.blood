@@ -158,7 +158,8 @@ pub fn tend() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
         let wait = if meta.start_now { "" } else { why_wait(t.id, meta, config ?? read_config()?)? }
         if wait != meta.queued { set_task(t.id, sql"queued = $wait")? }
         if !wait.is_empty() { continue }
-        set_task(t.id, sql"wake = 0")?
+        // Until the turn says that it is at work, this does.
+        set_task(t.id, sql"wake = 0, waiting = 'start'")?
         start_turn(t.id, false)?
     }
 }
@@ -281,7 +282,8 @@ pub fn state_of(chat: str, m: Meta) -> str needs { sql.Db } {
     if m.active { return if m.waiting.is_empty() { "running" } else { "waiting" } }
     if !m.state.is_empty() { return m.state.clone() }
     if !m.queued.is_empty() { return "queued" }
-    // About to start: woken for a reason that is still there.
+    // About to start: on its way, or woken for a reason that is still there.
+    if m.waiting == "start" { return "running" }
     if m.wake == 2 || (m.wake == 1 && !(read_inbox(chat) ?? []).is_empty()) { return "running" }
     if m.outcome.is_empty() { "new" } else { m.outcome.clone() }
 }
