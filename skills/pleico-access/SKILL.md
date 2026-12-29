@@ -19,6 +19,21 @@ Behind a reverse proxy with TLS, set `PLEICO_HOST` to the host name people use, 
 
 # Command line
 
-`pleico task start|list|show|message|stop|cancel|wait`, `project list|add|remove`, `token add|list|revoke`, `passwd`, `config` and `status`; `--help` explains each. They work on the state folder that `PLEICO_DATA` names, and a running server picks changes up at once. `pleico task wait` exits with 0 when the task is done, 3 when it needs the user, 4 when it failed or was stopped, and 5 when time ran out.
+It is for the user: in a task's shell it refuses to work, so tell them the command instead. `--help` explains each.
 
-They are for the user: in a task's shell they refuse to work.
+- `task start` (also with `--template NAME --value FIELD=TEXT`, `--skill`, `--lock`), `design`, `proposal`, `list`, `show`, `transcript`, `message`, `answer`, `allow`, `deny`, `stop`, `cancel`, `wait`; `search TEXT`
+- `project list|show|add|set|remove`; `set` takes `NAME=VALUE` as `show` prints them, such as `merge=approve` or `budget.cost=5`
+- `worktree list|add|adopt|diff|merge|remove`, `sync list|set|run`, `lock list|release`
+- `cron list|add|run|on|off|remove`, `trigger list|show|add|allow|run|on|off|secret|remove`, `service list|show|add|allow|start|stop|restart|logs|remove`
+- `memory list|read|write|remove`, `template list|show`, `plugin list|add|update|remove`
+- `secret set|list|get|remove`, `mcp list|add|enable|disable|refresh|sign-in|remove`, `notify list|test`
+- `token add|list|revoke`, `passwd`, `config`, `status`
+
+What belongs to a project takes `--project ID`; without it, lists have those of every project. Lists and `show` print JSON with `--json`.
+
+- `cron add`, `trigger add NAME` and `service add` read a definition from a file or standard input: JSON with the fields that the tools `cron_add`, `trigger_add` and `service_add` have. `--replace` changes one.
+- `trigger allow` and `service allow` print exactly what would run and allow that version, after a yes at the terminal or with `--yes`. So does `task allow`, unless `--request` names the question.
+- Secret values, tokens and passwords are typed without echo or come from standard input.
+- They work on the state folder that `PLEICO_DATA` names, and a running server picks changes up at once. Without one they say that something has to wait for it. `mcp` needs `pleico up`.
+
+Exit status: 0 it worked, 1 it didn't, 2 wrong usage, 3 it needs the user (or, for `status`, no server answers), 4 a task, run or sync ended badly, 5 `task wait` ran out of time.

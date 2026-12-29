@@ -132,6 +132,22 @@ fn page_router() -> http.Router fails { http.RouteConflict } {
     b.compile()?
 }
 
+/// A request that didn't come over the network.
+fn own_request(path: str, host: str, body: str) -> http.Request fails { Fault } {
+    let head = "POST $path HTTP/1.1\r\nhost: $host\r\n\r\n"
+    let rx = std.bytes.of_str("$head$body")
+    let parsed = http.parse_head(rx.view_of(), head.len()) catch { _ => fail Fault { message: "the request can't be made" } }
+    http.Request.from_wire(http.WireRequest { head: parsed, body: std.bytes.Span { off: head.len().to_u32(), len: body.len().to_u32() } }, std.bytes.Bytes.from_vec(move rx))
+}
+
+/// Who calls when it is the command line.
+layer AtTerminal: Caller { fn address() -> str { "terminal" } }
+
+/// Calls a tool for the command line.
+fn call_tool(name: str, input: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    provide { AtTerminal } { match run_mcp_tool(own_request("/mcp", "127.0.0.1:${env_or("PLEICO_PORT", "7717")}", "")?, "terminal", name, input, false)? { .Now(text) => text, .Later(_) => "" } }
+}
+
 /// Calls a route as the page would. `None`: there is no such tool.
 fn run_page_tool(from: http.Request, name: str, input: str) -> Option<str> needs { World, Caller } fails { Fault, std.sys.IoError, std.Malformed } {
     let t = page_tools().find({ t => t.name == name }) ?? return .None
@@ -148,10 +164,7 @@ fn run_page_tool(from: http.Request, name: str, input: str) -> Option<str> needs
     let host = from.header("host") ?? ""
     let secure = from.header("x-forwarded-proto") == .Some("https")
     let body = patch(input, "origin", js("${if secure { "https" } else { "http" }}://$host")) catch { _ => fail Fault { message: "the arguments are not a JSON object" } }
-    let head = "POST $path HTTP/1.1\r\nhost: $host\r\n\r\n"
-    let rx = std.bytes.of_str("$head$body")
-    let parsed = http.parse_head(rx.view_of(), head.len()) catch { _ => fail Fault { message: "the request can't be made" } }
-    let req = http.Request.from_wire(http.WireRequest { head: parsed, body: std.bytes.Span { off: head.len().to_u32(), len: body.len().to_u32() } }, std.bytes.Bytes.from_vec(move rx))
+    let req = own_request(path, host, body)?
     req.route_id = t.route
     if !given.is_empty() {
         req.params[0] = std.bytes.Span { off: ("POST ".len() + (pattern.find("{") ?? 0)).to_u32(), len: given.len().to_u32() }

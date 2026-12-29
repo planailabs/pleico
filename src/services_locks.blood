@@ -157,11 +157,12 @@ fn lock_uses() -> Vec<LockUse> needs { sql.Db } fails { std.sys.IoError } {
     rows<LockUse>(sql"SELECT u.project, u.name, u.task, t.title, u.shared, u.since, u.waits FROM (SELECT project, name, holder AS task, shared, since, 0 AS waits FROM locks UNION ALL SELECT project, name, task, shared, since, 1 AS waits FROM lock_waits) u JOIN tasks t ON t.id = u.task ORDER BY u.project, u.name, u.waits, u.since")?
 }
 
+pub fn lock_line(u: LockUse) -> str needs { std.sys.Clock } { "${lock_label(u.project, u.name, u.shared)}: \"${u.title}\" (${u.task}) ${if u.waits { "waits for it" } else { "holds it" }} since ${(now_ms() - std.num.min(u.since, now_ms())) / 1000} seconds" }
+
 pub fn lock_list(project: str) -> str needs { World } fails { std.sys.IoError } {
     let out = ""
     for u in lock_uses()? {
-        if !u.project.is_empty() && u.project != project { continue }
-        out.push("${lock_label(u.project, u.name, u.shared)}: \"${u.title}\" (${u.task}) ${if u.waits { "waits for it" } else { "holds it" }} since ${(now_ms() - std.num.min(u.since, now_ms())) / 1000} seconds\n")
+        if u.project.is_empty() || u.project == project { out.push("${lock_line(u)}\n") }
     }
     if out.is_empty() { "Nobody holds a lock." } else { out }
 }

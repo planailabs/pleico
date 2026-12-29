@@ -46,7 +46,7 @@ fn body<T: std.Json>(req: http.Request) -> T fails { Fault } {
 }
 
 @derive(std.Json, std.JsonSchema) struct NewServer {
-    name: str, url: str = "", auth: str, token: str = "", client_id: str = "", client_secret: str = "", origin: str,
+    name: str, url: str = "", auth: str, token: str = "", client_id: str = "", client_secret: str = "", origin: str = "",
     project: str = "", description: str = "", scopes: str = "", header: str = "", header_value: str = "", command: str = "", args: Vec<str> = [], env: Vec<Variable> = [],
     /// auto, always or needed
     offer: str = "auto",
@@ -59,10 +59,9 @@ pub fn redirect_for(origin: str, host: str) -> str fails { Fault } {
     "$origin/oauth/callback"
 }
 
-fn add_server(req: http.Request) needs { World } fails { Fault, std.sys.IoError } {
-    let s = body<NewServer>(req)?
+/// Adds an MCP server. `redirect` is where a sign-in sends the browser.
+pub fn add_server(s: NewServer, redirect: str) needs { World } fails { Fault, std.sys.IoError } {
     check_offer(s.offer)?
-    let redirect = redirect_for(s.origin, host_seen(s.origin, req.header("host") ?? ""))?
     let _ = service_ask("/mcp/add", "{\"name\":${js(s.name)},\"url\":${js(s.url)},\"auth\":${js(s.auth)},\"token\":${js(s.token)},\"clientId\":${js(s.client_id)},\"clientSecret\":${js(s.client_secret)},\"project\":${js(s.project)},\"description\":${js(s.description)},\"scopes\":${js(s.scopes)},\"header\":${js(s.header)},\"headerValue\":${js(s.header_value)},\"command\":${js(s.command)},\"args\":${std.json.encode(s.args)},\"env\":${std.json.encode(s.env)},\"offer\":${js(s.offer)},\"redirect\":${js(redirect)}}")?
 }
 
@@ -148,8 +147,7 @@ fn knowledge(project: Project) -> str needs { World } {
     found.retain({ s => !s.own })
     let skills = found.map({ s => "{\"name\":${js(s.name)},\"description\":${js(s.description)},\"dir\":${js(s.dir)}}" })
     let rules = find_agent_rules(project.folder, project).map({ r => "{\"name\":${js(r.name)},\"path\":${js(r.path)},\"when\":${js(if r.always { "always" } else if r.globs.is_empty() { r.description.clone() } else { std.text.join(r.globs, ", ") })}}" })
-    let files = markdown_under(memory_dir(project), "", 0)
-    files.retain({ f => f != "INDEX.md" && !(project.id.is_empty() && f.starts_with("projects/")) })
+    let files = memory_files(project)
     "{\"skills\":[${std.text.join(skills, ",")}],\"rules\":[${std.text.join(rules, ",")}],\"memory\":${std.json.encode(files)}}"
 }
 
@@ -322,7 +320,8 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         }
         12 => json_response(200, service_ask("/mcp/list", "{}")?),
         13 => {
-            add_server(req)?
+            let s = body<NewServer>(req)?
+            add_server(s, redirect_for(s.origin, host_seen(s.origin, req.header("host") ?? ""))?)?
             json_response(202, "{}")
         }
         14 => {
@@ -368,7 +367,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
             mark_seen(req)?
             json_response(200, "{}")
         }
-        29 => json_response(200, search_all(req)?),
+        29 => json_response(200, search_all(body<Wanted>(req)?)?),
         40 => {
             // Running calls finish; the turn looks before its next step.
             set_task(chat, sql"state = 'paused'")?
@@ -428,17 +427,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         }
         70 => {
             let project = read_project(body<WorktreeAction>(req)?.project)?
-            let all: Vec<str> = []
-            for w in list_worktrees(project.id)? {
-                let how = try {
-                    let s = standing(w.path, w.base)?
-                    "${s.ahead} commits ahead of ${w.base}, ${s.behind} behind${if s.dirty.is_empty() { "" } else { ", with uncommitted changes" }}"
-                } catch {
-                    Fault { message, .. } => message,
-                    std.sys.IoError { path, .. } => "not readable: $path",
-                }
-                all.push("{\"name\":${js(w.name)},\"path\":${js(w.path)},\"branch\":${js(w.branch)},\"base\":${js(w.base)},\"exclusive\":${w.exclusive},\"adopted\":${w.adopted},\"standing\":${js(how)}}")
-            }
+            let all = list_worktrees(project.id)?.map({ w => worktree_json(w) })
             // Such as a folder that isn't in a git repository.
             let problem = ""
             let more = try { adoptable(project)?.map({ c => "{\"path\":${js(c.path)},\"branch\":${js(c.branch)}}" }) } catch {

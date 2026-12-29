@@ -1,5 +1,5 @@
 /// Notifications: what a task has to tell the user when the page isn't open. `notify` only writes
-/// them down, with a delivery for each channel that wants them. `pleico notify`, a short-lived
+/// them down, with a delivery for each channel that wants them. `pleico send`, a short-lived
 /// process that the server starts when something is due, sends them; what fails is tried again later.
 /// Web Push goes through the Node service, everything else through the `apprise` program.
 namespace pleico
@@ -66,11 +66,11 @@ pub fn notify_tick() needs { World } fails { std.sys.IoError } {
     if number_of(sql"SELECT count(*) AS value FROM deliveries WHERE state = 'waiting' AND due <= ${now_ms()}")? == 0 || is_locked(run_file("notify", "lock")) { return }
     let log: std.sys.Stream = .File { path: run_file("notify", "log"), append: false }
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true }
-    let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "notify"]), options)?
+    let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "send"]), options)?
     let _ = bash.wait()?
 }
 
-/// `pleico notify`: sends everything that is due, one after the other.
+/// `pleico send`: sends everything that is due, one after the other.
 pub fn notify_main() -> u8 needs { World } fails { Fault, std.sys.IoError } {
     let lock = std.sys.Fs.open(run_file("notify", "lock"), .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move lock)
@@ -201,18 +201,22 @@ fn list_history() -> str needs { sql.Db } fails { std.sys.IoError } {
     "[${std.text.join(all, ",")}]"
 }
 
+/// Sends a test through one channel; returns the notification's number.
+pub fn test_channel(id: str) -> i64 needs { World } fails { Fault, std.sys.IoError } {
+    let c = channel(id)?
+    let n = number_of(sql"INSERT INTO notifications (kind, title, body, at) VALUES ('test', 'A test from pleico', ${"This is how news reaches you through ${c.name}."}, ${now_ms()}) RETURNING id AS value")?
+    let _ = change(sql"INSERT INTO deliveries (notification, channel) VALUES ($n, ${c.id})")?
+    notify_tick()?
+    n
+}
+
 /// Routes 191 to 196.
 pub fn notify_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError } {
     match req.route_id() {
         191 => return json_response(200, "{\"channels\":${list_channels()?},\"history\":${list_history()?},\"address\":${js(get_setting("address")?)}}"),
         192 => save_channel(body<PostedChannel>(req)?)?,
         193 => { let _ = change(sql"DELETE FROM notify_channels WHERE id = ${body<ChannelId>(req)?.id}")? }
-        194 => {
-            let c = channel(body<ChannelId>(req)?.id)?
-            let id = number_of(sql"INSERT INTO notifications (kind, title, body, at) VALUES ('test', 'A test from pleico', ${"This is how news reaches you through ${c.name}."}, ${now_ms()}) RETURNING id AS value")?
-            let _ = change(sql"INSERT INTO deliveries (notification, channel) VALUES ($id, ${c.id})")?
-            notify_tick()?
-        }
+        194 => { let _ = test_channel(body<ChannelId>(req)?.id)? }
         195 => return json_response(200, service_ask("/push/key", "{}")?),
         _ => {
             let typed = body<PageAddress>(req)?.address.trim()

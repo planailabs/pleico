@@ -135,7 +135,7 @@ pub fn automation_route(req: http.Request) -> http.Response needs { World } fail
         }
         106 => {
             let p = body<Place>(req)?
-            sync_now(p.project, p.place)?
+            let _ = sync_now(p.project, p.place)?
             json_response(200, "{}")
         }
         107 => {

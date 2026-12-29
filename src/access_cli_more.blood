@@ -1,0 +1,417 @@
+/// The command line for secrets, MCP servers, memory, templates, plugins, notifications and search.
+namespace pleico
+
+// --- Secrets ---
+
+@derive(cli.Command)
+enum SecretCli {
+    @cli.Command(help: "Keep a secret, or replace it. Its value is typed without echo, or read from standard input")
+    Set {
+        @cli.Command(positional: true, help: "The variable's name, such as GITHUB_TOKEN") name: str,
+        @cli.Command(help: "Only for this project [default: for every one]") project: Option<str>,
+    },
+    @cli.Command(help: "List the names")
+    List {
+        @cli.Command(help: "What this project's commands get: its own and every project's") project: Option<str>,
+        @cli.Command(help: "Print JSON") json: bool,
+    },
+    @cli.Command(help: "Print a value")
+    Get {
+        @cli.Command(positional: true, help: "Its name") name: str,
+        @cli.Command(help: "This project's own [default: every project's]") project: Option<str>,
+    },
+    @cli.Command(help: "Remove a secret")
+    Remove {
+        @cli.Command(positional: true, help: "Its name") name: str,
+        @cli.Command(help: "This project's own [default: every project's]") project: Option<str>,
+    },
+}
+
+fn secret_command(c: SecretCli) needs { World, std.sys.Tty } fails { std.sys.IoError, Fault } {
+    match c {
+        .Set { name, project } => {
+            // Before anybody types something in vain.
+            check_secret_name(name)?
+            let p = read_project(project ?? "")?
+            set_secret(p.id, name, hidden_input("Value of $name: ", 20001)?)?
+        }
+        .List { project, json } => {
+            let all = if project is .Some(id) { names_for(own_project(id)?.id)? } else { all_secrets()? }
+            if json { return put_line(std.json.encode(all))? }
+            for s in all { put_line("${s.name}  ${if s.project.is_empty() { "every project" } else { s.project.clone() }}")? }
+            if all.is_empty() { tell("No secrets.") }
+        }
+        .Get { name, project } => put_line(secret_value(read_project(project ?? "")?.id, name)?)?,
+        .Remove { name, project } => remove_secret(read_project(project ?? "")?.id, name)?,
+    }
+}
+
+// --- MCP servers ---
+
+@derive(cli.Command)
+struct McpAdd {
+    @cli.Command(positional: true, help: "Its name: up to 20 lowercase letters, digits and dashes") name: str,
+    @cli.Command(help: "The address of a remote server (Streamable HTTP)") url: Option<str>,
+    @cli.Command(help: "It wants a bearer token, which is typed without echo or read from standard input") bearer: bool,
+    @cli.Command(help: "It wants a header, such as \"X-Api-Key: $$MY_KEY\". The credential comes from a secret") header: Option<str>,
+    @cli.Command(help: "It wants a sign-in in the browser") oauth: bool,
+    @cli.Command(help: "For --oauth, if the server can't register clients by itself") client_id: Option<str>,
+    @cli.Command(help: "This client has a secret, which is typed without echo or read from standard input") client_secret: bool,
+    @cli.Command(help: "For --oauth: what to ask for, with spaces in between") scopes: Option<str>,
+    @cli.Command(help: "A variable for the program, as NAME=VALUE; $$NAME in the value takes a secret. May be repeated") env: Vec<str>,
+    @cli.Command(help: "What it is for; tasks are told") description: Option<str>,
+    @cli.Command(help: "Only for this project's tasks") project: Option<str>,
+    @cli.Command(positional: true, trailing_var_arg: true, help: "After --: a program to run here instead, with its arguments") command: Vec<str>,
+}
+
+@derive(cli.Command)
+enum McpCli {
+    @cli.Command(help: "List the servers, how they are and what tools they have")
+    List {
+        @cli.Command(help: "Those that this project's tasks get") project: Option<str>,
+        @cli.Command(help: "Print JSON") json: bool,
+    },
+    @cli.Command(help: "Add a server, by --url or as a program after --, and connect to it. Exit status 3: sign in first")
+    Add(McpAdd),
+    @cli.Command(help: "Remove a server")
+    Remove { @cli.Command(positional: true, help: "Its name") name: str },
+    @cli.Command(help: "Switch a server on")
+    Enable { @cli.Command(positional: true, help: "Its name") name: str },
+    @cli.Command(help: "Switch a server off. Tasks don't get its tools any more")
+    Disable { @cli.Command(positional: true, help: "Its name") name: str },
+    @cli.Command(help: "Connect again and ask for its tools")
+    Refresh { @cli.Command(positional: true, help: "Its name") name: str },
+    @cli.Command(help: "Sign in: prints a page to open in a browser on this machine, and waits until that is done")
+    SignIn { @cli.Command(positional: true, help: "Its name") name: str },
+}
+
+/// The Node service holds the credentials and the connections, so nothing goes without it.
+fn need_service() needs { World } fails { std.sys.IoError, Fault } {
+    let at = find_service()?
+    let up: Option<http.HttpStream> = try stream_open(service_request(at, "/", "{}")?)
+    if move up is .Some(s) { return http.HttpStream.close(move s) }
+    fail Fault { message: "the Node service doesn't answer at ${at.url}. It looks after the MCP servers, and runs as long as `pleico up` does" }
+}
+
+fn mcp_servers() -> Vec<std.json.Value> needs { World } fails { std.sys.IoError, Fault } {
+    let all = parsed(service_ask("/mcp/list", "{}")?)?
+    let out: Vec<std.json.Value> = []
+    for i in 0..all.len() { out.push(all.at(i) ?? continue) }
+    out
+}
+
+fn mcp_server(name: str) -> std.json.Value needs { World } fails { std.sys.IoError, Fault } {
+    mcp_servers()?.find({ s => event_text(s, "name") == name }) ?? fail Fault { message: "there is no MCP server called $name" }
+}
+
+/// Where a sign-in sends the browser back to: the page's address if it is known, else this machine.
+fn cli_redirect() -> str needs { World } fails { std.sys.IoError, Fault } {
+    let address = get_setting("address")?
+    "${if address.is_empty() { "http://localhost:${port()?}" } else { address }}/oauth/callback"
+}
+
+/// Waits until the service is done with a server, and says how it went. If the user has to open a
+/// page, prints it and waits for them.
+fn follow_server(name: str) -> u8 needs { World } fails { std.sys.IoError, Fault } {
+    let end = now_ms() + 600000
+    let told = false
+    while now_ms() < end {
+        let s = mcp_server(name)?
+        if event_text(s, "busy") != "true" {
+            let problem = event_text(s, "problem")
+            if !problem.is_empty() { fail Fault { message: "$name: $problem" } }
+            let url = event_text(s, "signInUrl")
+            if url.is_empty() {
+                if event_text(s, "signedIn") != "true" {
+                    tell("It needs you to sign in: pleico mcp sign-in $name")
+                    return NEEDS_YOU
+                }
+                put_line("$name has ${(s.get("tools") ?? .Null).len()} tools.")?
+                return FINE
+            }
+            if !told {
+                put_line(url)?
+                tell("Open this page in a browser to sign in. Waiting until that is done.")
+                told = true
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    fail Fault { message: "$name isn't ready after ten minutes. To try again: pleico mcp ${if told { "sign-in" } else { "refresh" }} $name" }
+}
+
+fn mcp_add(a: McpAdd) -> u8 needs { World, std.sys.Tty } fails { std.sys.IoError, Fault } {
+    let kinds: u64 = 0
+    for k in [a.bearer, a.header.is_some(), a.oauth] { if k { kinds += 1 } }
+    let local = !a.command.is_empty()
+    if local == a.url.is_some() { fail Fault { message: "give either --url or, after --, a program to run here" } }
+    if kinds > 1 || (local && kinds > 0) { fail Fault { message: "a server at a --url has at most one of --bearer, --header and --oauth" } }
+    if !a.oauth && (a.client_id.is_some() || a.client_secret || a.scopes.is_some()) { fail Fault { message: "--client-id, --client-secret and --scopes belong to --oauth" } }
+    if a.client_secret && a.client_id.is_none() { fail Fault { message: "--client-secret needs --client-id" } }
+    if !local && !a.env.is_empty() { fail Fault { message: "--env is for a program that runs here" } }
+    let project = read_project(a.project.clone() ?? "")?.id
+    let s = NewServer {
+        name: a.name.clone(), url: a.url.clone() ?? "", auth: if local { "command" } else if a.bearer { "bearer" } else if a.oauth { "oauth" } else if a.header.is_some() { "header" } else { "none" },
+        client_id: a.client_id.clone() ?? "", scopes: a.scopes.clone() ?? "", project, description: a.description.clone() ?? "",
+    }
+    if a.header is .Some(h) {
+        let at = h.find(":") catch { _ => fail Fault { message: "a header is NAME: VALUE, such as \"X-Api-Key: $$MY_KEY\"" } }
+        s.header = h[0..at].trim().clone()
+        s.header_value = h[at + 1..h.len()].trim().clone()
+    }
+    if local {
+        s.command = a.command[0].clone()
+        for i in 1..a.command.len() { s.args.push(a.command[i].clone()) }
+        for e in a.env {
+            let v = assignment(e)?
+            s.env.push(Variable { name: v.0.clone(), value: v.1.clone() })
+        }
+    }
+    if a.bearer { s.token = hidden_input("Token: ", 20000)?.trim().clone() }
+    if a.client_secret { s.client_secret = hidden_input("Client secret: ", 20000)?.trim().clone() }
+    add_server(s, cli_redirect()?)?
+    follow_server(a.name)?
+}
+
+fn mcp_act(name: str, action: str) needs { World } fails { std.sys.IoError, Fault } {
+    let _ = mcp_server(name)?
+    let _ = service_ask("/mcp/$action", "{\"name\":${js(name)},\"redirect\":${js(cli_redirect()?)}}")?
+}
+
+fn mcp_command(c: McpCli) -> u8 needs { World, std.sys.Tty } fails { std.sys.IoError, Fault } {
+    need_service()?
+    match c {
+        .List { project, json } => {
+            if project is .Some(id) { let _ = own_project(id)? }
+            let found = Found {}
+            for s in mcp_servers()? {
+                let whose = event_text(s, "project")
+                if project is .Some(id) && !whose.is_empty() && whose != id { continue }
+                let problem = event_text(s, "problem")
+                let state = if event_text(s, "enabled") != "true" { "off" } else if event_text(s, "busy") == "true" { "busy" } else if !problem.is_empty() { one_line(problem, 300) } else if event_text(s, "signedIn") != "true" { "needs you to sign in" } else { "${(s.get("tools") ?? .Null).len()} tools" }
+                found.add(s.encode(), "${event_text(s, "name")}  ${event_text(s, "url")}${event_text(s, "command")}  $state${if whose.is_empty() { "" } else { "  [$whose]" }}")
+            }
+            put_found(found, json, "No MCP servers.")?
+        }
+        .Add(a) => return mcp_add(a)?,
+        .Remove { name } => mcp_act(name, "remove")?,
+        .Disable { name } => mcp_act(name, "disable")?,
+        .Enable { name } => {
+            mcp_act(name, "enable")?
+            return follow_server(name)?
+        }
+        .Refresh { name } => {
+            mcp_act(name, "refresh")?
+            return follow_server(name)?
+        }
+        .SignIn { name } => {
+            mcp_act(name, "sign-in")?
+            return follow_server(name)?
+        }
+    }
+    FINE
+}
+
+// --- Memory ---
+
+@derive(cli.Command)
+enum MemoryCli {
+    @cli.Command(help: "Print the index: every file, and what it is about")
+    List(MemoryList),
+    @cli.Command(help: "Print a file")
+    Read {
+        @cli.Command(positional: true, help: "Such as topics/build.md") file: str,
+        @cli.Command(help: "Of this project [default: the memory for everything]") project: Option<str>,
+    },
+    @cli.Command(help: "Write a file, from standard input")
+    Write {
+        @cli.Command(positional: true, help: "Such as topics/build.md") file: str,
+        @cli.Command(help: "What it is about, for the index [default: as it is]") about: Option<str>,
+        @cli.Command(help: "Of this project [default: the memory for everything]") project: Option<str>,
+    },
+    @cli.Command(help: "Remove a file")
+    Remove {
+        @cli.Command(positional: true, help: "Such as topics/build.md") file: str,
+        @cli.Command(help: "Of this project [default: the memory for everything]") project: Option<str>,
+    },
+}
+
+@derive(cli.Command)
+struct MemoryList {
+    @cli.Command(help: "Of this project [default: the memory for everything]") project: Option<str>,
+    @cli.Command(help: "Print JSON") json: bool,
+}
+
+fn memory_command(c: MemoryCli) needs { World } fails { std.sys.IoError, Fault } {
+    let of = match c {
+        .List(l) => l.project.clone(),
+        .Read { project, .. } | .Write { project, .. } | .Remove { project, .. } => project.clone(),
+    }
+    let p = read_project(of ?? "")?
+    let scope = if p.id.is_empty() { "global" } else { "project" }
+    match c {
+        .List(l) => {
+            let index = read_index(memory_scope(p, scope)?)
+            let found = Found {}
+            for f in memory_files(p) {
+                let about = match index.find_index({ i => i.file == f }) { .Some(i) => index[i].about.clone(), .None => "" }
+                found.add("{\"file\":${js(f)},\"about\":${js(about)}}", "$f${if about.is_empty() { "" } else { "  $about" }}")
+            }
+            put_found(found, l.json, "This memory is empty.")?
+        }
+        .Read { file, .. } => put_line(memory_read(p, scope, file)?)?,
+        .Write { file, about, .. } => memory_change(p, scope, file, .Some(stdin_text(1000000)?), about ?? "")?,
+        .Remove { file, .. } => memory_change(p, scope, file, .None, "")?,
+    }
+}
+
+// --- Templates ---
+
+@derive(cli.Command)
+enum TemplateCli {
+    @cli.Command(help: "List what tasks can start from")
+    List(ListCli),
+    @cli.Command(help: "Show a template and its fields")
+    Show {
+        @cli.Command(positional: true, help: "Its name") name: str,
+        @cli.Command(help: "The project to look from") project: Option<str>,
+        @cli.Command(help: "Print JSON") json: bool,
+    },
+}
+
+fn template_command(c: TemplateCli) needs { World } fails { std.sys.IoError, Fault } {
+    match c {
+        .List(l) => {
+            let found = Found {}
+            for t in find_templates(read_project(l.project.clone() ?? "")?)? {
+                found.add(std.json.encode(t), "${t.name}  ${if t.problem.is_empty() { t.description.clone() } else { "broken: ${t.problem}" }}  (${t.source})${if t.project.is_empty() { "" } else { "  [${t.project}]" }}")
+            }
+            put_found(found, l.json, "No templates.")?
+        }
+        .Show { name, project, json } => {
+            let p = read_project(project ?? "")?
+            let all = find_templates(p)?
+            // The same choice as `find_template`, which refuses broken ones.
+            let t = all.find({ t => t.name == name && (t.project.is_empty() || t.project == p.id) }) ?? all.find({ t => t.name == name }) ?? fail Fault { message: "there is no template called $name" }
+            put_line(if json { std.json.encode(t) } else { t.text.clone() })?
+            if !t.problem.is_empty() { tell("It is broken: ${t.problem}") }
+        }
+    }
+}
+
+// --- Plugins ---
+
+@derive(cli.Command)
+enum PluginCli {
+    @cli.Command(help: "List them")
+    List { @cli.Command(help: "Print JSON") json: bool },
+    @cli.Command(help: "Fetch a plugin and print its id. Every task gets its skills and rules, so add only what you trust")
+    Add {
+        @cli.Command(positional: true, help: "The URL of a git repository") url: str,
+        @cli.Command(help: "Its id [default: from the URL]") id: Option<str>,
+        @cli.Command(long: "ref", help: "The branch or tag to follow [default: the repository's default branch]") branch: Option<str>,
+    },
+    @cli.Command(help: "Fetch what is new, for one plugin or for all")
+    Update { @cli.Command(positional: true, help: "Its id") id: Option<str> },
+    @cli.Command(help: "Remove a plugin")
+    Remove { @cli.Command(positional: true, help: "Its id") id: str },
+}
+
+/// Waits for fetches, which run in processes of their own.
+fn wait_fetched(ids: Vec<str>) needs { World } fails { Fault } {
+    let failed: Vec<str> = []
+    for id in ids {
+        while is_busy(read_plugin(id)?) { std.sys.Clock.sleep(std.time.millis(100)) }
+        let p = read_plugin(id)?
+        if !p.problem.is_empty() { failed.push("$id: ${p.problem}") } else if p.since > 0 { failed.push("$id: fetching it was interrupted; update it to try again") }
+    }
+    if !failed.is_empty() { fail Fault { message: std.text.join(failed, "\n") } }
+}
+
+fn plugin_command(c: PluginCli) needs { World } fails { std.sys.IoError, Fault } {
+    match c {
+        .List { json } => {
+            let found = Found {}
+            let all = parsed(plugins_json())?
+            for i in 0..all.len() {
+                let p = all.at(i) ?? continue
+                let problem = event_text(p, "problem")
+                found.add(p.encode(), "${event_text(p, "id")}  ${event_text(p, "url")}  ${event_text(p, "commit")} ${event_text(p, "subject")}${if problem.is_empty() { "" } else { "  ${one_line(problem, 300)}" }}")
+            }
+            put_found(found, json, "No plugins.")?
+        }
+        .Add { url, id, branch } => {
+            let new = add_plugin(url.trim(), id ?? "", branch ?? "")?
+            wait_fetched([new.clone()]) catch { Fault { message, .. } => fail Fault { message: "$message\nIt is still in the list. `pleico plugin update $new` tries again, `pleico plugin remove $new` forgets it" } }
+            put_line(new)?
+        }
+        .Update { id } => {
+            update_plugins(id ?? "")?
+            wait_fetched(if id is .Some(one) { [one.clone()] } else { plugin_ids() })?
+        }
+        .Remove { id } => remove_plugin(id)?,
+    }
+}
+
+// --- Notifications ---
+
+@derive(cli.Command)
+enum NotifyCli {
+    @cli.Command(help: "List the channels")
+    List { @cli.Command(help: "Print JSON") json: bool },
+    @cli.Command(help: "Send a test through a channel, and wait until it is through")
+    Test { @cli.Command(positional: true, help: "Its name or id") channel: str },
+}
+
+fn notify_command(c: NotifyCli) needs { World } fails { std.sys.IoError, Fault } {
+    let all = parsed(list_channels()?)?
+    match c {
+        .List { json } => {
+            let found = Found {}
+            for i in 0..all.len() {
+                let x = all.at(i) ?? continue
+                let kinds = event_text(x, "kinds")
+                found.add(x.encode(), "${event_text(x, "id")}  ${event_text(x, "name")}  ${if event_text(x, "type") == "push" { "browser" } else { event_text(x, "about") }}  ${if kinds == "[]" { "everything" } else { kinds }}${if event_text(x, "enabled") == "true" { "" } else { "  off" }}")
+            }
+            put_found(found, json, "No channels. Add one in the settings of the page.")?
+        }
+        .Test { channel } => {
+            let ids: Vec<str> = []
+            for i in 0..all.len() {
+                let x = all.at(i) ?? continue
+                if event_text(x, "id") == channel || event_text(x, "name") == channel { ids.push(event_text(x, "id")) }
+            }
+            if ids.len() != 1 { fail Fault { message: if ids.is_empty() { "there is no channel called $channel; `pleico notify list` has those there are" } else { "several channels are called $channel; use the id: ${std.text.join(ids, " or ")}" } } }
+            let n = test_channel(ids[0])?
+            while true {
+                let d = row<Fate>(sql"SELECT notification, channel AS name, state, tries, problem FROM deliveries WHERE notification = $n")? ?? fail Fault { message: "the browser has unsubscribed, so the channel is gone" }
+                if d.state == "sent" { break }
+                if d.tries > 0 { fail Fault { message: "it didn't go through: ${d.problem}" } }
+                // Whoever was sending when this came may have been finished with looking.
+                notify_tick()?
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+            tell("Sent.")
+        }
+    }
+}
+
+// --- Search ---
+
+fn show_found(text: str, task: str, json: bool) needs { World } fails { std.sys.IoError, Fault } {
+    if !task.is_empty() { let _ = known_task(task)? }
+    let found = search_all(Wanted { text: text.clone(), task: task.clone() })?
+    if json { return put_line(found)? }
+    let all = parsed(found)?
+    if all.len() == 0 { tell("Nothing found.") }
+    for i in 0..all.len() {
+        let t = all.at(i) ?? continue
+        let project = event_text(t, "project")
+        put_line("${event_text(t, "id")}  ${event_text(t, "state")}  ${event_text(t, "title")}${if project.is_empty() { "" } else { "  [$project]" }}")?
+        let hits = t.get("hits") ?? .Null
+        for j in 0..hits.len() {
+            let h = hits.at(j) ?? continue
+            put_line("    ${event_text(h, "kind")}: ${event_text(h, "text")}")?
+        }
+    }
+}

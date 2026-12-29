@@ -124,11 +124,31 @@ pub fn only_a_person(workspace: str, call: Call) -> str needs { std.sys.Fs, std.
 
 fn names_state(workspace: str, call: Call) -> bool needs { std.sys.Fs, std.sys.Env } { needs_person(real_path(data_dir()), workspace, call) || needs_person(data_dir(), workspace, call) }
 
-/// `pleico token add x`, with any path in front of it.
+/// `pleico token add x`, with any path in front of it. Commands that have others below them count
+/// only with one of those, or a variable that could be one: the page's words are common ones.
 fn runs_pleico(command: str) -> bool {
-    let words = command.replace("\n", " ").replace("\"", "").replace("'", "").split(" ")
-    words.retain({ w => !w.is_empty() })
-    for i in 1..words.len() { if words[i - 1].ends_with("pleico") { for v in CLI_VERBS { if words[i] == v { return true } } } }
+    let line = command.replace("\\\n", " ").replace("\"", "").replace("'", "").replace("\t", " ")
+    if !line.contains("pleico") { return false }
+    // The end of a command is a word of its own, so that `cd pleico; sync` is two commands.
+    for end in [" 2>", " 1>", ";", "|", "&", "<", ">", "\n"] { line = line.replace(end, " ; ") }
+    let words: Vec<str> = []
+    for w in line.split(" ") {
+        let word = w.clone()
+        while word.ends_with(")") || word.ends_with("`") || word.ends_with("}") && !word.contains("$${") { word = word[0..word.len() - 1].clone() }
+        if !word.is_empty() { words.push(word) }
+    }
+    let spec = cli.describe<Cli>("pleico")
+    for i in 1..words.len() {
+        if !words[i - 1].ends_with("pleico") { continue }
+        if words[i].starts_with("$$") { return true }
+        if !CLI_VERBS.to_vec().contains(words[i]) { continue }
+        let next = if i + 1 < words.len() { words[i + 1].clone() } else { ";" }
+        if words[i] == "passwd" || (one_of(words[i], ["config", "status"]) && (next == ";" || next.starts_with("-"))) { return true }
+        if next == ";" { continue }
+        if words[i] == "search" || next.starts_with("$$") { return true }
+        let at = spec.find_child(cli.ROOT_CMD, words[i]) ?? continue
+        if spec.find_child(at, next).is_some() { return true }
+    }
     false
 }
 
@@ -320,6 +340,8 @@ test "what is typed counts as lines, however they are ended" {
 
 test "pleico's own command line is known by any path" {
     assert runs_pleico("env -i HOME=/x '/opt/bin/pleico' token add evil") && runs_pleico("pleico  passwd") && !runs_pleico("git clone x/pleico && ls") && !runs_pleico("pleico up")
+    for own in ["pleico trigger allow x --project p --yes", "cd /x; ./pleico service start db", "pleico \\\n  secret get KEY", "echo y | pleico mcp add x -- sh", "$$(which pleico) config", "(pleico status)", "pleico status;", "pleico config 2>&1", "pleico search password", "pleico memory $$verb", "pleico $$verb", "pleico\tcron run r1"] { assert runs_pleico(own) }
+    for other in ["cd ~/pleico\nsync", "cd pleico; service nginx status", "cd pleico && memory", "grep -rn pleico service src", "rg pleico plugin/", "grep -r pleico config src", "systemctl restart pleico service", "echo starting pleico worktree tests", "ls pleico | search x", "git add pleico trigger.md"] { assert !runs_pleico(other) }
 }
 
 test "text from elsewhere can't pose as the user's" {

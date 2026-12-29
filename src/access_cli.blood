@@ -1,5 +1,8 @@
 /// The command line for people and scripts. It works on the database; the running server notices
 /// within half a second. Everything done here is the user's own doing, so a task may not use it.
+///
+/// This file has the frame, tasks and projects. What belongs to a project is in
+/// `access_cli_project.blood`, the rest in `access_cli_more.blood`.
 namespace pleico
 
 const FINE: u8 = 0
@@ -16,8 +19,43 @@ enum Cli {
     Token(TokenCli),
     @cli.Command(help: "Tasks")
     Task(TaskCli),
+    @cli.Command(help: "Look through every task's conversation")
+    Search {
+        @cli.Command(positional: true, help: "Plain text, in any case") text: str,
+        @cli.Command(help: "Only in this task, and all that is found") task: Option<str>,
+        @cli.Command(help: "Print JSON") json: bool,
+    },
     @cli.Command(help: "Projects")
     Project(ProjectCli),
+    @cli.Command(help: "Lasting worktrees of a project")
+    Worktree(WorktreeCli),
+    @cli.Command(help: "Git sync of a project's folder or of a worktree")
+    Sync(SyncCli),
+    @cli.Command(help: "Tasks that start by the clock")
+    Cron(CronCli),
+    @cli.Command(help: "Scripts that watch something, and webhooks")
+    Trigger(TriggerCli),
+    @cli.Command(help: "Commands that should always run")
+    Service(ServiceCli),
+    @cli.Command(help: "Named locks")
+    Lock(LockCli),
+    @cli.Command(help: "What tasks remember")
+    Memory(MemoryCli),
+    @cli.Command(help: "Prompt templates")
+    Template(TemplateCli),
+    @cli.Command(help: "Git repositories with skills, rules and templates for every task")
+    Plugin(PluginCli),
+    @cli.Command(help: "Tokens and keys that commands get as environment variables")
+    Secret(SecretCli),
+    @cli.Command(help: "MCP servers. This needs a running `pleico up`")
+    Mcp(McpCli),
+    @cli.Command(help: "Channels for notifications")
+    Notify(NotifyCli),
+    @cli.Command(help: "Call a tool of the MCP API and print its JSON: everything the page can do. Without a name, list the tools")
+    Api {
+        @cli.Command(positional: true, help: "The tool, such as sweeper_get") tool: Option<str>,
+        @cli.Command(positional: true, help: "What it takes, as JSON; - reads it from standard input") input: Option<str>,
+    },
     @cli.Command(help: "Print the configuration as JSON, without keys")
     Config,
     @cli.Command(help: "Show whether the server runs and what the tasks do. Exit status 3: it doesn't run")
@@ -36,8 +74,16 @@ enum TokenCli {
 
 @derive(cli.Command)
 struct TaskStart {
-    @cli.Command(positional: true, help: "What to do; - reads it from standard input")
-    prompt: str,
+    @cli.Command(positional: true, help: "What to do; - reads it from standard input. A template may say it instead")
+    prompt: Option<str>,
+    @cli.Command(help: "A prompt template to start from")
+    template: Option<str>,
+    @cli.Command(help: "What goes into a field of the template, as NAME=VALUE; may be repeated")
+    value: Vec<str>,
+    @cli.Command(help: "A skill to load first; may be repeated")
+    skill: Vec<str>,
+    @cli.Command(help: "A lock it needs, such as deploy, db:shared or global:staging; may be repeated")
+    lock: Vec<str>,
     @cli.Command(help: "The project to work in")
     project: Option<str>,
     @cli.Command(help: "The folder to work in, without a project [default: the current one]")
@@ -64,6 +110,20 @@ struct TaskStart {
 enum TaskCli {
     @cli.Command(help: "Start a task and print its id")
     Start(TaskStart),
+    @cli.Command(help: "Have a rough goal worked out with you into a prompt. Prints the id of the task that does it")
+    Design {
+        @cli.Command(positional: true, help: "The goal; - reads it from standard input") goal: str,
+        @cli.Command(help: "The project it is for") project: Option<str>,
+        @cli.Command(help: "The folder it is for, without a project [default: the current one]") folder: Option<str>,
+        @cli.Command(help: "A model profile") profile: Option<str>,
+        @cli.Command(help: "Print JSON") json: bool,
+    },
+    @cli.Command(help: "Show what a design task proposes, or start it")
+    Proposal {
+        @cli.Command(positional: true, help: "Its id") task: str,
+        @cli.Command(help: "Start a task with it, and print its id") start: bool,
+        @cli.Command(help: "Print JSON") json: bool,
+    },
     @cli.Command(help: "List the tasks, the newest first")
     List {
         @cli.Command(help: "Only this project's") project: Option<str>,
@@ -72,6 +132,26 @@ enum TaskCli {
     },
     @cli.Command(help: "Show a task, what it waits for and its report")
     Show { @cli.Command(positional: true, help: "Its id") task: str, @cli.Command(help: "Print JSON") json: bool },
+    @cli.Command(help: "Print what happened in a task")
+    Transcript { @cli.Command(positional: true, help: "Its id") task: str, @cli.Command(help: "Print JSON") json: bool },
+    @cli.Command(help: "Answer a task's question")
+    Answer {
+        @cli.Command(positional: true, help: "Its id") task: str,
+        @cli.Command(positional: true, help: "The answer; - reads it from standard input") text: str,
+        @cli.Command(help: "Which question, by the id that `task show` prints") request: Option<str>,
+    },
+    @cli.Command(help: "Allow the call or merge a task asks for. Shows it and asks first, unless --request or --yes is there")
+    Allow {
+        @cli.Command(positional: true, help: "Its id") task: str,
+        @cli.Command(help: "Which one, by the id that `task show` prints") request: Option<str>,
+        @cli.Command(help: "Don't ask") yes: bool,
+    },
+    @cli.Command(help: "Refuse the call or merge a task asks for")
+    Deny {
+        @cli.Command(positional: true, help: "Its id") task: str,
+        @cli.Command(positional: true, help: "Why, for the task to read") reason: Option<str>,
+        @cli.Command(help: "Which one, by the id that `task show` prints") request: Option<str>,
+    },
     @cli.Command(help: "Send a task a message")
     Message { @cli.Command(positional: true, help: "Its id") task: str, @cli.Command(positional: true, help: "The message; - reads it from standard input") text: str },
     @cli.Command(help: "Stop a task; a message gets it going again")
@@ -97,13 +177,57 @@ enum ProjectCli {
         @cli.Command(help: "A name to show") name: Option<str>,
         @cli.Command(help: "A model profile") profile: Option<str>,
     },
+    @cli.Command(help: "Show a project's settings")
+    Show { @cli.Command(positional: true, help: "Its id") id: str, @cli.Command(help: "Print JSON") json: bool },
+    @cli.Command(help: "Change settings of a project, by the names that `project show` prints")
+    Set {
+        @cli.Command(positional: true, help: "Its id") id: str,
+        @cli.Command(positional: true, help: "NAME=VALUE, such as merge=approve or budget.cost=5; lists are JSON") settings: Vec<str>,
+    },
     @cli.Command(help: "Forget a project. Its folder, chats and memory stay")
     Remove { @cli.Command(positional: true, help: "Its id") id: str },
 }
 
-pub const CLI_VERBS: [str; 6] = ["passwd", "token", "task", "project", "config", "status"]
+/// `runs_pleico` knows a task's attempt to use the command line by these.
+pub const CLI_VERBS: [str; 20] = ["api", "passwd", "token", "task", "project", "config", "status", "search", "worktree", "sync", "cron", "trigger", "service", "lock", "memory", "template", "plugin", "secret", "mcp", "notify"]
 
-fn put_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+/// Text that others wrote, with everything visible that a terminal would act on, or that would hide
+/// or reorder what stands there. What the user allows must be what they saw.
+fn visible(text: str) -> str {
+    let out = ""
+    for c in std.text.chars(text) {
+        let hidden = (c < 32 && c != 9 && c != 10) || (c >= 127 && c < 160) || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x2069) || c == 0xfeff
+        if hidden { out.push("<${std.text.to_hex([(c >> 8).to_u8(), (c & 255).to_u8()])}>") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+fn put_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(if std.sys.Stdio.is_tty(1) { "${visible(line)}\n" } else { "$line\n" })? }
+
+fn tell(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(visible(line)) }
+
+/// The user's yes to what was just printed.
+fn confirmed(yes: bool, question: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if yes { return true }
+    if !std.sys.Stdio.is_tty(0) {
+        tell("Nothing was allowed. If this is right, repeat the command with --yes.")
+        return false
+    }
+    std.sys.Stdio.write_err_bytes("$question [y/N] ")?
+    let line = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in_max(mut line, 100)?
+    let ok = one_of(std.text.lower(std.text.from_utf8_lossy(line.view_of()).trim()), ["y", "yes"])
+    if !ok { tell("Nothing was allowed.") }
+    ok
+}
+
+fn server_answers() -> bool needs { World } fails { Fault } { probe(port()?, "/healthz").is_some() }
+
+/// For what is written down now and done by the server's tick.
+fn mention_server() needs { World } fails { Fault } { if !server_answers()? { tell("No server answers at http://127.0.0.1:${port()?}, so this waits until `pleico up` runs.") } }
+
+/// For what makes no sense to wait for without a server.
+fn need_server() needs { World } fails { Fault } { if !server_answers()? { fail Fault { message: "no server answers at http://127.0.0.1:${port()?}, and it is what does this. Start it with `pleico up`, or name its port in PLEICO_PORT" } } }
 
 /// The first `pleico passwd` may come before the first start of the server. An older database is left
 /// to `up`, which knows how to go back.
@@ -119,28 +243,32 @@ fn stdin_text(max: u64) -> str needs { std.sys.Stdio } fails { std.sys.IoError, 
 
 fn text_or_stdin(given: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Fault } { if given == "-" { stdin_text(1000000)? } else { given.clone() } }
 
+/// Something nobody should see: typed without echo, or from standard input. Never an argument, which
+/// every user of the machine can read.
+fn hidden_input(prompt: str, max: u64) -> str needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, Fault } {
+    if std.sys.Stdio.is_tty(0) { return std.text.from_utf8_lossy(std.sys.Tty.prompt_no_echo(prompt, max)?.view_of()) }
+    // The line break that `echo` adds isn't meant.
+    let text = stdin_text(max)?
+    if text.ends_with("\n") { text = text[0..text.len() - 1].clone() }
+    if text.ends_with("\r") { text = text[0..text.len() - 1].clone() }
+    text
+}
+
 fn ask_password() needs { World, std.sys.Tty } fails { std.sys.IoError, Fault } {
-    let one = ""
-    if std.sys.Stdio.is_tty(0) {
-        one = std.text.from_utf8_lossy(std.sys.Tty.prompt_no_echo("New password: ", 2000)?.view_of())
-        let two = std.text.from_utf8_lossy(std.sys.Tty.prompt_no_echo("Again: ", 2000)?.view_of())
-        if one != two { fail Fault { message: "these were two different passwords" } }
-    } else {
-        // The line break that `echo` adds isn't meant.
-        one = stdin_text(2000)?
-        if one.ends_with("\n") { one = one[0..one.len() - 1].clone() }
-        if one.ends_with("\r") { one = one[0..one.len() - 1].clone() }
-    }
+    let one = hidden_input("New password: ", 2000)?
+    if std.sys.Stdio.is_tty(0) && hidden_input("Again: ", 2000)? != one { fail Fault { message: "these were two different passwords" } }
     set_password(one)?
     std.sys.Stdio.eprintln("The password is set, and all sessions have ended.")
 }
+
+fn show_request(r: OpenRequest) needs { std.sys.Stdio } fails { std.sys.IoError } { put_line(visible("\nNeeds you: ${r.kind} ${r.name} (${r.id})\n${r.text}\n${r.input}"))? }
 
 fn show_task(t: TaskView) needs { std.sys.Stdio } fails { std.sys.IoError } {
     put_line("${t.id}  ${t.state}  ${t.title}")?
     if !t.why.is_empty() { put_line("Waits, because ${t.why}")? }
     put_line("In ${t.workspace}${if t.project.is_empty() { "" } else { " (${t.project})" }}, used ${t.used.tokens} tokens and $$${t.used.cost}")?
     for s in t.subtasks { put_line("  ${s.id}  ${s.state}  ${s.title}")? }
-    for r in t.requests { put_line("\nNeeds you: ${r.kind} ${r.name}\n${r.text}\n${clip(r.input, 4000)}")? }
+    for r in t.requests { show_request(r)? }
     if !t.report.is_empty() { put_line("\n${t.report}")? }
 }
 
@@ -164,14 +292,27 @@ fn task_command(c: TaskCli) -> u8 needs { World } fails { std.sys.IoError, std.M
     match c {
         .Start(s) => {
             if s.project.is_some() && s.folder.is_some() { fail Fault { message: "give a project or a folder, not both" } }
-            let prompt = text_or_stdin(s.prompt)?
-            if prompt.trim().is_empty() { fail Fault { message: "the task needs a prompt" } }
+            if s.prompt.is_none() && s.template.is_none() { return cli.report(cli.refuse("give a PROMPT or a --template; pleico task start --help says more")) }
+            let prompt = text_or_stdin(s.prompt.clone() ?? "")?
+            if prompt.trim().is_empty() && s.template.is_none() { fail Fault { message: "the task needs a prompt" } }
             let folder = s.folder.clone() ?? "."
             let id = create_task(NewTask {
                 prompt, project: s.project.clone() ?? "", workspace: folder, worktree: s.worktree.clone() ?? "", kind: s.kind.clone() ?? "",
+                template: s.template.clone() ?? "", values: values_of(s.value)?, skills: s.skill.clone(), locks: s.lock.clone(),
                 profile: s.profile.clone() ?? "", title: s.title.clone() ?? "", budget: Budget { tokens: s.tokens, cost: s.cost, minutes: s.minutes },
             }, "cli", "")?
-            put_line(if s.json { "{\"task\":${js(id)}}" } else { id })?
+            started(id, s.json)?
+        }
+        .Design { goal, project, folder, profile, json } => {
+            if project.is_some() && folder.is_some() { fail Fault { message: "give a project or a folder, not both" } }
+            started(start_design(text_or_stdin(goal)?, project.clone() ?? "", folder.clone() ?? ".", profile.clone() ?? "", "")?, json)?
+        }
+        .Proposal { task, start, json } => {
+            let p = proposal_of(known_task(task)?)?
+            if start { started(create_task(p, "cli", "")?, json)? } else if json { put_line(std.json.encode(p))? } else {
+                put_line(p.title)?
+                put_line("Kind: ${or_none(p.kind)}; profile: ${or_none(p.profile)}; skills: ${or_none(std.text.join(p.skills, ", "))}; budget: ${std.json.encode(p.budget)}\n\n${p.prompt}")?
+            }
         }
         .List { project, limit, json } => {
             let all: Vec<TaskLine> = []
@@ -182,12 +323,141 @@ fn task_command(c: TaskCli) -> u8 needs { World } fails { std.sys.IoError, std.M
             let t = view_task(known_task(task)?)?
             if json { put_line(std.json.encode(t))? } else { show_task(t)? }
         }
-        .Message { task, text } => post_message(known_task(task)?, text_or_stdin(text)?, "")?,
+        .Transcript { task, json } => show_transcript(known_task(task)?, json)?,
+        .Answer { task, text, request } => {
+            let answer = text_or_stdin(text)?.trim().clone()
+            if answer.is_empty() { fail Fault { message: "the answer is empty" } }
+            decide_for_user(task, pick_request(known_task(task)?, request, true)?.id, answer)?
+        }
+        .Allow { task, request, yes } => {
+            let r = pick_request(known_task(task)?, request, false)?
+            if request.is_none() {
+                show_request(r)?
+                if !confirmed(yes, "Allow this?")? { return NEEDS_YOU }
+            }
+            check_request(task, r.id, false)?
+            decide_for_user(task, r.id, "allow\n")?
+        }
+        .Deny { task, reason, request } => decide_for_user(task, pick_request(known_task(task)?, request, false)?.id, "deny\n${(reason ?? "").trim()}")?,
+        .Message { task, text } => {
+            post_message(known_task(task)?, text_or_stdin(text)?, "")?
+            mention_server()?
+        }
         .Stop { task } => stop_turn(known_task(task)?, "paused")?,
         .Cancel { task } => cancel_task(known_task(task)?)?,
         .Wait { task, timeout, json } => return wait_task(known_task(task)?, timeout, json)?,
     }
     FINE
+}
+
+fn started(id: str, json: bool) needs { World } fails { std.sys.IoError, Fault } {
+    put_line(if json { "{\"task\":${js(id)}}" } else { id })?
+    mention_server()?
+}
+
+fn or_none(text: str) -> str { if text.is_empty() { "none" } else { text.clone() } }
+
+/// Splits `NAME=VALUE`.
+fn assignment(text: str) -> (str, str) fails { Fault } {
+    let at = text.find("=") catch { _ => 0 }
+    if at == 0 { fail Fault { message: "\"$text\" is not NAME=VALUE" } }
+    (text[0..at].trim(), text[at + 1..text.len()].clone())
+}
+
+fn values_of(given: Vec<str>) -> std.json.Value fails { Fault } {
+    if given.is_empty() { return .Null }
+    let out: Vec<str> = []
+    for g in given {
+        let v = assignment(g)?
+        out.push("${js(v.0)}:${js(v.1)}")
+    }
+    std.json.Value.parse("{${std.text.join(out, ",")}}") catch { _ => fail Fault { message: "a field of the template is given twice" } }
+}
+
+/// The request with an id, or the only one there is.
+fn pick_request(task: str, wanted: Option<str>, question: bool) -> OpenRequest needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let what = if question { "a question" } else { "a call or a merge" }
+    let all = open_requests(task)?
+    all.retain({ r => (r.kind == "question") == question })
+    if wanted is .Some(id) { return all.find({ r => r.id == id }) ?? fail Fault { message: "$task doesn't wait for your word on $what called $id; `pleico task show $task` says what it waits for" } }
+    if all.is_empty() { fail Fault { message: "$task doesn't wait for your word on $what; `pleico task show $task` says how it is, also of its subtasks, which have ids of their own" } }
+    if all.len() > 1 { fail Fault { message: "$task waits for more than one: name it with --request, ${std.text.join(all.map({ r => r.id.clone() }), " or ")}" } }
+    all[0].clone()
+}
+
+/// By way of the MCP API's tool, which knows what to leave out and what to hide.
+fn show_transcript(task: str, json: bool) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let after: i64 = 0
+    let all: Vec<str> = []
+    while true {
+        let page = parsed(call_tool("task_transcript", "{\"task\":${js(task)},\"after\":$after,\"limit\":200}")?)?
+        let next = (page.get("next") ?? .Null).as_i64() ?? after
+        if next == after { break }
+        after = next
+        let events = page.get("events") ?? .Null
+        for i in 0..events.len() {
+            let e = events.at(i) ?? continue
+            if json { all.push(e.encode()) } else {
+                let name = event_text(e, "name")
+                put_line("[${event_text(e, "kind")}${if name.is_empty() { "" } else { " $name" }}] ${std.text.join([event_text(e, "text"), event_text(e, "input")].to_vec().filter({ t => !t.is_empty() }), "\n")}")?
+            }
+        }
+    }
+    if json { put_line("[${std.text.join(all, ",")}]")? }
+}
+
+/// JSON that pleico itself made.
+fn parsed(text: str) -> std.json.Value fails { Fault } { std.json.Value.parse(text) catch { _ => fail Fault { message: "pleico made JSON it can't read" } } }
+
+// --- Settings by name ---
+
+/// Sets one field of an object, such as `merge=approve` or `budget.cost=5`. What it holds now says of
+/// which type it is.
+fn with_setting(settings: str, name: str, value: str) -> str fails { Fault } {
+    let now = parsed(settings)?
+    let key = name[0..name.find(".") ?? name.len()].clone()
+    let old = now.get(key) catch { _ => {
+        let known: Vec<str> = []
+        if now is .Object { keys, .. } { for i in 0..keys.len() { known.push(keys[i].clone()) } }
+        fail Fault { message: "there is no setting called $key here; there are ${std.text.join(known, ", ")}" }
+    } }
+    let new = if key.len() < name.len() {
+        if !old.is_object() { fail Fault { message: "$key has nothing inside; set it as a whole" } }
+        with_setting(old.encode(), name[key.len() + 1..name.len()], value)?
+    } else if old.is_str() { js(value) } else {
+        let kind = if old.is_bool() { "true or false" } else if old.is_number() { "a number" } else if old.is_array() { "a JSON list" } else { "a JSON object" }
+        let v = std.json.Value.parse(value) catch { _ => fail Fault { message: "$key is $kind" } }
+        if v.is_bool() != old.is_bool() || v.is_number() != old.is_number() || v.is_array() != old.is_array() || v.is_object() != old.is_object() { fail Fault { message: "$key is $kind" } }
+        v.encode()
+    }
+    patch(settings, key, new) catch { _ => fail Fault { message: "$name can't be set" } }
+}
+
+fn with_settings(settings: str, given: Vec<str>) -> str fails { Fault } {
+    if given.is_empty() { fail Fault { message: "say what to set, as NAME=VALUE" } }
+    let out = settings.clone()
+    for g in given {
+        let v = assignment(g)?
+        out = with_setting(out, v.0, v.1)?
+    }
+    out
+}
+
+fn changed<T: std.Json>(old: T, given: Vec<str>) -> T fails { Fault } {
+    let text = with_settings(std.json.encode(old), given)?
+    std.json.decode<T>(text) catch { b => fail Fault { message: "that doesn't fit: ${b.format()}" } }
+}
+
+/// One `name=value` in each line, the way `set` takes them.
+fn show_settings(settings: str) needs { std.sys.Stdio } fails { std.sys.IoError, Fault } {
+    if parsed(settings)? is .Object { keys, values } { for i in 0..keys.len() { put_line("${keys[i]}=${values[i].as_str() ?? values[i].encode()}")? } }
+}
+
+fn change_project(id: str, given: Vec<str>) needs { World } fails { std.sys.IoError, Fault } {
+    let old = read_project(id)?
+    let new = changed(old, given)?
+    if new.id != old.id { fail Fault { message: "a project keeps its id" } }
+    save_project(new)?
 }
 
 fn show_status(json: bool) -> u8 needs { World } fails { std.sys.IoError, Fault } {
@@ -230,19 +500,80 @@ pub fn cli_main(args: Vec<str>) -> u8 needs { World, std.sys.Tty } fails { std.s
             if number_of(sql"SELECT count(*) AS value FROM projects WHERE id = $id")? > 0 { fail Fault { message: "there already is a project called $id" } }
             save_project(Project { id: id.clone(), folder: folder.clone(), name: name.clone() ?? "", profile: profile.clone() ?? "" })?
         }
+        .Project(.Show { id, json }) => {
+            if id.is_empty() { fail Fault { message: "name the project" } }
+            let p = std.json.encode(read_project(id)?)
+            if json { put_line(p)? } else { show_settings(p)? }
+        }
+        .Project(.Set { id, settings }) => change_project(id, settings)?,
         .Project(.Remove { id }) => {
             let _ = read_project(id)?
             remove_project(id)?
         }
         .Config => put_line(std.json.encode_pretty(read_config()?))?,
         .Status { json } => return show_status(json)?,
+        .Api { tool, input } => {
+            if tool is .Some(name) {
+                put_line(call_tool(name, text_or_stdin(input ?? "{}")?)?)?
+                mention_server()?
+            } else { for t in mcp_tools() { put_line("${t.name}  ${t.description}\n    ${t.schema}")? } }
+        }
+        .Search { text, task, json } => show_found(text, task ?? "", json)?,
+        .Worktree(w) => worktree_command(w)?,
+        .Sync(s) => return sync_command(s)?,
+        .Cron(c) => cron_command(c)?,
+        .Trigger(t) => return trigger_command(t)?,
+        .Service(s) => return service_command(s)?,
+        .Lock(l) => lock_command(l)?,
+        .Memory(m) => memory_command(m)?,
+        .Template(t) => template_command(t)?,
+        .Plugin(p) => plugin_command(p)?,
+        .Secret(s) => secret_command(s)?,
+        .Mcp(m) => return mcp_command(m)?,
+        .Notify(n) => notify_command(n)?,
     }
     FINE
 }
 
 test "commands are read as they are documented" {
-    assert cli.parse<Cli>(["task", "start", "do it", "--project", "p", "--cost", "1.5"])? is .Task(.Start(s)) && s.prompt == "do it" && s.project == .Some("p") && s.cost == 1.5 && !s.json
+    assert cli.parse<Cli>(["task", "start", "do it", "--project", "p", "--cost", "1.5"])? is .Task(.Start(s)) && s.prompt == .Some("do it") && s.project == .Some("p") && s.cost == 1.5 && !s.json
     assert cli.parse<Cli>(["task", "wait", "c1", "--timeout", "5", "--json"])? is .Task(.Wait { task, timeout, json }) && task == "c1" && timeout == 5 && json
     let none: Option<Cli> = try cli.parse<Cli>(["token"])
     assert none.is_none()
+    assert cli.parse<Cli>(["mcp", "add", "x", "--env", "A=$$B", "--env", "C=d", "--", "npx", "-y", "--project", "z"])? is .Mcp(.Add(m)) && m.env.len() == 2 && m.command.len() == 4 && m.project.is_none()
+    assert cli.parse<Cli>(["task", "start", "--template", "t", "--value", "a=1", "--value", "b=2", "--lock", "l"])? is .Task(.Start(s)) && s.prompt.is_none() && s.value.len() == 2
+}
+
+test "every command is known to those who guard against it" {
+    let spec = cli.describe<Cli>("pleico")
+    let own: u64 = 0
+    for c in spec.cmds { if spec.find_child(cli.ROOT_CMD, c.name).is_some() && CLI_VERBS.to_vec().contains(c.name) { own += 1 } }
+    for v in CLI_VERBS { assert spec.find_child(cli.ROOT_CMD, v).is_some() }
+    assert own >= CLI_VERBS.len()
+}
+
+test "nothing can hide on the terminal" {
+    assert visible("rm x\r\u{1b}[2Kls\tä\n\u{202e}") == "rm x<000d><001b>[2Kls\tä\n<202e>"
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("y\n")
+        assert confirmed(false, "Allow?")?
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(true)
+        std.sys.Stdio.Capture.feed_text("\n")
+        assert !confirmed(false, "Allow?")?
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("y\n")
+        assert !confirmed(false, "Allow?")? && confirmed(true, "Allow?")?
+    }
+}
+
+test "settings are set by name and keep their type" {
+    let s = r#"{"id":"p","on":true,"n":1.5,"rules":[],"budget":{"cost":0}}"#
+    let v = parsed(with_settings(s, ["on=false", "budget.cost=2.5", "id=a=b", "rules=[1]"])?)?
+    assert event_text(v, "on") == "false" && event_text(v, "budget.cost") == "2.5" && event_text(v, "id") == "a=b" && event_text(v, "rules.0") == "1" && event_text(v, "n") == "1.5"
+    for bad in ["on=yes", "n=x", "n=true", "gone=1", "budget=1", "id.x=1", "rules={}", "budget.x=1", "nonsense", "=x"] { assert (try with_settings(s, [bad.clone()])).is_err() }
+    assert (try with_settings(s, [])).is_err()
 }

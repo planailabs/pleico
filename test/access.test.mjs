@@ -3,13 +3,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import path from "node:path";
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { anthropic, cleanups, fakeProvider, isReview, sleep, start, startService, verdict } from "./helpers.mjs";
+import { anthropic, cleanups, fakeProvider, isReview, pleico, sleep, start, startService, verdict } from "./helpers.mjs";
 import { fakeMcp } from "../claude-service/fakes.mjs";
 
 const service = createRequire(new URL("../claude-service/server.mjs", import.meta.url));
@@ -17,15 +17,6 @@ const sdk = (file) => import(pathToFileURL(service.resolve(`@modelcontextprotoco
 const { Client } = await sdk("index");
 const { StreamableHTTPClientTransport } = await sdk("streamableHttp");
 const PASSWORD = "correct horse";
-
-/** Runs a command of pleico: its exit status and what it printed. */
-function pleico(state, args, { input = "", env = {}, cwd } = {}) {
-  return new Promise((resolve) => {
-    const p = execFile(process.env.PLEICO_BIN, args, { cwd, env: { PATH: process.env.PATH, HOME: path.dirname(state), PLEICO_DATA: state, ...env } }, (e, out, err) => resolve({ code: e ? e.code : 0, out, err }));
-    p.stdin.on("error", () => {});
-    p.stdin.end(input);
-  });
-}
 
 function folder() {
   const root = mkdtempSync(path.join(tmpdir(), "pleico-access-"));

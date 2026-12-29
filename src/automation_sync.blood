@@ -184,11 +184,11 @@ fn run_sync(r: AutomationRun) needs { World } fails { Fault, std.sys.IoError, st
 }
 
 /// A round because the user asked for one, which also gets a stuck sync going again.
-fn sync_now(project: str, place: str) needs { World } fails { Fault, std.sys.IoError } {
+fn sync_now(project: str, place: str) -> str needs { World } fails { Fault, std.sys.IoError } {
     let s = find_sync(project, place)?
     if !s.fixer.is_empty() && !is_over(s.fixer)? { fail Fault { message: "task ${s.fixer} still works on it" } }
     if open_runs("sync", project, place)? > 0 { fail Fault { message: "it is syncing already" } }
-    let _ = add_run("sync", project, place, "")?
+    add_run("sync", project, place, "")?
 }
 
 fn sync_tick() needs { World } fails { Fault, std.sys.IoError } {

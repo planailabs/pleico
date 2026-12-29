@@ -1,22 +1,34 @@
 /// Command line, server process and supervisor.
 namespace pleico
 
+/// For people. What pleico starts for itself (`serve`, `turn`, `job` and so on) is in DESIGN.md.
 const USAGE: str = r#"usage: pleico COMMAND
 
-  up              run the server and the Claude service, restart them on deploys and crashes
-  serve           run only the web server
-  claude-service  run only the Claude service
-  turn CHAT       run one turn of a chat in the foreground (--compact: only compact it)
-  smoke           check that this build can serve its page
+  up              run pleico: the web page, tasks, and all that starts by itself
 
   passwd          set the password of the web page
   token           API tokens for the MCP API: add, list, revoke
-  task            start, list, show, message, stop, cancel, wait
-  project         list, add, remove
-  config          print the configuration
   status          show whether the server runs and what the tasks do
+  config          print the configuration
+  task            start, design, proposal, list, show, transcript, message, answer, allow, deny,
+                  stop, cancel, wait
+  search          look through every task's conversation
+  project         list, show, add, set, remove
+  worktree        a project's lasting worktrees: list, add, adopt, diff, merge, remove
+  sync            git sync: list, set, run
+  cron            list, add, run, on, off, remove
+  trigger         scripts that watch, and webhooks: list, show, add, allow, run, on, off, secret, remove
+  service         commands that always run: list, show, add, allow, start, stop, restart, logs, remove
+  lock            list, release
+  memory          list, read, write, remove
+  template        list, show
+  plugin          list, add, update, remove
+  secret          set, list, get, remove
+  mcp             MCP servers: list, add, enable, disable, refresh, sign-in, remove
+  notify          the channels for notifications: list, test
+  api             call any tool of the MCP API, which has everything the page can do
 
-`pleico COMMAND --help` says more about the lower half.
+`pleico COMMAND --help` says more about each of them.
 "#
 
 /// Exit status by which the server asks `up` to start the current release.
@@ -262,21 +274,21 @@ fn up() -> u8 needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } 
 
 /// Runs a command that works on the database.
 fn with_database(verb: str, args: Vec<str>) -> u8 needs { std.sys.Host, http.HostLookup, http.Tls, sql.Db, pty.PtySys, std.os.Libc } fails { Fault, std.sys.IoError, std.Malformed, http.RouteConflict } {
-    for v in CLI_VERBS { if v == verb { return cli_main(args)? } }
+    if CLI_VERBS.to_vec().contains(verb) { return cli_main(args)? }
     match verb {
         "up" => up()?,
         "serve" => serve(port()?, env_or("PLEICO_SUPERVISED", "") == "1")?,
-        "notify" => notify_main()?,
+        "send" => notify_main()?,
         "job" => {
             if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "job needs an id" } }
             job_main(args[1])?
         }
-        "plugin" => {
-            if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "plugin needs an id" } }
+        "fetch" => {
+            if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "fetch needs the id of a plugin" } }
             plugin_main(args[1])?
         }
-        "service" => {
-            if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "service needs the id of a run" } }
+        "attend" => {
+            if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "attend needs the id of a run" } }
             service_main(args[1])?
         }
         "automation" => {
@@ -295,11 +307,16 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let verb = if args.is_empty() { "" } else { args[0].clone() }
         try {
-            match verb {
+            // Those for people are listed once, in CLI_VERBS.
+            match if CLI_VERBS.to_vec().contains(verb) { "command" } else { verb.clone() } {
                 // These two must leave the database alone: `smoke` tries out a build that isn't live yet.
                 "claude-service" => claude_service()?,
                 "smoke" => smoke()?,
-                "up" | "serve" | "turn" | "job" | "plugin" | "service" | "automation" | "notify" | "passwd" | "token" | "task" | "project" | "config" | "status" => {
+                "help" | "--help" | "-h" => {
+                    std.sys.Stdio.write_out(USAGE)?
+                    0
+                }
+                "up" | "serve" | "turn" | "job" | "fetch" | "attend" | "automation" | "send" | "command" => {
                     open_data_dir()?
                     provide { Store(database_file()) } { with_database(verb, args)? }
                 }

@@ -361,14 +361,10 @@ pub layer Site: http.Exchange needs { http.App, World, Caller } {
     }
 }
 
-priv layer Nowhere: Caller { fn address() -> str { "test" } }
-
 test "the tools' schemas are valid, and a handshake is answered with the client's version" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Nowhere, Store(":memory:") } {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, AtTerminal, Store(":memory:") } {
         migrate()?
-        let line = "POST /mcp HTTP/1.1\r\nhost: localhost\r\n\r\n"
-        let rx = std.bytes.of_str(line)
-        let req = http.Request.from_wire(http.WireRequest { head: http.parse_head(rx.view_of(), line.len())?, body: std.bytes.Span { off: 0, len: 0 } }, std.bytes.Bytes.from_vec(move rx))
+        let req = own_request("/mcp", "localhost", "")?
         let ask = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
         let hello = mcp_answer(req, "t", mcp.Version.latest_handshake(), std.bytes.of_str(ask).view_of(), true)?
         assert hello is .Now(text) && text.contains("\"protocolVersion\":\"2025-06-18\"") && text.contains("task_start")
