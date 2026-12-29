@@ -1,0 +1,222 @@
+/// `pleico tui` and `pleico local tui`: the user's tasks in a terminal, full screen.
+///
+/// This process only draws and reads keys. What it wants done goes to a process of its own (`feed`), which
+/// has the database here or the connection to the server elsewhere, so a slow answer never holds up a key,
+/// and nothing that goes wrong there writes into the picture. Blood's `terminal` package has the terminal:
+/// it takes in keys, writes what changed, and puts everything back however this process ends.
+namespace pleico
+
+@derive(std.Json) struct FeedAsks { tool: str, input: str }
+/// `how`: ok, no (it was refused), away (no answer from the server) or out (the token is worth nothing).
+@derive(std.Json) struct FeedSays { how: str, text: str }
+
+// --- The process that asks ---
+
+/// `pleico feed` and `pleico local feed`: a question in each line, an answer for each. Ends with its input.
+fn feed_main(far: bool) -> u8 needs { World } fails { Fault, std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    while true {
+        if std.sys.Stdio.read_in_max(mut input, 65536)? == 0 { return 0 }
+        // One question at a time, so a line that has ended is all there is.
+        let line = input.view_of()
+        if line[line.len() - 1] != '\n' { continue }
+        let ask = std.json.decode_bytes<FeedAsks>(line) catch { _ => fail Fault { message: "feed is for the terminal interface" } }
+        input.clear()
+        let (how, answer) = if far { ask_far(ask.tool, ask.input) } else { ask_here(ask.tool, ask.input) }
+        std.sys.Stdio.write_out("${std.json.encode(FeedSays { how, text: answer })}\n")?
+    }
+    0
+}
+
+fn ask_here(tool: str, input: str) -> (str, str) needs { World } {
+    try {
+        provide { AtTerminal } { ("ok", terminal_tool(own_request("/terminal", "127.0.0.1", "")?, tool, input)?) }
+    } catch {
+        Fault { message, .. } => ("no", message),
+        std.sys.IoError { kind, path } => ("no", "${kind.message()}: $path"),
+        std.Malformed { .. } => ("no", "a file is not valid UTF-8"),
+    }
+}
+
+fn ask_far(tool: str, input: str) -> (str, str) needs { World } {
+    try {
+        let c = read_local()?
+        if c.terminal.is_empty() { return ("out", "this terminal isn't signed in any more") }
+        let req = with_secret(http.ClientRequest.post("${c.server}/terminal"), "Authorization", "Bearer ${c.terminal}")?.with_json_body(std.json.encode(TerminalAsks { tool: tool.clone(), input: input.clone() }))
+        let timeout = http.ClientTimeout { connect_ms: 10000, headers_ms: 30000, total_ms: 60000 }
+        let s = http.HttpStream.open(req.with_timeout(timeout), http.StreamConfig { allow_http: is_private_host(c.server), allow_private_ips: true }) catch { e => return ("away", e.describe()) }
+        defer http.HttpStream.close(move s)
+        let status = s.status()
+        let text = s.read_all_text() catch { e => return ("away", e.describe()) }
+        if s.is_ok() { return ("ok", text) }
+        let why = arg_str(text, "error") ?? ""
+        if status == 401 { return ("out", "this terminal's token isn't valid any more; `pleico local login --interactive` takes a new one") }
+        // Whatever stands in front of the server answers these while it restarts, and in words of its own.
+        if why.is_empty() || (status >= 502 && status <= 504) { return ("away", "HTTP $status") }
+        ("no", why)
+    } catch { Fault { message, .. } => ("no", message) }
+}
+
+// --- The terminal ---
+
+/// What taking over a terminal needs.
+pub bundle FullScreen = { std.sys.Tty, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+
+fn style_of(l: Look) -> terminal.Style {
+    let color = match l {
+        .User => terminal.ANSI_CYAN,
+        .Tool => terminal.ANSI_YELLOW,
+        .Ask => terminal.ANSI_MAGENTA,
+        .Bad => terminal.ANSI_RED,
+        .Good => terminal.ANSI_GREEN,
+        _ => return terminal.style_full(.Default, .Default, match l { .Dim => terminal.ATTR_DIM, .Strong => terminal.ATTR_BOLD, .Picked => terminal.ATTR_REVERSE, _ => terminal.ATTR_NONE }),
+    }
+    terminal.style_full(.Ansi { idx: color }, .Default, if l is .User || l is .Ask { terminal.ATTR_BOLD } else { terminal.ATTR_NONE })
+}
+
+fn paint(mut s: terminal.Screen, p: Picture) {
+    terminal.clear(mut s.grid)
+    for row in 0..std.num.min(p.lines.len(), s.rows.to_u64()) {
+        let col: u64 = 0
+        for b in p.lines[row] { col = terminal.put_str(mut s.grid, col, row, b.text, style_of(b.look)) }
+    }
+    if p.cursor is .Some(c) { terminal.set_cursor(mut s.grid, c.0, c.1, true) } else { terminal.hide_cursor(mut s.grid) }
+}
+
+fn start_feed(args: Vec<str>) -> std.sys.IoChild needs { World } fails { std.sys.IoError } {
+    std.sys.spawn_io(command(std.sys.Process.self_path()?, args.clone()), std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+const LOOK_MS: u64 = 300
+const IDLE_MS: u64 = 1500
+const LIST_MS: u64 = 3000
+
+/// Runs the interface until the user leaves it or it can't go on, and says why.
+fn run_tui(place: Origin, feed: Vec<str>) -> str needs { World, FullScreen } fails { Fault, std.sys.IoError } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail Fault { message: "this needs a terminal" } }
+    let child = start_feed(feed)?
+    // Nothing is asked of the terminal and the mouse stays its own, so that text can be marked as always.
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: true, probes: false })
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        child.abort()
+        fail Fault { message: "the terminal can't be used for this" }
+    }
+    let size = host.size()
+    let screen = terminal.Screen.from_caps(terminal.caps_from_env(), .Dark, size.ws_col, size.ws_row)
+    let u = Ui { place: place.clone() }
+    let queue: Vec<Asked> = []
+    let waiting: Option<Asked> = .None
+    let heard = std.bytes.Bytes.new()
+    let next_look: u64 = 0
+    let next_list: u64 = 0
+    let revision: u64 = 0
+    let out = ""
+    while true {
+        let picture = draw(u, Room { cols: screen.cols.to_u64(), rows: screen.rows.to_u64(), method: screen.grid.width_method })
+        u.noticed(picture)
+        paint(mut screen, picture)
+        revision += 1
+        let bytes = screen.present(revision)
+        if !host.show(mut screen, bytes) { break }
+
+        let now = now_ms()
+        if waiting.is_none() {
+            if queue.is_empty() && now >= next_look {
+                let whole = now >= next_list
+                if whole { next_list = now + LIST_MS }
+                queue.push(Asked { tool: "look", input: u.looks(whole), typed: "", of: "" })
+            }
+            if !queue.is_empty() {
+                let a = queue.remove(0) catch { _ => continue }
+                // If it is gone, reading finds that out.
+                child.write_all(std.bytes.of_str("${std.json.encode(FeedAsks { tool: a.tool.clone(), input: a.input.clone() })}\n")) ?? ()
+                waiting = .Some(a)
+            }
+        }
+
+        // ponytail: an answer is looked for every 20 ms, because IoChild doesn't give its pipe to wait on.
+        let wait = if waiting.is_some() { 20 } else if next_look > now { next_look - now } else { 1 }
+        let keys: [u8; 4096] = [0; 4096]
+        let got = host.read(screen.wait_deadline(host.now() + wait * 1000000), mut keys)
+        if got < 0 { break }
+        let want: Want = .None
+        screen.keys_from_host(host)
+        while true {
+            let e = screen.read_event(keys[0..got.to_u64()])
+            if e is .None { break }
+            let wanted: Want = match e {
+                .Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { .None } else { u.key(code, mods) },
+                .Paste { span } => {
+                    u.paste(std.text.from_utf8_lossy(screen.rx.view_of()[span.off.to_u64()..(span.off + span.len).to_u64()]))
+                    .None
+                }
+                _ => .None,
+            }
+            if wanted is .Do(a) { queue.push(a.clone()) }
+            if wanted is .Quit { want = .Quit }
+            if wanted is .Look { next_look = 0; next_list = 0 }
+        }
+        if want is .Quit { break }
+
+        let gone = false
+        while true {
+            let read = child.read_stdout_within(mut heard, 0) catch { e => {
+                gone = !(e.kind is .TimedOut)
+                break
+            } }
+            if read == 0 { gone = true; break }
+        }
+        if gone {
+            // It died, which must not take along what was typed.
+            child.abort()
+            child = start_feed(feed) catch { e => {
+                let _ = terminal.Host.close(move host)
+                fail e
+            } }
+            heard.clear()
+            if waiting is .Some(a) { let _ = u.heard(a.tool, a.typed, a.of, .Away, "") }
+            waiting = .None
+            next_look = now_ms() + 1000
+            continue
+        }
+        // One answer at a time as well.
+        let line = heard.view_of()
+        if line.len() == 0 || line[line.len() - 1] != '\n' { continue }
+        let says = std.json.decode_bytes<FeedSays>(line) catch { _ => FeedSays { how: "away", text: "" } }
+        heard.clear()
+        let a = (waiting ?? continue).clone()
+        waiting = .None
+        let how: How = match says.how { "ok" => .Ok, "no" => .No, "away" => .Away, _ => .Out }
+        let after = u.heard(a.tool, a.typed, a.of, how, says.text)
+        if after is .Quit { break }
+        next_look = if after is .Look { 0 } else if how is .Away { now_ms() + 2000 } else { now_ms() + if u.at is .Task && one_of(u.now.state, ["running", "waiting", "queued"]) { LOOK_MS } else { IDLE_MS } }
+    }
+    let _ = terminal.Host.close(move host)
+    child.abort()
+    u.out.clone()
+}
+
+fn leave(why: str) -> u8 needs { std.sys.Stdio } {
+    if why.is_empty() { return 0 }
+    tell("pleico: $why")
+    1
+}
+
+/// `pleico tui`
+fn tui_here() -> u8 needs { World, FullScreen } fails { Fault, std.sys.IoError } {
+    let folder = std.sys.Fs.resolve(".") catch { _ => "/" }
+    let why = run_tui(Origin { folder }, ["feed"])?
+    mention_server()?
+    leave(why)
+}
+
+/// `pleico local tui`
+fn tui_far() -> u8 needs { World, FullScreen } fails { Fault, std.sys.IoError } {
+    let c = read_local()?
+    if c.server.is_empty() || c.terminal.is_empty() { fail Fault { message: "this terminal isn't signed in. `pleico token add NAME --terminal` on the server, or its settings page, makes a token, and `pleico local login URL --interactive` here takes it" } }
+    let folder = std.sys.Fs.resolve(".") catch { _ => "/" }
+    let project = project_in(c.folders.map({ f => NamedFolder { id: f.project.clone(), folder: f.folder.clone() } }), folder)
+    let machine = if c.token.is_empty() { "" } else { ask_server(c, false)?.name }
+    leave(run_tui(Origin { server: c.server.clone(), machine, project, folder }, ["local", "feed"])?)
+}

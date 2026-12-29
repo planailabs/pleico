@@ -10,6 +10,7 @@ const USAGE: str = r#"usage: pleico COMMAND
   token           API tokens for the MCP API: add, list, revoke
   status          show whether the server runs and what the tasks do
   config          print the configuration
+  tui             work with the tasks in this terminal, full screen
   task            start, design, proposal, list, show, transcript, message, answer, allow, deny,
                   stop, cancel, wait
   search          look through every task's conversation
@@ -25,7 +26,7 @@ const USAGE: str = r#"usage: pleico COMMAND
   memory          list, read, write, remove
   template        list, show
   machine         other machines for tasks: list, add, renew, remove, secrets
-  local           on such a machine: login, logout, add, remove, list, status, serve
+  local           on such a machine: login, logout, add, remove, list, status, serve, tui
   state-machine   functions that steer tasks: list, show, save, allow, try, remove
   plugin          list, add, update, remove
   secret          set, list, get, remove
@@ -331,12 +332,13 @@ fn up() -> u8 needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } 
 }
 
 /// Runs a command that works on the database.
-fn with_database(verb: str, args: Vec<str>) -> u8 needs { std.sys.Host, http.HostLookup, http.Tls, sql.Db, pty.PtySys, std.os.Libc, std.sys.ProcSys } fails { Fault, std.sys.IoError, std.Malformed, http.RouteConflict } {
+fn with_database(verb: str, args: Vec<str>) -> u8 needs { std.sys.Host, http.HostLookup, http.Tls, sql.Db, pty.PtySys, std.os.Libc, std.sys.ProcSys, FullScreen } fails { Fault, std.sys.IoError, std.Malformed, http.RouteConflict } {
     if CLI_VERBS.to_vec().contains(verb) { return cli_main(args)? }
     match verb {
         "up" => up()?,
         "serve" => serve(port()?, env_or("PLEICO_SUPERVISED", "") == "1")?,
         "send" => notify_main()?,
+        "feed" => feed_main(false)?,
         "local" => local_main(args[1..args.len()].to_vec())?,
         "job" => {
             if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "job needs an id" } }
@@ -362,7 +364,7 @@ fn with_database(verb: str, args: Vec<str>) -> u8 needs { std.sys.Host, http.Hos
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, pty.PtySys, std.os.Libc, std.sys.ProcSys, Lite } {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, pty.PtySys, std.os.Libc, std.sys.ProcSys, terminal.HostSys, std.os.ExitCleanup, Lite } {
         let args = std.os.args()
         let verb = if args.is_empty() { "" } else { args[0].clone() }
         try {
@@ -375,7 +377,7 @@ pub fn main() -> u8 {
                     std.sys.Stdio.write_out(USAGE)?
                     0
                 }
-                "up" | "serve" | "turn" | "job" | "fetch" | "attend" | "automation" | "send" | "command" | "local" => {
+                "up" | "serve" | "turn" | "job" | "fetch" | "attend" | "automation" | "send" | "command" | "local" | "feed" => {
                     if verb == "local" && env_or("PLEICO_LOCAL", "") != "1" { enter_local(args)? }
                     open_data_dir()?
                     provide { Store(database_file()) } { with_database(verb, args)? }

@@ -17,6 +17,8 @@ enum Cli {
     Passwd,
     @cli.Command(help: "API tokens for other agents, for the MCP API at /mcp")
     Token(TokenCli),
+    @cli.Command(help: "Work with tasks in this terminal, full screen")
+    Tui,
     @cli.Command(help: "Tasks")
     Task(TaskCli),
     @cli.Command(help: "Look through every task's conversation")
@@ -69,7 +71,10 @@ enum Cli {
 @derive(cli.Command)
 enum TokenCli {
     @cli.Command(help: "Make a token and print it. It is shown only this once")
-    Add { @cli.Command(positional: true, help: "Lowercase letters, digits and dashes") name: str },
+    Add {
+        @cli.Command(positional: true, help: "Lowercase letters, digits and dashes") name: str,
+        @cli.Command(help: "Only for the terminal interface on another machine; `pleico local login --interactive` asks for it there") terminal: bool,
+    },
     @cli.Command(help: "List the tokens")
     List { @cli.Command(help: "Print JSON") json: bool },
     @cli.Command(help: "Make a token useless")
@@ -207,7 +212,7 @@ enum ProjectCli {
 }
 
 /// `runs_pleico` knows a task's attempt to use the command line by these.
-pub const CLI_VERBS: [str; 22] = ["api", "passwd", "token", "task", "project", "config", "status", "search", "worktree", "sync", "cron", "trigger", "service", "lock", "memory", "template", "machine", "state-machine", "plugin", "secret", "mcp", "notify"]
+pub const CLI_VERBS: [str; 23] = ["api", "tui", "passwd", "token", "task", "project", "config", "status", "search", "worktree", "sync", "cron", "trigger", "service", "lock", "memory", "template", "machine", "state-machine", "plugin", "secret", "mcp", "notify"]
 
 /// Text that others wrote, with everything visible that a terminal would act on, or that would hide
 /// or reorder what stands there. What the user allows must be what they saw.
@@ -561,18 +566,19 @@ fn show_status(json: bool) -> u8 needs { World } fails { std.sys.IoError, Fault 
 }
 
 /// Runs one of `CLI_VERBS`.
-pub fn cli_main(args: Vec<str>) -> u8 needs { World, std.sys.Tty } fails { std.sys.IoError, std.Malformed, Fault } {
+pub fn cli_main(args: Vec<str>) -> u8 needs { World, FullScreen } fails { std.sys.IoError, std.Malformed, Fault } {
     let c = cli.parse_versioned<Cli>("pleico", "0.1.0", args) catch { u => return cli.report(u) }
     if !env_or("PLEICO_TASK", "").is_empty() { fail Fault { message: "this is a task's shell; pleico's command line is for the user" } }
     ready_database()?
     match c {
         .Passwd => ask_password()?,
-        .Token(.Add { name }) => put_line(add_token(name)?)?,
+        .Token(.Add { name, terminal }) => put_line(add_token(name, terminal)?)?,
         .Token(.List { json }) => {
             let all = list_tokens()?
-            if json { put_line(std.json.encode(all))? } else { for t in all { put_line("${t.name}  ${if t.used == 0 { "never used" } else { "used ${(now_ms() - t.used) / 60000} minutes ago" }}")? } }
+            if json { put_line(std.json.encode(all))? } else { for t in all { put_line("${t.name}  ${if t.terminal { "terminal  " } else { "" }}${if t.used == 0 { "never used" } else { "used ${(now_ms() - t.used) / 60000} minutes ago" }}")? } }
         }
         .Token(.Revoke { name }) => revoke_token(name)?,
+        .Tui => return tui_here()?,
         .Task(t) => return task_command(t)?,
         .Project(.List { json }) => {
             let all = read_projects()?

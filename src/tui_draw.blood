@@ -1,0 +1,458 @@
+/// How the terminal interface looks: from what it knows and the size of the terminal to lines of text.
+/// Nothing here changes anything, so all of it is tested without a terminal.
+///
+/// Every text goes through `shown` before it is measured, so a task can't send the terminal commands,
+/// hide something or turn its order around.
+namespace pleico
+
+@derive(Eq, Copy, Show)
+enum Look { Plain, Dim, Strong, User, Tool, Ask, Bad, Good, Picked }
+
+@derive(Eq, Show)
+struct Bit { text: str, look: Look = Look.Plain }
+
+/// The size of the terminal, and how it counts the width of characters.
+struct Room { cols: u64, rows: u64, method: ui.tokens.WidthMethod = ui.tokens.WidthMethod.Unicode }
+
+struct Picture {
+    lines: Vec<Vec<Bit>> = [],
+    /// Where one types, as column and row.
+    cursor: Option<(u64, u64)> = .None,
+    cols: u64 = 0,
+    /// How far it is scrolled up from the end, of how many lines, and how many fit.
+    up: u64 = 0, total: u64 = 0, page: u64 = 0, folds: bool = false,
+    /// The open request, its lines, and those of them that are in this picture.
+    asked: str = "", ask_lines: u64 = 0, ask_from: u64 = 0, ask_to: u64 = 0,
+}
+
+/// Text as it may go to the terminal: what it would act on, and what nobody could see, is spelled out.
+fn shown(text: str) -> str {
+    let out = ""
+    for c in std.text.chars(visible(text)) {
+        let unseen = c == 0xad || c == 0x34f || c == 0x61c || c == 0x115f || c == 0x1160 || c == 0x17b4 || c == 0x17b5 || (c >= 0x180b && c <= 0x180f) || c == 0x3164 || c == 0xffa0 || (c >= 0xfff0 && c <= 0xfffb) || (c >= 0xe0000 && c <= 0xe0fff)
+        if c == 9 { out.push("    ") } else if unseen || (c != 10 && std.text.is_term_hazard(c)) { out.push("<${std.text.to_hex([(c >> 16).to_u8(), ((c >> 8) & 255).to_u8(), (c & 255).to_u8()])}>") } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+fn Room.width(r: Room, text: str) -> u64 { ui.tokens.str_width_with(text, r.method) }
+
+/// One line of text, cut where it doesn't fit.
+fn Room.fit(r: Room, text: str, cols: u64) -> str { ui.tokens.fit_with(shown(text.replace("\n", " ")), cols, .Right, r.method) }
+
+fn one(text: str, look: Look) -> Vec<Bit> { [Bit { text: text.clone(), look }] }
+
+/// Adds a text, broken where it doesn't fit: the first line begins with `lead`, the others with as many spaces.
+fn Room.wrap(r: Room, mut out: Vec<Vec<Bit>>, lead: str, text: str, look: Look) {
+    let indent = r.width(lead)
+    let cols = if r.cols > indent + 1 { r.cols - indent } else { 1 }
+    let start = lead.clone()
+    for l in shown(text).split("\n") {
+        if l.trim().is_empty() { out.push(one(start.trim_end(), look)) }
+        let at: u64 = if l.trim().is_empty() { l.len() } else { 0 }
+        while at < l.len() {
+            let b = ui.tokens.wrap_break_with(l, at, l.len(), cols, r.method)
+            out.push(one("$start${l[at..b.end]}", look))
+            at = b.next
+            start = " ".repeat(indent)
+        }
+        start = " ".repeat(indent)
+    }
+}
+
+/// The first line of something, and how many more there are.
+fn folded(text: str) -> str {
+    let all = text.trim().split("\n")
+    "${clip(all[0], 400)}${if all.len() > 1 { " (${all.len() - 1} more lines)" } else { "" }}"
+}
+
+/// A call's arguments, each beginning at the margin, so that none can pose as another.
+fn arguments(input: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if (std.json.Value.parse(input) ?? .Null) is .Object { keys, values } { for i in 0..keys.len() { out.push((keys[i].clone(), values[i].as_str() ?? values[i].encode())) } } else { out.push(("", input.clone())) }
+    out
+}
+
+/// What a call is about, in a line.
+fn gist(input: str) -> str {
+    let all = arguments(input)
+    all.retain({ a => a.0 != "_reason" })
+    for key in ["script", "path", "pattern", "question", "title", "prompt", "name"] { if all.find({ a => a.0 == key }) is .Some(a) { return folded(a.1) } }
+    folded(std.text.join(all.map({ a => if a.0.is_empty() { a.1.clone() } else { "${a.0}: ${a.1}" } }), "  "))
+}
+
+fn glyph_of(state: str) -> (str, Look) {
+    match state {
+        "running" => ("▶", .Good),
+        "waiting" => ("?", .Ask),
+        "queued" => ("◷", .Dim),
+        "paused" => ("‖", .Tool),
+        "stopped" => ("■", .Dim),
+        "done" => ("✓", .Dim),
+        "failed" => ("✗", .Bad),
+        "cancelled" => ("–", .Dim),
+        _ => ("·", .Dim),
+    }
+}
+
+fn word_of(state: str) -> str { match state { "running" => "working", "waiting" => "waiting for you", "queued" => "in the queue", _ => state.clone() } }
+
+fn age(since: u64, now: u64) -> str {
+    let s = if now > since { (now - since) / 1000 } else { 0 }
+    if s < 60 { "$s s" } else if s < 3600 { "${s / 60} min" } else if s < 86400 { "${s / 3600} h" } else { "${s / 86400} d" }
+}
+
+/// Something with a title: the text is below it, or only its first line behind it.
+fn Room.fold(r: Room, mut out: Vec<Vec<Bit>>, unfold: bool, title: str, text: str, look: Look) {
+    if unfold {
+        r.wrap(mut out, "", title, look)
+        r.wrap(mut out, "    ", text, .Dim)
+    } else { out.push(one(r.fit("$title${if text.trim().is_empty() { "" } else { " ${folded(text)}" }}", r.cols), look)) }
+}
+
+/// One event of a conversation. `open`: the id of the request that is shown at the end instead.
+fn Room.event(r: Room, mut out: Vec<Vec<Bit>>, e: Said, open: str, unfold: bool) {
+    match e.kind {
+        "user" => {
+            if e.by.is_empty() {
+                out.push([])
+                r.wrap(mut out, "› ", e.text, .User)
+            } else { r.fold(mut out, unfold, "· From ${e.by}:", e.text, .Dim) }
+        }
+        "assistant" => {
+            if !e.thinking.is_empty() { r.fold(mut out, unfold, "· Thinking:", e.thinking, .Dim) }
+            if !e.text.trim().is_empty() {
+                out.push([])
+                r.wrap(mut out, "", e.text.trim(), .Plain)
+            }
+            for c in e.calls {
+                if unfold {
+                    r.wrap(mut out, "→ ", c.name, .Tool)
+                    for a in arguments(c.input) { r.wrap(mut out, "    ", if a.0.is_empty() { a.1.clone() } else { "${a.0}: ${a.1}" }, .Dim) }
+                } else { out.push(one(r.fit("→ ${c.name} ${gist(c.input)}", r.cols), .Tool)) }
+            }
+        }
+        "tool_result" | "action" => r.fold(mut out, unfold, if e.error { "  ✗ ${e.name}:" } else { "  ✓ ${e.name}:" }, e.text, if e.error { .Bad } else { .Dim }),
+        "question" => if e.id != open { r.wrap(mut out, "? ", e.text, .Ask) },
+        "answer" => r.wrap(mut out, "› ", e.text, .User),
+        "approval_request" | "merge_request" => if e.id != open { r.fold(mut out, unfold, if e.kind == "merge_request" { "? It asked to merge:" } else { "? It asked for ${e.name}:" }, if e.kind == "merge_request" { e.text.clone() } else { gist(e.input) }, .Dim) },
+        "error" => r.wrap(mut out, "✗ ", e.text, .Bad),
+        "compact" => r.fold(mut out, unfold, "· The conversation was compacted. The model now sees this and the latest messages:", e.text, .Dim),
+        "todo" => {
+            let items = std.json.Value.parse(e.input) ?? .Null
+            let text = ""
+            let done: u64 = 0
+            for i in 0..items.len() {
+                let x = items.at(i) ?? continue
+                let state = event_text(x, "status")
+                if state == "done" { done += 1 }
+                text.push("${if state == "done" { "✓" } else if state == "in_progress" { "▸" } else if state == "cancelled" { "–" } else { "○" }} ${event_text(x, "text")}\n")
+            }
+            if unfold { r.fold(mut out, unfold, "· Todo:", text.trim_end(), .Dim) } else { out.push(one(r.fit("· Todo: $done of ${items.len()} done", r.cols), .Dim)) }
+        }
+        "state" => r.fold(mut out, unfold, "· The state machine is in ${e.name}.", e.text, .Dim),
+        "machine" => out.push(one(r.fit("· Goes by the state machine ${e.name}", r.cols), .Dim)),
+        _ => if !e.text.is_empty() { r.wrap(mut out, "· ", e.text, if e.error { .Bad } else { .Dim }) },
+    }
+}
+
+/// The open request, whole.
+fn Room.asks(r: Room, mut out: Vec<Vec<Bit>>, q: OpenRequest, project: str) {
+    if q.kind == "question" {
+        r.wrap(mut out, "? ", q.text, .Ask)
+        let options = std.json.decode<Vec<str>>(q.input) ?? []
+        for i in 0..options.len() { r.wrap(mut out, "  ${i + 1}. ", options[i], .Plain) }
+        r.wrap(mut out, "", if options.is_empty() { "Type your answer." } else { "Type a number, or an answer of your own." }, .Dim)
+    } else if q.kind == "merge" {
+        r.wrap(mut out, "? ", "Merge ${q.name}?", .Ask)
+        r.wrap(mut out, "  ", q.text, .Plain)
+        r.wrap(mut out, "  ", q.input, .Dim)
+        r.wrap(mut out, "", "y: merge   n and what to change: send it back", .Dim)
+    } else {
+        r.wrap(mut out, "? ", "Allow ${q.name}?", .Ask)
+        r.wrap(mut out, "  ", q.text, .Dim)
+        for a in arguments(q.input) {
+            if !a.0.is_empty() { r.wrap(mut out, "  ", "${a.0}:", .Strong) }
+            r.wrap(mut out, "    ", a.1, .Plain)
+        }
+        r.wrap(mut out, "", "y: this once   ${if project.is_empty() { "" } else { "a: from now on   " }}n and why: no", .Dim)
+    }
+}
+
+/// What is typed, broken by characters so that the cursor is where one types: the lines, its row and column.
+fn Room.typing(r: Room, t: Typed, cols: u64) -> (Vec<str>, u64, u64) {
+    let out: Vec<str> = []
+    let line = ""
+    let used: u64 = 0
+    let row: u64 = 0
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < t.text.len() {
+        let next = std.text.next_grapheme(t.text, i)
+        let g = t.text[i..next].clone()
+        // Something spelled out has several characters, for which one line may be too short.
+        let s = if g == "\n" { "" } else { shown(g) }
+        let from: u64 = 0
+        while from < s.len() {
+            let to = std.text.next_grapheme(s, from)
+            let w = r.width(s[from..to])
+            if used + w > cols && used > 0 {
+                out.push(line)
+                line = ""
+                used = 0
+            }
+            if i == t.at && from == 0 { row = out.len(); col = used }
+            line.push(s[from..to])
+            used += w
+            from = to
+        }
+        if i == t.at && s.is_empty() { row = out.len(); col = used }
+        if g == "\n" {
+            out.push(line)
+            line = ""
+            used = 0
+        }
+        i = next
+    }
+    if used >= cols && used > 0 {
+        out.push(line)
+        line = ""
+        used = 0
+    }
+    if t.at >= t.text.len() { row = out.len(); col = used }
+    out.push(line)
+    (out, row, col)
+}
+
+/// The rows below the main part: a rule, what is typed, and the last line.
+fn Room.bottom(r: Room, mut f: Picture, t: Typed, active: bool, note: str, help: str) {
+    let cols = if r.cols > 3 { r.cols - 2 } else { 1 }
+    let (typed, row, col) = r.typing(t, cols)
+    let most = r.typed_rows(t)
+    let skip = if row + 1 > most { row + 1 - most } else { 0 }
+    if r.rows >= 6 { f.lines.push(one("─".repeat(r.cols), .Dim)) }
+    for i in 0..most {
+        let line = if skip + i < typed.len() { typed[skip + i].clone() } else { "" }
+        f.lines.push([Bit { text: if i == 0 && skip == 0 { "> " } else { "  " }, look: .User }, Bit { text: line }])
+    }
+    if active { f.cursor = .Some((std.num.min(col + 2, r.cols - 1), f.lines.len() - most + (row - skip))) }
+    if r.rows >= 4 { f.lines.push(one(r.fit(if note.is_empty() { help } else { note }, r.cols), if note.is_empty() { .Dim } else { .Strong })) }
+}
+
+/// So many rows what is typed gets: as many as it has, up to a third.
+fn Room.typed_rows(r: Room, t: Typed) -> u64 { std.num.clamp(r.typing(t, if r.cols > 3 { r.cols - 2 } else { 1 }).0.len(), 1, std.num.max(r.rows / 3, 1)) }
+
+/// What is left for the main part above `bottom` and below the title.
+fn Room.main_rows(r: Room, t: Typed) -> u64 {
+    let taken = r.typed_rows(t) + if r.rows >= 6 { 1 } else { 0 } + if r.rows >= 4 { 1 } else { 0 } + if r.rows >= 3 { 1 } else { 0 }
+    if r.rows > taken { r.rows - taken } else { 0 }
+}
+
+fn Room.title(r: Room, mut f: Picture, u: Ui, text: str) {
+    if r.rows < 3 { return }
+    if u.connected { f.lines.push(one(r.fit(text, r.cols), .Strong)) } else { f.lines.push(one(r.fit("Not connected, trying again. $text", r.cols), .Bad)) }
+}
+
+fn draw(u: Ui, r: Room) -> Picture {
+    if r.cols == 0 || r.rows == 0 { return Picture {} }
+    match u.at { .List => draw_list(u, r), .New => draw_new(u, r), .Task => draw_task(u, r) }
+}
+
+fn draw_list(u: Ui, r: Room) -> Picture {
+    let f = Picture { cols: r.cols }
+    let all = u.rows()
+    let waiting: u64 = 0
+    for t in all { if t.state == "waiting" { waiting += 1 } }
+    r.title(mut f, u, "pleico${if u.place.server.is_empty() { "" } else { " at ${u.place.server}" }}${if waiting > 0 { "  $waiting waiting for you" } else { "" }}")
+    let room = r.rows - f.lines.len() - if r.rows >= 4 { 1 } else { 0 }
+    f.page = room
+    if all.is_empty() { r.wrap(mut f.lines, "", if u.loaded { "No tasks yet. n starts one." } else { "Loading…" }, .Dim) }
+    let at = all.find_index({ t => t.id == u.chosen }) ?? 0
+    // The marked one in the middle, as far as there are enough around it.
+    let from = if all.len() <= room || at < room / 2 { 0 } else { std.num.min(at - room / 2, all.len() - room) }
+    for i in from..std.num.min(from + room, all.len()) {
+        let t = all[i]
+        let (glyph, look) = glyph_of(t.state)
+        let project = u.list.projects.find({ p => p.id == t.project })
+        let more = [word_of(t.state), if project is .Some(p) && !p.name.is_empty() { p.name.clone() } else { t.project.clone() }, t.machine.clone(), age(t.created, u.clock)].to_vec().filter({ x => !x.is_empty() })
+        // The title goes first where there is little room.
+        let facts = if r.cols < 60 { "" } else { r.fit(std.text.join(more, " · "), r.cols / 2) }
+        let wide = r.cols - std.num.min(r.width(facts) + if facts.is_empty() { 2 } else { 4 }, r.cols - 1)
+        let title = r.fit("${if t.parent.is_empty() { "" } else { "↳ " }}${t.title}", wide)
+        let gap = if facts.is_empty() { "" } else { " ".repeat(wide - std.num.min(r.width(title), wide) + 2) }
+        f.lines.push(if i == at { one(r.fit("$glyph $title$gap$facts", r.cols), .Picked) } else { [Bit { text: "$glyph ", look }, Bit { text: "$title$gap" }, Bit { text: facts, look: .Dim }] })
+    }
+    f.lines.truncate(r.rows - if r.rows >= 4 { 1 } else { 0 })
+    if r.rows >= 4 {
+        while f.lines.len() + 1 < r.rows { f.lines.push([]) }
+        f.lines.push(if u.note.is_empty() { one(r.fit("Enter open · n new task · Up/Down · q leave", r.cols), .Dim) } else { one(r.fit(u.note, r.cols), .Strong) })
+    }
+    f
+}
+
+fn draw_new(u: Ui, r: Room) -> Picture {
+    let f = Picture { cols: r.cols }
+    let t = u.typed()
+    r.title(mut f, u, "A new task")
+    let room = r.main_rows(t)
+    let body: Vec<Vec<Bit>> = []
+    let names: Vec<str> = ["Project", "Kind", "Machine"]
+    let line: u64 = 0
+    for i in 0..3u64 {
+        let now = u.chosen_in(i)
+        let picked = u.choices(i).find({ c => c.0 == now })
+        let value = if picked is .Some(c) { c.1.clone() } else { "choose one" }
+        if i == u.field { line = body.len() }
+        body.push([Bit { text: r.fit("  ${names[i]}${" ".repeat(9 - names[i].len())}", r.cols), look: .Dim }, Bit { text: r.fit(if i == u.field { "‹ $value ›" } else { "  $value" }, if r.cols > 11 { r.cols - 11 } else { 0 }), look: if i == u.field { .Picked } else { .Plain } }])
+    }
+    body.push([])
+    r.wrap(mut body, "", if !u.place.server.is_empty() && u.place.project.is_empty() { "The folder you are in belongs to no project yet; `pleico local add . --project ID` lets tasks work in it." } else { "Say below what to do." }, .Dim)
+    let from = if line + 1 > room { line + 1 - room } else { 0 }
+    for i in 0..room { f.lines.push(if from + i < body.len() { body[from + i].clone() } else { [] }) }
+    f.page = room
+    r.bottom(mut f, t, u.field == 3, u.note, if u.field == 3 { "Enter start · Alt-Enter new line · Tab project, kind, machine · Esc back" } else { "Left/Right change · Tab next · Esc back" })
+    f
+}
+
+fn draw_task(u: Ui, r: Room) -> Picture {
+    let f = Picture { cols: r.cols, folds: u.unfold }
+    let t = u.typed()
+    let n = u.now
+    let where_ = if n.machine.is_empty() { "" } else { " on ${n.machine}" }
+    let kids: u64 = 0
+    for x in u.list.tasks { if x.parent == n.id && x.state == "waiting" { kids += 1 } }
+    r.title(mut f, u, "${glyph_of(n.state).0} ${n.title} · ${word_of(n.state)}${if n.why.is_empty() { "" } else { ": ${n.why}" }}${if n.project.is_empty() { "" } else { " · ${n.project}" }}$where_${if n.branch.is_empty() { "" } else { " · ${n.branch}" }}${if kids > 0 { " · a subtask waits for you" } else { "" }}")
+    let request = u.request()
+    let open = if request is .Some(q) { q.id.clone() } else { "" }
+    // ponytail: all of it is broken into lines for every picture; keep them if a long conversation gets slow.
+    let all: Vec<Vec<Bit>> = []
+    if u.cut { r.wrap(mut all, "", "What came before is on the page.", .Dim) }
+    for e in u.said { r.event(mut all, e, open, u.unfold) }
+    if !n.thinking.is_empty() { r.event(mut all, Said { kind: "assistant", thinking: n.thinking.clone() }, open, u.unfold) }
+    if !n.live.is_empty() { r.event(mut all, Said { kind: "assistant", text: n.live.clone() }, open, u.unfold) }
+    for m in n.unread { r.wrap(mut all, "… ", "$m (not read yet)", .Dim) }
+    if n.state == "running" && n.live.is_empty() && request.is_none() { all.push(one("Working…", .Dim)) }
+    if !n.over.is_empty() { r.wrap(mut all, "‖ ", "It is paused, because ${n.over}. Ctrl-R gives it as much again.", .Ask) }
+    let start = all.len()
+    if request is .Some(q) {
+        all.push([])
+        start = all.len()
+        r.asks(mut all, q, n.project)
+        f.asked = "${q.id} ${r.cols}"
+        f.ask_lines = all.len() - start
+    }
+    let room = r.main_rows(t)
+    f.page = room
+    f.total = all.len()
+    let most = if all.len() > room { all.len() - room } else { 0 }
+    // A new request is shown from its beginning. Else whoever has scrolled up stays at what they read.
+    let up = if !f.asked.is_empty() && f.asked != u.seen.asked { if start < most { most - start } else { 0 } } else if u.up > 0 && u.seen.cols == r.cols && u.seen.folds == u.unfold && u.seen.total > 0 && all.len() > u.seen.total { u.up + all.len() - u.seen.total } else { u.up }
+    f.up = std.num.min(up, most)
+    let from = most - f.up
+    for i in 0..room { f.lines.push(if from + i < all.len() { all[from + i].clone() } else { [] }) }
+    if !f.asked.is_empty() && room > 0 {
+        let end = all.len()
+        f.ask_from = if from > start { std.num.min(from, end) - start } else { 0 }
+        f.ask_to = if from + room > start { std.num.min(from + room, end) - start } else { 0 }
+    }
+    let help = if n.state == "running" || n.state == "waiting" { "Enter send · Ctrl-O unfold · Ctrl-P pause · Ctrl-X stop · PgUp/PgDn · Tab next task · Esc list" } else { "Enter send · Ctrl-O unfold · ${if one_of(n.state, ["paused", "stopped", "failed"]) { "Ctrl-R resume · " } else { "" }}Ctrl-N new · PgUp/PgDn · Tab next task · Esc list" }
+    r.bottom(mut f, t, true, if u.note.is_empty() && f.up > 0 { "${f.up} more lines below" } else { u.note.clone() }, help)
+    f
+}
+
+// --- Tests ---
+
+fn text_of_picture(p: Picture) -> Vec<str> { p.lines.map({ l => std.text.join(l.map({ b => b.text.clone() }), "") }) }
+
+fn on_screen(u: Ui, cols: u64, rows: u64) -> str { std.text.join(text_of_picture(draw(u, Room { cols, rows })), "\n") }
+
+test "a picture has the size of the terminal, however small, and nothing in it but text" {
+    let evil = "a\u{1b}[31mb\u{1b}]52;c;ZXZpbA==\u{7}\r\u{9b}2J\u{202e}\u{200b}\u{ad}\u{e0041}\tc 日本語 👩‍👩‍👧 e\u{301}"
+    let u = at_task(.Some(OpenRequest { id: "r1", kind: "approval", name: evil.clone(), text: evil.clone(), input: "{${js(evil)}:${js("$evil\n$evil")}}" }))
+    u.now = TaskNow { title: evil.clone(), why: evil.clone(), project: evil.clone(), machine: evil.clone(), branch: evil.clone(), live: evil.clone(), thinking: evil.clone(), over: evil.clone(), unread: [evil.clone()], ..u.now.clone() }
+    u.list.tasks.push(ListLine { id: "e", title: evil.clone(), state: "running", project: evil.clone(), machine: evil.clone() })
+    u.list.projects.push(NamedFolder { id: "e", name: evil.clone(), folder: evil.clone() })
+    u.list.kinds = [evil.clone()]
+    u.list.checkouts = [FolderOn { project: "p", machine: evil.clone(), folder: evil.clone() }]
+    u.place.server = evil.clone()
+    for kind in ["user", "assistant", "tool_result", "question", "answer", "approval_request", "merge_request", "approval", "error", "compact", "todo", "state", "machine", "notice"] {
+        u.said.push(Said { kind: kind.clone(), text: evil.clone(), thinking: evil.clone(), by: if u.said.is_empty() { "" } else { evil.clone() }, name: evil.clone(), input: "[{\"status\":\"done\",\"text\":${js(evil)}}]", calls: [Call { id: "", name: evil.clone(), input: "{\"script\":${js(evil)}}" }] })
+    }
+    u.set_typed(Typed { text: "$evil\n$evil", at: 3 })
+    for at in [At.List, At.Task, At.New] {
+        u.at = at
+        for unfold in [false, true] {
+            u.unfold = unfold
+            for note in ["", evil.clone()] {
+                u.note = note.clone()
+                for size in [(1u64, 1u64), (2, 2), (3, 3), (5, 4), (12, 6), (40, 10), (59, 12), (100, 40), (300, 90)] {
+                    for field in [0u64, 3] {
+                        u.field = field
+                        if at is .New { u.set_typed(Typed { text: evil.clone(), at: evil.len() }) }
+                        let r = Room { cols: size.0, rows: size.1 }
+                        let p = draw(u, r)
+                        assert p.lines.len() == r.rows
+                        for l in text_of_picture(p) {
+                            assert !terminal.has_term_hazard(l) && !l.contains("\u{200b}") && !l.contains("\u{e0041}") && !l.contains("\n")
+                            // A wide character on a terminal of one column can't fit.
+                            if r.cols > 2 { assert r.width(l) <= r.cols }
+                        }
+                        if p.cursor is .Some(c) { assert c.0 < r.cols && c.1 < r.rows }
+                    }
+                }
+            }
+        }
+    }
+    assert draw(u, Room { cols: 0, rows: 0 }).lines.is_empty()
+}
+
+test "a conversation is folded until it is asked for" {
+    let u = at_task(.None)
+    u.said = [
+        Said { kind: "user", text: "Do it" }, Said { kind: "user", text: "from there", by: "task:x" },
+        Said { kind: "assistant", text: "Looking.", thinking: "First\nthen", calls: [Call { id: "", name: "shell", input: r#"{"_reason":"because","script":"make\nmake test"}"# }] },
+        Said { kind: "tool_result", name: "shell", text: "one\ntwo\nthree" }, Said { kind: "tool_result", name: "read_file", text: "no such file", error: true },
+        Said { kind: "todo", input: r#"[{"text":"a","status":"done"},{"text":"b","status":"pending"}]"# },
+    ]
+    let s = on_screen(u, 80, 24)
+    for want in ["› Do it", "· From task:x: from there", "· Thinking: First (1 more lines)", "Looking.", "→ shell make (1 more lines)", "✓ shell: one (2 more lines)", "✗ read_file: no such file", "Todo: 1 of 2 done", "▶ Task a · working · p"] { assert s.contains(want) }
+    assert !s.contains("then") && !s.contains("make test") && !s.contains("three")
+    u.unfold = true
+    let all = on_screen(u, 80, 40)
+    for want in ["    then", "    script: make", "    make test", "_reason: because", "    three", "✓ a", "○ b"] { assert all.contains(want) }
+}
+
+test "an open request is there whole, and none of its arguments poses as another" {
+    let u = at_task(.Some(OpenRequest { id: "r1", kind: "approval", name: "shell", text: "It writes.", input: r#"{"cwd":"/x\nscript:\n    ls","script":"rm -r /"}"# }))
+    u.said = [Said { kind: "approval_request", id: "r1", name: "shell", input: "{}" }]
+    let s = on_screen(u, 80, 24)
+    assert s.contains("? Allow shell?\n  It writes.\n  cwd:\n    /x\n    script:\n        ls\n  script:\n    rm -r /\ny: this once   a: from now on") && !s.contains("It asked for")
+    u.now.requests = [OpenRequest { id: "q", kind: "question", name: "", text: "Which?", input: r#"["red","blue"]"# }]
+    assert on_screen(u, 80, 24).contains("? Which?\n  1. red\n  2. blue\nType a number")
+    // What has waited longest is what is asked; others follow.
+    u.now.requests = [OpenRequest { id: "m", kind: "merge", name: "x into main", text: "All of it", input: "+a" }]
+    assert on_screen(u, 80, 24).contains("? Merge x into main?\n  All of it\n  +a\ny: merge")
+}
+
+test "scrolling stays where one reads, and the cursor is where one types" {
+    let u = at_task(.None)
+    for i in 0..50 { u.said.push(Said { kind: "notice", text: "line $i." }) }
+    assert on_screen(u, 60, 20).contains("line 49.") && !on_screen(u, 60, 20).contains("line 5.")
+    u.up = 10
+    u.noticed(draw(u, Room { cols: 60, rows: 20 }))
+    let first = text_of_picture(draw(u, Room { cols: 60, rows: 20 }))[1].clone()
+    u.said.push(Said { kind: "notice", text: "new" })
+    let p = draw(u, Room { cols: 60, rows: 20 })
+    assert p.up == 11 && text_of_picture(p)[1] == first
+    u.up = 100000
+    u.noticed(draw(u, Room { cols: 60, rows: 20 }))
+    assert u.up < 100 && on_screen(u, 60, 20).contains("line 0.")
+    u.set_typed(Typed { text: "ab\nwörld", at: 9 })
+    let q = draw(u, Room { cols: 60, rows: 20 })
+    let lines = text_of_picture(q)
+    assert q.cursor == .Some((7u64, 18u64)) && lines[17] == "> ab" && lines[18] == "  wörld"
+    // Wide characters aren't cut in half, and a line that is just full goes on below.
+    let r = Room { cols: 10, rows: 20 }
+    let t = r.typing(Typed { text: "日本語", at: 9 }, 5)
+    assert t.0 == ["日本", "語"] && t.1 == 1 && t.2 == 2 && r.typing(Typed { text: "abcde", at: 5 }, 5).1 == 1
+}

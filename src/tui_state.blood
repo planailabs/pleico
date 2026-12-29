@@ -1,0 +1,610 @@
+/// What the terminal interface knows, and what keys and answers do to it. Nothing here touches a terminal,
+/// the database or the network: `tui.blood` does that, and `tui_draw.blood` says how it looks.
+namespace pleico
+
+/// Where the interface was started, and whom it talks to.
+struct Origin {
+    /// Shown on top: the server's address, or empty for the server's own machine.
+    server: str = "",
+    /// The machine's name on the server, if tasks can work on it.
+    machine: str = "",
+    /// The project that the folder belongs to, if that is known already.
+    project: str = "",
+    folder: str = "",
+}
+
+/// Text that is being typed, maybe several lines, and the place in it, always between two characters.
+struct Typed { text: str = "", at: u64 = 0 }
+
+fn Typed.insert(mut t: Typed, text: str) {
+    let more = text.replace("\r\n", "\n").replace("\r", "\n")
+    t.text = "${t.text[0..t.at]}$more${t.text[t.at..t.text.len()]}"
+    t.at += more.len()
+}
+
+/// Takes a key that edits; false if it isn't one.
+fn Typed.key(mut t: Typed, code: u32, mods: u8) -> bool {
+    let len = t.text.len()
+    let before = if t.at == 0 { 0 } else { std.text.prev_grapheme(t.text, t.at) }
+    let behind = if t.at == len { len } else { std.text.next_grapheme(t.text, t.at) }
+    let line_start = t.at
+    while line_start > 0 && t.text.byte(line_start - 1) != '\n' { line_start -= 1 }
+    let line_end = t.at
+    while line_end < len && t.text.byte(line_end) != '\n' { line_end += 1 }
+    if mods & (terminal.MOD_CTRL | terminal.MOD_ALT) != 0 {
+        if code == 'u' && mods & terminal.MOD_CTRL != 0 {
+            t.text = ""
+            t.at = 0
+            return true
+        }
+        if code == 'j' && mods & terminal.MOD_CTRL != 0 || code == terminal.KEY_ENTER && mods & terminal.MOD_ALT != 0 {
+            t.insert("\n")
+            return true
+        }
+        return false
+    }
+    if code == terminal.KEY_ENTER {
+        if mods & terminal.MOD_SHIFT == 0 { return false }
+        t.insert("\n")
+    } else if code == terminal.KEY_BACKSPACE {
+        t.text = "${t.text[0..before]}${t.text[t.at..len]}"
+        t.at = before
+    } else if code == terminal.KEY_DELETE { t.text = "${t.text[0..t.at]}${t.text[behind..len]}" } else if code == terminal.KEY_LEFT { t.at = before } else if code == terminal.KEY_RIGHT { t.at = behind } else if code == terminal.KEY_HOME { t.at = line_start } else if code == terminal.KEY_END { t.at = line_end } else if letter_of(code) is .Some(c) { t.insert(c) } else { return false }
+    true
+}
+
+/// What a key types. Those that type nothing are control characters or in the private planes.
+fn letter_of(code: u32) -> Option<str> {
+    if code < 32 || (code >= 127 && code < 160) || (code >= 0xe000 && code < 0xf900) || code >= 0xf0000 { return .None }
+    let out = ""
+    std.text.push_char(mut out, std.text.Char.check(code) ?? return .None)
+    .Some(out)
+}
+
+@derive(Eq, Copy)
+enum At { List, Task, New }
+
+/// What a key asks for.
+enum Want {
+    None,
+    Quit,
+    /// Something else is shown, so look at it now.
+    Look,
+    Do(Asked),
+}
+
+/// A tool of `TERMINAL_TOOLS`. `typed` comes back into the draft of the task `of` if it can't be done.
+struct Asked { tool: str, input: str, typed: str = "", of: str = "" }
+
+/// What became of something that was asked.
+@derive(Eq, Copy)
+enum How { Ok, No, Away, Out }
+
+const NO_ANSWER: str = "No answer from the server, so this may have arrived or not. Look before you send it again."
+
+struct Ui {
+    place: Origin = Origin {},
+    list: Listed = Listed {},
+    at: At = At.List,
+    /// The task that is marked in the list.
+    chosen: str = "",
+    /// The task that is shown, what is known of it, and all of its events so far.
+    shown: str = "",
+    now: TaskNow = TaskNow { id: "", title: "", state: "" },
+    said: Vec<Said> = [],
+    cut: bool = false,
+    /// What was typed and not sent: by task, and under an empty name for a new one.
+    drafts: Map<str, Typed> = Map.new(),
+    /// The request that was open when the draft was begun. An answer is only for that one.
+    begun: str = "",
+    /// A new task: 0 project, 1 kind, 2 machine, 3 what to do.
+    field: u64 = 3,
+    project: str = "", kind: str = "", machine: str = "",
+    /// Lines scrolled up from the end, and what the last picture said about itself.
+    up: u64 = 0,
+    seen: Picture = Picture {},
+    /// So many lines of the open request were on the screen, from its first on.
+    read: u64 = 0,
+    /// Thinking, calls and results in full.
+    unfold: bool = false,
+    note: str = "",
+    connected: bool = true,
+    loaded: bool = false,
+    /// Ctrl-K was pressed: once more cancels the task.
+    ending: bool = false,
+    clock: u64 = 0,
+    /// Why it had to end.
+    out: str = "",
+}
+
+/// The name of the draft that is being written.
+fn Ui.draft_of(u: Ui) -> str { if u.at is .Task { u.shown.clone() } else { "" } }
+
+fn Ui.typed(u: Ui) -> Typed { (u.drafts.get(u.draft_of()) ?? Typed {}).clone() }
+
+fn Ui.set_typed(mut u: Ui, t: Typed) {
+    let of = u.draft_of()
+    if t.text.is_empty() { let _ = u.drafts.remove(of) } else {
+        if !u.drafts.contains(of) { u.begun = u.request_id() }
+        u.drafts.insert(of, t.clone())
+    }
+}
+
+/// What the task that is shown waits for.
+fn Ui.request(u: Ui) -> Option<OpenRequest> { if u.at is .Task && !u.now.requests.is_empty() { .Some(u.now.requests[0].clone()) } else { .None } }
+
+fn Ui.request_id(u: Ui) -> str { if u.request() is .Some(r) { r.id.clone() } else { "" } }
+
+/// The tasks as they are listed: those that wait for the user first.
+fn Ui.rows(u: Ui) -> Vec<ListLine> {
+    let out: Vec<ListLine> = []
+    for first in [true, false] { for t in u.list.tasks { if (t.state == "waiting") == first { out.push(t.clone()) } } }
+    out
+}
+
+fn Ui.show(mut u: Ui, id: str) -> Want {
+    u.at = .Task
+    u.chosen = id.clone()
+    u.up = 0
+    u.read = 0
+    u.seen = Picture {}
+    if u.shown != id {
+        u.shown = id.clone()
+        u.said = []
+        u.cut = false
+        u.now = TaskNow { id: id.clone(), title: "", state: "" }
+        if u.list.tasks.find({ t => t.id == id }) is .Some(t) { u.now = TaskNow { id: id.clone(), title: t.title.clone(), state: t.state.clone(), project: t.project.clone(), machine: t.machine.clone() } }
+    }
+    u.begun = ""
+    .Look
+}
+
+/// `by` steps on from the marked task; it stays in the list.
+fn Ui.next(u: Ui, from: str, by: i64) -> str {
+    let all = u.rows()
+    if all.is_empty() { return "" }
+    let at = (all.find_index({ t => t.id == from }) ?? 0).to_i64()
+    all[std.num.clamp(at + by, 0, all.len().to_i64() - 1).to_u64()].id.clone()
+}
+
+// --- A new task ---
+
+/// The project whose folder `folder` is in.
+fn project_in(projects: Vec<NamedFolder>, folder: str) -> str {
+    let best = ""
+    let len: u64 = 0
+    for p in projects { if !p.folder.is_empty() && p.folder.len() > len && (folder == p.folder || folder.starts_with("${p.folder}/")) { best = p.id.clone(); len = p.folder.len() } }
+    best
+}
+
+/// Where a task of a project works at first: here, if the project has a folder here.
+fn Ui.usual_machine(u: Ui, project: str) -> str {
+    if !u.place.machine.is_empty() && u.list.checkouts.find_index({ c => c.project == project && c.machine == u.place.machine }).is_some() { u.place.machine.clone() } else { "" }
+}
+
+/// What the fields of a new task offer: for each choice what is sent, and how it is shown.
+fn Ui.choices(u: Ui, field: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if field == 0 {
+        // Another computer's folders say nothing to this one.
+        if u.place.server.is_empty() { out.push(("", "none, just ${u.place.folder}")) }
+        for p in u.list.projects { out.push((p.id.clone(), if p.name.is_empty() || p.name == p.id { p.id.clone() } else { "${p.name} (${p.id})" })) }
+    } else if field == 1 {
+        out.push(("", "the usual one"))
+        for k in u.list.kinds { out.push((k.clone(), k.clone())) }
+        out.push((NO_KIND.clone(), "none"))
+    } else {
+        out.push(("", if u.place.server.is_empty() { "this one" } else { "the server" }))
+        for c in u.list.checkouts {
+            if c.project != u.project || u.project.is_empty() { continue }
+            let here = u.list.machines.find_index({ m => m.name == c.machine && m.here }).is_some()
+            out.push((c.machine.clone(), "${c.machine}${if c.machine == u.place.machine { ", this one" } else { "" }}: ${c.folder}${if here { "" } else { " (away: the task waits for it)" }}"))
+        }
+    }
+    out
+}
+
+fn Ui.chosen_in(u: Ui, field: u64) -> str { if field == 0 { u.project.clone() } else if field == 1 { u.kind.clone() } else { u.machine.clone() } }
+
+fn Ui.choose(mut u: Ui, by: i64) {
+    let all = u.choices(u.field)
+    if all.is_empty() { return }
+    let now = u.chosen_in(u.field)
+    let n = all.len().to_i64()
+    let at = if all.find_index({ c => c.0 == now }) is .Some(i) { (i.to_i64() + by + n) % n } else { 0 }
+    let new = all[at.to_u64()].0.clone()
+    if u.field == 1 { u.kind = new } else if u.field == 2 { u.machine = new } else {
+        u.project = new.clone()
+        u.machine = u.usual_machine(new)
+    }
+}
+
+fn Ui.start_new(mut u: Ui) -> Want {
+    // From a task, its project is what is meant.
+    let near = if u.at is .Task { u.now.project.clone() } else { "" }
+    let own = if u.place.project.is_empty() { if u.place.server.is_empty() { project_in(u.list.projects, u.place.folder) } else { "" } } else { u.place.project.clone() }
+    u.project = if near.is_empty() { own } else { near }
+    u.kind = ""
+    u.machine = u.usual_machine(u.project)
+    u.field = 3
+    u.at = .New
+    .None
+}
+
+// --- Keys ---
+
+fn Ui.paste(mut u: Ui, text: str) {
+    if u.at is .List { return }
+    if u.at is .New { u.field = 3 }
+    let t = u.typed()
+    t.insert(text)
+    u.set_typed(t)
+}
+
+fn Ui.key(mut u: Ui, code: u32, mods: u8) -> Want {
+    let ctrl = mods & terminal.MOD_CTRL != 0
+    let ending = u.ending
+    u.ending = false
+    u.note = ""
+    if ctrl && code == 'c' { return .Quit }
+    if ctrl && code == 'n' { return u.start_new() }
+    match u.at {
+        .List => u.list_key(code, ctrl),
+        .New => u.new_key(code, mods),
+        .Task => u.task_key(code, mods, ending),
+    }
+}
+
+fn Ui.list_key(mut u: Ui, code: u32, ctrl: bool) -> Want {
+    let page = std.num.max(u.seen.page, 1).to_i64()
+    let by: i64 = if code == terminal.KEY_UP || code == 'k' { -1 } else if code == terminal.KEY_DOWN || code == 'j' { 1 } else if code == terminal.KEY_PAGE_UP { 0 - page } else if code == terminal.KEY_PAGE_DOWN { page } else if code == terminal.KEY_HOME || code == 'g' { -100000 } else if code == terminal.KEY_END || code == 'G' { 100000 } else { 0 }
+    if ctrl { return .None }
+    if by != 0 {
+        u.chosen = u.next(u.chosen, by)
+        return .None
+    }
+    if code == 'q' { return .Quit }
+    if code == 'n' { return u.start_new() }
+    if code == terminal.KEY_ENTER || code == terminal.KEY_RIGHT {
+        let id = u.next(u.chosen, 0)
+        if !id.is_empty() { return u.show(id) }
+    }
+    .None
+}
+
+fn Ui.new_key(mut u: Ui, code: u32, mods: u8) -> Want {
+    if code == terminal.KEY_ESCAPE {
+        u.at = .List
+        return .Look
+    }
+    if code == terminal.KEY_TAB {
+        u.field = (u.field + if mods & terminal.MOD_SHIFT != 0 { 3 } else { 1 }) % 4
+        return .None
+    }
+    if u.field < 3 {
+        if code == terminal.KEY_LEFT { u.choose(-1) } else if code == terminal.KEY_RIGHT || code == ' ' { u.choose(1) } else if code == terminal.KEY_DOWN || code == terminal.KEY_ENTER { u.field += 1 } else if code == terminal.KEY_UP { u.field = if u.field == 0 { 0 } else { u.field - 1 } }
+        return .None
+    }
+    let t = u.typed()
+    if t.key(code, mods) {
+        u.set_typed(t)
+        return .None
+    }
+    if code == terminal.KEY_UP { u.field = 2 }
+    if code != terminal.KEY_ENTER || t.text.trim().is_empty() || !u.may_send() { return .None }
+    if u.project.is_empty() && !u.place.server.is_empty() {
+        u.field = 0
+        u.note = "Choose a project first, with the arrow keys."
+        return .None
+    }
+    u.set_typed(Typed {})
+    let workspace = if u.project.is_empty() { u.place.folder.clone() } else { "" }
+    .Do(Asked { tool: "task_start", input: "{\"prompt\":${js(t.text.trim())},\"project\":${js(u.project)},\"kind\":${js(u.kind)},\"machine\":${js(u.machine)},\"workspace\":${js(workspace)}}", typed: t.text.clone(), of: "" })
+}
+
+fn Ui.may_send(mut u: Ui) -> bool {
+    if !u.connected { u.note = "Not connected. What you typed stays here." }
+    u.connected
+}
+
+/// Something about the task that is shown, which is only its id.
+fn Ui.about(mut u: Ui, tool: str) -> Want { if u.may_send() { .Do(Asked { tool: tool.clone(), input: "{\"task\":${js(u.shown)}}", typed: "", of: u.shown.clone() }) } else { .None } }
+
+fn Ui.task_key(mut u: Ui, code: u32, mods: u8, ending: bool) -> Want {
+    let page = std.num.max(u.seen.page, 2) - 1
+    let state = u.now.state.clone()
+    if code == terminal.KEY_ESCAPE {
+        u.at = .List
+        return .Look
+    }
+    if code == terminal.KEY_TAB { return u.show(u.next(u.shown, if mods & terminal.MOD_SHIFT != 0 { -1 } else { 1 })) }
+    if code == terminal.KEY_PAGE_UP { u.up += page; return .None }
+    if code == terminal.KEY_PAGE_DOWN { u.up = if u.up > page { u.up - page } else { 0 }; return .None }
+    if code == terminal.KEY_UP { u.up += 1; return .None }
+    if code == terminal.KEY_DOWN { u.up = if u.up > 0 { u.up - 1 } else { 0 }; return .None }
+    if mods & terminal.MOD_CTRL != 0 {
+        if code == 'o' { u.unfold = !u.unfold; return .None }
+        if code == 'p' || code == 'x' {
+            if !one_of(state, ["running", "waiting", "queued"]) { u.note = "It isn't at work."; return .None }
+            return u.about(if code == 'p' { "task_pause" } else { "task_stop" })
+        }
+        if code == 'r' {
+            if !one_of(state, ["paused", "stopped", "failed", "queued"]) { u.note = "Only a task that is paused, stopped, failed or in the queue can be resumed. Another one goes on with a message."; return .None }
+            return u.about(if u.now.over.is_empty() { "task_resume" } else { "task_more" })
+        }
+        if code == 'k' {
+            if one_of(state, ["done", "cancelled"]) { u.note = "There is nothing to cancel."; return .None }
+            if ending { return u.about("task_cancel") }
+            u.ending = true
+            u.note = "Ctrl-K again ends this task and its subtasks for good."
+            return .None
+        }
+    }
+    let t = u.typed()
+    if t.key(code, mods) {
+        u.set_typed(t)
+        return .None
+    }
+    if code == terminal.KEY_ENTER && !t.text.trim().is_empty() && u.may_send() { return u.send(t.text) }
+    .None
+}
+
+/// What was typed for a task: an answer to what it waits for, else a message.
+fn Ui.send(mut u: Ui, typed: str) -> Want {
+    let said = typed.trim().clone()
+    let of = u.shown.clone()
+    let r = u.request() ?? {
+        u.set_typed(Typed {})
+        u.up = 0
+        return .Do(Asked { tool: "task_message", input: "{\"task\":${js(of)},\"text\":${js(said)}}", typed: typed.clone(), of })
+    }
+    if u.begun != r.id {
+        u.begun = r.id.clone()
+        u.note = "It asked this while you were typing. Enter again, if what you typed is the answer."
+        return .None
+    }
+    let head = "\"task\":${js(of)},\"request\":${js(r.id)}"
+    if r.kind == "question" {
+        let options = std.json.decode<Vec<str>>(r.input) ?? []
+        let n = std.num.parse_u64(said) ?? 0
+        let answer = if n > 0 && n <= options.len() { options[n - 1].clone() } else { said }
+        u.set_typed(Typed {})
+        u.up = 0
+        return .Do(Asked { tool: "task_answer", input: "{$head,\"text\":${js(answer)}}", typed: typed.clone(), of })
+    }
+    let end: u64 = 0
+    while end < said.len() && said.byte(end) != ' ' && said.byte(end) != ',' && said.byte(end) != ':' && said.byte(end) != '.' && said.byte(end) != '\n' { end += 1 }
+    let first = std.text.lower(said[0..end])
+    let why = said[std.num.min(end + 1, said.len())..said.len()].trim().clone()
+    let yes = one_of(first, ["y", "yes"]) && why.is_empty()
+    let always = one_of(first, ["a", "always"]) && why.is_empty() && r.kind == "approval"
+    if !yes && !always && !one_of(first, ["n", "no"]) {
+        u.note = if r.kind == "merge" { "It waits for your word on this merge: y, or n and what to change." } else { "It waits for your word on this call: y (this once), a (from now on), or n and why." }
+        return .None
+    }
+    if yes || always {
+        if r.kind == "approval" && !is_json_object(r.input) {
+            u.note = "This call can't be shown whole here. Look at it on the page."
+            return .None
+        }
+        if u.seen.asked != u.seen_name() || u.read < u.seen.ask_lines {
+            u.note = "You haven't seen all of it yet. Read it from its beginning to its end first, with Up and Down."
+            return .None
+        }
+    }
+    u.set_typed(Typed {})
+    u.up = 0
+    .Do(Asked { tool: "task_decide", input: "{$head,\"decision\":\"${if yes { "allow" } else if always { "always" } else { "deny" }}\",\"reason\":${js(if yes || always { "" } else { why })}}", typed: typed.clone(), of })
+}
+
+// --- Pictures and answers ---
+
+/// Names the open request as it was laid out: at another width its lines are others.
+fn Ui.seen_name(u: Ui) -> str { "${u.request_id()} ${u.seen.cols}" }
+
+/// Takes in how the last picture came out.
+fn Ui.noticed(mut u: Ui, f: Picture) {
+    if f.asked != u.seen.asked { u.read = 0 }
+    u.up = f.up
+    // What was on the screen counts if it goes on where the last left off.
+    if !f.asked.is_empty() && f.ask_from <= u.read && f.ask_to > u.read { u.read = f.ask_to }
+    u.seen = Picture { lines: [], ..f.clone() }
+}
+
+fn Ui.heard(mut u: Ui, tool: str, typed: str, of: str, how: How, answer: str) -> Want {
+    if how is .Out {
+        u.out = answer.clone()
+        return .Quit
+    }
+    if how is .Away {
+        u.connected = false
+        if tool != "look" { u.give_back(typed, of); u.note = NO_ANSWER.clone() }
+        return .None
+    }
+    u.connected = true
+    if how is .No {
+        // A task that is gone takes the page with it, not the interface.
+        if tool == "look" { u.loaded = true }
+        u.give_back(typed, of)
+        u.note = answer.clone()
+        return .None
+    }
+    if tool == "task_start" {
+        let id = arg_str(answer, "task") ?? ""
+        if id.is_empty() || !(u.at is .New) { return .Look }
+        return u.show(id)
+    }
+    if tool != "look" { return .Look }
+    let l = std.json.decode<Looked>(answer) catch { _ => {
+        u.note = "The server's answer can't be read; is it a pleico of this version?"
+        return .None
+    } }
+    u.clock = l.now
+    if l.list is .Some(list) {
+        u.list = list.clone()
+        u.loaded = true
+        if u.list.tasks.find_index({ t => t.id == u.chosen }).is_none() { u.chosen = u.next("", 0) }
+    }
+    if l.task is .Some(t) {
+        // Asked for before another was opened, or before what is there already came.
+        if t.id != u.shown || t.next < u.now.next { return .None }
+        for e in t.events { u.said.push(e.clone()) }
+        u.cut = u.cut || t.cut
+        u.now = TaskNow { events: [], ..t.clone() }
+        if t.more { return .Look }
+    }
+    .None
+}
+
+fn Ui.give_back(mut u: Ui, typed: str, of: str) {
+    if typed.is_empty() || u.drafts.contains(of) { return }
+    u.drafts.insert(of.clone(), Typed { text: typed.clone(), at: typed.len() })
+    u.begun = ""
+}
+
+/// What to ask for next. `whole`: the list as well.
+fn Ui.looks(u: Ui, whole: bool) -> str { "{\"task\":${js(if u.at is .Task { u.shown } else { "" })},\"after\":${u.now.next},\"list\":$whole}" }
+
+// --- Tests ---
+
+fn a_line(id: str, state: str) -> ListLine { ListLine { id: id.clone(), title: "Task $id", state: state.clone(), project: "p", created: 1000 } }
+
+/// An interface that shows the task a, with `request` open.
+fn at_task(request: Option<OpenRequest>) -> Ui {
+    let u = Ui { list: Listed { tasks: [a_line("a", "running"), a_line("b", "done"), a_line("c", "waiting")], projects: [NamedFolder { id: "p", folder: "/w/p" }, NamedFolder { id: "q", folder: "/w/p/q" }] }, loaded: true }
+    let _ = u.show("a")
+    if request is .Some(r) { u.now.requests = [r.clone()]; u.now.state = "waiting" }
+    u.noticed(draw(u, Room { cols: 80, rows: 24 }))
+    u
+}
+
+fn type_in(mut u: Ui, text: str) -> Want {
+    let last: Want = .None
+    for c in std.text.chars(text) { last = u.key(if c == '\n' { terminal.KEY_ENTER } else { c }, 0) }
+    last
+}
+
+fn told(w: Want) -> str { match w { .Do(a) => "${a.tool} ${a.input}", .Look => "look", .Quit => "quit", .None => "" } }
+
+test "typing edits by whole characters" {
+    let t = Typed {}
+    t.insert("añ\r\nb")
+    assert t.text == "añ\nb" && t.key(terminal.KEY_LEFT, 0) && t.key(terminal.KEY_LEFT, 0) && t.key(terminal.KEY_BACKSPACE, 0) && t.text == "a\nb" && t.at == 1
+    assert t.key(terminal.KEY_DELETE, 0) && t.text == "ab" && t.key('é', 0) && t.text == "aéb" && t.key(terminal.KEY_END, 0) && t.at == 4 && t.key(terminal.KEY_ENTER, terminal.MOD_ALT) && t.text == "aéb\n"
+    assert t.key(terminal.KEY_HOME, 0) && t.at == 5 && !t.key(terminal.KEY_ENTER, 0) && !t.key(terminal.KEY_F1, 0) && !t.key('x', terminal.MOD_CTRL) && t.key('u', terminal.MOD_CTRL) && t.text == ""
+    assert t.key(terminal.KEY_BACKSPACE, 0) && t.key(terminal.KEY_DELETE, 0) && t.key(terminal.KEY_LEFT, 0) && t.key(terminal.KEY_RIGHT, 0) && t.at == 0
+}
+
+test "what is typed goes where the task is" {
+    let u = at_task(.None)
+    assert told(type_in(mut u, "go \"on\"\n")) == r#"task_message {"task":"a","text":"go \"on\""}"# && u.typed().text == "" && told(type_in(mut u, "  \n")) == "" && u.key('u', terminal.MOD_CTRL) is .None
+    // A draft stays with its task, and what couldn't be sent comes back to it.
+    let _ = type_in(mut u, "for a")
+    let _ = u.key(terminal.KEY_TAB, 0)
+    assert u.shown == "b" && u.typed().text == ""
+    let _ = u.heard("task_message", "for a, before", "a", .No, "no")
+    assert u.note == "no" && (u.drafts.get("a") ?? Typed {}).text == "for a"
+    let _ = u.heard("task_message", "for b", "b", .Away, "")
+    assert !u.connected && u.typed().text == "for b" && u.note.contains("may have arrived or not") && told(type_in(mut u, "\n")) == "" && u.typed().text == "for b" && u.note.contains("stays here")
+
+    let q = at_task(.Some(OpenRequest { id: "q1", kind: "question", name: "", text: "Which?", input: r#"["red","blue"]"# }))
+    assert told(type_in(mut q, "2\n")) == r#"task_answer {"task":"a","request":"q1","text":"blue"}"# && told(type_in(mut q, "3\n")).contains(r#""text":"3""#)
+}
+
+test "a call is only allowed by a plain yes, after it was seen whole" {
+    let call = OpenRequest { id: "r1", kind: "approval", name: "shell", text: "why", input: r#"{"script":"make"}"# }
+    let u = at_task(.Some(call.clone()))
+    assert told(type_in(mut u, "yes please\n")) == "" && u.note.contains("your word") && u.typed().text == "yes please"
+    let _ = u.key('u', terminal.MOD_CTRL)
+    assert told(type_in(mut u, "y\n")) == r#"task_decide {"task":"a","request":"r1","decision":"allow","reason":""}"# && told(type_in(mut u, "a\n")).contains(r#""decision":"always""#)
+    assert told(type_in(mut u, "No, use make: now\n")) == r#"task_decide {"task":"a","request":"r1","decision":"deny","reason":"use make: now"}"#
+
+    // One that came up in the middle of a word doesn't take it for its answer.
+    let w = at_task(.None)
+    let _ = type_in(mut w, "y")
+    w.now.requests = [call.clone()]
+    w.noticed(draw(w, Room { cols: 80, rows: 24 }))
+    assert told(type_in(mut w, "\n")) == "" && w.note.contains("while you were typing") && told(type_in(mut w, "\n")).contains("allow")
+
+    // Longer than the screen: it begins at its beginning, and has to be read to its end.
+    let long = at_task(.Some(OpenRequest { input: "{\"script\":${js("true\n".repeat(60))}}", ..call.clone() }))
+    assert long.up > 0 && told(type_in(mut long, "y\n")) == "" && long.note.contains("seen all")
+    for _ in 0..80 {
+        let _ = long.key(terminal.KEY_DOWN, 0)
+        long.noticed(draw(long, Room { cols: 80, rows: 24 }))
+    }
+    assert long.up == 0 && told(type_in(mut long, "\n")).contains("allow")
+    // Skipping to the end isn't reading it. Another width breaks it into other lines.
+    let skipped = at_task(.Some(OpenRequest { input: "{\"script\":${js("true\n".repeat(60))}}", ..call.clone() }))
+    skipped.up = 0
+    skipped.noticed(draw(skipped, Room { cols: 80, rows: 24 }))
+    assert told(type_in(mut skipped, "y\n")) == "" && skipped.note.contains("seen all")
+    long.noticed(draw(long, Room { cols: 40, rows: 24 }))
+    assert told(type_in(mut long, "y\n")) == ""
+    // What was cut is never whole.
+    let cut = at_task(.Some(OpenRequest { input: "{\"script\":\"make", ..call }))
+    assert told(type_in(mut cut, "y\n")) == "" && cut.note.contains("on the page") && told(type_in(mut cut, "")) == ""
+}
+
+test "going through the list, and what a task can be told" {
+    let u = at_task(.None)
+    assert u.rows().map({ t => t.id.clone() }) == ["c", "a", "b"]
+    assert told(u.key('p', terminal.MOD_CTRL)) == r#"task_pause {"task":"a"}"# && told(u.key('x', terminal.MOD_CTRL)).starts_with("task_stop") && told(u.key('r', terminal.MOD_CTRL)) == "" && !u.note.is_empty()
+    assert told(u.key('k', terminal.MOD_CTRL)) == "" && told(u.key(terminal.KEY_LEFT, 0)) == "" && told(u.key('k', terminal.MOD_CTRL)) == "" && told(u.key('k', terminal.MOD_CTRL)).starts_with("task_cancel")
+    u.now.state = "paused"
+    assert told(u.key('r', terminal.MOD_CTRL)).starts_with("task_resume")
+    u.now.over = "it used 5 tokens"
+    assert told(u.key('r', terminal.MOD_CTRL)).starts_with("task_more")
+    assert told(u.key(terminal.KEY_ESCAPE, 0)) == "look" && u.at is .List && u.chosen == "a"
+    let _ = u.key(terminal.KEY_DOWN, 0)
+    let _ = u.key(terminal.KEY_DOWN, 0)
+    assert u.chosen == "b" && told(u.key(terminal.KEY_ENTER, 0)) == "look" && u.shown == "b" && u.now.title == "Task b"
+    let _ = u.key(terminal.KEY_ESCAPE, 0)
+    assert told(u.key('q', 0)) == "quit" && told(u.key('c', terminal.MOD_CTRL)) == "quit"
+    let empty = Ui {}
+    assert told(empty.key(terminal.KEY_ENTER, 0)) == "" && told(empty.key(terminal.KEY_DOWN, 0)) == ""
+}
+
+test "a new task begins with what is meant" {
+    let list = Listed { projects: [NamedFolder { id: "p", folder: "/w/p" }, NamedFolder { id: "q", folder: "/w/p/q" }], kinds: ["plan"], machines: [NamedMachine { name: "laptop", here: true }, NamedMachine { name: "desk" }], checkouts: [FolderOn { project: "p", machine: "desk", folder: "/d" }, FolderOn { project: "p", machine: "laptop", folder: "/l" }] }
+    // On the server: the innermost project around the folder, else just the folder.
+    let u = Ui { place: Origin { folder: "/w/p/q/src" }, list: list.clone() }
+    let _ = u.key('n', 0)
+    assert u.at is .New && u.project == "q" && u.machine == "" && project_in(list.projects, "/w/pp") == ""
+    let v = Ui { place: Origin { folder: "/tmp/x" }, list: list.clone() }
+    let _ = v.key('n', 0)
+    assert told(type_in(mut v, "hi\n")).contains(r#""project":"","kind":"","machine":"","workspace":"/tmp/x""#)
+    // On a machine: its own folder, for its project.
+    let w = Ui { place: Origin { server: "https://x", machine: "laptop", project: "p", folder: "/l/src" }, list: list.clone() }
+    let _ = w.key('n', 0)
+    assert w.project == "p" && w.machine == "laptop" && w.choices(2).map({ c => c.0.clone() }) == ["", "desk", "laptop"] && w.choices(2)[1].1.contains("away") && w.choices(0).len() == 2
+    // Another project has no folder here, so its tasks work on the server.
+    w.field = 0
+    let _ = w.key(terminal.KEY_RIGHT, 0)
+    assert w.project == "q" && w.machine == ""
+    let _ = w.key(terminal.KEY_RIGHT, 0)
+    let _ = w.key(terminal.KEY_TAB, 0)
+    let _ = w.key(terminal.KEY_LEFT, 0)
+    assert w.project == "p" && w.machine == "laptop" && w.kind == NO_KIND
+    let _ = w.key(terminal.KEY_TAB, 0)
+    let _ = w.key(terminal.KEY_TAB, 0)
+    assert told(type_in(mut w, "go\n")).contains(r#""prompt":"go","project":"p","kind":"-","machine":"laptop","workspace":"""#)
+    // A folder of no project: one has to be chosen.
+    let x = Ui { place: Origin { server: "https://x", machine: "laptop", folder: "/y" }, list }
+    let _ = x.key('n', 0)
+    assert told(type_in(mut x, "go\n")) == "" && x.field == 0 && x.typed().text == "go"
+}
+
+test "answers fill what is shown, and only that" {
+    let u = at_task(.None)
+    let t = TaskNow { id: "a", title: "A", state: "done", next: 7, events: [Said { kind: "user", text: "hi" }] }
+    let text = std.json.encode(Looked { now: 5, task: .Some(t.clone()) })
+    assert told(u.heard("look", "", "", .Ok, text)) == "" && u.said.len() == 1 && u.now.next == 7 && u.looks(true) == r#"{"task":"a","after":7,"list":true}"#
+    // One that was asked for before another task was opened, and one that is late.
+    let _ = u.heard("look", "", "", .Ok, std.json.encode(Looked { task: .Some(TaskNow { next: 3, ..t.clone() }) }))
+    let _ = u.heard("look", "", "", .Ok, std.json.encode(Looked { task: .Some(TaskNow { id: "b", next: 9, ..t.clone() }) }))
+    assert u.said.len() == 1 && told(u.heard("look", "", "", .Ok, std.json.encode(Looked { task: .Some(TaskNow { next: 8, more: true, ..t }) }))) == "look" && u.said.len() == 2
+    let _ = u.start_new()
+    assert told(u.heard("task_start", "x", "", .Ok, r#"{"task":"n1"}"#)) == "look" && u.shown == "n1" && u.said.is_empty()
+    assert told(u.heard("look", "", "", .Out, "gone")) == "quit" && u.out == "gone"
+}

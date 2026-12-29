@@ -9,8 +9,15 @@ namespace pleico
 @derive(cli.Command)
 enum LocalCli {
     @cli.Command(help: "Connect this machine to a pleico. Asks for the token that `pleico machine add NAME` gave there")
-    Login { @cli.Command(positional: true, help: "Its address, such as https://pleico.example") url: str },
-    @cli.Command(help: "Forget the address and the token")
+    Login {
+        @cli.Command(positional: true, help: "Its address, such as https://pleico.example [default: the one it is connected to]") url: Option<str>,
+        @cli.Command(help: "Sign this terminal in instead, for `pleico local tui`. Asks for the token that `pleico token add NAME --terminal` gave there") interactive: bool,
+    },
+    @cli.Command(help: "Work with the tasks in this terminal, full screen")
+    Tui,
+    @cli.Command(help: "Ask the server for `tui`, which starts this")
+    Feed,
+    @cli.Command(help: "Forget the address and the tokens")
     Logout,
     @cli.Command(help: "Let tasks of a project work in a folder here")
     Add { @cli.Command(positional: true, help: "The folder") folder: str, @cli.Command(help: "The project's id on the server") project: str },
@@ -30,6 +37,8 @@ enum LocalCli {
 @derive(std.Json)
 struct LocalConfig {
     server: str = "", token: str = "",
+    /// For `pleico local tui`: whoever has it acts as the user, which `token` can't.
+    terminal: str = "",
     /// The folders that tasks may work in, each for its project.
     folders: Vec<OfferedFolder> = [],
     /// What file tools never touch, whatever folder it is in.
@@ -297,22 +306,35 @@ pub fn enter_local(args: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys
 }
 
 /// `pleico local …`, in its own state folder.
-pub fn local_main(args: Vec<str>) -> u8 needs { World, std.sys.Tty } fails { Fault, std.sys.IoError } {
+pub fn local_main(args: Vec<str>) -> u8 needs { World, FullScreen } fails { Fault, std.sys.IoError } {
     let c = cli.parse_versioned<LocalCli>("pleico local", VERSION, args) catch { u => return cli.report(u) }
-    let internal = c is .Call { .. }
+    let internal = c is .Call { .. } || c is .Feed
     if !internal && !env_or("PLEICO_TASK", "").is_empty() { fail Fault { message: "this is a task's shell; pleico's command line is for the user" } }
     if !internal { migrate()? }
     match c {
-        .Login { url } => {
+        .Login { url, interactive } => {
+            let old = read_local()?
+            let url = url ?? old.server.clone()
             let server = (if url.trim().ends_with("/") { url.trim()[0..url.trim().len() - 1].clone() } else { url.trim().clone() })
             if !server.starts_with("https://") && !is_private_host(server) { fail Fault { message: "the address has to start with https:// (http:// only for your own network)" } }
-            let old = read_local()?
+            // Another server is not to be told what the last one gave.
+            if server != old.server { old = LocalConfig { token: "", terminal: "", ..old } }
+            if interactive {
+                save_local(LocalConfig { server: server.clone(), terminal: hidden_input("The terminal's token: ", 1000)?.trim().clone(), ..old.clone() })?
+                let (how, answer) = ask_far("look", "{}")
+                if how != "ok" {
+                    save_local(old)?
+                    fail Fault { message: if how == "out" { "$server doesn't know this token; `pleico token add NAME --terminal` there makes one" } else { answer } }
+                }
+                tell("This terminal is signed in. `pleico local tui` shows the tasks.")
+                return 0
+            }
             let now = LocalConfig { server, token: hidden_input("The machine's token: ", 1000)?.trim().clone(), ..old }
             let g = ask_server(now, false)?
             save_local(now)?
             tell("Connected as ${g.name}. `pleico local add FOLDER --project ID` lets tasks work here, and `pleico local serve` takes their calls.")
         }
-        .Logout => save_local(LocalConfig { server: "", token: "", ..read_local()? })?,
+        .Logout => save_local(LocalConfig { server: "", token: "", terminal: "", ..read_local()? })?,
         .Add { folder, project } => {
             let now = logged_in()?
             let real = std.sys.Fs.resolve(untilded(folder)) catch { _ => fail Fault { message: "there is no folder $folder" } }
@@ -346,6 +368,8 @@ pub fn local_main(args: Vec<str>) -> u8 needs { World, std.sys.Tty } fails { Fau
             return if serving { 0 } else { 3 }
         }
         .Serve => return serve_local()?,
+        .Tui => return tui_far()?,
+        .Feed => return feed_main(true)?,
         .Call { id } => {
             if !is_id(id) { fail Fault { message: "call needs an id" } }
             return call_main(id)?
