@@ -123,4 +123,6 @@ Add MCP servers on the **MCP** page, for every project or for one: remote ones (
 
 Blood and its TLS are pre-alpha and unaudited. API keys for Anthropic and OpenAI travel over that TLS.
 
+`nix build .#downloads`, on x86-64 Linux, makes `pleico` as single files that run without Nix, with their SHA-256 sums: for Linux on x86-64 (from about 2009) and ARM, static, and for macOS 15 or newer on Apple silicon. They need `bash`, and for most work `git` and `rg`. Call the file `pleico` where you put it: pleico recognises its own command line by that name when a task tries to use it.
+
 `nix develop` gives you Blood, Clang 19, lld and Node. See [DESIGN.md](DESIGN.md) for how it works, and [AGENTS.md](AGENTS.md) for the checks.
