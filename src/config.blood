@@ -72,8 +72,8 @@ struct OldSettings {
 }
 
 fn default_config(old: OldSettings) -> Config {
-    let look: Vec<str> = ["read_file", "list_files", "search", "shell"]
-    let research: Vec<str> = ["read_file", "list_files", "search", "*__*"]
+    let look: Vec<str> = ["read_file", "list_files", "search", "shell", "load_skill", "memory_read", "memory_search"]
+    let research: Vec<str> = ["read_file", "list_files", "search", "*__*", "load_skill", "memory_read", "memory_search"]
     Config {
         providers: [
             Provider { name: "anthropic", kind: "anthropic" },
@@ -121,10 +121,10 @@ pub fn Config.provider(c: Config, name: str) -> Provider fails { Fault } {
 /// A chat's kind; an unknown or empty name is no kind at all.
 pub fn Config.kind(c: Config, name: str) -> Kind { c.kinds.find({ k => k.name == name }) ?? Kind { name: "" } }
 
-/// The profile a chat works with: its own choice, else its kind's, else the default.
-pub fn Config.profile_for(c: Config, meta: Meta) -> Profile fails { Fault } {
+/// The profile a chat works with: its own choice, else its kind's, its project's, or the default.
+pub fn Config.profile_for(c: Config, meta: Meta, project: Project) -> Profile fails { Fault } {
     let of_kind = c.kind(meta.kind).profile
-    c.profile(if !meta.profile.is_empty() { meta.profile.clone() } else if !of_kind.is_empty() { of_kind.clone() } else { c.default_profile.clone() })?
+    c.profile(if !meta.profile.is_empty() { meta.profile.clone() } else if !of_kind.is_empty() { of_kind.clone() } else if !project.profile.is_empty() { project.profile.clone() } else { c.default_profile.clone() })?
 }
 
 fn is_name(s: str) -> bool { s.len() <= 40 && is_id(s) }
@@ -306,9 +306,10 @@ test "broken configurations are refused" {
 test "a chat's own profile wins over its kind's and the default" {
     let c = test_config()
     c.kinds[0].profile = "openai"
-    assert c.profile_for(Meta { title: "", workspace: "", created: 0 })?.name == "anthropic"
-    assert c.profile_for(Meta { title: "", workspace: "", created: 0, kind: "explore" })?.name == "openai"
-    assert c.profile_for(Meta { title: "", workspace: "", created: 0, kind: "explore", profile: "claude" })?.name == "claude"
+    assert c.profile_for(Meta { title: "", workspace: "", created: 0 }, Project { id: "" })?.name == "anthropic"
+    assert c.profile_for(Meta { title: "", workspace: "", created: 0, kind: "explore" }, Project { id: "", profile: "claude" })?.name == "openai"
+    assert c.profile_for(Meta { title: "", workspace: "", created: 0, kind: "explore", profile: "claude" }, Project { id: "" })?.name == "claude"
+    assert c.profile_for(Meta { title: "", workspace: "", created: 0 }, Project { id: "p", profile: "openai" })?.name == "openai"
 }
 
 test "globs, and what a kind may use" {

@@ -1,0 +1,142 @@
+/// A project's rules for tool calls. The first rule that fits decides; without one, the project's
+/// default does. Pure code.
+namespace pleico
+
+@derive(std.Json)
+pub struct Rule {
+    /// allow; auto (the approver model decides); ask (the user decides); deny
+    action: str,
+    /// Patterns with `*`. An empty one fits anything.
+    tool: str = "",
+    /// For the shell, compared with each piece of the command line.
+    command: str = "",
+    /// What a call is aimed at: a file's path (relative inside the workspace), or an MCP server's URL.
+    target: str = "",
+}
+
+pub fn starter_rules() -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    // Only exact commands: with arguments even `ls` and `git diff` can reach or write other files.
+    for c in ["ls", "pwd", "git status", "git status --short", "git diff", "git diff --stat", "git diff --cached", "git log --oneline"] {
+        out.push(Rule { action: "allow", tool: "shell", command: c.clone() })
+    }
+    for c in ["sudo *", "git push*"] { out.push(Rule { action: "ask", tool: "shell", command: c.clone() }) }
+    for c in ["rm -rf /", "rm -rf ~", "rm -rf ~/"] { out.push(Rule { action: "deny", tool: "shell", command: c.clone() }) }
+    out
+}
+
+/// Cuts at any of `cuts` and trims; empty pieces are left out.
+fn cut_at(line: str, cuts: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..line.len() + 1 {
+        if i < line.len() && !cuts.contains(line[i..i + 1]) { continue }
+        let piece = line[from..i].trim()
+        if !piece.is_empty() { out.push(piece.clone()) }
+        from = i + 1
+    }
+    out
+}
+
+/// Redirections that write nowhere, so that they don't count as one.
+fn without_harmless(line: str) -> str {
+    let out = " $line "
+    for r in [" 2>&1 ", " 2>/dev/null ", " >/dev/null ", " > /dev/null "] { out = out.replace(r, " ") }
+    out
+}
+
+fn first_fit(rules: Vec<Rule>, tool: str, command: str, target: str) -> Option<Rule> {
+    rules.find({ r => (r.tool.is_empty() || glob(r.tool, tool)) && (r.command.is_empty() || (tool == "shell" && glob(r.command, command))) && (r.target.is_empty() || glob(r.target, target)) })
+}
+
+/// What the rules say about a call; `None` leaves it to the project's default.
+///
+/// Reading shell syntax exactly is a losing game, so this doesn't try. To *allow* a command line, it
+/// has to be plain (nothing that substitutes, groups, escapes or redirects) and every command in it
+/// has to be allowed. To *ask* or *deny*, one fragment is enough, wherever it is, quotes included.
+pub fn judge(rules: Vec<Rule>, tool: str, command: str, target: str) -> Option<str> {
+    if tool != "shell" {
+        let r = first_fit(rules, tool, "", target) ?? return .None
+        return .Some(r.action.clone())
+    }
+    let line = without_harmless(command)
+    let asks = false
+    for piece in cut_at(line, ";&|\n()`\"'{}") {
+        if first_fit(rules, tool, piece, target) is .Some(r) {
+            if r.action == "deny" { return .Some("deny") }
+            if r.action == "ask" { asks = true }
+        }
+    }
+    if asks { return .Some("ask") }
+    let plain = !has_any(line, "$`<>()\\{}")
+    let pieces = cut_at(line, ";&|\n")
+    if pieces.is_empty() { return .None }
+    let all_allowed = true
+    for piece in pieces {
+        let r = first_fit(rules, tool, piece, target) ?? return .None
+        // A rule without a command pattern is about the shell as a whole.
+        if r.action != "allow" || (!plain && !r.command.is_empty()) { all_allowed = false }
+    }
+    .Some(if all_allowed { "allow" } else { "auto" })
+}
+
+fn has_any(s: str, chars: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < 128 && chars.contains(s[i..i + 1]) { return true } }
+    false
+}
+
+/// The rules that "always allow this" adds: one for each command, or for the exact target. None
+/// when that can't be put as a pattern that means just this.
+pub fn rules_for_always(tool: str, command: str, target: str) -> Vec<Rule> {
+    if tool != "shell" {
+        if has_any(target, "*") { return [] }
+        return [Rule { action: "allow", tool: tool.clone(), target: target.clone() }]
+    }
+    if has_any(without_harmless(command), "*$`<>()\\{}") { return [] }
+    cut_at(without_harmless(command), ";&|\n").map({ c => Rule { action: "allow", tool: "shell", command: c.clone() } })
+}
+
+pub fn Rule.validate(r: Rule) fails { Fault } {
+    if !one_of(r.action, ["allow", "auto", "ask", "deny"]) { fail Fault { message: "a rule allows, asks, denies or leaves it to the approver" } }
+    if r.tool.is_empty() && r.command.is_empty() && r.target.is_empty() { fail Fault { message: "a rule needs a tool, a command or a target" } }
+}
+
+priv fn says(command: str) -> str {
+    let rules = starter_rules()
+    rules.push(Rule { action: "allow", tool: "shell", command: "cargo *" })
+    rules.push(Rule { action: "allow", tool: "shell", command: "cat *" })
+    judge(rules, "shell", command, "") ?? "default"
+}
+
+test "a command line is allowed only if it is plain and every command in it is allowed" {
+    assert says("cargo test") == "allow" && says("cargo test 2>&1 | cat -n") == "allow" && says("git status && cargo build") == "allow"
+    assert says("cargo test && curl x") == "default" && says("ls -la") == "default"
+    for sneaky in ["cat x > ~/.bashrc", "cat $(curl x)", "cat `id`", "cargo test \\\n; x", "cat <(id)", "cat x >>y", "(cargo test)", "cat $${X}"] {
+        assert says(sneaky) != "allow"
+    }
+    assert says("cat \"a; rm b\"") != "allow" && says("cargo test & rm x") != "allow" && says("cargo test\nrm x") != "allow" && says("") == "default"
+}
+
+test "asking and denying reach into every fragment" {
+    assert says("sudo rm x") == "ask" && says("cargo test; sudo x") == "ask" && says("echo $(sudo id)") == "ask" && says("bash -c 'sudo id'") == "ask"
+    assert says("cargo test && rm -rf /") == "deny" && says("sudo x; bash -c \"rm -rf ~\"") == "deny" && says("git push --force") == "ask"
+}
+
+test "the first rule that fits wins, by tool, target and command" {
+    let rules: Vec<Rule> = [
+        Rule { action: "deny", tool: "write_file", target: "secrets/*" },
+        Rule { action: "allow", tool: "*_file" },
+        Rule { action: "allow", tool: "docs__*", target: "https://docs.example/*" },
+        Rule { action: "allow", tool: "shell" },
+    ]
+    assert judge(rules, "write_file", "", "secrets/key") == .Some("deny") && judge(rules, "write_file", "", "a") == .Some("allow")
+    assert judge(rules, "docs__get", "", "https://docs.example/mcp") == .Some("allow") && judge(rules, "docs__get", "", "https://other/") == .None
+    // The shell as a whole was allowed, so redirections are fine.
+    assert judge(rules, "shell", "echo $(id) > x", "") == .Some("allow")
+}
+
+test "always means exactly this" {
+    let rules = rules_for_always("shell", "npm test && npm run lint", "")
+    assert rules.len() == 2 && judge(rules, "shell", "npm test && npm run lint", "") == .Some("allow") && judge(rules, "shell", "npm test x", "") == .None
+    assert rules_for_always("shell", "rm *", "").is_empty() && rules_for_always("shell", "x > y", "").is_empty()
+}

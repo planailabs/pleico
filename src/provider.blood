@@ -17,6 +17,7 @@ pub struct Reply {
 pub struct Ask {
     config: Config,
     profile: Profile,
+    project: Project = Project { id: "" },
     system: str,
     /// Text for one extra user message at the end; not part of the log.
     extra: str = "",
@@ -506,7 +507,8 @@ fn chat_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs { Wo
 // --- All of them ---
 
 /// One request, tried up to five times. Nothing is logged until a reply is complete, so a retry is safe.
-pub fn step(ctx: Context, ask: Ask) -> Reply needs { World } fails { Fault, std.sys.IoError } {
+pub fn step(raw: Context, ask: Ask) -> Reply needs { World } fails { Fault, std.sys.IoError } {
+    let ctx = as_messages(raw)
     let at = ask.config.provider(ask.profile.provider)?
     let key = find_key(at) catch { _ => fail Fault { message: "the stored API keys can't be read" } }
     if key.is_empty() && at.kind != "chat" { fail Fault { message: "there is no API key for ${at.name}: enter one in the settings", fallback: true } }

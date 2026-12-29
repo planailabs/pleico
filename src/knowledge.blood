@@ -1,0 +1,373 @@
+/// What a chat knows besides the conversation: instruction files, rules, skills and memory.
+///
+/// Whatever applies is shown to the model as `context` events in the log, each part once and again
+/// when it changes. So the request still only grows at the end, and a restart forgets nothing.
+namespace pleico
+
+const PART_LIMIT: u64 = 30000
+
+// --- Front matter ---
+
+/// The YAML head of a markdown file, and what follows it.
+pub struct Front { doc: yaml.Doc, body: str }
+
+pub fn read_front(text: str) -> Front {
+    let none = Front { doc: yaml.Doc.new(), body: text.clone() }
+    if !text.starts_with("---\n") { return none }
+    let end = text.find_from("\n---", 3) catch { _ => return none }
+    let doc = yaml.Doc.parse(text[4..end + 1]) catch { _ => return none }
+    let rest = text[end + 4..text.len()].clone()
+    let line = rest.find("\n") ?? rest.len()
+    Front { doc, body: rest[std.num.min(line + 1, rest.len())..rest.len()].trim().clone() }
+}
+
+pub fn Front.text(f: Front, key: str) -> str {
+    let root = f.doc.root_id() ?? return ""
+    let id = f.doc.get(root, key) ?? return ""
+    f.doc.as_str(id) ?? ""
+}
+
+pub fn Front.has(f: Front, key: str) -> bool {
+    let root = f.doc.root_id() ?? return false
+    f.doc.get(root, key).is_some()
+}
+
+/// A YAML list, or one string with commas.
+pub fn Front.list(f: Front, key: str) -> Vec<str> {
+    let root = f.doc.root_id() ?? return []
+    let id = f.doc.get(root, key) ?? return []
+    let out: Vec<str> = []
+    if f.doc.as_str(id) is .Some(s) {
+        for p in s.split(",") { if !p.trim().is_empty() { out.push(p.trim().clone()) } }
+        return out
+    }
+    for i in 0..f.doc.child_count(id) {
+        let child = f.doc.at(id, i) ?? continue
+        if f.doc.as_str(child) is .Some(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+// --- Finding things ---
+
+fn home() -> str needs { std.sys.Env } { env_or("HOME", "/") }
+
+fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return "" }
+    std.text.from_utf8_lossy(std.sys.Fs.read(path) catch { _ => return "" })
+}
+
+fn folders_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) catch { _ => return out } { if e.kind is .Dir || e.kind is .Symlink { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+/// The markdown files under a folder, by path relative to it.
+pub fn markdown_under(dir: str, inside: str, depth: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if depth > 8 { return out }
+    for e in std.sys.Fs.list(std.path.join(dir, inside)) catch { _ => return out } {
+        let path = if inside.is_empty() { e.name.clone() } else { "$inside/${e.name}" }
+        if e.name.starts_with(".") { continue }
+        if e.kind is .Dir { for f in markdown_under(dir, path, depth + 1) { out.push(f.clone()) } }
+        if e.kind is .File && (e.name.ends_with(".md") || e.name.ends_with(".mdc")) { out.push(path) }
+    }
+    out.sort()
+    out
+}
+
+// --- Skills ---
+
+pub struct Skill { name: str, description: str, dir: str }
+
+fn skill_places(workspace: str, project: Project) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let near: Vec<str> = [workspace.clone()]
+    if !project.folder.is_empty() && project.folder != workspace { near.push(project.folder.clone()) }
+    for base in near { for d in [".agents/skills", ".agent/skills", ".claude/skills", ".codex/skills"] { out.push(std.path.join(base, d)) } }
+    for d in [".agents/skills", ".claude/skills"] { out.push(std.path.join(home(), d)) }
+    out.push(std.path.join(env_or("CODEX_HOME", std.path.join(home(), ".codex")), "skills"))
+    out.push(std.path.join(data_dir(), "skills"))
+    out
+}
+
+/// All skills a chat can load, the nearer one winning on a name.
+pub fn find_skills(workspace: str, project: Project) -> Vec<Skill> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Skill> = []
+    for place in skill_places(workspace, project) {
+        for folder in folders_in(place) {
+            let dir = std.path.join(place, folder)
+            let text = read_or_empty(std.path.join(dir, "SKILL.md"))
+            if text.is_empty() { continue }
+            let front = read_front(text)
+            let name = if front.text("name").is_empty() { folder.clone() } else { front.text("name") }
+            if out.find_index({ s => s.name == name }).is_some() { continue }
+            out.push(Skill { name, description: front.text("description"), dir })
+        }
+    }
+    out
+}
+
+pub fn load_skill(workspace: str, project: Project, name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let s = find_skills(workspace, project).find({ s => s.name == name }) ?? fail Fault { message: "there is no skill called $name" }
+    let out = "Skill $name, in ${s.dir}\n\n${read_front(read_or_empty(std.path.join(s.dir, "SKILL.md"))).body}\n"
+    let files = markdown_under(s.dir, "", 0)
+    files.retain({ f => f != "SKILL.md" })
+    if !files.is_empty() { out.push("\nOther documents in its folder: ${std.text.join(files, ", ")}\n") }
+    out
+}
+
+// --- Rules ---
+
+pub struct AgentRule { name: str, path: str, description: str, globs: Vec<str>, always: bool, body: str }
+
+pub fn find_agent_rules(workspace: str, project: Project) -> Vec<AgentRule> needs { std.sys.Fs, std.sys.Env } {
+    let places: Vec<str> = [std.path.join(workspace, ".agents/rules"), std.path.join(workspace, ".agent/rules")]
+    if !project.folder.is_empty() && project.folder != workspace { places.push(std.path.join(project.folder, ".agents/rules")) }
+    places.push(std.path.join(home(), ".agents/rules"))
+    places.push(std.path.join(data_dir(), "rules"))
+    let out: Vec<AgentRule> = []
+    for place in places {
+        for file in markdown_under(place, "", 0) {
+            let name = file[0..file.len() - (if file.ends_with(".mdc") { 4 } else { 3 })].clone()
+            if out.find_index({ r => r.name == name }).is_some() { continue }
+            let path = std.path.join(place, file)
+            let f = read_front(read_or_empty(path))
+            let globs = f.list("globs")
+            for g in f.list("paths") { globs.push(g.clone()) }
+            let description = f.text("description")
+            let always = f.text("alwaysApply") == "true" || (globs.is_empty() && description.is_empty())
+            out.push(AgentRule { name, path, description, globs, always, body: f.body.clone() })
+        }
+    }
+    out
+}
+
+/// A path pattern: `**/` may stand for no folder at all. `*` crosses folders here, which can only
+/// make a rule apply more often.
+fn path_fits(pattern: str, path: str) -> bool { glob(pattern, path) || glob(pattern.replace("**/", ""), path) }
+
+// --- Memory ---
+
+pub fn memory_dir(project: Project) -> str needs { std.sys.Env } {
+    if project.id.is_empty() { return std.path.join(data_dir(), "memory") }
+    if project.memory == "repo" { std.path.join(project.folder, ".pleico/memory") } else { std.path.join(data_dir(), "memory/projects/${project.id}") }
+}
+
+fn memory_scope(project: Project, scope: str) -> str needs { std.sys.Env } fails { Fault } {
+    match scope {
+        "global" => memory_dir(Project { id: "" }),
+        "project" => if project.id.is_empty() { fail Fault { message: "this chat has no project; use the global scope" } } else { memory_dir(project) },
+        _ => fail Fault { message: "the scope is global or project" },
+    }
+}
+
+fn check_memory_file(dir: str, file: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let path = full_path(dir, file)
+    let ok = file.ends_with(".md") && file != "INDEX.md" && !file.starts_with("/") && !file.starts_with("projects/") && !file.contains("..") && !has_any(file, "\n[]()") && is_inside(dir, path)
+    if !ok { fail Fault { message: "a memory file is a relative path that ends in .md, such as topics/build.md" } }
+    path
+}
+
+struct IndexLine { file: str, about: str }
+
+fn read_index(dir: str) -> Vec<IndexLine> needs { std.sys.Fs } {
+    let out: Vec<IndexLine> = []
+    for line in read_or_empty(std.path.join(dir, "INDEX.md")).lines() {
+        if !line.starts_with("- [") { continue }
+        let from = line.find("](") catch { _ => continue }
+        let to = line.find_from(")", from) catch { _ => continue }
+        let rest = line[to + 1..line.len()].clone()
+        let dash = " — "
+        let about = if rest.starts_with(dash) { rest[dash.len()..rest.len()].clone() } else { rest }
+        out.push(IndexLine { file: line[from + 2..to].clone(), about })
+    }
+    out
+}
+
+/// Writes `INDEX.md` anew: every file there is, in sections by its first folder.
+fn write_index(dir: str, move lines: Vec<IndexLine>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = "# Memory\n"
+    let files = markdown_under(dir, "", 0)
+    files.retain({ f => f != "INDEX.md" && !f.starts_with("projects/") })
+    for section in [("Topics", "topics/"), ("Folders", "folders/"), ("Tasks", "tasks/"), ("Other", "")] {
+        let started = false
+        for f in files {
+            let known = f.starts_with("topics/") || f.starts_with("folders/") || f.starts_with("tasks/")
+            if if section.1.is_empty() { known } else { !f.starts_with(section.1) } { continue }
+            if !started { out.push("\n## ${section.0}\n\n") }
+            started = true
+            let about = match lines.find_index({ l => l.file == f }) {
+                .Some(i) => lines[i].about.clone(),
+                .None => "",
+            }
+            let name = f[section.1.len()..f.len() - 3]
+            out.push("- [$name]($f) — $about\n")
+        }
+    }
+    write_atomic(std.path.join(dir, "INDEX.md"), out)?
+}
+
+pub fn memory_read(project: Project, scope: str, file: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let dir = memory_scope(project, scope)?
+    if file.is_empty() || file == "INDEX.md" { return read_or_empty(std.path.join(dir, "INDEX.md")) }
+    let path = check_memory_file(dir, file)?
+    if !(std.sys.Fs.exists(path) ?? false) { fail Fault { message: "there is no $file in the $scope memory" } }
+    read_or_empty(path)
+}
+
+/// Changes to one memory happen one after the other: several chats may write to it.
+pub fn memory_change(project: Project, scope: str, file: str, text: Option<str>, about: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Fault } {
+    let dir = memory_scope(project, scope)?
+    let path = check_memory_file(dir, file)?
+    std.sys.Fs.make_dir_all(dir)?
+    let lock = std.sys.Fs.open(std.path.join(dir, ".lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    let index = read_index(dir)
+    match text {
+        .Some(t) => {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? dir)?
+            write_atomic(path, t)?
+            if !about.trim().is_empty() {
+                index.retain({ l => l.file != file })
+                index.push(IndexLine { file: file.clone(), about: about.trim().replace("\n", " ") })
+            }
+        }
+        .None => {
+            if !std.sys.Fs.exists(path)? { fail Fault { message: "there is no $file in the $scope memory" } }
+            std.sys.Fs.remove(path)?
+        }
+    }
+    write_index(dir, move index)?
+}
+
+// --- What applies now ---
+
+pub struct Part { name: str, text: str }
+
+/// Paths the chat's file tools were used on, relative to the workspace.
+fn touched_paths(events: Vec<Event>, workspace: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events {
+        for c in e.calls {
+            if !one_of(c.name, ["read_file", "write_file", "edit_file"]) || c.input.is_empty() { continue }
+            let full = full_path(workspace, arg_str(c.input, "path") catch { _ => continue })
+            if !full.starts_with("$workspace/") { continue }
+            let rel = full[workspace.len() + 1..full.len()].clone()
+            if !out.contains(rel) { out.push(rel) }
+        }
+    }
+    out
+}
+
+pub fn context_parts(events: Vec<Event>, workspace: str, project: Project) -> Vec<Part> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Part> = []
+    // Instruction files, the nearest last, so that it has the last word.
+    let files: Vec<str> = [std.path.join(home(), ".agents/AGENTS.md"), std.path.join(data_dir(), "AGENTS.md"), std.path.join(workspace, "AGENTS.md")]
+    let touched = touched_paths(events, workspace)
+    for path in touched {
+        let parts = path.split("/")
+        let dir = workspace.clone()
+        for i in 0..parts.len() - 1 {
+            dir = "$dir/${parts[i]}"
+            let file = "$dir/AGENTS.md"
+            if !files.contains(file) { files.push(file) }
+        }
+    }
+    for f in files {
+        let text = read_or_empty(f)
+        if !text.trim().is_empty() { out.push(Part { name: "Instructions from $f", text: clip(text, PART_LIMIT) }) }
+    }
+    let optional = ""
+    for r in find_agent_rules(workspace, project) {
+        let applies = r.always
+        for g in r.globs { for p in touched { if path_fits(g, p) { applies = true } } }
+        if applies { out.push(Part { name: "Rule ${r.name}", text: clip(r.body, PART_LIMIT) }) } else if r.globs.is_empty() { optional.push("- ${r.path} — ${r.description}\n") }
+    }
+    if !optional.is_empty() { out.push(Part { name: "More rules", text: "Read the ones that bear on your work:\n$optional" }) }
+    let skills = ""
+    for s in find_skills(workspace, project) { skills.push("- ${s.name} — ${clip(s.description, 1000)}\n") }
+    if !skills.is_empty() { out.push(Part { name: "Skills", text: "Load one with load_skill when its description fits the task:\n${clip(skills, PART_LIMIT)}" }) }
+    let shared = read_or_empty(std.path.join(memory_dir(Project { id: "" }), "INDEX.md"))
+    if !shared.is_empty() { out.push(Part { name: "Global memory", text: clip(shared, PART_LIMIT) }) }
+    if !project.id.is_empty() {
+        let own = read_or_empty(std.path.join(memory_dir(project), "INDEX.md"))
+        if !own.is_empty() { out.push(Part { name: "Memory of this project", text: clip(own, PART_LIMIT) }) }
+    }
+    out
+}
+
+/// The parts the model hasn't seen as they are now, given the context it is about to get.
+pub fn news(shown: Vec<Event>, now: Vec<Part>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let seen: Vec<Part> = []
+    for e in shown {
+        if e.kind != "context" { continue }
+        seen.retain({ s => s.name != e.name })
+        seen.push(Part { name: e.name.clone(), text: e.text.clone() })
+    }
+    for p in now { if seen.find_index({ s => s.name == p.name && s.text == p.text }).is_none() { out.push(Part { name: p.name.clone(), text: p.text.clone() }) } }
+    for s in seen { if !s.text.is_empty() && now.find_index({ p => p.name == s.name }).is_none() { out.push(Part { name: s.name.clone(), text: "" }) } }
+    out
+}
+
+test "front matter: strings, lists, booleans, and none" {
+    let f = read_front("---\nname: x\ndescription: \"a: b\"\nglobs:\n  - 'src/**/*.ts'\n  - b\nalwaysApply: true\n---\n\nBody\n---\nmore\n")
+    assert f.text("name") == "x" && f.text("description") == "a: b" && f.text("alwaysApply") == "true" && f.body == "Body\n---\nmore"
+    assert f.list("globs").len() == 2 && f.list("globs")[0] == "src/**/*.ts"
+    assert read_front("---\nglobs: a, b\n---\nx").list("globs").len() == 2
+    assert read_front("no front").body == "no front" && read_front("---\n: [\n---\nx").text("name") == ""
+    assert path_fits("src/**/*.ts", "src/a.ts") && path_fits("src/**/*.ts", "src/x/y/a.ts") && !path_fits("src/**/*.ts", "lib/a.ts")
+}
+
+priv fn in_test_home() -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from([("PLEICO_DATA", "/d"), ("HOME", "/h")])? }
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+test "memory keeps its index, and files stay inside" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(in_test_home()?) } {
+        let p = Project { id: "p", folder: "/w" }
+        memory_change(p, "project", "topics/build.md", .Some("make"), "how to build")?
+        memory_change(p, "global", "me.md", .Some("likes tea"), "about the user")?
+        assert memory_read(p, "project", "")? == "# Memory\n\n## Topics\n\n- [build](topics/build.md) — how to build\n"
+        assert memory_read(p, "global", "")?.contains("## Other\n\n- [me](me.md) — about the user")
+        memory_change(p, "project", "topics/build.md", .Some("ninja"), "")?
+        assert memory_read(p, "project", "INDEX.md")?.contains("how to build") && memory_read(p, "project", "topics/build.md")? == "ninja"
+        for bad in ["../x.md", "/etc/x.md", "x.txt", "INDEX.md", "projects/p/x.md"] {
+            let r: Option<()> = try memory_change(p, "global", bad, .Some("x"), "x")
+            assert r.is_none()
+        }
+        memory_change(p, "project", "topics/build.md", .None, "")?
+        assert memory_read(p, "project", "")? == "# Memory\n"
+    }
+}
+
+test "what applies follows the files a chat touched, and is shown once" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(in_test_home()?) } {
+        put("/w/AGENTS.md", "top")?
+        put("/w/web/AGENTS.md", "web")?
+        put("/w/.agents/rules/style.md", "always this")?
+        put("/w/.agents/rules/ts.mdc", "---\nglobs: \"**/*.ts\"\n---\nfor ts")?
+        put("/w/.agents/rules/rare.md", "---\ndescription: about releases\n---\nx")?
+        put("/w/.agents/skills/a/SKILL.md", "---\nname: a\ndescription: near\n---\nbody")?
+        put("/h/.agents/skills/a/SKILL.md", "---\nname: a\ndescription: far\n---\nbody")?
+        let p = Project { id: "p", folder: "/w" }
+        let before = context_parts([], "/w", p)
+        let names = std.text.join(before.map({ x => x.name.clone() }), "|")
+        assert names == "Instructions from /w/AGENTS.md|Rule style|More rules|Skills"
+        assert before[3].text.contains("near") && !before[3].text.contains("far") && before[2].text.contains("rare.md — about releases")
+        let events: Vec<Event> = [Event { kind: "assistant", calls: [Call { id: "1", name: "read_file", input: r#"{"path":"web/x.ts"}"# }] }]
+        for x in before { events.push(Event { kind: "context", name: x.name.clone(), text: x.text.clone() }) }
+        let fresh = news(events, context_parts(events, "/w", p))
+        assert std.text.join(fresh.map({ x => x.name.clone() }), "|") == "Instructions from /w/web/AGENTS.md|Rule ts"
+        std.sys.Fs.remove("/w/.agents/rules/style.md")?
+        let gone = news(events, context_parts(events, "/w", p))
+        assert gone[gone.len() - 1].name == "Rule style" && gone[gone.len() - 1].text == ""
+    }
+}

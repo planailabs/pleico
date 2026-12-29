@@ -12,14 +12,15 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 
 ## 2. Projects and tasks
 
-- [ ] Projects: folder, default profile, policy, budget, environment, dev shell; `AGENTS.md` and rules
+- [x] Projects: folder, default profile, environment, dev shell; `AGENTS.md` and rules
 - [ ] Tasks instead of chats: states, reports, queue and limits, subtasks, messages while running, pause, retry, clone
 - [ ] Budgets: tokens, cost, minutes per task; cost per day and project
-- [ ] Policy: allow, ask or deny by tool, command and target, in front of the approver
+- [x] Policy: allow, ask or deny by tool, command and target, in front of the approver
 - [ ] Asking the user; todo lists
 - [ ] Jobs in the background and terminals, owned by a process that outlives restarts
 - [ ] Worktrees: per task and persistent; merge by review, approval or automatically
-- [ ] Memory: global and per project; skills; search through old tasks and long results
+- [x] Memory, global and per project; skills
+- [ ] Task checkpoints in the memory; search through old tasks and long results; pleico's own documentation as skills
 
 ## 3. Automation
 

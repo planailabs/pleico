@@ -72,16 +72,49 @@ const LISTS = {
   },
 };
 
+const MULTILINE = ["textarea", "lines", "env"];
+
+function rulesField(f, rules) {
+  const box = el("fieldset", "full rules");
+  box.append(el("legend", "", f.label));
+  const add = (r) => {
+    const row = el("div", "rule"), action = el("select");
+    action.setAttribute("aria-label", "Action");
+    action.name = "action";
+    fill(action, [["allow", "Allow"], ["auto", "Approver"], ["ask", "Ask me"], ["deny", "Deny"]], r.action);
+    row.append(action);
+    for (const [key, hint] of [["tool", "tool"], ["command", "command"], ["target", "path or URL"]]) {
+      const input = el("input");
+      Object.assign(input, { name: key, value: r[key], placeholder: `any ${hint}` });
+      input.setAttribute("aria-label", hint);
+      row.append(input);
+    }
+    row.append(button("×", () => row.remove()));
+    row.lastChild.setAttribute("aria-label", "Remove this rule");
+    more.before(row);
+  };
+  const more = button("Add a rule", () => add({ action: "allow", tool: "shell", command: "", target: "" }));
+  box.append(more);
+  rules.forEach(add);
+  box.append(el("span", "hint", f.hint));
+  return box;
+}
+
+const readRules = () => [...$("edit-fields").querySelectorAll(".rule")].map((row) => Object.fromEntries([...row.querySelectorAll("[name]")].map((i) => [i.name, i.value.trim()])));
+
 function field(f, value) {
-  const label = el("label", ["textarea", "lines"].includes(f.type) ? "full" : "", f.label);
-  const input = el(f.type === "select" ? "select" : ["textarea", "lines"].includes(f.type) ? "textarea" : "input");
+  if (f.type === "rules") return rulesField(f, value);
+  const label = el("label", MULTILINE.includes(f.type) ? "full" : "", f.label);
+  const input = el(f.type === "select" ? "select" : MULTILINE.includes(f.type) ? "textarea" : "input");
   input.name = f.key;
   if (f.type === "select") fill(input, f.options, value);
   else {
     if (f.type === "number" || f.type === "price") { input.type = "number"; input.min = 0; input.required = true; input.step = f.type === "price" ? "any" : 1; }
     if (f.type === "password") { input.type = "password"; input.autocomplete = "off"; }
     if (f.required) input.required = true;
-    input.value = f.type === "lines" ? value.join("\n") : value ?? "";
+    if (f.fixed) input.readOnly = true;
+    if (f.rows) input.rows = f.rows;
+    input.value = f.type === "lines" ? value.join("\n") : f.type === "env" ? value.map((v) => `${v.name}=${v.value}`).join("\n") : value ?? "";
   }
   label.append(input);
   if (f.hint) label.append(el("span", "hint", f.hint));
@@ -89,6 +122,8 @@ function field(f, value) {
 }
 
 function readField(f, input) {
+  if (f.type === "rules") return readRules();
+  if (f.type === "env") return input.value.split("\n").filter((l) => l.trim()).map((l) => { const i = l.indexOf("="); if (i < 1) throw new Error(`Not a NAME=value line: ${l}`); return { name: l.slice(0, i).trim(), value: l.slice(i + 1) }; });
   if (f.type === "number" || f.type === "price") return Number(input.value);
   if (f.type === "lines") return input.value.split("\n").map((l) => l.trim()).filter(Boolean);
   return f.type === "textarea" ? input.value : input.value.trim();
@@ -107,24 +142,34 @@ function rename(c, list, from, to) {
 
 let editing = null;
 const editDialog = dialog("edit-dialog", async (form) => {
-  const { list, index, fields, item } = editing;
-  const out = { ...item };
-  for (const f of fields) if (f.key !== "$key") out[f.key] = readField(f, form.elements[f.key]);
+  const out = { ...editing.item };
+  for (const f of editing.fields) if (f.key !== "$key") out[f.key] = readField(f, form.elements[f.key]);
+  await editing.submit(out, form);
+});
+
+/** Opens the editor for any object. `extra` is one more button, such as Remove. */
+export function editItem(title, fields, item, submit, extra) {
+  editing = { fields, item, submit };
+  $("edit-title").textContent = title;
+  $("edit-fields").replaceChildren(...fields.map((f) => field(f, f.key === "$key" ? "" : item[f.key])));
+  const alert = editDialog.querySelector("[role=alert]");
+  alert.textContent = "";
+  $("edit-extra").replaceChildren(...(extra ? [button(extra.label, async () => { try { await extra.run(); editDialog.close(); } catch (e) { alert.textContent = e.message; } })] : []));
+  editDialog.showModal();
+}
+
+async function submitItem(list, index, item, out, form) {
   await save((c) => {
     if (index < 0) c[list].push(out);
     else { c[list][index] = out; if (item.name !== out.name) rename(c, list, item.name, out.name); }
   });
   const key = form.elements.$key?.value.trim();
   if (key) { await api("/keys", { provider: out.name, key: key === "-" ? "" : key }); await loadConfig(); draw(); }
-});
+}
 
 function edit(list, index) {
   const spec = LISTS[list], item = index < 0 ? spec.blank() : config[list][index], fields = spec.fields(item);
-  editing = { list, index, fields, item };
-  $("edit-title").textContent = index < 0 ? `New ${spec.one}` : `Edit ${spec.one} ${item.name}`;
-  $("edit-fields").replaceChildren(...fields.map((f) => field(f, f.key === "$key" ? "" : item[f.key])));
-  editDialog.querySelector("[role=alert]").textContent = "";
-  editDialog.showModal();
+  editItem(index < 0 ? `New ${spec.one}` : `Edit ${spec.one} ${item.name}`, fields, item, (out, form) => submitItem(list, index, item, out, form));
 }
 
 const settingsDialog = $("settings-dialog"), alert = settingsDialog.querySelector("[role=alert]");

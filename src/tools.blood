@@ -20,6 +20,8 @@ pub fn find_tool(tools: Vec<ToolSpec>, name: str) -> Option<ToolSpec> { tools.fi
 
 pub fn builtin_tools() -> Vec<ToolSpec> {
     let path = r#""path":{"type":"string","description":"Absolute, or relative to the workspace"}"#
+    let scope = r#""scope":{"type":"string","enum":["global","project"]}"#
+    let file = r#""file":{"type":"string","description":"Such as topics/build.md or folders/web.md"}"#
     [
         ToolSpec {
             name: "deploy",
@@ -37,6 +39,36 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
             schema: "{\"type\":\"object\",\"properties\":{$path},\"required\":[\"path\"]}",
         },
         ToolSpec {
+            name: "load_skill",
+            description: "Read a skill's instructions. The skills there are, with what each is for, are listed in the context.",
+            schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#,
+        },
+        ToolSpec {
+            name: "memory_edit",
+            description: "Replace old_text, which must occur exactly once in a memory file, with new_text.",
+            schema: "{\"type\":\"object\",\"properties\":{$scope,$file,\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"scope\",\"file\",\"old_text\",\"new_text\"]}",
+        },
+        ToolSpec {
+            name: "memory_read",
+            description: "Read a file of the memory, or its index without a file.",
+            schema: "{\"type\":\"object\",\"properties\":{$scope,$file},\"required\":[\"scope\"]}",
+        },
+        ToolSpec {
+            name: "memory_remove",
+            description: "Remove a file from the memory that is wrong or no longer of use.",
+            schema: "{\"type\":\"object\",\"properties\":{$scope,$file},\"required\":[\"scope\",\"file\"]}",
+        },
+        ToolSpec {
+            name: "memory_search",
+            description: "Search the global memory and the project's with a regular expression.",
+            schema: r#"{"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}"#,
+        },
+        ToolSpec {
+            name: "memory_write",
+            description: "Keep something for later chats: decisions, conventions, how to build or test, what the user prefers. Not what the code or its history already says, and no secrets. Look at the index first and extend a fitting file rather than adding another. about is its line in the index.",
+            schema: "{\"type\":\"object\",\"properties\":{$scope,$file,\"text\":{\"type\":\"string\"},\"about\":{\"type\":\"string\"}},\"required\":[\"scope\",\"file\",\"text\",\"about\"]}",
+        },
+        ToolSpec {
             name: "read_file",
             description: "Read a text file with line numbers. offset is the first line (from 1), limit the number of lines (default 1000).",
             schema: "{\"type\":\"object\",\"properties\":{$path,\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}",
@@ -49,7 +81,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "shell",
             description: "Run a bash script in the workspace and return its output and exit status. timeout_s defaults to 120, at most 3600. Prefer the file tools for reading and editing: they need no approval inside the workspace.",
-            schema: r#"{"type":"object","properties":{"script":{"type":"string"},"timeout_s":{"type":"integer"}},"required":["script"]}"#,
+            schema: r#"{"type":"object","properties":{"script":{"type":"string"},"timeout_s":{"type":"integer"},"devshell":{"type":"boolean","description":"false: outside the project's nix dev shell"}},"required":["script"]}"#,
         },
         ToolSpec {
             name: "write_file",
@@ -72,6 +104,12 @@ pub fn arg_u64(input: str, key: str, fallback: u64) -> u64 fails { Fault } {
     let bytes = std.bytes.of_str(input)
     let c = std.json.Cursor.new(bytes.view_of())
     c.u64_or(key, fallback) catch { _ => fail Fault { message: "$key must be a whole number" } }
+}
+
+pub fn arg_bool(input: str, key: str, fallback: bool) -> bool fails { Fault } {
+    let bytes = std.bytes.of_str(input)
+    let c = std.json.Cursor.new(bytes.view_of())
+    c.bool_or(key, fallback) catch { _ => fail Fault { message: "$key must be true or false" } }
 }
 
 pub fn full_path(workspace: str, path: str) -> str {
@@ -107,12 +145,15 @@ fn read_file(path: str, offset: u64, limit: u64) -> str needs { std.sys.Fs } fai
 }
 
 fn edit_file(path: str, old: str, new: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Fault } {
+    std.sys.write_text(path, replace_once(std.sys.Fs.read_text(path)?, old, new, path)?)?
+}
+
+fn replace_once(text: str, old: str, new: str, path: str) -> str fails { Fault } {
     if old.is_empty() { fail Fault { message: "old_text is empty" } }
-    let text = std.sys.Fs.read_text(path)?
     let at = text.find(old) catch { _ => fail Fault { message: "old_text does not occur in $path" } }
     let after = at + old.len()
     if (text.find_from(old, after) ?? 0) > 0 { fail Fault { message: "old_text occurs more than once in $path; include more context" } }
-    std.sys.write_text(path, "${text[0..at]}$new${text[after..text.len()]}")?
+    "${text[0..at]}$new${text[after..text.len()]}"
 }
 
 /// The environment for tools: the agent's own, minus its credentials.
@@ -191,7 +232,7 @@ pub fn shell_cmd(script: str, dir: str) -> std.sys.Command needs { std.sys.Env, 
 }
 
 /// Runs an approved call. Returns whether it worked, and the text for the model.
-pub fn run_tool(chat: str, workspace: str, tools: Vec<ToolSpec>, call: Call) -> (bool, str) needs { World } {
+pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) needs { World } {
     try {
         match call.name {
             "read_file" => (true, clip(read_file(full_path(workspace, arg_str(call.input, "path")?), arg_u64(call.input, "offset", 1)?, arg_u64(call.input, "limit", 1000)?)?, MAX_OUTPUT * 3)),
@@ -222,9 +263,32 @@ pub fn run_tool(chat: str, workspace: str, tools: Vec<ToolSpec>, call: Call) -> 
                 let r = run_logged(chat, move cmd, 60)?
                 (r.0 || r.1.ends_with("[exit status 1]"), r.1)
             }
-            "shell" => run_logged(chat, shell_cmd(arg_str(call.input, "script")?, workspace), std.num.clamp(arg_u64(call.input, "timeout_s", 120)?, 1, 3600))?,
+            "shell" => run_logged(chat, project_shell(ask.project, workspace, arg_str(call.input, "script")?, arg_bool(call.input, "devshell", true)?), std.num.clamp(arg_u64(call.input, "timeout_s", 120)?, 1, 3600))?,
             "deploy" => deploy(chat)?,
-            _ => match find_tool(tools, call.name) {
+            "load_skill" => (true, load_skill(workspace, ask.project, arg_str(call.input, "name")?)?),
+            "memory_read" => (true, memory_read(ask.project, arg_str(call.input, "scope")?, arg_str(call.input, "file") ?? "")?),
+            "memory_write" => {
+                memory_change(ask.project, arg_str(call.input, "scope")?, arg_str(call.input, "file")?, .Some(arg_str(call.input, "text")?), arg_str(call.input, "about")?)?
+                (true, "kept")
+            }
+            "memory_edit" => {
+                let scope = arg_str(call.input, "scope")?
+                let file = arg_str(call.input, "file")?
+                let text = replace_once(memory_read(ask.project, scope, file)?, arg_str(call.input, "old_text")?, arg_str(call.input, "new_text")?, file)?
+                memory_change(ask.project, scope, file, .Some(text), "")?
+                (true, "changed")
+            }
+            "memory_remove" => {
+                memory_change(ask.project, arg_str(call.input, "scope")?, arg_str(call.input, "file")?, .None, "")?
+                (true, "removed")
+            }
+            "memory_search" => {
+                let args: Vec<str> = ["--line-number", "--no-heading", "--no-config", "--max-columns=300", "--glob=*.md", "-e", arg_str(call.input, "pattern")?, "--", memory_dir(Project { id: "" })]
+                if !ask.project.id.is_empty() && ask.project.memory == "repo" { args.push(memory_dir(ask.project)) }
+                let r = run_logged(chat, command("rg", args), 30)?
+                (true, r.1)
+            }
+            _ => match find_tool(ask.tools, call.name) {
                 .Some(t) => mcp_call(t, call.input)?,
                 .None => (false, "there is no tool called ${call.name}"),
             },

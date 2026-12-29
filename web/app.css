@@ -48,3 +48,8 @@ dialog h3 { font-size: 15px; margin: 0; }
 .grid .full { grid-column: 1 / -1; }
 .hint { display: block; color: var(--dim); font-size: 13px; }
 dialog textarea { display: block; width: 100%; margin-top: 3px; }
+.rules { margin: 0 0 12px; border: 1px solid var(--line); border-radius: 8px; }
+.rule { display: grid; grid-template-columns: 110px 1fr 2fr 1fr auto; gap: 6px; margin-bottom: 6px; }
+dialog .rule input, dialog .rule select { margin: 0; min-width: 0; }
+nav h2 { font-size: 13px; color: var(--dim); margin: 12px 4px 0; font-weight: 600; }
+@media (max-width: 720px) { .rule { grid-template-columns: 1fr 1fr; } }

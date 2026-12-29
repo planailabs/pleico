@@ -171,6 +171,47 @@ test("the page", { concurrency: true, skip }, async (t) => {
       page.close();
     }),
 
+    t.test("a project with a rule and a memory file, a chat in it, and Always", async () => {
+      const p = await fakeProvider((body) => (body.messages.at(-1).content.at(-1).type === "tool_result" ? anthropic({ text: "Finished." }) : anthropic({ tool: { name: "shell", input: { script: "touch made" } } })));
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      const page = await open(s.base);
+      const label = (text) => page.js(`document.querySelector('[aria-label="${text}"]').click()`);
+      await page.click("Projects");
+      await page.click("New project");
+      await page.type("#edit-dialog [name=id]", "site");
+      await page.type("#edit-dialog [name=name]", "My site");
+      await page.type("#edit-dialog [name=folder]", "/no/such");
+      await page.click("Add a rule");
+      await page.js(`{ const r = [...document.querySelectorAll(".rule")].at(-1); r.querySelector("[name=action]").value = "ask"; r.querySelector("[name=command]").value = "touch *"; }`);
+      await page.click("Save");
+      await page.see("there is no folder /no/such");
+      await page.type("#edit-dialog [name=folder]", s.workspace);
+      await page.click("Save");
+      await page.until("the project", `!!document.querySelector('[aria-label="Knowledge project My site"]')`);
+      assert.deepEqual((await s.get("/api/projects"))[0].rules.at(-1), { action: "ask", tool: "shell", command: "touch *", target: "" });
+      await label("Knowledge project My site");
+      await page.click("New memory file");
+      await page.type("#edit-dialog [name=file]", "topics/tone.md");
+      await page.type("#edit-dialog [name=about]", "the tone");
+      await page.type("#edit-dialog [name=text]", "Friendly.");
+      await page.click("Save");
+      await page.see("topics/tone.md");
+      await page.js(`document.getElementById("knowledge-close").click(); document.getElementById("projects-close").click()`);
+      await page.click("New chat");
+      await page.js(`{ const e = document.querySelector("#new-dialog [name=project]"); e.value = "site"; e.dispatchEvent(new Event("change")); }`);
+      await page.click("Create");
+      await page.until("the dialog to close", `!document.getElementById("new-dialog").open`);
+      await page.type("#text", "make it");
+      await page.click("Send");
+      await page.see("This project's rules want you to decide.");
+      await page.see("Read: Memory of this project");
+      await page.click("Always allow this");
+      await page.see("Finished.");
+      assert.equal((await s.get("/api/projects"))[0].rules[0].command, "touch made");
+      assert.ok(await page.js(`[...document.querySelectorAll("nav h2")].some((h) => h.textContent === "My site")`));
+      page.close();
+    }),
+
     t.test("an error can be retried, and a chat compacted by hand", async () => {
       let broken = true;
       const p = await fakeProvider((body) => {

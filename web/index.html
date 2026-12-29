@@ -17,6 +17,7 @@
     <span class="note" id="context"></span>
     <select id="profile" aria-label="Model profile" hidden></select>
     <button id="compact" disabled>Compact</button>
+    <button id="projects">Projects</button>
     <button id="mcp">MCP servers</button>
     <button id="settings">Settings</button>
   </header>
@@ -31,7 +32,8 @@
 </main>
 <dialog id="new-dialog" aria-label="New chat">
   <form method="dialog">
-    <label>Folder to work in
+    <label>Project <select name="project"></select></label>
+    <label id="folder-field">Folder to work in
       <input name="workspace" placeholder="Leave empty for pleico's own source">
     </label>
     <label>Kind of work <select name="kind"></select></label>
@@ -73,7 +75,19 @@
     <h2 id="edit-title"></h2>
     <div class="grid" id="edit-fields"></div>
     <p class="bad" role="alert"></p>
-    <div class="row"><button value="cancel" formnovalidate>Cancel</button><button class="main" value="ok">Save</button></div>
+    <div class="row"><span id="edit-extra" style="flex:1"></span><button value="cancel" formnovalidate>Cancel</button><button class="main" value="ok">Save</button></div>
   </form>
+</dialog>
+<dialog id="projects-dialog" class="wide" aria-labelledby="projects-title">
+  <h2 id="projects-title">Projects</h2>
+  <div id="projects-body"></div>
+  <p class="bad" role="alert"></p>
+  <div class="row"><button type="button" id="projects-global">Global knowledge</button><button type="button" id="projects-new" class="main">New project</button><button type="button" id="projects-close">Close</button></div>
+</dialog>
+<dialog id="knowledge-dialog" class="wide" aria-labelledby="knowledge-title">
+  <h2 id="knowledge-title"></h2>
+  <div id="knowledge-body"></div>
+  <p class="bad" role="alert"></p>
+  <div class="row"><button type="button" id="knowledge-new">New memory file</button><button type="button" id="knowledge-close">Close</button></div>
 </dialog>
 </html>

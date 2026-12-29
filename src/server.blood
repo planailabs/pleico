@@ -1,7 +1,9 @@
 /// The web server: serves the page, reads the logs, writes user messages and starts turns.
 namespace pleico
 
-@derive(std.Json) struct NewChat { workspace: str = "", profile: str = "", kind: str = "" }
+@derive(std.Json) struct NewChat { workspace: str = "", profile: str = "", kind: str = "", project: str = "" }
+@derive(std.Json) struct ProjectName { id: str }
+@derive(std.Json) struct MemoryFile { project: str = "", file: str = "", text: str = "", about: str = "" }
 @derive(std.Json) struct NewProfile { profile: str }
 @derive(std.Json) struct NewKey { provider: str, key: str }
 @derive(std.Json) struct NewMessage { text: str }
@@ -51,7 +53,7 @@ fn list_chats() -> str needs { World } fails { std.sys.IoError } {
     let rows: Vec<(u64, str)> = []
     for d in std.sys.Fs.list(chats_dir())? {
         let m = read_meta(d.name) catch { _ => continue }
-        rows.push((m.created, "{\"id\":${js(d.name)},\"title\":${js(m.title)},\"workspace\":${js(m.workspace)},\"profile\":${js(m.profile)},\"kind\":${js(m.kind)},\"running\":${is_running(d.name)}}"))
+        rows.push((m.created, "{\"id\":${js(d.name)},\"title\":${js(m.title)},\"workspace\":${js(m.workspace)},\"profile\":${js(m.profile)},\"kind\":${js(m.kind)},\"project\":${js(m.project)},\"running\":${is_running(d.name)}}"))
     }
     rows.sort_by({ (a: (u64, str), b: (u64, str)) -> Ordering => b.0.cmp(a.0) })
     "[${std.text.join(rows.map({ r => r.1.clone() }), ",")}]"
@@ -77,6 +79,8 @@ fn create_chat(req: http.Request) -> str needs { World } fails { Fault, std.sys.
     let ask = body<NewChat>(req)?
     let wanted = ask.workspace.clone()
     let config = read_config()?
+    let project = read_project(ask.project)?
+    if !project.id.is_empty() { wanted = project.folder.clone() }
     if !ask.profile.is_empty() { let _ = config.profile(ask.profile)? }
     if !ask.kind.is_empty() && config.kind(ask.kind).name.is_empty() { fail Fault { message: "there is no kind called ${ask.kind}" } }
     let workspace = if !wanted.trim().is_empty() { wanted.trim().clone() } else if !source_dir().is_empty() { source_dir() } else { env_or("HOME", "/") }
@@ -85,7 +89,7 @@ fn create_chat(req: http.Request) -> str needs { World } fails { Fault, std.sys.
     if !(found.kind is .Dir) { fail Fault { message: "$workspace is not a folder" } }
     let id = "c${now_ms()}"
     std.sys.Fs.make_dir_all(std.path.join(chats_dir(), id))?
-    write_meta(id, Meta { title: "New chat", workspace: dir, created: now_ms(), profile: ask.profile.clone(), kind: ask.kind.clone() })?
+    write_meta(id, Meta { title: "New chat", workspace: dir, created: now_ms(), profile: ask.profile.clone(), kind: ask.kind.clone(), project: project.id.clone() })?
     "{\"id\":${js(id)}}"
 }
 
@@ -135,10 +139,36 @@ fn post_message(chat: str, req: http.Request) needs { World } fails { Fault, std
     start_turn(chat, false)?
 }
 
-fn post_decision(chat: str, req: http.Request) needs { World } fails { Fault, std.sys.IoError } {
+/// Puts rules that allow just this call in front of the project's others.
+fn always_allow(chat: str, request: str) needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let meta = read_meta(chat)?
+    let project = read_project(meta.project)?
+    if project.id.is_empty() { fail Fault { message: "only a project can keep a rule; this chat has none" } }
+    let events = read_events(chat)?
+    let e = events.find({ e => e.kind == "approval_request" && e.id == request }) ?? fail Fault { message: "there is no such question" }
+    let call = Call { id: "", name: e.name.clone(), input: e.input.clone() }
+    let script = if call.name == "shell" { arg_str(call.input, "script")? } else { "" }
+    let rules = rules_for_always(call.name, script, target_of(meta.workspace, all_tools()?, call))
+    if rules.is_empty() || needs_person(data_dir(), call) { fail Fault { message: "no rule can say exactly this; allow it once instead" } }
+    for r in project.rules { rules.push(r.clone()) }
+    project.rules = rules
+    save_project(move project)?
+}
+
+/// What the page shows of a project's knowledge.
+fn knowledge(project: Project) -> str needs { World } {
+    let skills = find_skills(project.folder, project).map({ s => "{\"name\":${js(s.name)},\"description\":${js(s.description)},\"dir\":${js(s.dir)}}" })
+    let rules = find_agent_rules(project.folder, project).map({ r => "{\"name\":${js(r.name)},\"path\":${js(r.path)},\"when\":${js(if r.always { "always" } else if r.globs.is_empty() { r.description.clone() } else { std.text.join(r.globs, ", ") })}}" })
+    let files = markdown_under(memory_dir(project), "", 0)
+    files.retain({ f => f != "INDEX.md" && !(project.id.is_empty() && f.starts_with("projects/")) })
+    "{\"skills\":[${std.text.join(skills, ",")}],\"rules\":[${std.text.join(rules, ",")}],\"memory\":${std.json.encode(files)}}"
+}
+
+fn post_decision(chat: str, req: http.Request) needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
     let a = body<PostedDecision>(req)?
-    if !is_id(a.id) || !one_of(a.decision, ["allow", "deny"]) { fail Fault { message: "bad decision" } }
-    write_atomic(chat_file(chat, "decisions/${a.id}"), a.decision)?
+    if !is_id(a.id) || !one_of(a.decision, ["allow", "deny", "always"]) { fail Fault { message: "bad decision" } }
+    if a.decision == "always" { always_allow(chat, a.id)? }
+    write_atomic(chat_file(chat, "decisions/${a.id}"), if a.decision == "deny" { "deny" } else { "allow" })?
 }
 
 /// Only this machine's own pages may talk to the server. The Host check stops DNS rebinding.
@@ -171,6 +201,14 @@ pub layer Web: http.App needs { World } {
         b.add(.Post, "/api/keys", 16)?
         b.add(.Post, "/api/chats/{id}/profile", 17)?
         b.add(.Get, "/web/{file}", 18)?
+        b.add(.Get, "/api/projects", 19)?
+        b.add(.Post, "/api/projects", 20)?
+        b.add(.Post, "/api/projects/remove", 21)?
+        b.add(.Post, "/api/knowledge", 22)?
+        b.add(.Post, "/api/memory/read", 23)?
+        b.add(.Post, "/api/memory/write", 24)?
+        b.add(.Post, "/api/memory/remove", 25)?
+        b.add(.Get, "/api/starter-rules", 26)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -262,6 +300,27 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
             if wanted != read_meta(chat)?.profile { move_profile(chat, wanted, "You switched this chat to $wanted.")? }
             json_response(200, "{}")
         }
+        19 => json_response(200, std.json.encode(read_projects()?)),
+        20 => {
+            save_project(body<Project>(req)?)?
+            json_response(200, "{}")
+        }
+        21 => {
+            remove_project(body<ProjectName>(req)?.id)?
+            json_response(200, "{}")
+        }
+        22 => json_response(200, knowledge(read_project(body<ProjectName>(req)?.id)?)),
+        23 => {
+            let m = body<MemoryFile>(req)?
+            json_response(200, "{\"text\":${js(memory_read(read_project(m.project)?, if m.project.is_empty() { "global" } else { "project" }, m.file)?)}}")
+        }
+        24 | 25 => {
+            let m = body<MemoryFile>(req)?
+            let text: Option<str> = if req.route_id() == 24 { .Some(m.text.clone()) } else { .None }
+            memory_change(read_project(m.project)?, if m.project.is_empty() { "global" } else { "project" }, m.file, text, m.about)?
+            json_response(200, "{}")
+        }
+        26 => json_response(200, std.json.encode(starter_rules())),
         18 => asset(req.param(0) ?? "")?,
         _ => error_response(404, "not found"),
     }

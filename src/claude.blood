@@ -90,7 +90,7 @@ pub struct ClaudeEnd { text: str, tokens: u64, over_limit: bool = false, moved: 
 /// Runs the SDK until it is done, or until the context passes `limit` tokens (0: no limit).
 /// With a `chat`, everything that happens goes into its log.
 pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, limit: u64) -> ClaudeEnd needs { World } fails { Fault, std.sys.IoError } {
-    let input = claude_input(ctx, ask.extra)
+    let input = claude_input(as_messages(ctx), ask.extra)
     let key = ask.key()
     let at = find_service()?
     wait_for_service(at)?

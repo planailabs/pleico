@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { symlinkSync, readFileSync, existsSync, writeFileSync } from "node:fs";
+import { symlinkSync, mkdirSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fakeMcp, sdkClient } from "../claude-service/fakes.mjs";
 import { cleanups, sleep, REVIEWER, fakeProvider, anthropic, verdict, isReview, start, startService } from "./helpers.mjs";
@@ -206,7 +206,7 @@ test("LLM profiles", { concurrency: true }, async (t) => {
       const [first, , second] = p.requests;
       assert.equal(first.url, "/v1/chat/completions");
       assert.equal(first.headers.authorization, "Bearer sk-stored");
-      assert.deepEqual(first.body.tools.map((x) => x.function.name), ["list_files", "read_file", "search", "shell"]);
+      assert.deepEqual(first.body.tools.map((x) => x.function.name), ["list_files", "load_skill", "memory_read", "memory_search", "read_file", "search", "shell"]);
       assert.match(first.body.messages[0].content, /You explore\./);
       assert.equal(first.body.reasoning_effort, undefined);
       assert.deepEqual(second.body.messages.slice(0, 2), first.body.messages);
@@ -286,6 +286,103 @@ test("LLM profiles", { concurrency: true }, async (t) => {
       const events = await s.idle();
       assert.deepEqual(events.map((e) => e.kind), ["user", "assistant", "approval", "tool_result", "notice", "compact", "assistant"]);
       assert.deepEqual(p.requests.map((r) => r.body.model), ["model-work", "model-judge", "model-scribe", "model-work"]);
+    }),
+  ]);
+});
+
+test("projects", { concurrency: true }, async (t) => {
+  /** A server with a project on its workspace, and a chat in it. */
+  async function inProject(env, more = {}) {
+    const s = await start(env);
+    const put = async (change) => { const r = await s.post("/api/projects", { id: "p", folder: s.workspace, ...more, ...change }); assert.equal(r.status, 200, r.error); };
+    await put({});
+    const { id } = await s.post("/api/chats", { project: "p" });
+    const run = async (text) => {
+      assert.equal((await s.post(`/api/chats/${id}/messages`, { text })).status, 202);
+      for (let i = 0; i < 250; i++) { const r = await s.get(`/api/chats/${id}/events/0`); if (!r.running || r.events.at(-1).kind === "approval_request") return r.events; await sleep(50); }
+      assert.fail("the turn did not end");
+    };
+    return { s, id, put, run };
+  }
+  const script = (text) => anthropic({ tool: { name: "shell", input: { script: text } } });
+  const last = (body) => body.messages.at(-1).content.at(-1);
+  const all = (body) => JSON.stringify(body.messages);
+
+  await Promise.all([
+    t.test("rules decide before the approver, and Always adds one", async () => {
+      const scripts = ["echo free", "echo free > f", "touch asked", "sudo true", "echo $(sudo true)"];
+      const p = await fakeProvider((body) => {
+        if (isReview(body)) return verdict("allow");
+        return last(body).type === "tool_result" ? anthropic({ text: "ok" }) : script(scripts[Number(/run (\d)/.exec(last(body).text)[1])]);
+      });
+      const rules = [{ action: "allow", tool: "shell", command: "echo *" }, { action: "deny", command: "sudo *" }, { action: "ask", command: "touch *" }];
+      const { s, id, run } = await inProject({ ANTHROPIC_BASE_URL: p.url }, { rules });
+      const kinds = (events) => events.slice(events.findLastIndex((e) => e.kind === "user") + 1).map((e) => e.kind);
+      assert.deepEqual(kinds(await run("run 0")), ["assistant", "tool_result", "assistant"]);
+      // A redirection takes it out of the rule's reach, so the approver looks at it.
+      assert.deepEqual(kinds(await run("run 1")), ["assistant", "approval", "tool_result", "assistant"]);
+      for (const n of [3, 4]) assert.match((await run(`run ${n}`)).findLast((e) => e.kind === "tool_result").text, /A rule of this project denies it/);
+      const asked = (await run("run 2")).at(-1);
+      assert.equal(asked.kind, "approval_request");
+      assert.equal((await s.post(`/api/chats/${id}/decisions`, { id: asked.id, decision: "always" })).status, 200);
+      for (let i = 0; i < 100 && (await s.get(`/api/chats/${id}/events/0`)).running; i++) await sleep(50);
+      assert.deepEqual((await s.get("/api/projects"))[0].rules[0], { action: "allow", tool: "shell", command: "touch asked", target: "" });
+      assert.deepEqual(kinds(await run("run 2")), ["assistant", "tool_result", "assistant"]);
+    }),
+
+    t.test("instructions, rules and skills reach the model once, and changes once more", async () => {
+      const p = await fakeProvider((body) => {
+        if (/look in sub/.test(last(body).text ?? "")) return anthropic({ tool: { name: "read_file", input: { path: "sub/a.txt" } } });
+        if (/use the skill/.test(last(body).text ?? "")) return anthropic({ tool: { name: "load_skill", input: { name: "greet" } } });
+        return anthropic({ text: "ok" });
+      });
+      const { s, run } = await inProject({ ANTHROPIC_BASE_URL: p.url });
+      const put = (file, text) => { mkdirSync(path.dirname(path.join(s.workspace, file)), { recursive: true }); writeFileSync(path.join(s.workspace, file), text); };
+      put("AGENTS.md", "TOP-RULES");
+      put("sub/AGENTS.md", "SUB-RULES");
+      put("sub/a.txt", "content");
+      put(".agents/skills/greet/SKILL.md", "---\nname: greet\ndescription: How to greet\n---\nSay SERVUS.");
+      const count = (text) => all(p.requests.at(-1).body).split(text).length - 1;
+      await run("hello");
+      assert.deepEqual([count("TOP-RULES"), count("SUB-RULES"), count("How to greet"), count("SERVUS")], [1, 0, 1, 0]);
+      await run("look in sub");
+      assert.deepEqual([count("TOP-RULES"), count("SUB-RULES")], [1, 1]);
+      put("AGENTS.md", "NEW-RULES");
+      await run("use the skill");
+      assert.deepEqual([count("TOP-RULES"), count("NEW-RULES"), count("SUB-RULES"), count("SERVUS")], [1, 1, 1, 1]);
+      // Every request extends the one before it.
+      const chat = p.requests.map((r) => r.body.messages);
+      for (let i = 1; i < chat.length; i++) {
+        const flat = (m) => m.flatMap((x) => (Array.isArray(x.content) ? x.content : [x.content]).map((c) => JSON.stringify([x.role, c])));
+        assert.deepEqual(flat(chat[i]).slice(0, flat(chat[i - 1]).length), flat(chat[i - 1]));
+      }
+    }),
+
+    t.test("memory carries over to the next chat of the project, and to no other", async () => {
+      const p = await fakeProvider((body) => (/remember/.test(last(body).text ?? "") ? anthropic({ tool: { name: "memory_write", input: { scope: "project", file: "topics/build.md", text: "use ninja", about: "how to BUILD" } } }) : anthropic({ text: "ok" })));
+      const { s, run } = await inProject({ ANTHROPIC_BASE_URL: p.url });
+      await run("remember");
+      const ask = async (chat) => { const { id } = await s.post("/api/chats", chat); await s.post(`/api/chats/${id}/messages`, { text: "hi" }); for (let i = 0; i < 100; i++) { const r = await s.get(`/api/chats/${id}/events/0`); if (!r.running && r.events.at(-1).kind === "assistant") break; await sleep(50); } return all(p.requests.at(-1).body); };
+      assert.match(await ask({ project: "p" }), /how to BUILD/);
+      assert.ok(!(await ask({ workspace: s.root })).includes("how to BUILD"));
+      assert.deepEqual((await s.post("/api/knowledge", { id: "p" })).memory, ["topics/build.md"]);
+      assert.equal((await s.post("/api/memory/read", { project: "p", file: "topics/build.md" })).text, "use ninja");
+      assert.equal((await s.post("/api/memory/read", { project: "p", file: "../../settings.md" })).status, 400);
+    }),
+
+    t.test("variables and settings of a project, and what is refused", async () => {
+      const p = await fakeProvider((body) => (isReview(body) ? verdict("allow") : last(body).type === "tool_result" ? anthropic({ text: "ok" }) : script("echo $FOO $GIT_PAGER")));
+      const { s, run } = await inProject({ ANTHROPIC_BASE_URL: p.url, FOO: "outer" }, { env: [{ name: "FOO", value: "in ner" }], default_action: "allow" });
+      const events = await run("go");
+      assert.match(events.find((e) => e.kind === "tool_result").text, /^in ner cat\n/);
+      assert.ok(!events.some((e) => e.kind === "approval"));
+      const bad = async (change) => assert.equal((await s.post("/api/projects", { id: "q", folder: s.root, ...change })).status, 400);
+      await bad({ folder: "/no/such" });
+      await bad({ folder: s.workspace });
+      await bad({ id: "../x" });
+      await bad({ devshell_attr: "x; rm" });
+      await bad({ rules: [{ action: "maybe", tool: "x" }] });
+      assert.equal((await s.post("/api/chats", { project: "q" })).status, 400);
     }),
   ]);
 });

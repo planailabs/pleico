@@ -24,6 +24,8 @@ nix flake check    # the browser tests as well; run it before you deploy a chang
 - **The log is the state.** Server and turns share only `chats/ID/`: `events.jsonl` is append-only, `lock` is held while a turn runs, `decisions/` holds the user's answers.
 - **Requests only grow at the end** (`context.blood`). Claude refuses replayed thinking if the history before it changed. Compacted history, and history from another model, goes in as text before the first message.
 - **Models** (`config.blood`, `provider.blood`): a profile names a provider, and a provider speaks one of four protocols. `Fault.fallback` marks errors that are the provider's trouble; only those move a turn to the fallback profile. Extra questions (approver, compaction) go through `ask_once`.
+- **Projects** (`project.blood`) and **policy** (`policy.blood`): rules come before the approver. The matcher doesn't try to understand shell syntax: only plain command lines can be allowed by a pattern, and any fragment is enough to ask or deny. Keep it that way.
+- **Knowledge** (`knowledge.blood`): `AGENTS.md`, rules, the skills list and the memory index are `context` events, logged once and again when they change. They are not in the system prompt, because every change there would cost the chat its native history.
 - **The page** (`web/`) is plain ES modules without a build step. Model output is only ever set as `textContent`.
 - [docs/ROADMAP.md](docs/ROADMAP.md) lists what is still to come from reagent. Tick things off in the commit that builds them.
 - **Approval** (`approve.blood`): reads inside the workspace are free, the rest goes to a reviewer model that sees only the user's messages and the call. Anything unclear goes to the user.

@@ -1,6 +1,7 @@
 // Chats: the list, the conversation, and sending.
 import { $, api, button, dialog, el, fill } from "./core.js";
 import { config, loadConfig } from "./settings.js";
+import { projects } from "./projects.js";
 
 let chats = [], chat = null, next = 0, running = false, live = null, generation = 0, last = "", quiet = 0, cost = 0;
 const open = new Map(); // approval id -> its box
@@ -35,8 +36,8 @@ function render(e) {
     case "approval_request": {
       const box = el("div", "ask");
       box.append(el("p", "", `Allow ${e.name}?`), el("p", "note", e.text ?? ""), el("pre", "", pretty(e.input ?? "")));
-      for (const decision of ["allow", "deny"]) {
-        const b = el("button", decision === "allow" ? "main" : "", decision === "allow" ? "Allow" : "Deny");
+      for (const decision of ["allow", "deny", ...(current()?.project ? ["always"] : [])]) {
+        const b = el("button", decision === "allow" ? "main" : "", { allow: "Allow", deny: "Deny", always: "Always allow this" }[decision]);
         b.style.marginRight = "8px";
         b.onclick = () => attempt(() => api(`/chats/${chat}/decisions`, { id: e.id, decision }));
         box.append(b);
@@ -50,6 +51,7 @@ function render(e) {
       return el("div", e.error ? "note bad" : "note", e.text);
     }
     case "compact": return fold("Conversation compacted. The model now sees this summary and the most recent messages.", e.text);
+    case "context": return fold(e.text ? `Read: ${e.name}` : `No longer applies: ${e.name}`, e.text ?? "");
     case "profile": case "notice": return el("div", "note", e.text);
     case "error": {
       const box = el("div", "bad", e.text + " ");
@@ -108,7 +110,7 @@ function select(id) {
 }
 
 const current = () => chats.find((c) => c.id === chat);
-const profileOf = (c) => c?.profile || config.kinds.find((k) => k.name === c?.kind)?.profile || config.default_profile;
+const profileOf = (c) => c?.profile || config.kinds.find((k) => k.name === c?.kind)?.profile || projects.find((p) => p.id === c?.project)?.profile || config.default_profile;
 const windowOf = () => config.profiles.find((p) => p.name === profileOf(current()))?.context_window ?? 1000000;
 
 function drawChats() {
@@ -116,13 +118,16 @@ function drawChats() {
   $("where").textContent = c ? c.workspace + (c.kind ? ` · ${c.kind}` : "") : "No chat selected";
   $("profile").hidden = !c;
   if (c && document.activeElement !== $("profile")) fill($("profile"), config.profiles.map((p) => p.name), profileOf(c));
-  $("chats").replaceChildren(...chats.map((c) => {
+  const draw = (c) => {
     const b = el("button", "chat", (c.running ? "● " : "") + c.title);
     b.title = c.workspace;
     b.setAttribute("aria-current", c.id === chat);
     b.onclick = () => select(c.id);
     return b;
-  }));
+  };
+  const known = projects.filter((p) => chats.some((c) => c.project === p.id));
+  const loose = chats.filter((c) => !known.some((p) => p.id === c.project));
+  $("chats").replaceChildren(...known.flatMap((p) => [el("h2", "", p.name), ...chats.filter((c) => c.project === p.id).map(draw)]), ...(known.length && loose.length ? [el("h2", "", "Other folders")] : []), ...loose.map(draw));
 }
 
 async function loadChats() { chats = await api("/chats"); drawChats(); }
@@ -130,7 +135,7 @@ async function loadChats() { chats = await api("/chats"); drawChats(); }
 export function redraw() { drawChats(); }
 
 const newDialog = dialog("new-dialog", async (form) => {
-  const { id } = await api("/chats", { workspace: form.workspace.value, profile: form.profile.value, kind: form.kind.value });
+  const { id } = await api("/chats", { workspace: form.workspace.value, profile: form.profile.value, kind: form.kind.value, project: form.project.value });
   form.reset();
   await loadChats();
   select(id);
@@ -139,9 +144,15 @@ const newDialog = dialog("new-dialog", async (form) => {
 });
 $("new").onclick = () => {
   const form = newDialog.querySelector("form");
+  fill(form.project, [["", "None, just a folder"], ...projects.map((p) => [p.id, p.name])], current()?.project ?? "");
+  const defaultProfile = () => config.kinds.find((k) => k.name === form.kind.value)?.profile || projects.find((p) => p.id === form.project.value)?.profile || config.default_profile;
   fill(form.kind, [["", "Any work"], ...config.kinds.map((k) => [k.name, k.description ? `${k.name}: ${k.description}` : k.name])]);
   fill(form.profile, [["", `Default (${config.default_profile})`], ...config.profiles.map((p) => p.name)]);
-  form.kind.onchange = () => { form.profile.options[0].textContent = `Default (${config.kinds.find((k) => k.name === form.kind.value)?.profile || config.default_profile})`; };
+  form.kind.onchange = form.project.onchange = () => {
+    form.profile.options[0].textContent = `Default (${defaultProfile()})`;
+    $("folder-field").hidden = !!form.project.value;
+  };
+  form.project.onchange();
   newDialog.showModal();
 };
 $("profile").onchange = () => attempt(async () => { await api(`/chats/${chat}/profile`, { profile: $("profile").value }); await loadChats(); });
@@ -158,9 +169,10 @@ $("send").onsubmit = async (ev) => {
 };
 $("text").onkeydown = (ev) => { if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); $("send").requestSubmit(); } };
 
-export async function start() {
+export async function start(loadMore) {
   await attempt(async () => {
     await loadConfig();
+    await loadMore();
     await loadChats();
     const wanted = location.hash.slice(1);
     if (chats.some((c) => c.id === wanted)) select(wanted); else if (chats.length) select(chats[0].id);

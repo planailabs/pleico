@@ -14,7 +14,7 @@ pub struct Fault {
 
 /// One line of a chat's log. Unused fields are left out of the JSON.
 ///
-/// kinds: user, assistant, tool_result, approval_request, approval, session, compact, profile, notice, error
+/// kinds: user, context, assistant, tool_result, approval_request, approval, session, compact, profile, notice, error
 @derive(std.Json)
 pub struct Event {
     kind: str,
@@ -47,6 +47,8 @@ pub struct Meta {
     /// Empty: the kind's, else the default.
     profile: str = "",
     kind: str = "",
+    /// Empty: just the workspace folder.
+    project: str = "",
 }
 
 pub fn one_of(s: str, options: Vec<str>) -> bool { options.contains(s) }

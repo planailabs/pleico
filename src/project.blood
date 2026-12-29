@@ -1,0 +1,101 @@
+/// Projects: a folder with settings for the work in it. Kept in `projects.json`; only the server
+/// writes it.
+namespace pleico
+
+@derive(std.Json)
+pub struct Variable { name: str, value: str }
+
+@derive(std.Json)
+pub struct Project {
+    /// Empty: no project, just a folder.
+    id: str,
+    name: str = "",
+    folder: str = "",
+    /// Empty: by the kind of work, else the default.
+    profile: str = "",
+    /// What a call that no rule covers gets: auto, allow, ask or deny.
+    default_action: str = "auto",
+    rules: Vec<Rule> = [],
+    env: Vec<Variable> = [],
+    /// auto (when the folder has a flake.nix), on, off
+    devshell: str = "auto",
+    /// Another dev shell than the flake's default.
+    devshell_attr: str = "",
+    /// central (in the state folder) or repo (in `.pleico/memory`, to be committed)
+    memory: str = "central",
+}
+
+fn projects_file() -> str needs { std.sys.Env } { std.path.join(data_dir(), "projects.json") }
+
+pub fn read_projects() -> Vec<Project> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
+    if !std.sys.Fs.exists(projects_file())? { return [] }
+    let text = std.sys.Fs.read_text(projects_file())?
+    std.json.decode<Vec<Project>>(text) catch { b => fail Fault { message: "projects.json is damaged: ${b.format()}" } }
+}
+
+/// The project with an id; the empty id is no project.
+pub fn read_project(id: str) -> Project needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
+    if id.is_empty() { return Project { id: "" } }
+    read_projects()?.find({ p => p.id == id }) ?? fail Fault { message: "there is no project called $id" }
+}
+
+pub fn Project.validate(p: Project, c: Config) fails { Fault } {
+    if !is_id(p.id) || p.id.len() > 40 { fail Fault { message: "a project's id may have lowercase letters, digits and dashes" } }
+    if !p.profile.is_empty() { let _ = c.profile(p.profile)? }
+    if !one_of(p.default_action, ["auto", "allow", "ask", "deny"]) { fail Fault { message: "unknown default action ${p.default_action}" } }
+    if !one_of(p.devshell, ["auto", "on", "off"]) { fail Fault { message: "the dev shell is auto, on or off" } }
+    if !one_of(p.memory, ["central", "repo"]) { fail Fault { message: "the memory is central or in the repo" } }
+    for i in 0..p.devshell_attr.len() {
+        let b = p.devshell_attr.byte(i)
+        if !(is_id(p.devshell_attr[i..i + 1]) || (b >= 'A' && b <= 'Z') || b == '_' || b == '.') { fail Fault { message: "the dev shell's name has characters it can't have" } }
+    }
+    for v in p.env { if v.name.is_empty() || v.name.contains("=") { fail Fault { message: "a variable needs a name without =" } } }
+    for r in p.rules { r.validate()? }
+}
+
+/// Adds or replaces a project. `folder` is resolved, and may belong to one project only.
+pub fn save_project(move p: Project) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
+    p.validate(read_config()?)?
+    let typed = p.folder.clone()
+    p.folder = std.sys.Fs.resolve(typed) catch { _ => fail Fault { message: "there is no folder $typed" } }
+    let found = std.sys.Fs.stat(p.folder) catch { _ => fail Fault { message: "there is no folder $typed" } }
+    if !(found.kind is .Dir) { fail Fault { message: "$typed is not a folder" } }
+    if p.name.trim().is_empty() { p.name = p.id.clone() }
+    let all = read_projects()?
+    for other in all { if other.id != p.id && other.folder == p.folder { fail Fault { message: "${p.folder} already belongs to ${other.name}" } } }
+    let at = all.find_index({ o => o.id == p.id })
+    match at {
+        .Some(i) => all[i] = p,
+        .None => all.push(move p),
+    }
+    write_atomic(projects_file(), std.json.encode(all))?
+}
+
+/// Forgets a project. Its folder, chats and memory stay.
+pub fn remove_project(id: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
+    let all = read_projects()?
+    all.retain({ p => p.id != id })
+    write_atomic(projects_file(), std.json.encode(all))?
+}
+
+/// A bash command in a project's surroundings: its variables, and its dev shell if it has one.
+pub fn project_shell(p: Project, dir: str, script: str, devshell: bool) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+    let has_flake = std.sys.Fs.exists(std.path.join(p.folder, "flake.nix")) ?? false
+    let inside = devshell && !p.id.is_empty() && (p.devshell == "on" || (p.devshell == "auto" && has_flake))
+    let flake = if p.devshell_attr.is_empty() { p.folder.clone() } else { "${p.folder}#${p.devshell_attr}" }
+    let cmd = if inside {
+        command("nix", ["--extra-experimental-features", "nix-command flakes", "develop", flake, "--command", "bash", "-c", script.clone()])
+    } else {
+        command("bash", ["-c", script.clone()])
+    }
+    let env = tool_env()
+    for v in p.env {
+        env.retain({ e => !e.starts_with("${v.name}=") })
+        env.push("${v.name}=${v.value}")
+    }
+    // Nothing may wait for somebody at a terminal.
+    for quiet in ["PAGER=cat", "GIT_PAGER=cat", "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0"] { env.push(quiet.clone()) }
+    cmd.env = .Some(env)
+    cmd.cwd = dir.clone()
+    cmd
+}

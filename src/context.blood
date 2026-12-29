@@ -52,10 +52,13 @@ pub fn build_context(events: Vec<Event>, key: str) -> Context {
     }
     // History up to the last foreign assistant event, with its tool results, becomes text.
     let base = start
+    let after_foreign = false
     for i in start..events.len() {
         let e = events[i]
-        let foreign = e.kind == "assistant" && e.by != key
-        if foreign || (e.kind == "tool_result" && base == i && i > start) { base = i + 1 }
+        if e.kind == "assistant" { after_foreign = e.by != key }
+        if e.kind == "user" { after_foreign = false }
+        // Results and approvals belong to the calls before them.
+        if after_foreign { base = i + 1 }
     }
     if base > start {
         prefix.push("<earlier_conversation>\nAn earlier part of this conversation, handled by another model:\n\n")
@@ -65,7 +68,7 @@ pub fn build_context(events: Vec<Event>, key: str) -> Context {
     let items: Vec<Event> = []
     for i in base..events.len() {
         let e = events[i]
-        if e.kind == "user" || e.kind == "assistant" || e.kind == "tool_result" || e.kind == "session" { items.push(e.clone()) }
+        if one_of(e.kind, ["user", "assistant", "tool_result", "session", "context"]) { items.push(e.clone()) }
     }
     Context { prefix, items }
 }
@@ -85,7 +88,7 @@ pub fn context_tokens(events: Vec<Event>) -> u64 {
         if e.kind == "assistant" && e.tokens > 0 {
             counted = e.tokens
             chars = 0
-        } else if e.kind == "user" || e.kind == "tool_result" || e.kind == "assistant" {
+        } else if e.kind == "user" || e.kind == "context" || e.kind == "tool_result" || e.kind == "assistant" {
             chars += e.text.len() + e.raw.len()
         }
     }
@@ -153,6 +156,45 @@ test "another model's history becomes text, and the prefix stays stable as the c
     events.push(Event { kind: "user", text: "more" })
     let after = build_context(events, "b/n")
     assert after.prefix == before.prefix && after.items.len() == 3
+}
+
+test "a handover right after an approved call takes the result along" {
+    let events: Vec<Event> = [
+        Event { kind: "user", text: "hi" },
+        Event { kind: "assistant", by: "a/m", calls: [Call { id: "1", name: "shell", input: "{}" }] },
+        Event { kind: "approval", text: "ok" },
+        Event { kind: "tool_result", id: "1", name: "shell", text: "out" },
+        Event { kind: "profile", name: "b" },
+    ]
+    let c = build_context(events, "b/n")
+    assert c.items.is_empty() && c.prefix.contains("out")
+}
+
+/// Context events are messages to every provider. They are logged after the user's message they
+/// came with, but go right before it, so that the user has the last word.
+pub fn as_messages(ctx: Context) -> Context {
+    let out: Vec<Event> = []
+    let user: Option<Event> = .None
+    for e in ctx.items {
+        if e.kind == "context" {
+            let text = if e.text.is_empty() { "(This no longer applies.)" } else { e.text.clone() }
+            out.push(Event { kind: "user", text: "<context name=${js(e.name)}>\n$text\n</context>" })
+            continue
+        }
+        if user is .Some(u) { out.push(u.clone()) }
+        user = .None
+        if e.kind == "user" { user = .Some(e.clone()) } else { out.push(e.clone()) }
+    }
+    if user is .Some(u) { out.push(u.clone()) }
+    Context { prefix: ctx.prefix.clone(), items: out }
+}
+
+test "context goes before the message it came with, and stays there" {
+    let say = Event { kind: "user", text: "U1" }
+    let know = Event { kind: "context", name: "n", text: "C1" }
+    let items: Vec<Event> = [say, know, Event { kind: "assistant", text: "A" }, Event { kind: "context", name: "n", text: "" }, Event { kind: "user", text: "U2" }]
+    let m = as_messages(Context { prefix: "", items }).items
+    assert m.len() == 5 && m[0].text.contains("C1") && m[1].text == "U1" && m[2].text == "A" && m[3].text.contains("no longer") && m[4].text == "U2"
 }
 
 test "compaction triggers at 80 percent, and not twice in a row" {
