@@ -1,7 +1,7 @@
 # The page in a real browser. Not part of the package, so that a deploy doesn't need Chromium.
 { lib, runCommand, pleico, nodejs_22, ripgrep, git, chromium, makeFontsConf, dejavu_fonts }:
 runCommand "pleico-browser-check" {
-  src = lib.fileset.toSource { root = ../.; fileset = lib.fileset.unions [ ../test ../web ]; };
+  src = lib.fileset.toSource { root = ../.; fileset = lib.fileset.unions [ ../test ../web ../skills ]; };
   nativeBuildInputs = [ nodejs_22 ripgrep git ];
   PLEICO_BIN = "${pleico}/libexec/pleico";
   PLEICO_CHROMIUM = lib.getExe chromium;
@@ -10,6 +10,6 @@ runCommand "pleico-browser-check" {
   export HOME=$TMPDIR
   cp -r $src/* .
   ln -s ${pleico.claudeService} claude-service
-  node --test test/browser.test.mjs test/*-browser.test.mjs
+  node --test test/*browser.test.mjs
   touch $out
 ''

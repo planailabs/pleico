@@ -40,6 +40,8 @@
       <input name="workspace" placeholder="Leave empty for pleico's own source">
     </label>
     <label id="worktree-field" hidden>Worktree <select name="worktree"></select></label>
+    <label>Start from a template <select name="template"></select></label>
+    <div id="template-fields"></div>
     <label>Kind of work <select name="kind"></select></label>
     <label>Model profile <select name="profile"></select></label>
     <details><summary>Budget</summary>
@@ -48,7 +50,7 @@
       <label>Minutes <input name="minutes" type="number" min="0" placeholder="The project's, or no limit"></label>
     </details>
     <p class="bad" role="alert"></p>
-    <div class="row"><button value="cancel" formnovalidate>Cancel</button><button class="main" value="ok">Create</button></div>
+    <div class="row"><button type="button" id="new-design">Design a prompt</button><button value="cancel" formnovalidate>Cancel</button><button class="main" value="ok">Create</button></div>
   </form>
 </dialog>
 <dialog id="mcp-dialog" aria-labelledby="mcp-title">

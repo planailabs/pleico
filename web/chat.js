@@ -5,6 +5,7 @@ import { projects } from "./projects.js";
 import { openJobs } from "./jobs.js";
 import { diffView, postDiff, showDiff } from "./diff.js";
 import { listWorktrees } from "./worktrees.js";
+import { designForm, openProposal, templateForm } from "./library.js";
 
 let chats = [], chat = null, next = 0, running = false, live = null, generation = 0, cost = 0, task = {}, todo = [], used = 0;
 const open = new Map(); // approval id -> its box
@@ -190,6 +191,7 @@ function drawTask() {
   if (["done", "failed", "cancelled", "paused", "stopped"].includes(task.state)) actions.push(act("Clone", "clone"));
   if (task.branch) actions.push(button("Changes", () => showChanges(busy)));
   $("branch").textContent = task.branch ? `on ${task.branch}, for ${task.base}` : "";
+  if (current()?.origin === "design" && task.state === "done") actions.push(button("Proposal", () => attempt(() => openProposal(chat)), "main"));
   if (task.state) actions.push(button("Jobs", () => openJobs(chat)), button("Budget", editBudget), button("Rename", rename));
   $("task-actions").replaceChildren(...actions);
   const pinned = [];
@@ -236,17 +238,23 @@ async function loadChats() { chats = await api("/chats"); drawChats(); }
 
 export function redraw() { drawChats(); }
 
+export async function openChat(id) { await loadChats(); select(id); }
+
+// The templates of the chosen project, and what reads the chosen one's form.
+let templates = [], filled = () => ({});
+
 const newDialog = dialog("new-dialog", async (form) => {
-  const { id } = await api("/chats", { workspace: form.workspace.value, profile: form.profile.value, kind: form.kind.value, project: form.project.value, worktree: form.worktree.value, budget: { tokens: Number(form.tokens.value), cost: Number(form.cost.value), minutes: Number(form.minutes.value) } });
+  const { id } = await api("/chats", { ...filled(), workspace: form.workspace.value, profile: form.profile.value, kind: form.kind.value, project: form.project.value, worktree: form.worktree.value, budget: { tokens: Number(form.tokens.value), cost: Number(form.cost.value), minutes: Number(form.minutes.value) } });
   form.reset();
   await loadChats();
   select(id);
   $("text").disabled = false;
   $("text").focus();
 });
-$("new").onclick = () => {
+/** Opens the dialog for a new chat; `wanted` may name a project and a template to start from. */
+export function openNew(wanted = {}) {
   const form = newDialog.querySelector("form");
-  fill(form.project, [["", "None, just a folder"], ...projects.map((p) => [p.id, p.name])], current()?.project ?? "");
+  fill(form.project, [["", "None, just a folder"], ...projects.map((p) => [p.id, p.name])], wanted.project ?? current()?.project ?? "");
   const defaultProfile = () => config.kinds.find((k) => k.name === form.kind.value)?.profile || projects.find((p) => p.id === form.project.value)?.profile || config.default_profile;
   fill(form.kind, [["", "Any work"], ...config.kinds.map((k) => [k.name, k.description ? `${k.name}: ${k.description}` : k.name])]);
   fill(form.profile, [["", `Default (${config.default_profile})`], ...config.profiles.map((p) => p.name)]);
@@ -263,10 +271,39 @@ $("new").onclick = () => {
     fill(form.worktree, [["", "None, the project's folder"], ...list.map((w) => [w.name, `${w.name} (${w.branch})${w.exclusive ? ", one task at a time" : ""}`])]);
     $("worktree-field").hidden = false;
   };
-  form.project.onchange = () => { form.kind.onchange(); offerWorktrees().catch((e) => { newDialog.querySelector("[role=alert]").textContent = e.message; }); };
-  form.project.onchange();
+  const alert = newDialog.querySelector("[role=alert]");
+  const worktrees = () => offerWorktrees().catch((e) => { alert.textContent = e.message; });
+  const choose = () => {
+    const t = templates[form.template.value];
+    filled = templateForm($("template-fields"), t);
+    // One that is for another project means that project.
+    if (t?.project && t.project !== form.project.value) { form.project.value = t.project; form.kind.onchange(); worktrees(); }
+  };
+  const load = async (name) => {
+    const project = form.project.value;
+    alert.textContent = "";
+    templates = [];
+    fill(form.template, [["", "Nothing"]]);
+    choose();
+    try {
+      const found = await api("/templates", { id: project });
+      if (project !== form.project.value) return;
+      templates = found;
+      fill(form.template, [["", "Nothing"], ...templates.map((t, i) => [String(i), `${t.name}${t.project && t.project !== project ? ` (${t.project})` : ""}: ${t.problem ? "broken" : t.description}`])]);
+      const at = templates.findIndex((t) => t.name === name);
+      if (at >= 0) form.template.value = String(at);
+      choose();
+    } catch (e) { alert.textContent = e.message; }
+  };
+  form.template.onchange = choose;
+  form.project.onchange = () => { form.kind.onchange(); load(); worktrees(); };
+  $("new-design").onclick = () => designForm({ project: form.project.value, workspace: form.workspace.value });
+  form.kind.onchange();
+  load(wanted.template);
+  worktrees();
   newDialog.showModal();
-};
+}
+$("new").onclick = () => openNew();
 $("profile").onchange = () => attempt(async () => { await api(`/chats/${chat}/profile`, { profile: $("profile").value }); await loadChats(); });
 
 $("compact").onclick = () => attempt(() => api(`/chats/${chat}/compact`, {}));

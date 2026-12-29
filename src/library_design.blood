@@ -1,0 +1,75 @@
+/// The designer: a task that only reads and asks, and ends with a proposal of a prompt and settings
+/// for a goal. The user changes it, starts it or keeps it as a template; a task that asked for it gets
+/// it as the report of a subtask. A task is one by its origin, `design`.
+namespace pleico
+
+const DESIGNER: str = r#"You are the designer: a guide more than a writer of prompts. From the rough goal in the first message, work out with the user what they actually want done, and end with a prompt for the task that will do it. Don't do the work itself; you can only read and ask.
+
+1. Load the skill pleico-prompts, which says what makes a prompt clear. Read what bears on the goal: the code, the instructions, the memory, earlier tasks.
+2. Ask with the tool ask what changes the result and what you can't find out: one question at a time, each with two to four likely answers. Point out what the user may not have thought of: risks, checks that show it is done, what must not change. Ten questions at most, fewer if you can. If they tell you to decide, or to propose now, do so. If the goal came from another task, ask only what neither it nor the project tells you.
+3. End with a short note on what you assumed, and then the proposal as the last ```json block of your answer:
+
+{"title": "a few words", "prompt": "the whole prompt", "kind": "", "profile": "", "skills": [], "budget": {"tokens": 0, "cost": 0, "minutes": 0}}
+
+kind, profile and skills only by names that exist, and empty when the usual ones will do; a budget of 0 is no limit. If the user wants something changed afterwards, answer with a whole new proposal."#
+
+/// What a design task may do, and its instructions.
+pub fn design_kind() -> Kind {
+    Kind { name: "design", prompt: DESIGNER, tools: ["read_file", "list_files", "search", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_list", "task_title", "template_list", "source_*"] }
+}
+
+pub fn start_design(goal: str, project: str, workspace: str, profile: str, parent: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    if goal.trim().is_empty() { fail Fault { message: "say what you want done" } }
+    create_task(NewTask { title: "Design: ${one_line(goal, 60)}", prompt: goal.clone(), project: project.clone(), workspace: workspace.clone(), profile: profile.clone() }, "design", parent)?
+}
+
+/// The last ```json block with a prompt in it. The JSON is read to its own end, because a prompt may
+/// have fences of its own.
+pub fn find_proposal(text: str) -> Option<std.json.Value> {
+    let fence = "```json"
+    let end = text.len()
+    while true {
+        let at = text[0..end].rfind(fence) catch { _ => break }
+        end = at
+        let bytes = std.bytes.of_str(text[at + fence.len()..text.len()])
+        let raw = std.json.Cursor.new(bytes.view_of()).raw() catch { _ => continue }
+        let v = std.json.Value.parse_bytes(raw) catch { _ => continue }
+        if !word(v, "prompt").trim().is_empty() { return .Some(v) }
+    }
+    .None
+}
+
+/// A design task's latest proposal, ready to start; what it names but doesn't exist is left out.
+pub fn proposal_of(chat: str) -> NewTask needs { World } fails { Fault, std.sys.IoError } {
+    let m = meta_of(chat)?
+    if m.origin != "design" { fail Fault { message: "this task designs nothing" } }
+    let found: Option<std.json.Value> = .None
+    for e in read_events(chat)? { if e.kind == "assistant" && find_proposal(e.text) is .Some(v) { found = .Some(v) } }
+    let v = found ?? fail Fault { message: "there is no proposal yet; ask the task to end with one" }
+    let config = read_config()?
+    let project = read_project(m.project)?
+    let known = find_skills(m.workspace, project)
+    let skills = words(v, "skills")
+    skills.retain({ s => known.find_index({ k => k.name == s }).is_some() })
+    let kind = word(v, "kind")
+    let profile = word(v, "profile")
+    let b = v.get("budget") ?? .Null
+    NewTask {
+        title: word(v, "title"), prompt: word(v, "prompt"), project: m.project.clone(), workspace: m.workspace.clone(), skills,
+        kind: if config.kind(kind).name.is_empty() { "" } else { kind }, profile: if (try config.profile(profile)) is .Ok(_) { profile } else { "" },
+        budget: Budget { tokens: (b.get("tokens") ?? .Null).as_u64() ?? 0, cost: std.num.max((b.get("cost") ?? .Null).as_f64() ?? 0.0, 0.0), minutes: (b.get("minutes") ?? .Null).as_u64() ?? 0 },
+    }
+}
+
+test "a proposal is found whatever its text holds, and the last one counts" {
+    let text = "I looked.\n```json\n{\"prompt\": \"old\"}\n```\nBetter:\n```json\n{\"title\": \"T\", \"prompt\": \"Run\\n```sh\\nx\\n```\\nor\\n```json\\n{}\\n```\"}\n```\nLike this:\n```json\n{\"a\": 1}\n```"
+    let v = find_proposal(text) ?? .Null
+    assert word(v, "title") == "T" && word(v, "prompt").contains("```sh\nx\n```")
+    assert find_proposal("none").is_none() && find_proposal("```json\nnot json\n```").is_none() && find_proposal("```json").is_none()
+}
+
+test "a designer only reads and asks" {
+    let k = design_kind()
+    for t in ["read_file", "ask", "source_read", "template_list"] { assert k.allows(t) }
+    for t in ["shell", "write_file", "memory_write", "task_spawn", "prompt_design", "deploy", "job_start", "srv__tool"] { assert !k.allows(t) }
+}

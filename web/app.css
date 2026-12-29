@@ -76,3 +76,6 @@ nav .chat .state { color: var(--accent); }
 .diff .hunk { color: var(--dim); }
 .warning { border: 2px solid var(--bad); border-radius: 8px; padding: 10px 14px; margin: 6px 0 10px; }
 .warning p { margin: 0 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+dialog label.check { margin: 0; }
+dialog section > header select { width: auto; margin: 0; }
+dialog section > header h3 { flex: 1; }

@@ -25,6 +25,7 @@ const fields = (isNew) => [
   { key: "memory", label: "Memory", type: "select", options: [["central", "Kept by pleico"], ["repo", "In .pleico/memory, to commit"]] },
   { key: "merge", label: "Merging a task's branch", type: "select", options: [["review", "A reviewer decides, and asks me if unsure"], ["approve", "Ask me"], ["auto", "Without asking"]] },
   { key: "worktrees", label: "Worktrees", type: "select", options: [["central", "Kept by pleico"], ["repo", "In .worktrees, hidden from git status"]] },
+  { key: "checks", label: "Calls that repeat themselves, or throw away work unseen", type: "select", options: [["refuse", "Refuse"], ["warn", "Run them with a warning to the model"], ["off", "Don't check"]] },
   { key: "daily_cost", label: "Cost per day in $", type: "price", hint: "0: no limit. Once reached, no more turns start until midnight UTC" },
   { key: "max_tasks", label: "Tasks at once", type: "number", hint: "0: no limit" },
   { key: "budget.tokens", label: "Budget of a task: tokens", type: "number", hint: "0: no limit" },
@@ -35,7 +36,7 @@ const fields = (isNew) => [
 ];
 
 async function edit(project) {
-  const item = project ?? { id: "", name: "", folder: "", profile: "", default_action: "auto", rules: await api("/starter-rules"), env: [], devshell: "auto", devshell_attr: "", memory: "central", merge: "review", worktrees: "central", budget: { tokens: 0, cost: 0, minutes: 0 }, daily_cost: 0, max_tasks: 0 };
+  const item = project ?? { id: "", name: "", folder: "", profile: "", default_action: "auto", rules: await api("/starter-rules"), env: [], devshell: "auto", devshell_attr: "", memory: "central", merge: "review", worktrees: "central", checks: "refuse", budget: { tokens: 0, cost: 0, minutes: 0 }, daily_cost: 0, max_tasks: 0 };
   editItem(project ? `Edit project ${project.name}` : "New project", fields(!project), item, async (out) => {
     if (!project && projects.some((p) => p.id === out.id)) throw new Error(`There already is a project called ${out.id}.`);
     await api("/projects", out);

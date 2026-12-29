@@ -270,9 +270,9 @@ test("a task's own worktree", { concurrency: true }, async (t) => {
       const spawn = (prompt) => ["task_spawn", { title: prompt, prompt }];
       const waitFor = (all) => ["task_wait", { task: [...all.matchAll(/Started subtask (\S+)\. /g)].at(-1)[1] }];
       const w = await setup({
-        SUB1: [["shell", { script: `sleep 1; pwd; echo s > sub.txt` }], "sub one"],
+        SUB1: [["shell", { script: `until [ -e "$(git rev-parse --git-dir)/released" ]; do sleep 0.1; done; pwd; echo s > sub.txt` }], "sub one"],
         SUB2: [["worktree_start"], work("n", "nested.txt"), merge(), "sub two"],
-        go: [["worktree_start"], work(), spawn("SUB1"), merge(), waitFor, ["shell", { script: `${COMMIT} sub` }], spawn("SUB2"), waitFor, merge(), "ok"],
+        go: [["worktree_start"], work(), spawn("SUB1"), merge(), ["shell", { script: 'touch "$(git rev-parse --git-dir)/released"' }], waitFor, ["shell", { script: `${COMMIT} sub` }], spawn("SUB2"), waitFor, merge(), "ok"],
       }, { project: { merge: "auto", worktrees: "repo" } });
       const id = await w.add("go");
       const r = await w.ended(id);

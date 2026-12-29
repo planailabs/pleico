@@ -1,0 +1,38 @@
+---
+name: pleico-projects
+description: pleico's projects and their rules for tool calls - allow, ask, deny, how command lines are matched, the approver, the checks for loops, the environment and dev shell.
+---
+
+# Projects
+
+A project is a folder with settings. The user makes and changes them under Projects; a task can't change its own. A chat without a project works in a plain folder with the defaults.
+
+- **Model profile** and **budget** for tasks that don't bring their own, a **price per day**, and how many tasks run at once.
+- **Environment:** variables for every command. The agent can read them, so they are not for secrets.
+- **Nix dev shell:** commands run in it if the folder has a `flake.nix` (auto), always, or never. A single call can go without: `devshell: false`.
+- **Memory:** kept by pleico, or in `.pleico/memory` to be committed.
+- **Merges** of worktrees: decided by a reviewing task, by the user, or not at all (auto).
+
+## Rules
+
+The first rule that fits decides: `allow`, `auto` (the reviewer model), `ask` (the user) or `deny`. Without one, the project's default does. A rule has patterns in which `*` stands for anything:
+
+- `tool`: `shell`, `*_file`, `github__*`. Background jobs and terminals go by the shell's rules.
+- `command`: compared with each command in a command line.
+- `target`: a file's path (relative inside the workspace), or an MCP server's URL.
+
+A command line is **allowed** only if it is plain (no substitution, grouping, escapes or redirection) and every command in it is allowed: `cargo test && curl x` is not covered by `cargo *`. To **ask** or **deny**, one fragment anywhere is enough. "Always allow this" on a question adds a rule for exactly that call.
+
+## Checks
+
+Before the rules, calls that change something are checked against what the task did before:
+
+- the same call a fourth time in a row: a loop;
+- the same call among the last three, if it worked. Not commands, merges and the like, where doing it again is normal;
+- throwing something away (`rm`, `git reset --hard`, `git clean`, a forced push, removing memory) before anything was read.
+
+A project refuses these (the default), runs them with a warning in the result, or doesn't check. A new message of the user clears the first two.
+
+## For the agent
+
+A declined call is an answer, not an obstacle. Don't look for another way to the same effect: say what you wanted and why, or find an approach that respects the reason. One clear command is judged better than a long chain.

@@ -168,8 +168,8 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_spawn",
-            description: "Hand a self-contained piece of work to a subtask that runs beside you. It sees nothing of this conversation, so the prompt has to say everything: the goal, what is known, where to look, what to report. Its report comes to you as a message. kind is one of the kinds of work: explore, review, code, research or the user's own.",
-            schema: r#"{"type":"object","properties":{"title":{"type":"string"},"prompt":{"type":"string"},"kind":{"type":"string"},"profile":{"type":"string"},"project":{"type":"string","description":"Another project than this one"},"skills":{"type":"array","items":{"type":"string"}},"budget":{"type":"object","properties":{"tokens":{"type":"integer"},"cost":{"type":"number"},"minutes":{"type":"integer"}}}},"required":["title","prompt"]}"#,
+            description: "Hand a self-contained piece of work to a subtask that runs beside you. It sees nothing of this conversation, so the prompt has to say everything: the goal, what is known, where to look, what to report. Its report comes to you as a message. kind is one of the kinds of work: explore, review, code, research or the user's own. Instead of a prompt you can name a template (see template_list), with values for its fields.",
+            schema: r#"{"type":"object","properties":{"title":{"type":"string"},"prompt":{"type":"string"},"kind":{"type":"string"},"profile":{"type":"string"},"template":{"type":"string"},"values":{"type":"object"},"project":{"type":"string","description":"Another project than this one"},"skills":{"type":"array","items":{"type":"string"}},"budget":{"type":"object","properties":{"tokens":{"type":"integer"},"cost":{"type":"number"},"minutes":{"type":"integer"}}}}}"#,
         },
         ToolSpec {
             name: "task_title",

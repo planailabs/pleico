@@ -48,11 +48,20 @@ let
       cp -r server.mjs mcp.mjs fakes.mjs package.json node_modules $out/
     '';
   };
+
+  # What tasks read to see how pleico works (source_list, source_read).
+  source = fs.toSource {
+    inherit root;
+    fileset = fs.unions [
+      ../AGENTS.md ../README.md ../docs ../flake.nix ../flake.lock ../nix ../package.blood ../package.lock ../workspace.blood ../vendor ../native ../src ../web ../test ../skills
+      (fs.fileFilter (f: f.hasExt "mjs" || f.hasExt "json") ../claude-service)
+    ];
+  };
 in
 stdenv.mkDerivation {
   pname = "pleico";
   version = "0.1.0";
-  src = fs.toSource { inherit root; fileset = fs.unions [ ../package.blood ../package.lock ../workspace.blood ../vendor ../native ../src ../web ../test ]; };
+  src = fs.toSource { inherit root; fileset = fs.unions [ ../package.blood ../package.lock ../workspace.blood ../vendor ../native ../src ../web ../test ../skills ]; };
   nativeBuildInputs = [ blood ];
   nativeCheckInputs = [ nodejs_22 ripgrep git ];
   env.LIBRARY_PATH = "${sqliteStatic}/lib";
@@ -82,7 +91,8 @@ stdenv.mkDerivation {
     runHook preInstall
     install -Dm755 pleico $out/libexec/pleico
     mkdir -p $out/share/pleico
-    cp -r web $out/share/pleico/
+    cp -r web skills $out/share/pleico/
+    cp -r ${source} $out/share/pleico/source
     mkdir -p $out/bin
     substitute ${./wrapper.sh} $out/bin/pleico \
       --subst-var out \
