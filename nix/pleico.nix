@@ -53,7 +53,7 @@ let
   source = fs.toSource {
     inherit root;
     fileset = fs.unions [
-      ../AGENTS.md ../README.md ../docs ../flake.nix ../flake.lock ../nix ../package.blood ../package.lock ../workspace.blood ../vendor ../native ../src ../web ../test ../skills
+      ../AGENTS.md ../DESIGN.md ../README.md ../docs ../flake.nix ../flake.lock ../nix ../package.blood ../package.lock ../workspace.blood ../vendor ../native ../src ../web ../test ../skills
       (fs.fileFilter (f: f.hasExt "mjs" || f.hasExt "json") ../claude-service)
     ];
   };

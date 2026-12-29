@@ -70,6 +70,8 @@ Set a password with `pleico passwd`. Then `PLEICO_LISTEN_ALL=1` listens on all a
 
 Under **Settings** you define providers (Anthropic, OpenAI, a Claude subscription, or anything that speaks Chat Completions: DeepSeek, OpenRouter, Ollama, vLLM and so on) and profiles on them: model, effort, context window, prices. Each chat has a profile, which you can change at any time on its page.
 
+- **Default:** "Set as default" at a provider or profile in the settings, or in a project's settings for that project alone.
+- **Thinking** is shown folded above each answer, as far as the provider gives it out, and goes back to the same model as it wants it.
 - **Fallback:** when a profile's provider fails or is out of credit, another profile takes over for the rest of the turn. A request the provider rejects as wrong is not sent elsewhere.
 - **Escalation:** a chat moves to a stronger profile for good, when the model asks for it or after a number of failed tool calls in a row.
 - **Roles:** the approver and compaction can have profiles of their own.
@@ -94,4 +96,4 @@ Add MCP servers on the **MCP** page, for every project or for one: remote ones (
 
 Blood and its TLS are pre-alpha and unaudited. API keys for Anthropic and OpenAI travel over that TLS.
 
-`nix develop` gives you Blood, Clang 19, lld and Node. See [AGENTS.md](AGENTS.md) for the design and the checks.
+`nix develop` gives you Blood, Clang 19, lld and Node. See [DESIGN.md](DESIGN.md) for how it works, and [AGENTS.md](AGENTS.md) for the checks.

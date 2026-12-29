@@ -1,0 +1,120 @@
+# Design
+
+What pleico is made of, how the parts work together, and why. What each part offers its user is in the [README](README.md) and in `skills/pleico*`.
+
+pleico runs coding agents for one user on their own machine, and is developed by one of them: it builds, tests and deploys itself. Three things follow from that. A crash or a restart must never take running work along. Nothing may give a task more rights than the user gave it. And a bad release has to undo itself.
+
+## Processes
+
+| Command | What it does | Ends with |
+|---|---|---|
+| `up` | Supervisor: runs `serve` and the Node service, starts them again, switches releases | the user |
+| `serve` | The web server, one thread. Twice a second its tick starts what is due | a deploy |
+| `turn ID` | One turn of a task: asks the model and runs its calls until it has nothing more to do | itself |
+| `job ID` | One shell command, background job or terminal | its command |
+| `service RUN` | Looks after one run of a service | its command |
+| `automation ID`, `plugin ID`, `notify` | One run of a trigger or sync, one fetch, one round of sending | itself |
+| `claude-service` | Node: Claude subscriptions, MCP servers, Web Push | a deploy, after its open turns |
+
+Everything but `up`, `serve` and the Node service is detached. A Blood trap (an index out of bounds) ends the whole process, so it must not be the server's, and a turn has to survive the restart that its own deploy causes.
+
+The server's tick has to be quick, because the same thread answers requests: it only looks at the database, and starts and collects processes. A process proves that it lives by holding a lock on `run/ID.lock`, which the kernel frees when it dies, however it dies. Process numbers are only used while such a lock is held.
+
+## State
+
+Everything is in the state folder, `~/.local/state/pleico` or `PLEICO_DATA`.
+
+- **`pleico.db`**: SQLite in WAL mode, opened by every process for itself. `db.blood` is a small driver over the real libsqlite3 for Blood's `sql` package.
+- **Files**: `run/` (locks, process groups), `jobs/ID.log` (output), `memory/`, `plugins/`, `worktrees/`, `releases/`, `secret.key`.
+
+**Migrations** (`schema.blood`) are numbered in the order they were released; a number that was committed never changes. Only `up` and `serve` migrate; `smoke` never does, because it tries builds that aren't live. A migration must leave the release before it working: its turns are still running, and it may be gone back to.
+
+Several processes write the same task, so a change names only its own columns (`set_task`), and whatever is decided and done has to be one statement.
+
+## Tasks
+
+Every chat is a task (`task.blood`). Its log, `events`, is append-only, and everything a model gets to see is computed from it.
+
+- **Messages** go through the `messages` table, from whomever they are. `sender` is empty only for the user's own words.
+- **Starting:** a message sets `wake`. The tick starts a turn if there is room (`why_wait`, then locks). The turn itself turns `wake` into `active`, in one statement, so that a task never looks idle in between. Whoever asks whether a task is busy looks at both.
+- **A turn** (`turn.blood`) takes the messages, asks the model, runs the calls, and starts over until there is neither a call nor a message. If it dies, the tick notices, because `active` is set and nobody holds the lock.
+- **Subtasks** report to their parent with a message. They never wait for a free place, or a parent waiting for them would block it.
+
+## What the model sees
+
+**Requests only grow at the end** (`context.blood`). That keeps the prompt cache warm, and Claude refuses its own thinking if anything before it changed. So:
+
+- `Ask.key` names everything in front of the history: provider, model, system prompt, tools. When it changes, earlier history goes in as text, once. Changing a prompt or a tool does that to existing tasks; that is intended.
+- Compaction replaces history with a summary and the most recent part, as text.
+- `AGENTS.md`, rules, the skills list, the memory index and the names of secrets are `context` events: logged once, and again when they change. In the system prompt each change would cost the task its native history.
+
+**Thinking** is kept twice. `raw` has the provider's own items, and goes back to the same model unchanged: Claude's signed blocks, OpenAI's encrypted items, and `reasoning_content`, `reasoning` or `reasoning_details` of Chat Completions servers, under the name it came with. DeepSeek refuses a request that leaves any out. `thinking` has what a person can read, often a summary, for the page only. Another model never gets either. With a subscription, Claude Code's session keeps the thinking.
+
+## Models
+
+A profile (`config.blood`) names a provider and a model; a provider speaks the Messages API, the Responses API, Chat Completions, or is a Claude subscription (`provider.blood`, `claude.blood`). The default provider is that of the default profile, for everything or for a project.
+
+`Fault.fallback` marks errors that are the provider's trouble; only those move a turn to the fallback profile. Questions beside the conversation (approver, compaction) go through `ask_once`.
+
+With a subscription the Agent SDK runs the loop, but its tools call back into pleico, so approval and logging are the same. Its sessions resume only from the folder in their `session` event.
+
+## Approval
+
+`decide` in `approve.blood`, in this order:
+
+1. The project's rules (`policy.blood`): a denial stands.
+2. Starting work in another project goes to the user: it has other rules, secrets and MCP servers.
+3. What needs nobody: reading in the workspace, the task's own notes and subtasks.
+4. What only a person may allow (`only_a_person`): the state folder, `.git`, pleico's own routes and command line.
+5. What the rules say, then the approver, a model that sees the user's words, what another task handed on, and the call. It sees neither what the agent says nor what tools returned, because those can carry instructions. Anything unclear goes to the user.
+
+The matcher doesn't try to understand shell syntax: only a plain command line can be allowed by a pattern, and any fragment is enough to ask or deny. Keep it that way. **This is no sandbox.** An approved command has all of the user's rights, and in a project that allows everything the checks on commands only guard against accidents.
+
+**Whose words** something is decides how it is judged, so text from elsewhere must never get an empty sender: webhooks, script output, skills from a repository, other tasks, also in a clone. `without_tags` keeps such text from posing as another part of a question.
+
+**What runs by itself** (trigger scripts, services) runs only if the user allowed exactly this text: `approved` holds its digest. What a task or a repository brings waits in the inbox.
+
+`library_check.blood` refuses calls that repeat themselves or throw away work unseen, from the log. Tools that only read should have names that fit its `LOOKS`.
+
+`test/boundaries.test.mjs` has every way around this that a review found. Add to it.
+
+## Secrets
+
+`outreach_secrets.blood`. Encrypted with AES-256-GCM under `secret.key`, each bound to its project and name. Commands get them as environment variables. Whatever shows command output to a model, the log, the page or `/mcp` goes through `mask`, before it is cut. `secret_get` is the one way for a value to reach a model.
+
+## The parts around tasks
+
+- **Jobs** (`job.blood`): a shell call is a job somebody waits for; past its time limit it goes on as a background job. A terminal the user opened (`personal`) is not a task's to read.
+- **Worktrees** (`worktree.blood`): `home`, `branch` and `base` of a task say where its worktree goes back to. Merge only through `merge_branch`: it locks the repository, merges the commit that was decided on, and takes conflicts back. A review is a subtask with origin `review`.
+- **Automation** (`automation*.blood`): cron entries, triggers and git sync. Start tasks with `start_from`, which keeps each message's sender.
+- **Services** (`services_run.blood`), **locks** (`services_locks.blood`: held by the top task of a tree, taken all or none in one statement, freed by the tick when the tree is over), and the **sweeper** (`services_sweep.blood`), which must not get a tool that changes state.
+- **Library** (`library*.blood`): templates, plugins (files, `plugins/ID` and `plugins/ID.json`), the designer (a task with origin `design`), and `skills/pleico*`, which documents pleico for people and tasks.
+- **Knowledge** (`knowledge.blood`): skills, rules, memory. A file in the project that is a link leading out of it is not read.
+- **MCP servers** (`claude-service/mcp.mjs`): the Node service holds the credentials and makes the calls. The tool list comes from the `mcp_tools` table, which changes only when a server does. A server's "read-only" hints are not trusted.
+- **Notifications** (`outreach_notify.blood`): `notify` only writes rows; `pleico notify` sends them.
+
+## Access
+
+`access*.blood`. Without a password pleico only listens on its own machine. `refuse` guards every route; those without a session are in `OPEN`, and `/hook/`, which has the trigger's secret, is answered before it. Requests need a known Host, and the header `x-pleico` to change anything, so other web pages can't use the server.
+
+`/mcp` takes an API token. Its holder's words are the user's: the user made the token for an agent of theirs. `Site` holds the responses of waiting calls open and asks again, because the server has one thread. `http` doesn't say who is calling, so `Noting` records which connection a request came on.
+
+The command line works on the database, and refuses to run in a task's shell.
+
+## The page
+
+`web/` is plain ES modules without a build step. Model output is only ever set as `textContent`.
+
+- `core.js` has the router: `addPage(name, draw)` draws `#/name/...` into `#page`, and `panel(draw)` makes a part that can be on any page. What a page leaves running stops when it is no longer shown (`keep`).
+- A task's page (`task.js`) asks for new events since the last; what waits for the user is pinned on top and moves into the conversation once it is settled. Going to another page and back keeps the page with its draft.
+- `overview.blood` has what spans tasks: the list, the inbox, search.
+
+## Deploy
+
+`deploy.blood`: build a commit with Nix, which runs the tests, try the result (`smoke`), switch the `current` link, ask for a restart. `up` goes back to `previous` if the new release doesn't get healthy.
+
+SQLite is linked into the binary. The linker must not see the shared library, or nothing finds it at run time; hence `nix/sqlite-static.nix` and `LIBRARY_PATH`. `vendor/pty` is Blood's own package, unchanged but for its tests: Blood refuses C code of external packages when the system's headers are in the Nix store.
+
+## Tests
+
+End-to-end tests run the real binary against fake providers, a real git, and Chromium. Each server has a state folder and a reserved port of its own. A test must not rely on time passing: when one fails only under load, there is a race, so far as often in pleico as in the test.

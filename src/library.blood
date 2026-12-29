@@ -66,7 +66,7 @@ pub fn own_docs() -> Vec<Skill> needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// What of the checkout is source; an installed pleico has just these.
-const SOURCE: [str; 16] = ["AGENTS.md", "README.md", "claude-service", "docs", "flake.lock", "flake.nix", "native", "nix", "package.blood", "package.lock", "skills", "src", "test", "vendor", "web", "workspace.blood"]
+const SOURCE: [str; 17] = ["AGENTS.md", "DESIGN.md", "README.md", "claude-service", "docs", "flake.lock", "flake.nix", "native", "nix", "package.blood", "package.lock", "skills", "src", "test", "vendor", "web", "workspace.blood"]
 
 fn source_root() -> str needs { std.sys.Fs, std.sys.Env } {
     let installed = std.path.join(share_dir(), "source")
