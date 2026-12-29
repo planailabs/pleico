@@ -8,6 +8,11 @@ pub struct ToolSpec { name: str, description: str, schema: str, server: str = ""
 /// The built-in tools plus those of the MCP servers, as the Node service last saw them.
 pub fn all_tools() -> Vec<ToolSpec> needs { sql.Db } fails { std.sys.IoError } {
     let out = builtin_tools()
+    for t in automation_tools() { out.push(t.clone()) }
+    for t in services_tools() { out.push(t.clone()) }
+    for t in library_tools() { out.push(t.clone()) }
+    for t in outreach_tools() { out.push(t.clone()) }
+    for t in access_tools() { out.push(t.clone()) }
     for t in rows<ToolSpec>(sql"SELECT t.name, t.description, t.schema, t.server, t.tool, s.url FROM mcp_tools t JOIN mcp_servers s ON s.name = t.server ORDER BY t.name")? { out.push(t.clone()) }
     out
 }
@@ -195,6 +200,31 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
             name: "todo",
             description: "Write down your plan for work with several steps, and keep it current: the whole list each time. The user sees it, and it survives compaction.",
             schema: r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"text":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","done","cancelled"]}},"required":["text","status"]}}},"required":["items"]}"#,
+        },
+        ToolSpec {
+            name: "worktree_diff",
+            description: "The whole change in your own worktree against the branch it goes back to; stat for only the files.",
+            schema: r#"{"type":"object","properties":{"stat":{"type":"boolean"}}}"#,
+        },
+        ToolSpec {
+            name: "worktree_drop",
+            description: "Give up your own worktree and go back. With work that isn't merged this needs discard, and the user has to agree.",
+            schema: r#"{"type":"object","properties":{"discard":{"type":"boolean"}}}"#,
+        },
+        ToolSpec {
+            name: "worktree_merge",
+            description: "Ask for your branch to be merged back. Everything has to be committed. A reviewer or the user decides, unless the project merges by itself; if it comes back, change it and ask again. strategy is merge (default), squash or rebase. message says what the change does.",
+            schema: r#"{"type":"object","properties":{"strategy":{"type":"string","enum":["merge","squash","rebase"]},"message":{"type":"string"}},"required":["message"]}"#,
+        },
+        ToolSpec {
+            name: "worktree_start",
+            description: "Move to a git worktree of your own, on a new branch, so that your change doesn't touch what the user or other tasks have open. Do this before a change of any size in a git repository.",
+            schema: r#"{"type":"object","properties":{"branch":{"type":"string","description":"Its name; one is made up without it"}}}"#,
+        },
+        ToolSpec {
+            name: "worktree_status",
+            description: "How your own worktree stands: commits ahead and behind, uncommitted files.",
+            schema: r#"{"type":"object","properties":{}}"#,
         },
         ToolSpec {
             name: "write_file",
@@ -447,6 +477,11 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 set_task(chat, sql"title = $title")?
                 (true, "renamed")
             }
+            "worktree_start" => (true, worktree_start(chat, ask.project, arg_str(call.input, "branch") ?? "", "")?),
+            "worktree_status" => (true, worktree_status(chat)?),
+            "worktree_diff" => (true, worktree_diff(chat, arg_bool(call.input, "stat", false)?)?),
+            "worktree_merge" => worktree_merge(chat, ask, arg_str(call.input, "strategy") ?? "merge", arg_str(call.input, "message")?)?,
+            "worktree_drop" => worktree_drop(chat, arg_bool(call.input, "discard", false)?)?,
             "load_skill" => (true, load_skill(workspace, ask.project, arg_str(call.input, "name")?)?),
             "memory_read" => (true, memory_read(ask.project, arg_str(call.input, "scope")?, arg_str(call.input, "file") ?? "")?),
             "memory_write" => {
@@ -470,10 +505,17 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 let r = run_logged(chat, command("rg", args), 30)?
                 (true, r.1)
             }
-            _ => match find_tool(ask.tools, call.name) {
+            _ => {
+                if automation_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
+                if services_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
+                if library_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
+                if outreach_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
+                if access_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
+                match find_tool(ask.tools, call.name) {
                 .Some(t) => mcp_call(t, call.input)?,
                 .None => (false, "there is no tool called ${call.name}"),
-            },
+                }
+            }
         }
     } catch {
         Fault { message, .. } => (false, message),

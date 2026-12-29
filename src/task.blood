@@ -15,6 +15,8 @@ pub struct Budget { tokens: u64 = 0, cost: f64 = 0.0, minutes: u64 = 0 }
 pub struct NewTask {
     workspace: str = "", profile: str = "", kind: str = "", project: str = "",
     title: str = "", prompt: str = "", budget: Budget = Budget {}, skills: Vec<str> = [],
+    /// A persistent worktree of the project to work in.
+    worktree: str = "",
 }
 
 pub struct Message { text: str, from: str = "" }
@@ -30,7 +32,9 @@ pub fn wake(chat: str) needs { sql.Db } fails { std.sys.IoError } { set_task(cha
 pub fn create_task(ask: NewTask, origin: str, parent: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     let config = read_config()?
     let project = read_project(ask.project)?
-    let wanted = if project.id.is_empty() { ask.workspace.trim().clone() } else { project.folder.clone() }
+    // A subtask works where its parent does, also in the parent's worktree.
+    let beside = !parent.is_empty() && !ask.workspace.is_empty() && meta_of(parent)?.project == project.id
+    let wanted = if !ask.worktree.is_empty() { find_worktree(project.id, ask.worktree)?.path } else if project.id.is_empty() || beside { ask.workspace.trim().clone() } else { project.folder.clone() }
     if !ask.profile.is_empty() { let _ = config.profile(ask.profile)? }
     if !ask.kind.is_empty() && config.kind(ask.kind).name.is_empty() { fail Fault { message: "there is no kind called ${ask.kind}" } }
     if ask.budget.cost < 0.0 { fail Fault { message: "a budget can't be negative" } }
@@ -49,7 +53,7 @@ pub fn create_task(ask: NewTask, origin: str, parent: str) -> str needs { World 
     let id = new_id("c")?
     insert_task(id, Meta {
         title: if ask.title.trim().is_empty() { "New chat" } else { one_line(ask.title, 120) }, workspace: dir.clone(), created: now_ms(),
-        profile: ask.profile.clone(), kind: ask.kind.clone(), project: project.id.clone(), origin: origin.clone(), parent: parent.clone(), budget,
+        profile: ask.profile.clone(), kind: ask.kind.clone(), project: project.id.clone(), origin: origin.clone(), parent: parent.clone(), budget, worktree: ask.worktree.clone(),
     })?
     if !ask.prompt.trim().is_empty() {
         let text = ask.prompt.clone()
@@ -115,11 +119,12 @@ pub fn message_text(text: str, from: str) -> str { if from.is_empty() { text.clo
 // --- Starting ---
 
 /// Whether there is room to start a task now; if not, why.
-fn why_wait(meta: Meta, config: Config) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+fn why_wait(id: str, meta: Meta, config: Config) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     let project = read_project(meta.project) catch { Fault { .. } => return "", _ => ? }
     if project.daily_cost > 0.0 && cost_today(project.id)? >= project.daily_cost { return "the project's budget for today is used up" }
     // A parent waits for its subtasks, so they must never wait for its place.
     if !meta.parent.is_empty() { return "" }
+    if worktree_taken(meta, id)? { return "another task works alone in the worktree ${meta.worktree}" }
     let all = number_of(sql"SELECT count(*) AS value FROM tasks WHERE active = 1 AND parent IS NULL")?.to_u64()
     let here = if meta.project.is_empty() { 0 } else { number_of(sql"SELECT count(*) AS value FROM tasks WHERE active = 1 AND parent IS NULL AND project = ${meta.project}")?.to_u64() }
     if config.max_tasks > 0 && all >= config.max_tasks { return "${config.max_tasks} tasks are running" }
@@ -150,7 +155,7 @@ pub fn tend() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
             continue
         }
         if config is .None { config = .Some(read_config()?) }
-        let wait = if meta.start_now { "" } else { why_wait(meta, config ?? read_config()?)? }
+        let wait = if meta.start_now { "" } else { why_wait(t.id, meta, config ?? read_config()?)? }
         if wait != meta.queued { set_task(t.id, sql"queued = $wait")? }
         if !wait.is_empty() { continue }
         set_task(t.id, sql"wake = 0")?

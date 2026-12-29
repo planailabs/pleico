@@ -1,0 +1,335 @@
+/// Git worktrees: a task's own, on a branch that is merged back after a review, and persistent ones
+/// that a project keeps for longer work. All of it through the git command line.
+namespace pleico
+
+pub struct Ran { ok: bool, out: str }
+
+/// Runs git without a terminal or a pager. Output is both streams.
+pub fn git(dir: str, move args: Vec<str>) -> Ran needs { World } fails { std.sys.IoError } {
+    let all: Vec<str> = ["-c", "core.quotepath=off", "-c", "color.ui=never"]
+    for a in args { all.push(a.clone()) }
+    let cmd = command("git", all)
+    cmd.cwd = dir.clone()
+    let env = tool_env()
+    for quiet in ["GIT_PAGER=cat", "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"] { env.push(quiet.clone()) }
+    cmd.env = .Some(env)
+    let r = std.sys.Process.run_status(cmd)?
+    Ran { ok: r.status is .Code(c) && c == 0, out: "${r.stdout}${r.stderr}".trim_end().clone() }
+}
+
+/// Runs git and fails with its words.
+fn must(dir: str, move args: Vec<str>) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let what = std.text.join(args, " ")
+    let r = git(dir, args)?
+    if !r.ok { fail Fault { message: "git ${clip(what, 200)}: ${clip(r.out, 2000)}" } }
+    r.out
+}
+
+fn branch_of(dir: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let r = git(dir, ["symbolic-ref", "--short", "HEAD"])?
+    if !r.ok { fail Fault { message: "$dir is not on a branch of a git repository" } }
+    r.out
+}
+
+fn number(dir: str, range: str) -> u64 needs { World } fails { std.sys.IoError, Fault } { std.num.parse_u64(must(dir, ["rev-list", "--count", range.clone()])?.trim()) ?? 0 }
+
+pub struct Standing { ahead: u64, behind: u64, dirty: str, head: str }
+
+/// How a worktree stands to its base: commits ahead and behind, uncommitted and new files.
+pub fn standing(path: str, base: str) -> Standing needs { World } fails { std.sys.IoError, Fault } {
+    Standing { ahead: number(path, "$base..HEAD")?, behind: number(path, "HEAD..$base")?, dirty: must(path, ["status", "--porcelain"])?, head: must(path, ["rev-parse", "HEAD"])? }
+}
+
+/// The change a branch makes, uncommitted parts included.
+pub fn change_of(path: str, base: str, stat: bool) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let from = must(path, ["merge-base", base.clone(), "HEAD"])?.trim().clone()
+    let args: Vec<str> = ["diff", from]
+    if stat { args.push("--stat") }
+    let out = must(path, args)?
+    let new = must(path, ["ls-files", "--others", "--exclude-standard"])?
+    if new.is_empty() { out } else { "$out\n\nNew files that aren't added yet:\n$new" }
+}
+
+fn check_ref(name: str) fails { Fault } {
+    let ok = !name.is_empty() && !name.starts_with("-") && !name.contains("..") && !has_any(name, " ~^:?*[\\\n\t")
+    if !ok { fail Fault { message: "not a usable branch name: $name" } }
+}
+
+/// Where new worktrees of a project go. In the repo they are kept out of git's sight.
+fn worktree_place(project: Project, repo: str, name: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    if project.worktrees != "repo" { return std.path.join(data_dir(), "worktrees/${if project.id.is_empty() { "other" } else { project.id.clone() }}/$name") }
+    let exclude = full_path(repo, must(repo, ["rev-parse", "--git-path", "info/exclude"])?.trim())
+    let known = std.sys.Fs.read_text(exclude) ?? ""
+    if known.lines().find_index({ l => l == "/.worktrees/" }).is_none() {
+        std.sys.Fs.make_dir_all(std.path.parent(exclude) ?? repo)?
+        std.sys.write_text(exclude, "$known${if known.is_empty() || known.ends_with("\n") { "" } else { "\n" }}/.worktrees/\n")?
+    }
+    std.path.join(repo, ".worktrees/$name")
+}
+
+fn top_of(dir: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let r = git(dir, ["rev-parse", "--show-toplevel"])?
+    if !r.ok { fail Fault { message: "$dir is not in a git repository" } }
+    r.out.trim().clone()
+}
+
+// --- A task's own ---
+
+fn slug(title: str) -> str {
+    let out = ""
+    for c in std.bytes.of_str(std.text.lower(title)) {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push_byte(c) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") }
+        if out.len() >= 40 { break }
+    }
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { "task" } else { out }
+}
+
+pub fn worktree_start(chat: str, project: Project, branch: str, base: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let m = meta_of(chat)?
+    if !m.branch.is_empty() { fail Fault { message: "you are in your own worktree already, on ${m.branch}" } }
+    let repo = top_of(m.workspace)?
+    let here = branch_of(m.workspace)?
+    let from = if base.is_empty() { here.clone() } else { base.clone() }
+    if from != here { fail Fault { message: "${m.workspace} is on $here, so a worktree can only start from there and merge back into it" } }
+    let name = if branch.is_empty() { "pleico/${slug(m.title)}-${chat[chat.len() - 6..chat.len()]}" } else { branch.clone() }
+    check_ref(name)?
+    let path = worktree_place(project, repo, chat)?
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let _ = must(repo, ["worktree", "add", "-b", name.clone(), path.clone(), from.clone()])?
+    set_task(chat, sql"home = ${m.workspace}, workspace = $path, branch = $name, base = $from")?
+    let dirty = must(m.workspace, ["status", "--porcelain"])?
+    let left = if dirty.is_empty() { "" } else { " Uncommitted changes in ${m.workspace} stayed there." }
+    "You work in $path now, on the new branch $name from $from.$left Commit there, and worktree_merge brings it back."
+}
+
+fn own_worktree(chat: str) -> Meta needs { World } fails { std.sys.IoError, Fault } {
+    let m = meta_of(chat)?
+    if m.branch.is_empty() { fail Fault { message: "you have no worktree of your own; worktree_start makes one" } }
+    m
+}
+
+pub fn worktree_status(chat: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let m = own_worktree(chat)?
+    let s = standing(m.workspace, m.base)?
+    "Branch ${m.branch}: ${s.ahead} commits ahead of ${m.base}, ${s.behind} behind.\n${if s.dirty.is_empty() { "Nothing uncommitted." } else { s.dirty.clone() }}"
+}
+
+pub fn worktree_diff(chat: str, stat: bool) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let m = own_worktree(chat)?
+    keep_result(chat, change_of(m.workspace, m.base, stat)?, 30000)?
+}
+
+/// Merges a branch into its base. In the checkout that has the base if there is one, else in a
+/// temporary one. Conflicts are taken back and named.
+fn merge_branch(repo: str, path: str, branch: str, base: str, strategy: str, message: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    // Two merges into one repository at a time would get in each other's way.
+    let lock = std.sys.Fs.open(run_file("merge-${std.text.to_hex(std.crypto.sha256(std.bytes.of_str(repo).view_of())[0..6].to_vec())}", "lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    let who: Vec<str> = if git(repo, ["config", "user.email"])?.ok { [] } else { ["-c", "user.name=pleico", "-c", "user.email=pleico@localhost"] }
+    let at = checkout_of(repo, base)?
+    let temporary = at.is_empty()
+    if temporary {
+        at = std.path.join(data_dir(), "run/merge-${now_ms()}")
+        let _ = must(repo, ["worktree", "add", at.clone(), base.clone()])?
+    }
+    defer if temporary { drop_checkout(repo, at) }
+    if !temporary && !must(at, ["status", "--porcelain", "--untracked-files=no"])?.is_empty() { fail Fault { message: "$at has uncommitted changes, so nothing can be merged into $base there" } }
+    if strategy == "rebase" {
+        let r = git(path, joined(who, ["rebase", base.clone()]))?
+        if !r.ok {
+            let files = git(path, ["diff", "--name-only", "--diff-filter=U"])?.out
+            let _ = git(path, ["rebase", "--abort"])?
+            fail Fault { message: "rebasing onto $base conflicts in:\n$files\nIt was taken back. Resolve it in the worktree, for example with git rebase $base." }
+        }
+        let _ = must(at, ["merge", "--ff-only", branch.clone()])?
+        return must(at, ["rev-parse", "--short", "HEAD"])?
+    }
+    let args: Vec<str> = if strategy == "squash" { ["merge", "--squash", branch.clone()] } else { ["merge", "--no-ff", "-m", message.clone(), branch.clone()] }
+    let r = git(at, joined(who, args))?
+    if !r.ok {
+        let files = git(at, ["diff", "--name-only", "--diff-filter=U"])?.out
+        let _ = if strategy == "squash" { git(at, ["reset", "--merge"])? } else { git(at, ["merge", "--abort"])? }
+        if files.is_empty() { fail Fault { message: "merging into $base failed: ${clip(r.out, 1500)}" } }
+        fail Fault { message: "merging into $base conflicts in:\n$files\nIt was taken back. Merge $base into your branch, resolve the conflicts there, commit, and ask again." }
+    }
+    if strategy == "squash" { let _ = must(at, joined(who, ["commit", "-m", message.clone()]))? }
+    must(at, ["rev-parse", "--short", "HEAD"])?
+}
+
+fn joined(first: Vec<str>, second: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in first { out.push(a.clone()) }
+    for a in second { out.push(a.clone()) }
+    out
+}
+
+fn drop_checkout(repo: str, at: str) needs { World } { let _ = git(repo, ["worktree", "remove", "--force", at.clone()]) ?? Ran { ok: false, out: "" } }
+
+/// The checkout that has a branch out; empty if none has.
+fn checkout_of(repo: str, branch: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let at = ""
+    for line in must(repo, ["worktree", "list", "--porcelain"])?.lines() {
+        if line.starts_with("worktree ") { at = line[9..line.len()].clone() }
+        if line == "branch refs/heads/$branch" { return at }
+    }
+    ""
+}
+
+/// Asks for the merge the way the project wants it, and does it.
+pub fn worktree_merge(chat: str, ask: Ask, strategy: str, message: str) -> (bool, str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let m = own_worktree(chat)?
+    if !one_of(strategy, ["merge", "squash", "rebase"]) { fail Fault { message: "the strategy is merge, squash or rebase" } }
+    let s = standing(m.workspace, m.base)?
+    if !s.dirty.is_empty() { fail Fault { message: "commit or remove these first:\n${s.dirty}" } }
+    if s.ahead == 0 { fail Fault { message: "there is nothing to merge: ${m.branch} has no commits that ${m.base} doesn't have" } }
+    let text = if message.trim().is_empty() { "Merge ${m.branch}: ${m.title}" } else { message.clone() }
+    let mode = if ask.project.id.is_empty() { "approve" } else { ask.project.merge.clone() }
+    let asks_person = mode == "approve"
+    if mode == "review" {
+        let v = review_merge(chat, m, text)?
+        if v.verdict == .Deny { return (false, "The reviewer sent it back: ${v.reason}\n\nChange it, commit, and ask again. If the reviewer is wrong, say why in the merge message.") }
+        if v.verdict == .Ask { asks_person = true }
+    }
+    if asks_person {
+        let id = new_id("g")?
+        append_event(chat, Event { kind: "merge_request", id: id.clone(), name: "${m.branch} into ${m.base}", text: text.clone(), input: clip(change_of(m.workspace, m.base, false)?, 200000) })?
+        let answer = wait_for_user(chat, id, "a merge")?
+        let ok = one_line(answer, 20) == "allow"
+        let why = answer[one_line(answer, 20).len()..answer.len()].trim().clone()
+        append_event(chat, Event { kind: "approval", id, text: if ok { "You merged it." } else { "You sent it back. $why" }, error: !ok })?
+        if !ok { return (false, "The user sent it back: ${if why.is_empty() { "(no reason given)" } else { why }}") }
+    }
+    if standing(m.workspace, m.base)?.head != s.head { fail Fault { message: "the branch changed while the merge was being decided; ask again" } }
+    let commit = merge_branch(m.home, m.workspace, m.branch, m.base, strategy, text)?
+    // Squashed commits don't count as merged for git, so the branch goes by force.
+    leave_worktree(chat, m, true)?
+    (true, "Merged into ${m.base} as $commit. The worktree is gone, and you are back in ${m.home}.")
+}
+
+/// Has a subtask look at the change before it is merged.
+fn review_merge(chat: str, m: Meta, message: str) -> Decision needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let wish = std.text.join(user_words(chat)?.map({ w => "- ${clip(w, 4000)}" }), "\n")
+    let log = must(m.workspace, ["log", "--format=%h %s", "${m.base}..HEAD"])?
+    let id = create_task(NewTask {
+        title: "Review: ${m.title}", project: m.project.clone(), workspace: m.workspace.clone(), kind: "review",
+        prompt: "Decide whether this branch may be merged into ${m.base}. You are in its worktree.\n\nWhat the user asked for:\n$wish\n\nThe merge message:\n$message\n\nCommits:\n$log\n\nLook at the change with `git diff ${m.base}...HEAD`, read the code around it, and run the tests that bear on it. Send it back only for real problems: it doesn't do what was asked, it breaks something, it leaves out tests that the project would expect, or it contains something that doesn't belong. Not for taste.\n\nChange nothing. End your report with one line of JSON and nothing after it: {\"decision\":\"allow\"|\"deny\"|\"ask\",\"reason\":\"what has to change, precisely, or why it is fine\"}. ask means that the user should decide.",
+    }, "review", chat)?
+    append_event(chat, Event { kind: "notice", text: "A reviewer looks at the change." })?
+    while true {
+        let r = meta_of(id)?
+        if !one_of(state_of(id, r), ["running", "waiting", "queued"]) {
+            for x in read_inbox(chat)? { if x.1.from == "task:$id" { drop_message(x.0)? } }
+            if r.outcome != "done" { return Decision { verdict: .Ask, reason: "The review did not finish." } }
+            let line = r.report.trim().lines()
+            let d = parse_decision(line[line.len() - 1])
+            append_event(chat, Event { kind: "approval", name: "worktree_merge", text: "Reviewer: ${if d.verdict == .Allow { "merge" } else if d.verdict == .Deny { "back" } else { "you decide" }}. ${d.reason}", error: d.verdict == .Deny })?
+            return d
+        }
+        std.sys.Clock.sleep(std.time.millis(400))
+    }
+    Decision { verdict: .Ask, reason: "" }
+}
+
+fn leave_worktree(chat: str, m: Meta, force: bool) needs { World } fails { std.sys.IoError, Fault } {
+    let _ = must(m.home, if force { ["worktree", "remove", "--force", m.workspace.clone()] } else { ["worktree", "remove", m.workspace.clone()] })?
+    let _ = git(m.home, ["branch", if force { "-D" } else { "-d" }, m.branch.clone()])?
+    set_task(chat, sql"workspace = home, home = '', branch = '', base = '', reminded = ''")?
+}
+
+/// Gives a worktree up. Work that isn't merged is thrown away only if the user agrees.
+pub fn worktree_drop(chat: str, discard: bool) -> (bool, str) needs { World } fails { std.sys.IoError, Fault } {
+    let m = own_worktree(chat)?
+    let s = standing(m.workspace, m.base)?
+    let has_work = s.ahead > 0 || !s.dirty.is_empty()
+    if has_work && !discard { fail Fault { message: "it has work that isn't in ${m.base}: ${s.ahead} commits${if s.dirty.is_empty() { "" } else { ", uncommitted:\n${s.dirty}" }}\nMerge it, or drop it with discard, which the user has to agree to." } }
+    if has_work {
+        let id = new_id("g")?
+        append_event(chat, Event { kind: "approval_request", id: id.clone(), name: "worktree_drop", text: "This throws away ${s.ahead} commits and everything uncommitted on ${m.branch}.", input: "{\"change\":${js(change_of(m.workspace, m.base, true)?)}}" })?
+        let ok = one_line(wait_for_user(chat, id, "an approval")?, 20) == "allow"
+        append_event(chat, Event { kind: "approval", id, text: if ok { "You: allow" } else { "You: deny" } })?
+        if !ok { return (false, "The user wants to keep it.") }
+    }
+    leave_worktree(chat, m, true)?
+    (true, "The worktree is gone, and you are back in ${m.home}.")
+}
+
+/// What a task that is about to end has left in its worktree, unless it was told so already.
+pub fn unfinished_work(chat: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let m = meta_of(chat)?
+    if m.branch.is_empty() { return "" }
+    let s = standing(m.workspace, m.base) catch { _ => return "" }
+    let mark = "${s.head} ${std.text.to_hex(std.crypto.sha256(std.bytes.of_str(s.dirty).view_of())[0..6].to_vec())}"
+    if (s.ahead == 0 && s.dirty.is_empty()) || mark == m.reminded { return "" }
+    set_task(chat, sql"reminded = $mark")?
+    "You are ending with work in your worktree that isn't merged: ${s.ahead} commits on ${m.branch}${if s.dirty.is_empty() { "" } else { ", and uncommitted:\n${s.dirty}" }}\nCommit what belongs to the change and request the merge with worktree_merge. If it shouldn't be merged now, say why and end again."
+}
+
+// --- Persistent ones ---
+
+@derive(sql.Row, std.Json)
+pub struct Worktree { project: str, name: str, path: str, branch: str, base: str, exclusive: bool = false, adopted: bool = false, created: u64 = 0 }
+
+pub fn list_worktrees(project: str) -> Vec<Worktree> needs { sql.Db } fails { std.sys.IoError } { rows<Worktree>(sql"SELECT * FROM worktrees WHERE project = $project ORDER BY name")? }
+
+pub fn find_worktree(project: str, name: str) -> Worktree needs { sql.Db } fails { std.sys.IoError, Fault } { row<Worktree>(sql"SELECT * FROM worktrees WHERE project = $project AND name = $name")? ?? fail Fault { message: "this project has no worktree called $name" } }
+
+/// Makes one, or takes on one that git knows already when `path` is given.
+pub fn add_worktree(project: Project, move w: Worktree) needs { World } fails { std.sys.IoError, Fault } {
+    if project.id.is_empty() { fail Fault { message: "only a project can keep worktrees" } }
+    if !is_id(w.name) { fail Fault { message: "a worktree's name may have lowercase letters, digits and dashes" } }
+    if number_of(sql"SELECT count(*) AS value FROM worktrees WHERE project = ${project.id} AND name = ${w.name}")? > 0 { fail Fault { message: "there already is a worktree called ${w.name}" } }
+    let repo = top_of(project.folder)?
+    if w.base.is_empty() { w.base = branch_of(project.folder)? }
+    check_ref(w.base)?
+    let adopted = !w.path.is_empty()
+    if adopted {
+        let real = std.sys.Fs.resolve(w.path) catch { _ => fail Fault { message: "there is no folder ${w.path}" } }
+        if real == repo || must(repo, ["worktree", "list", "--porcelain"])?.lines().find_index({ l => l == "worktree $real" }).is_none() { fail Fault { message: "git knows no other worktree of this project at $real" } }
+        w.path = real
+        w.branch = branch_of(w.path)?
+    } else {
+        if w.branch.is_empty() { w.branch = w.name.clone() }
+        check_ref(w.branch)?
+        w.path = worktree_place(project, repo, "persistent-${w.name}")?
+        std.sys.Fs.make_dir_all(std.path.parent(w.path) ?? "/")?
+        let known = git(repo, ["show-ref", "--verify", "--quiet", "refs/heads/${w.branch}"])?.ok
+        let _ = must(repo, if known { ["worktree", "add", w.path.clone(), w.branch.clone()] } else { ["worktree", "add", "-b", w.branch.clone(), w.path.clone(), w.base.clone()] })?
+    }
+    let _ = change(sql"INSERT INTO worktrees (project, name, path, branch, base, exclusive, adopted, created) VALUES (${project.id}, ${w.name}, ${w.path}, ${w.branch}, ${w.base}, ${w.exclusive}, $adopted, ${now_ms()})")?
+}
+
+fn busy_in(w: Worktree) -> u64 needs { sql.Db } fails { std.sys.IoError } { number_of(sql"SELECT count(*) AS value FROM tasks WHERE project = ${w.project} AND worktree = ${w.name} AND (active = 1 OR wake > 0)")?.to_u64() }
+
+pub fn merge_worktree(project: Project, name: str, strategy: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let w = find_worktree(project.id, name)?
+    if !one_of(strategy, ["merge", "squash", "rebase"]) { fail Fault { message: "the strategy is merge, squash or rebase" } }
+    if !standing(w.path, w.base)?.dirty.is_empty() { fail Fault { message: "it has uncommitted changes" } }
+    merge_branch(project.folder, w.path, w.branch, w.base, strategy, "Merge ${w.branch}")?
+}
+
+/// Forgets a worktree and deletes its folder; an adopted one's stays. The branch always stays.
+pub fn remove_worktree(project: Project, name: str, force: bool) needs { World } fails { std.sys.IoError, Fault } {
+    let w = find_worktree(project.id, name)?
+    if busy_in(w)? > 0 { fail Fault { message: "a task is at work in it" } }
+    if !w.adopted && std.sys.Fs.exists(w.path)? {
+        let s = standing(w.path, w.base)?
+        if !force && !s.dirty.is_empty() { fail Fault { message: "it has uncommitted files, which would be lost:\n${s.dirty}" } }
+        let _ = must(project.folder, ["worktree", "remove", "--force", w.path.clone()])?
+    }
+    let _ = change(sql"DELETE FROM worktrees WHERE project = ${project.id} AND name = $name")?
+}
+
+/// Whether a task may not start, because another works alone in its persistent worktree.
+pub fn worktree_taken(m: Meta, chat: str) -> bool needs { sql.Db } fails { std.sys.IoError } {
+    if m.worktree.is_empty() || !m.parent.is_empty() { return false }
+    let w = row<Worktree>(sql"SELECT * FROM worktrees WHERE project = ${m.project} AND name = ${m.worktree}")? ?? return false
+    // A paused task's changes are still lying there.
+    w.exclusive && number_of(sql"SELECT count(*) AS value FROM tasks WHERE project = ${m.project} AND worktree = ${m.worktree} AND id <> $chat AND parent IS NULL AND (active = 1 OR state = 'paused')")? > 0
+}
+
+test "slugs make branch names" {
+    assert slug("Fix the ÄÖ bug, now!") == "fix-the-bug-now" && slug("!!!") == "task" && slug(std.text.repeat("ab ", 40)).len() <= 40
+    assert (try check_ref("feature/x")).is_ok() && (try check_ref("-x")).is_err() && (try check_ref("a..b")).is_err() && (try check_ref("a b")).is_err()
+}

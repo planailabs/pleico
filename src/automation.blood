@@ -1,0 +1,36 @@
+/// Cron entries, triggers with webhooks, and git sync.
+namespace pleico
+
+/// Tools this part adds. Their order and text are part of every request, so keep them stable.
+pub fn automation_tools() -> Vec<ToolSpec> { [] }
+
+/// Runs one of them; `None` if the call isn't for this part.
+pub fn automation_run(chat: str, workspace: str, ask: Ask, call: Call) -> Option<(bool, str)> needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let _ = (chat.len(), workspace.len(), ask.tools.len(), call.name.len())
+    .None
+}
+
+/// Whether a call needs no approval. `None`: no opinion.
+pub fn automation_is_free(chat: str, workspace: str, project: Project, call: Call) -> Option<bool> needs { World } {
+    let _ = (chat.len(), workspace.len(), project.id.len(), call.name.len())
+    .None
+}
+
+/// Routes 100 to 129.
+pub fn automation_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    let _ = b.len()
+}
+
+pub fn automation_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let _ = req.route_id()
+    error_response(404, "not found")
+}
+
+/// Called by the server twice a second; it has to return quickly.
+pub fn automation_tick() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {}
+
+/// What this part adds to a task's context.
+pub fn automation_context(chat: str, workspace: str, project: Project) -> Vec<Part> needs { World } fails { Fault, std.sys.IoError } {
+    let _ = (chat.len(), workspace.len(), project.id.len())
+    []
+}

@@ -42,3 +42,21 @@ export function dialog(id, submit) {
   };
   return d;
 }
+
+/**
+ * A dialog of one's own without touching index.html: adds a button for it to the sidebar. `draw(body)`
+ * fills it when it opens, and again after `refresh()`. Errors of either are shown in it.
+ */
+export function place(label, draw) {
+  const d = el("dialog", "wide"), title = el("h2", "", label), body = el("div"), alert = el("p", "bad"), row = el("div", "row");
+  alert.setAttribute("role", "alert");
+  title.id = `place-${label.toLowerCase().replace(/[^a-z]+/g, "-")}`;
+  d.setAttribute("aria-labelledby", title.id);
+  row.append(button("Close", () => d.close()));
+  d.append(title, body, alert, row);
+  document.body.append(d);
+  const attempt = async (f) => { alert.textContent = ""; try { return await f(); } catch (e) { alert.textContent = e.message; } };
+  const refresh = () => attempt(() => draw(body));
+  $("places").append(button(label, async () => { await refresh(); d.showModal(); }));
+  return { dialog: d, body, attempt, refresh };
+}

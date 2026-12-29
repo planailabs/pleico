@@ -117,7 +117,7 @@ pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, limit: u64
                     let call = Call { id: c.str_or("id", "")?, name: c.str_or("name", "")?, input: std.text.from_utf8_lossy(c.field("input")?.raw()?) }
                     append_event(chat, Event { kind: "assistant", by: key.clone(), text: std.mem.take(mut text), calls: [call.clone()], tokens })?
                     if ask.live { set_task(chat, sql"live = ''")? }
-                    let r = handle_call(chat, workspace, ask, call)?
+                    let r = handle_call(chat, meta_of(chat)?.workspace, ask, call)?
                     if r.moved { return ClaudeEnd { text: all, tokens, moved: true } }
                     if limit > 0 && tokens + r.text.len() / 3 > limit { return ClaudeEnd { text: all, tokens, over_limit: true } }
                     // The SDK asks nobody between its steps, so messages travel with a result.

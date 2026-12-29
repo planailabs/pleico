@@ -10,6 +10,7 @@ namespace pleico
 @derive(std.Json) struct PostedAnswer { id: str, text: str }
 @derive(std.Json) struct MessageId { id: str }
 @derive(std.Json) struct JobInput { text: str = "", close: bool = false }
+@derive(std.Json) struct WorktreeAction { project: str, name: str = "", path: str = "", branch: str = "", base: str = "", exclusive: bool = false, strategy: str = "merge", force: bool = false }
 @derive(std.Json) struct Size { rows: u64, cols: u64 }
 
 fn json_response(status: u16, move body: str) -> http.Response {
@@ -38,7 +39,7 @@ fn events_since(chat: str, after: i64) -> str needs { World } fails { std.sys.Io
     let m = meta_of(chat)?
     let live = if running { text_of(sql"SELECT live AS value FROM tasks WHERE id = $chat")? ?? "" } else { "" }
     let waiting = read_inbox(chat)?.map({ x => "{\"id\":${js(x.0)},\"text\":${js(x.1.text)},\"from\":${js(x.1.from)}}" })
-    let task = "{\"state\":${js(state_of(chat, m))},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
+    let task = "{\"state\":${js(state_of(chat, m))},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"branch\":${js(m.branch)},\"workspace\":${js(m.workspace)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
     "{\"running\":$running,\"task\":$task,\"next\":$next,\"live\":${js(live)},\"events\":[${std.text.join(events, ",")}]}"
 }
 
@@ -80,7 +81,14 @@ fn finish_sign_in(req: http.Request) -> http.Response needs { World } fails { st
 
 /// Looks after waiting tasks right away instead of at the next tick.
 fn tend_now() needs { World } {
-    try { tend()? } catch {
+    try {
+        tend()?
+        automation_tick()?
+        services_tick()?
+        library_tick()?
+        outreach_tick()?
+        access_tick()?
+    } catch {
         Fault { message, .. } => std.sys.Stdio.eprintln("pleico: $message"),
         std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("pleico: ${kind.message()}: $path"),
         std.Malformed { .. } => std.sys.Stdio.eprintln("pleico: a state file is not valid UTF-8"),
@@ -175,7 +183,18 @@ pub layer Web: http.App needs { World } {
         b.add(.Get, "/api/chats/{id}/notes", 47)?
         b.add(.Get, "/api/chats/{id}/jobs", 48)?
         b.add(.Post, "/api/chats/{id}/terminal", 49)?
+        b.add(.Get, "/api/chats/{id}/diff", 50)?
         b.add(.Get, "/api/jobs/{id}", 60)?
+        b.add(.Post, "/api/worktrees", 70)?
+        b.add(.Post, "/api/worktrees/add", 71)?
+        b.add(.Post, "/api/worktrees/merge", 72)?
+        b.add(.Post, "/api/worktrees/remove", 73)?
+        b.add(.Post, "/api/worktrees/diff", 74)?
+        automation_routes(mut b)?
+        services_routes(mut b)?
+        library_routes(mut b)?
+        outreach_routes(mut b)?
+        access_routes(mut b)?
         b.add(.Post, "/api/jobs/{id}/input", 61)?
         b.add(.Post, "/api/jobs/{id}/kill", 62)?
         b.add(.Post, "/api/jobs/{id}/background", 63)?
@@ -210,7 +229,13 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
         let starts = req.route_id() == 6 || req.route_id() == 11
         if starts && is_running(chat) { return error_response(409, "a turn is still running") }
     }
-    match req.route_id() {
+    let id = req.route_id()
+    if id >= 100 && id < 130 { return automation_route(req)? }
+    if id >= 130 && id < 160 { return services_route(req)? }
+    if id >= 160 && id < 190 { return library_route(req)? }
+    if id >= 190 && id < 220 { return outreach_route(req)? }
+    if id >= 220 && id < 250 { return access_route(req)? }
+    match id {
         0 => {
             asset("index.html")?
                 .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
@@ -343,6 +368,45 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
             let m = meta_of(chat)?
             let id = start_job(Job { chat: chat.clone(), name: "bash", script: "exec bash -i", cwd: m.workspace.clone(), project: m.project.clone(), terminal: true, personal: true }, true)?
             json_response(201, "{\"id\":${js(id)}}")
+        }
+        50 => {
+            let m = meta_of(chat)?
+            if m.branch.is_empty() { fail Fault { message: "this task has no worktree of its own" } }
+            json_response(200, "{\"text\":${js(clip(change_of(m.workspace, m.base, false)?, 400000))}}")
+        }
+        70 => {
+            let project = read_project(body<WorktreeAction>(req)?.project)?
+            let all: Vec<str> = []
+            for w in list_worktrees(project.id)? {
+                let how = try {
+                    let s = standing(w.path, w.base)?
+                    "${s.ahead} commits ahead of ${w.base}, ${s.behind} behind${if s.dirty.is_empty() { "" } else { ", with uncommitted changes" }}"
+                } catch {
+                    Fault { message, .. } => message,
+                    std.sys.IoError { path, .. } => "not readable: $path",
+                }
+                all.push("{\"name\":${js(w.name)},\"path\":${js(w.path)},\"branch\":${js(w.branch)},\"base\":${js(w.base)},\"exclusive\":${w.exclusive},\"adopted\":${w.adopted},\"standing\":${js(how)}}")
+            }
+            json_response(200, "[${std.text.join(all, ",")}]")
+        }
+        71 => {
+            let a = body<WorktreeAction>(req)?
+            add_worktree(read_project(a.project)?, Worktree { project: a.project.clone(), name: a.name.clone(), path: a.path.clone(), branch: a.branch.clone(), base: a.base.clone(), exclusive: a.exclusive })?
+            json_response(200, "{}")
+        }
+        72 => {
+            let a = body<WorktreeAction>(req)?
+            json_response(200, "{\"commit\":${js(merge_worktree(read_project(a.project)?, a.name, a.strategy)?)}}")
+        }
+        73 => {
+            let a = body<WorktreeAction>(req)?
+            remove_worktree(read_project(a.project)?, a.name, a.force)?
+            json_response(200, "{}")
+        }
+        74 => {
+            let a = body<WorktreeAction>(req)?
+            let w = find_worktree(a.project, a.name)?
+            json_response(200, "{\"text\":${js(clip(change_of(w.path, w.base, false)?, 400000))}}")
         }
         60 => {
             let id = req.param(0) ?? ""

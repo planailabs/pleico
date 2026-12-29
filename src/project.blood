@@ -22,6 +22,10 @@ pub struct Project {
     devshell_attr: str = "",
     /// central (in the state folder) or repo (in `.pleico/memory`, to be committed)
     memory: str = "central",
+    /// Who decides on merging a task's worktree: review (another task), approve (the user), auto.
+    merge: str = "review",
+    /// Where worktrees go: central (in the state folder) or repo (in `.worktrees`).
+    worktrees: str = "central",
     /// For each task that doesn't bring its own.
     budget: Budget = Budget {},
     /// In dollars. Once a day has cost this much, no more turns start. 0: no limit.
@@ -32,7 +36,7 @@ pub struct Project {
 @derive(sql.Row)
 struct ProjectRow {
     id: str, name: str, folder: str, profile: str, default_action: str, rules: str, env: str, devshell: str, devshell_attr: str, memory: str,
-    budget_tokens: u64, budget_cost: f64, budget_minutes: u64, daily_cost: f64, max_tasks: u64,
+    budget_tokens: u64, budget_cost: f64, budget_minutes: u64, daily_cost: f64, max_tasks: u64, merge: str, worktrees: str,
 }
 
 fn to_project(r: ProjectRow) -> Project fails { Fault } {
@@ -41,7 +45,7 @@ fn to_project(r: ProjectRow) -> Project fails { Fault } {
         rules: std.json.decode<Vec<Rule>>(r.rules) catch { _ => fail Fault { message: "the rules of project ${r.id} are damaged" } },
         env: std.json.decode<Vec<Variable>>(r.env) catch { _ => fail Fault { message: "the environment of project ${r.id} is damaged" } },
         devshell: r.devshell.clone(), devshell_attr: r.devshell_attr.clone(), memory: r.memory.clone(),
-        budget: Budget { tokens: r.budget_tokens, cost: r.budget_cost, minutes: r.budget_minutes }, daily_cost: r.daily_cost, max_tasks: r.max_tasks,
+        budget: Budget { tokens: r.budget_tokens, cost: r.budget_cost, minutes: r.budget_minutes }, daily_cost: r.daily_cost, max_tasks: r.max_tasks, merge: r.merge.clone(), worktrees: r.worktrees.clone(),
     }
 }
 
@@ -63,6 +67,8 @@ pub fn Project.validate(p: Project, c: Config) fails { Fault } {
     if !one_of(p.default_action, ["auto", "allow", "ask", "deny"]) { fail Fault { message: "unknown default action ${p.default_action}" } }
     if !one_of(p.devshell, ["auto", "on", "off"]) { fail Fault { message: "the dev shell is auto, on or off" } }
     if !one_of(p.memory, ["central", "repo"]) { fail Fault { message: "the memory is central or in the repo" } }
+    if !one_of(p.merge, ["review", "approve", "auto"]) { fail Fault { message: "merges are decided by review, approve or auto" } }
+    if !one_of(p.worktrees, ["central", "repo"]) { fail Fault { message: "worktrees are central or in the repo" } }
     for i in 0..p.devshell_attr.len() {
         let b = p.devshell_attr.byte(i)
         if !(is_id(p.devshell_attr[i..i + 1]) || (b >= 'A' && b <= 'Z') || b == '_' || b == '.') { fail Fault { message: "the dev shell's name has characters it can't have" } }
@@ -81,7 +87,7 @@ pub fn save_project(move p: Project) needs { std.sys.Fs, sql.Db } fails { std.sy
     if !(found.kind is .Dir) { fail Fault { message: "$typed is not a folder" } }
     if p.name.trim().is_empty() { p.name = p.id.clone() }
     if text_of(sql"SELECT name AS value FROM projects WHERE folder = ${p.folder} AND id <> ${p.id}")? is .Some(other) { fail Fault { message: "${p.folder} already belongs to $other" } }
-    let _ = change(sql"INSERT INTO projects (id, name, folder, profile, default_action, rules, env, devshell, devshell_attr, memory, budget_tokens, budget_cost, budget_minutes, daily_cost, max_tasks) VALUES (${p.id}, ${p.name}, ${p.folder}, ${p.profile}, ${p.default_action}, ${std.json.encode(p.rules)}, ${std.json.encode(p.env)}, ${p.devshell}, ${p.devshell_attr}, ${p.memory}, ${p.budget.tokens}, ${p.budget.cost}, ${p.budget.minutes}, ${p.daily_cost}, ${p.max_tasks}) ON CONFLICT (id) DO UPDATE SET name = excluded.name, folder = excluded.folder, profile = excluded.profile, default_action = excluded.default_action, rules = excluded.rules, env = excluded.env, devshell = excluded.devshell, devshell_attr = excluded.devshell_attr, memory = excluded.memory, budget_tokens = excluded.budget_tokens, budget_cost = excluded.budget_cost, budget_minutes = excluded.budget_minutes, daily_cost = excluded.daily_cost, max_tasks = excluded.max_tasks")?
+    let _ = change(sql"INSERT INTO projects (id, name, folder, profile, default_action, rules, env, devshell, devshell_attr, memory, budget_tokens, budget_cost, budget_minutes, daily_cost, max_tasks, merge, worktrees) VALUES (${p.id}, ${p.name}, ${p.folder}, ${p.profile}, ${p.default_action}, ${std.json.encode(p.rules)}, ${std.json.encode(p.env)}, ${p.devshell}, ${p.devshell_attr}, ${p.memory}, ${p.budget.tokens}, ${p.budget.cost}, ${p.budget.minutes}, ${p.daily_cost}, ${p.max_tasks}, ${p.merge}, ${p.worktrees}) ON CONFLICT (id) DO UPDATE SET name = excluded.name, folder = excluded.folder, profile = excluded.profile, default_action = excluded.default_action, rules = excluded.rules, env = excluded.env, devshell = excluded.devshell, devshell_attr = excluded.devshell_attr, memory = excluded.memory, budget_tokens = excluded.budget_tokens, budget_cost = excluded.budget_cost, budget_minutes = excluded.budget_minutes, daily_cost = excluded.daily_cost, max_tasks = excluded.max_tasks, merge = excluded.merge, worktrees = excluded.worktrees")?
 }
 
 /// Forgets a project. Its folder, chats and memory stay.

@@ -65,3 +65,5 @@ nav .chat .state { color: var(--accent); }
 #job-screen { background: #101113; color: #e4e4e1; border-radius: 8px; padding: 10px 12px; height: 440px; max-height: 60dvh; overflow: auto; white-space: pre; }
 #job-screen .cursor { background: #e4e4e1; color: #101113; }
 #jobs-dialog { width: min(1000px, 96vw); }
+.places { margin-top: auto; padding-top: 12px; display: flex; flex-wrap: wrap; gap: 6px; }
+.places button { font-size: 13.5px; padding: 4px 9px; }

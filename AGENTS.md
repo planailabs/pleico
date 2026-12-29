@@ -7,6 +7,7 @@ Work inside `nix develop`. Learn the language with `blood guide`, `blood guide l
 ## Checks
 
 ```sh
+test/run.sh          # all of these at once, in about a minute
 blood check && blood test
 blood build pleico.main -o /tmp/pleico && PLEICO_BIN=/tmp/pleico node --test test/*.test.mjs   # needs `npm ci --omit=optional` in claude-service
 (cd claude-service && node --test)
