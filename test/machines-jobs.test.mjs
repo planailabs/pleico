@@ -33,7 +33,8 @@ test("jobs on a machine", { concurrency: true }, async (t) => {
       await type(s, id, "PS1='> '; pwd\r");
       await f.until("the folder", () => f.text.includes(`${s.folder}\r\n`));
       const from = Date.now();
-      for (const c of "echo abcdefghijklmnopqrstuvwxyz-0123456789 | tr a-z A-Z\r") type(s, id, c), await sleep(2);
+      // One request after the other, as the page does it: those sent at once may arrive in any order.
+      for (const c of "echo abcdefghijklmnopqrstuvwxyz-0123456789 | tr a-z A-Z\r") await type(s, id, c);
       await f.until("letters in order", () => f.text.includes("ABCDEFGHIJKLMNOPQRSTUVWXYZ-0123456789"));
       assert.ok(Date.now() - from < 5000);
       await s.post(`/api/jobs/${id}/resize`, { rows: 40, cols: 90 });

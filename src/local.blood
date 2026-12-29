@@ -145,8 +145,11 @@ fn accept_call(s: SentCall) needs { World } fails { Fault, std.sys.IoError } {
     if !is_id(s.id) || !is_id(s.task) { return }
     if !s.project.id.is_empty() && (is_folder(s.project.folder) ?? false) {
         save_project(s.project.clone())?
-        // What the server doesn't send is not to be kept either.
-        let _ = change(sql"DELETE FROM secrets WHERE project = ${s.project.id}")?
+        // What the server doesn't send is not to be kept either. The others are never gone, not even for a
+        // moment: a command of an earlier call may be reading them right now.
+        for old in names_for(s.project.id)? {
+            if s.secrets.find_index({ x => x.name == old.name }).is_none() { let _ = change(sql"DELETE FROM secrets WHERE project = ${s.project.id} AND name = ${old.name}")? }
+        }
         for x in s.secrets { set_secret(s.project.id, x.name, x.value)? }
     }
     if !task_exists(s.task)? { insert_task(s.task, Meta { title: s.title.clone(), workspace: s.project.folder.clone(), created: now_ms(), project: s.project.id.clone() })? }

@@ -83,6 +83,15 @@ test("secrets go there only if the user says so, and stay hidden", async () => {
   assert.equal(readFileSync(path.join(s.folder, "seen2"), "utf8"), "[hunter2-hunter2]\n");
   assert.ok(!JSON.stringify(r.events).includes("hunter2") && JSON.stringify(r.events).includes("[***]"));
   assert.ok(!JSON.stringify(s.db("SELECT * FROM machine_calls")).includes("hunter2") && !JSON.stringify(s.db("SELECT * FROM secrets")).includes("hunter2"));
+  // With the next call they aren't gone for a moment, in which a command would start without them.
+  s.db("CREATE TABLE seen_gone (name TEXT)");
+  s.db("CREATE TRIGGER seen_gone AFTER DELETE ON secrets BEGIN INSERT INTO seen_gone VALUES (old.name); END");
+  await s.ends(await s.task("TWO again"));
+  assert.deepEqual(s.db("SELECT name FROM seen_gone"), []);
+  assert.equal((await pleico(s.state, ["machine", "secrets", "laptop", "p", "off"])).code, 0);
+  await s.ends(await s.task("ONE more"));
+  assert.equal(readFileSync(path.join(s.folder, "seen1"), "utf8"), "[]\n");
+  assert.equal(s.db("SELECT name FROM secrets").length, 0);
 });
 
 test("the machine's own limits", async () => {
