@@ -90,6 +90,15 @@ A kind of work with `planner` (`goals.blood`) sets goals and has others reach th
 - **The planner's turn ends while workers work,** and their reports start it again. That is no news to anybody (`plan_goes_on`). If it ends with the plan open, it is told once (`goals_left`).
 - Checks run in the planner's turn. If it dies, `goal_check` runs again, a command left behind is killed first, and a question to the user still stands (`ask_or_wait`).
 
+## Critics
+
+`critic.blood`. A critic is a subtask with origin `critic` on another model than its author's (`critics_for`): the profiles that were named, else the task's `review_profile`, which its merge review uses as well, else the first of the settings with another model.
+
+- **It isn't told the author's reasons.** The order is written by pleico from the user's words and the result, and `look` is one of a few words, because a free text would be used to explain oneself. In a change it looks itself, with git.
+- **Every finding is answered** (`critic_answer`). Whoever ends without is told so twice, not for ever, and nothing is blocked: two models can disagree without end. What stays open, and what is rejected although serious, stands in the report (`critics_report`), so the user has the last word.
+- The findings are a JSON block at the end of what it writes; one that has none is shown as it is, and never counts as "found nothing".
+- `critic_ask` waits for them within the call, as a merge does for its review.
+
 ## Ideas and components
 
 `ideas.blood`. An idea is what the user said, written down; a component is a piece of work that came out of ideas. "Task" stays the word for an agent's run, and `component_tasks` says which were started on which component.

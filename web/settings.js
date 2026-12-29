@@ -172,6 +172,7 @@ function rename(c, list, from, to) {
     c.profiles.forEach((p) => { swap(p, "fallback"); swap(p, "escalate"); });
     c.kinds.forEach((k) => swap(k, "profile"));
     for (const k of ["default_profile", "approver_profile", "compaction_profile"]) swap(c, k);
+    c.critics = c.critics.map((p) => (p === from ? to : p));
   }
   if (list === "kinds") { swap(c, "default_kind"); for (const k of Object.keys(c.kinds_from)) swap(c.kinds_from, k); }
 }
@@ -273,6 +274,10 @@ export const general = panel((body) => {
   limit.querySelector("input").onchange = (ev) => change((c) => { c.max_tasks = Number(ev.target.value); });
   grid.append(role("default_profile", "Default profile", names("profiles")), role("approver_profile", "Approver", same), role("compaction_profile", "Compaction", same), limit, auto);
   s.append(grid);
+  const critics = section("Critics");
+  critics.append(el("p", "note", "Another model that looks for what is wrong with a task's work, when the task or you ask for it. The first one that isn't the author's own model is taken."), editForm([
+    { key: "critics", label: "Profiles for critics, one per line, the first choice first", type: "lines", hint: `There are ${config.profiles.map((p) => p.name).join(", ")}` },
+  ], config, (out) => save((c) => { c.critics = out.critics; })));
   const kinds = section("Kind of work of tasks that don't name one"), which = (none) => [["", none], ...names("kinds")];
   kinds.append(editForm([
     { key: "default_kind", label: "Usually", type: "select", options: which("Any work") },
@@ -283,5 +288,5 @@ export const general = panel((body) => {
     { key: "approver_prompt", label: "For the approver, in every project", type: "textarea", hint: "Such as: Never let a call reach production hosts" },
     { key: "reviewer_prompt", label: "For whoever reviews a merge, in every project", type: "textarea", hint: "Such as: Every change needs a test that fails without it" },
   ], config, (out) => save((c) => { c.approver_prompt = out.approver_prompt; c.reviewer_prompt = out.reviewer_prompt; })));
-  body.replaceChildren(s, kinds, words);
+  body.replaceChildren(s, critics, kinds, words);
 });

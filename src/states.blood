@@ -162,7 +162,7 @@ fn events_for_function(chat: str) -> str needs { sql.Db } fails { std.sys.IoErro
 
 fn task_for_function(chat: str) -> str needs { World } fails { std.sys.IoError, Fault } {
     let m = meta_of(chat)?
-    "{\"id\":${js(chat)},\"title\":${js(m.title)},\"project\":${js(m.project)},\"kind\":${js(m.kind)},\"workspace\":${js(m.workspace)},\"branch\":${js(m.branch)},\"parent\":${js(m.parent)},\"origin\":${js(m.origin)}}"
+    "{\"id\":${js(chat)},\"title\":${js(m.title)},\"project\":${js(m.project)},\"kind\":${js(m.kind)},\"workspace\":${js(m.workspace)},\"branch\":${js(m.branch)},\"parent\":${js(m.parent)},\"review_profile\":${js(m.review_profile)},\"origin\":${js(m.origin)}}"
 }
 
 /// The function's own faults are the task's; that the Node service is away is nobody's, and no reason for

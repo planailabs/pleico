@@ -168,6 +168,7 @@ fn ask_for(chat: str, stand_in: str, every_tool: bool) -> Ask needs { World } fa
 fn kind_of(config: Config, meta: Meta) -> Kind {
     if meta.origin == "design" { return design_kind() }
     if meta.origin == COLLECTOR { return collector_kind(meta.title.starts_with("Split: ")) }
+    if meta.origin == CRITIC { return critic_kind() }
     let k = config.kind(meta.kind)
     if k.planner { k.prompt = "$PLANNER\n\n${k.prompt}".trim().clone() }
     k
@@ -322,9 +323,10 @@ fn turn_is_over(chat: str) -> bool needs { World } fails { std.sys.IoError, std.
     // Only the user's own words are worth another step before a pause.
     if meta_of(chat)?.pause_after && !user_wrote(chat)? { return true }
     let left = goals_left(chat)?
-    if left.is_empty() { left = unfinished_work(chat)? }
+    let findings = if left.is_empty() { unanswered(chat)? } else { "" }
+    if left.is_empty() { left = if findings.is_empty() { unfinished_work(chat)? } else { findings.clone() } }
     if !left.is_empty() {
-        append_event(chat, Event { kind: "user", text: left, by: "pleico" })?
+        append_event(chat, Event { kind: "user", text: left, by: "pleico", name: if findings.is_empty() { "" } else { REMINDER.clone() } })?
         return false
     }
     // Somebody may have written while the last reply was being made.
@@ -394,7 +396,7 @@ fn finish(chat: str, problem: str) needs { World } fails { std.sys.IoError, std.
         let last = events[events.len() - 1]
         return end_task(chat, "paused", if last.kind == "notice" { last.text.clone() } else { "The user paused it." })?
     }
-    end_task(chat, "done", goals_report(chat, report_of(events))?)?
+    end_task(chat, "done", critics_report(chat, goals_report(chat, report_of(events))?)?)?
 }
 
 /// `pleico turn CHAT [--compact]`

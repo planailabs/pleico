@@ -63,6 +63,8 @@ pub struct Config {
     /// Empty: the profile that is doing the work.
     approver_profile: str = "",
     compaction_profile: str = "",
+    /// Profiles for critics, the first choice first; see critic.blood.
+    critics: Vec<str> = [],
     /// What the user adds to the instructions of the approver, and of those who review merges.
     approver_prompt: str = "",
     reviewer_prompt: str = "",
@@ -209,6 +211,7 @@ pub fn Config.validate(c: Config) fails { Fault } {
         if p.escalate_after > 0 && p.escalate.is_empty() { fail Fault { message: "profile ${p.name} has no profile to escalate to" } }
     }
     let _ = c.profile(c.default_profile)?
+    for name in c.critics { let _ = c.profile(name)? }
     for role in [c.approver_profile.clone(), c.compaction_profile.clone()] { if !role.is_empty() { let _ = c.profile(role)? } }
     seen.clear()
     for k in c.kinds {

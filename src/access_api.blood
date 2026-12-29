@@ -34,6 +34,8 @@ fn page_tools() -> Vec<PageTool> {
         PageTool { route: 45, name: "task_unsend", about: "Take back a message the task hasn't read yet; id is the message's.", of: "task", input: input_of<MessageId>() },
         PageTool { route: 46, name: "task_rename", about: "Give a task another title.", of: "task", input: input_of<NewMessage>() },
         PageTool { route: 47, name: "task_notes", about: "A task's working memory.", of: "task", reads: true },
+        PageTool { route: 56, name: "task_findings", about: "What critics found in a task's work, and what became of it.", of: "task", reads: true },
+        PageTool { route: 57, name: "task_critic", about: "Have a task ask a critic about its work, on these model profiles or the usual one.", of: "task", input: input_of<CriticWish>() },
         PageTool { route: 54, name: "task_plan", about: "A planner's plan: its goals, criteria, what the checks said, and findings.", of: "task", reads: true },
         PageTool { route: 55, name: "task_goal", about: "Drop a goal of a planner, or have it worked on again (open), with why.", of: "task", input: input_of<GoalAction>() },
         PageTool { route: 50, name: "task_diff", about: "The change in a task's own worktree, compared with its base.", of: "task", reads: true },

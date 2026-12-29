@@ -114,7 +114,7 @@ fn clone_task(chat: str) -> str needs { World } fails { Fault, std.sys.IoError, 
     let ask = NewTask {
         workspace: if m.home.is_empty() { m.workspace.clone() } else { m.home.clone() }, worktree: m.worktree.clone(), profile: m.profile.clone(), kind: m.kind.clone(),
         project: m.project.clone(), machine: m.machine.clone(), title: m.title.clone(), budget: m.budget, locks: wanted_locks(chat)?,
-        goals_ok: number_of(sql"SELECT goals_ok AS value FROM tasks WHERE id = $chat")? > 0,
+        review_profile: m.review_profile.clone(), goals_ok: number_of(sql"SELECT goals_ok AS value FROM tasks WHERE id = $chat")? > 0,
         state_json: std.json.Value.parse(text_of(sql"SELECT state_json AS value FROM tasks WHERE id = $chat")? ?? "{}") catch { _ => .Null },
     }
     let origin = if m.origin == "design" { "design" } else { "" }
@@ -220,6 +220,8 @@ pub fn all_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/api/chats/{id}/notes", 47)?
     b.add(.Get, "/api/chats/{id}/plan", 54)?
     b.add(.Post, "/api/chats/{id}/goals", 55)?
+    b.add(.Get, "/api/chats/{id}/critics", 56)?
+    b.add(.Post, "/api/chats/{id}/critics", 57)?
     b.add(.Get, "/api/chats/{id}/jobs", 48)?
     b.add(.Post, "/api/chats/{id}/terminal", 49)?
     b.add(.Get, "/api/chats/{id}/diff", 50)?
@@ -438,6 +440,12 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         }
         47 => json_response(200, notes_text(chat)?),
         54 => json_response(200, plan_json(chat)?),
+        56 => json_response(200, findings_json(chat)?),
+        57 => {
+            wish_critic(chat, body<CriticWish>(req)?)?
+            tend_now()
+            json_response(202, "{}")
+        }
         55 => {
             act_on_goal(chat, body<GoalAction>(req)?)?
             json_response(200, "{}")
