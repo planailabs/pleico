@@ -12,6 +12,8 @@ pub struct CronDef {
     catch_up: bool = true,
     /// What its tasks hold, and what happens when that is busy: wait, skip or fail; empty: as the project says.
     @std.Json(omit_empty) locks: Vec<str> = [], @std.Json(omit_empty) on_busy: str = "",
+    /// What a state machine finds in its state.json at first: an object.
+    @std.Json(omit_empty) state_json: Option<std.json.Value> = .None,
 }
 
 @derive(sql.Row)
@@ -56,8 +58,18 @@ fn check_work(project: Project, title: str, prompt: str, profile: str, kind: str
     for s in skills { if known.find_index({ k => k.name == s }).is_none() { fail Fault { message: "there is no skill called $s" } } }
 }
 
+/// The `state_json` of a definition, checked. An empty one is none, so that it is left out of the
+/// definition's JSON.
+fn first_json(asked: Option<std.json.Value>) -> Option<std.json.Value> fails { Fault } {
+    let v = asked.clone() ?? return .None
+    let _ = initial_json(v)?
+    if v.len() == 0 { .None } else { .Some(v) }
+}
+
 /// Adds an entry, or changes the one with an id. `by` is empty for the user, else the task that made it.
-fn save_cron(project: Project, id: str, def: CronDef, by: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+fn save_cron(project: Project, id: str, asked: CronDef, by: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let def = asked.clone()
+    def.state_json = first_json(def.state_json)?
     if project.id.is_empty() { fail Fault { message: "only a project can have cron entries" } }
     check_work(project, def.title, def.prompt, def.profile, def.kind, def.skills, def.budget, def.overlap)?
     check_locks(project.id, def.locks, def.on_busy)?
@@ -96,7 +108,7 @@ fn start_from(move ask: NewTask, origin: str, messages: Vec<Message>) -> str nee
 }
 
 fn start_cron(c: CronRow, def: CronDef) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
-    start_from(NewTask { project: c.project.clone(), title: def.title.clone(), profile: def.profile.clone(), kind: def.kind.clone(), budget: def.budget, skills: def.skills.clone(), locks: def.locks.clone(), on_busy: def.on_busy.clone() }, "cron:${c.id}", [Message { text: def.prompt.clone(), from: if c.made_by.is_empty() { "" } else { "cron:${c.id}" } }])?
+    start_from(NewTask { project: c.project.clone(), title: def.title.clone(), profile: def.profile.clone(), kind: def.kind.clone(), budget: def.budget, skills: def.skills.clone(), locks: def.locks.clone(), on_busy: def.on_busy.clone(), state_json: def.state_json.clone() ?? .Null }, "cron:${c.id}", [Message { text: def.prompt.clone(), from: if c.made_by.is_empty() { "" } else { "cron:${c.id}" } }])?
 }
 
 /// Starts a run, and notes on the entry how that went. One that is skipped is no news.

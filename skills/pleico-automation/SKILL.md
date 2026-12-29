@@ -9,7 +9,7 @@ All of it belongs to a project, and has tabs on the project's page: Cron, Trigge
 
 ## Cron entries
 
-`cron_add` takes five fields (`expr`, such as `0 7 * * 1-5`), a time zone (`tz`, default UTC), `title` and `prompt`, and if wanted `profile`, `kind`, `skills` and `budget`. While the last run is still going, the next is skipped, queued or run beside it (`overlap`: `skip`, `queue`, `parallel`). With `catch_up` a run that was missed while pleico was off is made up for once. `cron_list` and `cron_remove` do the rest. Its tasks can need `locks`, with `on_busy` (see `pleico-services`).
+`cron_add` takes five fields (`expr`, such as `0 7 * * 1-5`), a time zone (`tz`, default UTC), `title` and `prompt`, and if wanted `profile`, `kind`, `skills` and `budget`. While the last run is still going, the next is skipped, queued or run beside it (`overlap`: `skip`, `queue`, `parallel`). With `catch_up` a run that was missed while pleico was off is made up for once. If its kind of work goes by a state machine, `state_json` is what that finds in its `state.json`. `cron_list` and `cron_remove` do the rest. Its tasks can need `locks`, with `on_busy` (see `pleico-services`).
 
 The prompt of a task's own cron entry never counts as the user's words, so its calls are judged more strictly than those of an entry the user wrote.
 
@@ -27,6 +27,7 @@ The script prints one JSON object per line for each event:
 
 - `key`: an event with the same key is delivered only once in 30 days.
 - `to`: `new` (the default) starts a task, `running` tells the trigger's last task, `close` cancels it, and a task's id tells that one. `of` picks the task that a certain key started.
+- `state_json`: an object for the state machine of its kind of work, instead of the trigger's own `state_json`.
 - The trigger's `title` and `prompt` may have `{{key}}` or `{{vars.url}}` in them. The prompt reaches the task as it was written, and what the names stand for comes beside it, as data from outside.
 
 It has the project's environment and secrets, and `PLEICO_STATE` (a folder of its own), `PLEICO_LAST_RUN` (seconds), and `PLEICO_TASKS` (its open tasks as JSON).
@@ -37,7 +38,7 @@ It has the project's environment and secrets, and `PLEICO_STATE` (a folder of it
 
 `trigger_move` (or a button on the page) moves a trigger into the repository (`repo`) or back (`db`). What the user allowed, a webhook's secret and what the script kept stay with it.
 
-In a repository, a trigger is `.agents/triggers/NAME/TRIGGER.md`: the front matter has `description`, `mode`, `every` or `cron` and `tz`, `script` (a file beside it, default `run`), `timeout`, `devshell`, `title`, `profile`, `kind`, `skills`, `budget`, `overlap`, `locks` and `on_busy`; the text below it is the prompt. (`prompt` in the front matter instead is for one that begins or ends with empty space.)
+In a repository, a trigger is `.agents/triggers/NAME/TRIGGER.md`: the front matter has `description`, `mode`, `every` or `cron` and `tz`, `script` (a file beside it, default `run`), `timeout`, `devshell`, `title`, `profile`, `kind`, `skills`, `budget`, `overlap`, `locks`, `on_busy` and `state_json` (JSON as text, such as `'{"repo": "owner/name"}'`); the text below it is the prompt. (`prompt` in the front matter instead is for one that begins or ends with empty space.)
 
 ## Git sync
 
