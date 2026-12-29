@@ -2,9 +2,10 @@
 // which connects to the first. What is done there, what isn't, and what happens when one of them is away.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { pleico, sleep } from "./helpers.mjs";
+import { cleanups, listen, pleico, sleep } from "./helpers.mjs";
 import { laptop } from "./laptop.mjs";
 import { told, wait } from "./services-setup.mjs";
 
@@ -21,6 +22,18 @@ test("connecting, and what the token is good for", async () => {
   assert.equal((await s.local(["status"])).code, 3);
   await s.serve();
   assert.equal((await s.local(["status"])).code, 0);
+  // In a folder, nothing has to be named. Beside the project's folder others may be used, and one that is gone is marked.
+  const at = (folder, args) => pleico(s.state, ["local", ...args], { cwd: folder, env: s.env }), extra = path.join(s.home, "code/other"), old = path.join(s.home, "code/old");
+  mkdirSync(old);
+  assert.match((await at(extra, ["add"])).err, /say for which project/);
+  assert.equal((await at(old, ["add", "--project", "p", "--also"])).code, 0);
+  assert.equal((await at(extra, ["add", "--every-project"])).code, 0);
+  rmdirSync(old);
+  assert.equal((await s.local(["list"])).out.split("\n").slice(0, 3).join("\n"), `p  ${s.folder}\np  ${old}  (as well)  (gone)\n(every project)  ${extra}`);
+  assert.match((await s.local(["remove", old])).err, /Nothing works in .*old any more/);
+  assert.match((await at(s.home, ["remove"])).err, /neither a folder that is offered here/);
+  assert.equal((await at(extra, ["remove"])).code, 0);
+  assert.equal((await s.local(["list"])).out.split("\n")[1].split(":")[0], "closed to file tools");
   const [m] = await s.get("/api/machines");
   assert.deepEqual([m.name, m.here, m.checkouts], ["laptop", true, [{ project: "p", machine: "laptop", folder: s.folder, secrets: false }]]);
   assert.match(m.system, /\w+ \w+/);
@@ -37,6 +50,23 @@ test("connecting, and what the token is good for", async () => {
   assert.equal((await pleico(s.state, ["machine", "renew", "laptop"])).code, 0);
   for (let i = 0; i < 100 && (await s.local(["status"])).code === 0; i++) await sleep(50);
   assert.match((await s.local(["status"])).err, /`pleico local login` takes a new one/);
+});
+
+test("without encryption only to the own network, or if the user says so", async () => {
+  // This address leads here, and isn't one of a network at home.
+  const s = await laptop(["Hi."]);
+  const proxy = http.createServer((q, r) => q.pipe(http.request(s.base + q.url, { method: q.method, headers: { ...q.headers, host: new URL(s.base).host } }, (a) => { r.writeHead(a.statusCode, a.headers); a.pipe(r); }).on("error", () => r.destroy())));
+  const far = `http://0.0.0.0:${await listen(proxy)}`;
+  cleanups.push(() => { proxy.closeAllConnections(); proxy.close(); });
+  assert.match((await s.local(["login", far], s.token)).err, /or with --insecure/);
+  const r = await s.local(["login", far, "--insecure"], s.token);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /isn't encrypted: whoever is on the way can read/);
+  assert.equal((await s.local(["add", s.folder, "--project", "p"])).code, 0);
+  await s.serve();
+  await s.ends(await s.task("go"));
+  // It was said for this server, and not for another.
+  assert.match((await s.local(["login", "http://pleico.example"], s.token)).err, /or with --insecure/);
 });
 
 test("files, commands and instructions are the machine's; the rest stays here", async () => {

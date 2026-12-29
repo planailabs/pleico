@@ -44,7 +44,7 @@ fn ask_far(tool: str, input: str) -> (str, str) needs { World } {
         if c.terminal.is_empty() { return ("out", "this terminal isn't signed in any more") }
         let req = with_secret(http.ClientRequest.post("${c.server}/terminal"), "Authorization", "Bearer ${c.terminal}")?.with_json_body(std.json.encode(TerminalAsks { tool: tool.clone(), input: input.clone() }))
         let timeout = http.ClientTimeout { connect_ms: 10000, headers_ms: 30000, total_ms: 60000 }
-        let s = http.HttpStream.open(req.with_timeout(timeout), http.StreamConfig { allow_http: is_private_host(c.server), allow_private_ips: true }) catch { e => return ("away", e.describe()) }
+        let s = http.HttpStream.open(req.with_timeout(timeout), http.StreamConfig { allow_http: may_go_open(c), allow_private_ips: true }) catch { e => return ("away", e.describe()) }
         defer http.HttpStream.close(move s)
         let status = s.status()
         let text = s.read_all_text() catch { e => return ("away", e.describe()) }
@@ -224,7 +224,7 @@ fn tui_far() -> u8 needs { World, FullScreen } fails { Fault, std.sys.IoError } 
     let c = read_local()?
     if c.server.is_empty() || c.terminal.is_empty() { fail Fault { message: "this terminal isn't signed in. `pleico token add NAME --terminal` on the server, or its settings page, makes a token, and `pleico local login URL --interactive` here takes it" } }
     let folder = std.sys.Fs.resolve(".") catch { _ => "/" }
-    let project = project_in(c.folders.map({ f => NamedFolder { id: f.project.clone(), folder: f.folder.clone() } }), folder)
+    let project = c.project_of(folder)
     let machine = if c.token.is_empty() { "" } else { ask_server(c, false)?.name }
     leave(run_tui(Origin { server: c.server.clone(), machine, project, folder }, ["local", "feed"])?)
 }

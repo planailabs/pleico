@@ -205,7 +205,7 @@ fn file_for(system: str) -> str {
 }
 
 fn ask_file(c: LocalConfig, name: str) -> http.HttpStream from {} needs { World } fails { Fault } {
-    let s = stream_open(with_secret(http.ClientRequest.get("${c.server}/download/$name"), "Authorization", "Bearer ${c.token}")?)?
+    let s = server_open(c, with_secret(http.ClientRequest.get("${c.server}/download/$name"), "Authorization", "Bearer ${c.token}")?)?
     if s.is_ok() { return s }
     let status = s.status()
     let said = s.read_all_text() ?? ""

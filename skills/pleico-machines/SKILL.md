@@ -21,6 +21,10 @@ pleico local install                         # runs by itself from now on, as a 
 
 `pleico local serve` runs it in the terminal instead, until you stop it. On Linux the service begins when you log in; `loginctl enable-linger` has it run without that. It takes `PATH` from your login shell each time it starts, so after installing a tool in a new place, `pleico local install` again is enough. If the server doesn't take its token any more, it ends, and `pleico local login` with a new one starts it. A service that an earlier version installed learns both with another `pleico local install`.
 
+`add` without a folder takes the one you are in. `--also` offers another folder beside the project's own, such as one with worktrees that you want to adopt: tasks begin in the project's folder and may work there as well. `--every-project` offers a folder to the tasks of all projects on this machine. `remove` takes a folder (or the one you are in), or a project's id for all of its folders; `list` marks folders that are gone.
+
+The address has to be `https://`, or `http://` in your own network. `login --insecure` allows `http://` elsewhere. Without encryption whoever is on the way can read the token and run commands on this machine, so use it only through a tunnel.
+
 Then choose the machine for a new task ("Works on"), or `pleico task start --project shop --machine laptop "..."`. Cron entries, triggers and templates have a field `machine` for their tasks; the script of a trigger still runs on the server. Subtasks work where their task does. A task that wants to start work on another machine than its own, or to make a cron entry or trigger for one, always asks you.
 
 `pleico local tui` lets you work with your tasks from there (`pleico-terminal`). `pleico local list` shows folders and limits, `status` whether the connection works, `remove` takes a folder back, `logout` forgets the server, `stop` pauses the service and `uninstall` removes it (`--forget`: with the settings). `pleico local update` takes the server's version of the program, and goes back to the old one if the new one doesn't connect; one from Nix is updated there. The page says when a machine has another version than the server. On the server there are `pleico machine list`, `renew` (a new token) and `remove`.
@@ -29,7 +33,7 @@ Then choose the machine for a new task ("Works on"), or `pleico task start --pro
 
 Its settings are in `~/.config/pleico-local/config.json`. Nothing that comes from the server can change them, whoever has allowed a call:
 
-- `folders`: where tasks may work. File tools stay inside.
+- `folders`: where tasks may work. File tools stay inside. Only you add folders, on the machine itself; the page can't, and shows the command.
 - `closed`: what file tools never touch, at first `~/.ssh`, `~/.gnupg`, `~/.aws`, and always its own settings. Folders, files, or patterns: `**/.env` or just `.env` is every file of that name, `~/code/**/*.pem` those below a folder; `*` stays within a name. Searches leave closed files out, and a folder's list says how many there are.
 - `never`: commands that are never run, with `*` for anything, such as `git push*`. At first `sudo *`.
 

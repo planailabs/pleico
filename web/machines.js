@@ -124,6 +124,6 @@ export const computers = panel(async (body) => {
 export const folders = panel(async (body, project) => {
   await loadMachines();
   const s = section("Folders on other machines"), all = machines.flatMap((m) => m.checkouts.filter((c) => c.project === project.id).map((c) => folderRow(el("strong", "", `${m.name}, ${standing(m)}`), m, c, folders)));
-  s.append(...all, el("p", "note", machines.length ? `To add one, run this there: pleico local add FOLDER --project ${project.id}` : "Tasks of this project can work on another machine of yours, once it is connected."), link(machines.length ? "All machines" : "Connect a machine", "settings/machines"));
+  s.append(...all, el("p", "note", machines.length ? `To add one, run this there: pleico local add FOLDER --project ${project.id}. To take it back: pleico local remove FOLDER` : "Tasks of this project can work on another machine of yours, once it is connected."), link(machines.length ? "All machines" : "Connect a machine", "settings/machines"));
   body.replaceChildren(s);
 });
