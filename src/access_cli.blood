@@ -402,7 +402,10 @@ fn task_command(c: TaskCli) -> u8 needs { World } fails { std.sys.IoError, std.M
                 show_request(r)?
                 if !confirmed(yes, "Allow this?")? { return NEEDS_YOU }
             }
-            check_request(task, r.id, false)?
+            // What was printed is whole, but a long merge may have been cut before it was asked for.
+            let why = unseen(OpenRequest { input: if is_clipped(r.input) { r.input.clone() } else { "" }, ..r.clone() }, "")
+            if !why.is_empty() { fail Fault { message: why } }
+            let _ = check_request(task, r.id, false)?
             decide_for_user(task, r.id, "allow\n${(comment ?? "").trim()}")?
         }
         .Deny { task, reason, request } => decide_for_user(task, pick_request(known_task(task)?, request, false)?.id, "deny\n${(reason ?? "").trim()}")?,

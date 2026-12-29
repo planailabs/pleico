@@ -23,16 +23,63 @@ fn sum_in(list: str, name: str) -> str {
 /// This server's version. It works it out once, when it starts.
 fn server_version() -> str needs { sql.Db } { get_setting("version") ?? "" }
 
-fn is_building() -> bool needs { std.sys.Fs, std.sys.Env } { is_locked(run_file("downloads", "lock")) }
+/// Also while the process that the page has started for it takes its time to begin.
+fn is_building() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, sql.Db } { is_locked(run_file("downloads", "lock")) || now_ms() < (std.num.parse_u64(get_setting("downloads_asked") ?? "") ?? 0) + 30000 }
+
+/// The user's own builds, such as for a Mac with an Intel processor: files called pleico-PROCESSOR-SYSTEM.
+/// They count before those that pleico builds.
+fn own_builds() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(own_builds_dir()) catch { _ => return out } { if is_program(e.name) && (is_folder(std.path.join(own_builds_dir(), e.name)) ?? true) == false { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+fn own_builds_dir() -> str needs { std.sys.Env } { std.path.join(data_dir(), "local") }
+
+/// Whether a file's name says for which system it is, and nothing that a path or a shell would take for more.
+fn is_program(name: str) -> bool {
+    let parts = name.split("-")
+    if parts.len() != 3 || parts[0] != "pleico" { return false }
+    for p in parts {
+        if p.is_empty() { return false }
+        for i in 0..p.len() { let b = p.byte(i); if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') { return false } }
+    }
+    true
+}
+
+/// The sum of an own build. It is kept, because working it out takes a moment and is asked for often.
+fn own_sum(name: str) -> str needs { std.sys.Fs, std.sys.Env, sql.Db } fails { std.sys.IoError } {
+    let path = std.path.join(own_builds_dir(), name)
+    let s = std.sys.Fs.stat(path)?
+    let mark = "${s.len} ${s.modified.ns} ${s.inode} "
+    let kept = get_setting("sum:$name")?
+    if kept.starts_with(mark) { return kept[mark.len()..kept.len()].clone() }
+    let sum = digest_of(path)?
+    set_setting("sum:$name", "$mark$sum")?
+    sum
+}
+
+/// Every file that there is, with its sum and where it lies.
+fn programs() -> Vec<(ProgramFile, str)> needs { std.sys.Fs, std.sys.Env, sql.Db } fails { std.sys.IoError } {
+    let out: Vec<(ProgramFile, str)> = []
+    for name in own_builds() {
+        let known = PROGRAMS.to_vec().find({ p => p.0 == name })
+        let system = if known is .Some(p) { p.1.clone() } else { name[7..name.len()].clone() }
+        out.push((ProgramFile { name: name.clone(), system: "$system, your own build", sum: own_sum(name)? }, std.path.join(own_builds_dir(), name)))
+    }
+    let list = read_or_empty(std.path.join(downloads_dir(), SUMS))
+    for p in PROGRAMS {
+        let sum = sum_in(list, p.0)
+        let path = std.path.join(downloads_dir(), p.0)
+        if !sum.is_empty() && exists(path) && out.find_index({ o => o.0.name == p.0 }).is_none() { out.push((ProgramFile { name: p.0.clone(), system: p.1.clone(), sum }, path)) }
+    }
+    out
+}
 
 fn files_text() -> str needs { World } fails { std.sys.IoError } {
     let dir = downloads_dir()
-    let list = read_or_empty(std.path.join(dir, SUMS))
-    let files: Vec<ProgramFile> = []
-    for p in PROGRAMS {
-        let sum = sum_in(list, p.0)
-        if !sum.is_empty() && exists(std.path.join(dir, p.0)) { files.push(ProgramFile { name: p.0.clone(), system: p.1.clone(), sum }) }
-    }
+    let files = programs()?.map({ p => ProgramFile { name: p.0.name.clone(), system: p.0.system.clone(), sum: p.0.sum.clone() } })
     "{\"version\":${js(server_version())},\"files\":${std.json.encode(files)},\"files_version\":${js(read_or_empty(std.path.join(dir, "VERSION")).trim())},\"building\":${is_building()},\"problem\":${js(get_setting("downloads_problem")?)}}"
 }
 
@@ -42,6 +89,7 @@ fn build_files() needs { World } fails { Fault, std.sys.IoError } {
     defer std.sys.Fs.close_quiet(move lock)
     if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) { fail Fault { message: "they are being built already" } }
     set_setting("downloads_problem", "")?
+    set_setting("downloads_asked", "")?
     let source = source_root()
     // A checkout has more than its source, which `path:` would all copy.
     let from = if exists(std.path.join(source, ".git")) { source.clone() } else { "path:$source" }
@@ -63,11 +111,10 @@ fn build_files() needs { World } fails { Fault, std.sys.IoError } {
 fn start_build() needs { World } fails { Fault, std.sys.IoError } {
     if is_building() { fail Fault { message: "they are being built already" } }
     set_setting("downloads_problem", "")?
+    set_setting("downloads_asked", "${now_ms()}")?
     let log: std.sys.Stream = .File { path: run_file("downloads", "log"), append: false }
     let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", self_exe()?, "machine", "build"]), std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true })?
     let _ = bash.wait()?
-    // So that the page sees it at once.
-    for _ in 0..50 { if !is_building() && get_setting("downloads_problem")?.is_empty() { std.sys.Clock.sleep(std.time.millis(10)) } }
 }
 
 /// One of the files, or the list of their sums. They are no secret, but like everything else for those
@@ -75,10 +122,17 @@ fn start_build() needs { World } fails { Fault, std.sys.IoError } {
 fn download(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError } {
     if has_password()? && !has_session(req)? && computer_of(req)?.is_none() { return error_response(401, "Log in first, or send a machine's token.") }
     let name = req.param(0) ?? ""
-    let path = std.path.join(downloads_dir(), name)
-    if (name != SUMS && PROGRAMS.to_vec().find_index({ p => p.0 == name }).is_none()) || !exists(path) { return error_response(404, "This pleico has no such file for other machines. Its page says under Settings, Other machines, how to make them.") }
+    let all = programs()?
+    if name == SUMS && !all.is_empty() { return http.Response.text(200, std.text.join(all.map({ p => "${p.0.sum}  ${p.0.name}\n" }), "")).with_header("Cache-Control", "no-cache") }
+    let path = if all.find({ p => p.0.name == name }) is .Some(p) { p.1.clone() } else { "" }
+    if path.is_empty() { return error_response(404, "This pleico has no such file for other machines. Its page says under Settings, Other machines, how to make them.") }
     let bytes = std.sys.Fs.read_regular_bounded(path, 100000000)?
     http.Response.bytes(200, std.bytes.Bytes.into_vec(move bytes)).with_content_type("application/octet-stream").with_header("X-Content-Type-Options", "nosniff").with_header("Cache-Control", "no-cache")
+}
+
+test "a program's name says for which system it is" {
+    for good in ["pleico-x86_64-macos", "pleico-armv7l-linux", "pleico-amd64-freebsd"] { assert is_program(good) }
+    for bad in ["pleico", "pleico-x86_64", "pleico--linux", "pleico-a-b-c", "pleico-x/y-linux", "pleico-X-linux", "other-x-linux", "pleico-a-b;c", "SHA256SUMS"] { assert !is_program(bad) }
 }
 
 test "a sum is found by the whole name" {

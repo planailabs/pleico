@@ -2,9 +2,10 @@
 // which connects to the first. What is done there, what isn't, and what happens when one of them is away.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import { existsSync, mkdirSync, readFileSync, rmdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { pleico, sleep } from "./helpers.mjs";
+import { cleanups, listen, pleico, sleep } from "./helpers.mjs";
 import { laptop } from "./laptop.mjs";
 import { told, wait } from "./services-setup.mjs";
 
@@ -21,6 +22,18 @@ test("connecting, and what the token is good for", async () => {
   assert.equal((await s.local(["status"])).code, 3);
   await s.serve();
   assert.equal((await s.local(["status"])).code, 0);
+  // In a folder, nothing has to be named. Beside the project's folder others may be used, and one that is gone is marked.
+  const at = (folder, args) => pleico(s.state, ["local", ...args], { cwd: folder, env: s.env }), extra = path.join(s.home, "code/other"), old = path.join(s.home, "code/old");
+  mkdirSync(old);
+  assert.match((await at(extra, ["add"])).err, /say for which project/);
+  assert.equal((await at(old, ["add", "--project", "p", "--also"])).code, 0);
+  assert.equal((await at(extra, ["add", "--every-project"])).code, 0);
+  rmdirSync(old);
+  assert.equal((await s.local(["list"])).out.split("\n").slice(0, 3).join("\n"), `p  ${s.folder}\np  ${old}  (as well)  (gone)\n(every project)  ${extra}`);
+  assert.match((await s.local(["remove", old])).err, /Nothing works in .*old any more/);
+  assert.match((await at(s.home, ["remove"])).err, /neither a folder that is offered here/);
+  assert.equal((await at(extra, ["remove"])).code, 0);
+  assert.equal((await s.local(["list"])).out.split("\n")[1].split(":")[0], "closed to file tools");
   const [m] = await s.get("/api/machines");
   assert.deepEqual([m.name, m.here, m.checkouts], ["laptop", true, [{ project: "p", machine: "laptop", folder: s.folder, secrets: false }]]);
   assert.match(m.system, /\w+ \w+/);
@@ -37,6 +50,23 @@ test("connecting, and what the token is good for", async () => {
   assert.equal((await pleico(s.state, ["machine", "renew", "laptop"])).code, 0);
   for (let i = 0; i < 100 && (await s.local(["status"])).code === 0; i++) await sleep(50);
   assert.match((await s.local(["status"])).err, /`pleico local login` takes a new one/);
+});
+
+test("without encryption only to the own network, or if the user says so", async () => {
+  // This address leads here, and isn't one of a network at home.
+  const s = await laptop(["Hi."]);
+  const proxy = http.createServer((q, r) => q.pipe(http.request(s.base + q.url, { method: q.method, headers: { ...q.headers, host: new URL(s.base).host } }, (a) => { r.writeHead(a.statusCode, a.headers); a.pipe(r); }).on("error", () => r.destroy())));
+  const far = `http://0.0.0.0:${await listen(proxy)}`;
+  cleanups.push(() => { proxy.closeAllConnections(); proxy.close(); });
+  assert.match((await s.local(["login", far], s.token)).err, /or with --insecure/);
+  const r = await s.local(["login", far, "--insecure"], s.token);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.err, /isn't encrypted: whoever is on the way can read/);
+  assert.equal((await s.local(["add", s.folder, "--project", "p"])).code, 0);
+  await s.serve();
+  await s.ends(await s.task("go"));
+  // It was said for this server, and not for another.
+  assert.match((await s.local(["login", "http://pleico.example"], s.token)).err, /or with --insecure/);
 });
 
 test("files, commands and instructions are the machine's; the rest stays here", async () => {
@@ -70,6 +100,80 @@ test("files, commands and instructions are the machine's; the rest stays here", 
   // Whoever judges a call knows where it runs.
   assert.ok(s.judged.length > 0 && s.judged.every((j) => j.includes("on the machine laptop")));
   assert.ok(s.judged.every((j) => !j.includes("a.txt")), "reading in the workspace needs nobody there either");
+});
+
+test("the user's instructions, rules and skills on the server go along; the machine's own are nearer", async () => {
+  const s = await laptop([
+    ["load_skill", { name: "tool" }], ["shell", { script: "\"$TMPDIR\"/skill-tool/bin/run" }], ["load_skill", { name: "both" }], ["load_skill", { name: "plugged" }], ["load_skill", { name: "pleico-tasks" }], ["load_skill", { name: "elsewhere" }], "Done.",
+  ]);
+  const put = (file, text, mode) => { mkdirSync(path.dirname(file), { recursive: true }); writeFileSync(file, text, { mode }); };
+  const skill = (dir, name, text) => put(path.join(dir, name, "SKILL.md"), `---\nname: ${name}\ndescription: About ${name}\n---\n${text}`);
+  const mine = path.join(s.root, ".agents");
+  put(path.join(mine, "AGENTS.md"), "SERVER INSTRUCTIONS with hunter2-hunter2");
+  put(path.join(mine, "rules/style.md"), "SERVER STYLE");
+  put(path.join(mine, "rules/rare.md"), "---\ndescription: about releases\n---\nRARE");
+  put(path.join(mine, "rules/twice.md"), "SERVER TWICE");
+  skill(path.join(mine, "skills"), "tool", "SERVER TOOL");
+  put(path.join(mine, "skills/tool/bin/run"), "#!/usr/bin/env bash\necho it runs on $PWD\n", 0o755);
+  put(path.join(mine, "skills/tool/key.txt"), "key=hunter2-hunter2");
+  put(path.join(s.root, "private"), "PRIVATE"); symlinkSync(path.join(s.root, "private"), path.join(mine, "skills/tool/link.txt"));
+  skill(path.join(mine, "skills"), "both", "SERVER BOTH");
+  put(path.join(s.state, "plugins/plug.json"), JSON.stringify({ id: "plug", url: "https://x/plug" }));
+  skill(path.join(s.state, "plugins/plug/skills"), "plugged", "FROM A PLUGIN");
+  put(path.join(s.state, "plugins/plug/rules/plugrule.md"), "PLUGIN RULE");
+  // Of a project here, this one's or another's, nothing goes along.
+  skill(path.join(s.workspace, ".agents/skills"), "elsewhere", "NOT FOR THERE");
+  put(path.join(s.home, ".agents/AGENTS.md"), "LAPTOP INSTRUCTIONS");
+  put(path.join(s.folder, ".agents/rules/twice.md"), "FAR TWICE");
+  skill(path.join(s.home, ".agents/skills"), "both", "FAR BOTH");
+  assert.equal((await s.post("/api/secrets", { project: "p", name: "TOPSECRET", value: "hunter2-hunter2" })).status, 200);
+  await s.login(); await s.serve();
+  const id = await s.task("go"), r = await s.ends(id);
+  const seen = r.events.filter((e) => e.kind === "context"), said = (name) => seen.find((e) => e.name.includes(name))?.text;
+  const order = seen.map((e) => e.name).filter((n) => n.startsWith("Instructions"));
+  assert.deepEqual(order, [`Instructions from the server's ${mine}/AGENTS.md`, `Instructions from ${s.home}/.agents/AGENTS.md`]);
+  assert.equal(said("the server's"), "SERVER INSTRUCTIONS with ***");
+  assert.deepEqual([said("Rule style"), said("Rule plugrule"), said("Rule twice")], ["SERVER STYLE", "PLUGIN RULE", "FAR TWICE"]);
+  const rare = /- (\/.*rare\.md) — about releases/.exec(said("More rules"))[1];
+  assert.equal(readFileSync(rare, "utf8"), "RARE");
+  assert.ok(rare.startsWith(path.join(s.home, "tmp/")));
+  for (const name of ["tool", "both", "plugged"]) assert.equal(said("Skills").split(`- ${name} — `).length, 2, name);
+  assert.ok(!said("Skills").includes("elsewhere"));
+  // Each part once, although they are asked for before every request.
+  assert.equal(new Set(seen.map((e) => e.name)).size, seen.length);
+  assert.match(s.results[1], /SERVER TOOL[^]*On the server only[^]*: key\.txt, link\.txt/);
+  assert.match(s.results[2], /it runs on .*code\/x/);
+  assert.ok(s.results[3].includes("FAR BOTH") && !s.results[3].includes("SERVER BOTH"));
+  assert.match(s.results[4], /FROM A PLUGIN/);
+  assert.match(s.results[5], /pleico/);
+  assert.match(s.results[6], /there is no skill called elsewhere/);
+  const db = JSON.stringify([s.db("SELECT * FROM machine_calls"), s.serverDb("SELECT input FROM machine_calls")]);
+  assert.ok(!db.includes("hunter2") && !db.includes("PRIVATE") && !db.includes(Buffer.from("key=hunter2").toString("base64").slice(0, 12)));
+});
+
+test("what the machine keeps closed by a pattern can't be read, written, found or listed", async () => {
+  const refused = [["read_file", { path: ".env" }], ["read_file", { path: "deep/link" }], ["write_file", { path: "deep/.env", content: "x" }], ["edit_file", { path: ".env", old_text: "PRIVATE", new_text: "x" }], ["search", { pattern: "PRIVATE", path: ".env" }], ["list_files", { path: "vault" }], ["read_file", { path: "vault/a/b" }]];
+  const s = await laptop([...refused, ["search", { pattern: "PRIVATE", context: 1 }], ["find_files", { pattern: "**" }], ["list_files", { path: "." }], ["read_file", { path: ".env.example" }], "Done."]);
+  mkdirSync(path.join(s.folder, "deep")); mkdirSync(path.join(s.folder, "vault/a"), { recursive: true });
+  for (const [f, text] of [[".env", "KEY=PRIVATE"], [".env.example", "KEY=PRIVATE example"], ["open.txt", "PRIVATE too"], ["vault/a/b", "PRIVATE"]]) writeFileSync(path.join(s.folder, f), `${text}\n`);
+  symlinkSync("../.env", path.join(s.folder, "deep/link"));
+  await s.login();
+  const config = JSON.parse(readFileSync(s.config, "utf8"));
+  assert.deepEqual([config.closed, config.never], [["~/.ssh", "~/.gnupg", "~/.aws"], ["sudo *"]]);
+  writeFileSync(s.config, JSON.stringify({ ...config, closed: ["**/*.{a,b}"] }));
+  assert.match((await s.local(["list"])).err, /a pattern can only have \* and \*\*/);
+  writeFileSync(s.config, JSON.stringify({ ...config, closed: ["**/.env", "~/code/*/vault/**"] }));
+  await s.serve();
+  const id = await s.task("go");
+  await s.ends(id);
+  refused.forEach((c, i) => assert.match(s.results[i + 1], /Refused by the machine: this machine keeps .* closed/, JSON.stringify(c)));
+  const [search, found, list, example] = s.results.slice(refused.length + 1);
+  assert.match(search, /\.env\.example:1:KEY=PRIVATE example/); assert.match(search, /open\.txt:1:/); assert.match(search, /\[2 matches\]/);
+  assert.match(found, /\.env\.example\n/); assert.match(found, /\[2 files\]/);
+  assert.equal(list, ".env.example\ndeep/\nopen.txt\n[2 more that this machine keeps closed]");
+  assert.match(example, /PRIVATE example/);
+  assert.equal(readFileSync(path.join(s.folder, ".env"), "utf8"), "KEY=PRIVATE\n");
+  assert.ok(!existsSync(path.join(s.folder, "deep/.env")));
 });
 
 test("secrets go there only if the user says so, and stay hidden", async () => {

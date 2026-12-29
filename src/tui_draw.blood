@@ -158,6 +158,7 @@ fn Room.event(r: Room, mut out: Vec<Vec<Bit>>, e: Said, open: str, unfold: bool)
 
 /// The open request, whole.
 fn Room.asks(r: Room, mut out: Vec<Vec<Bit>>, q: OpenRequest, project: str) {
+    if q.more > 0 { return r.wrap(mut out, "? ", "It asks for something long. Loading…", .Ask) }
     if q.kind == "question" {
         r.wrap(mut out, "? ", q.text, .Ask)
         let options = std.json.decode<Vec<str>>(q.input) ?? []
@@ -255,7 +256,39 @@ fn Room.title(r: Room, mut f: Picture, u: Ui, text: str) {
 
 fn draw(u: Ui, r: Room) -> Picture {
     if r.cols == 0 || r.rows == 0 { return Picture {} }
-    match u.at { .List => draw_list(u, r), .New => draw_new(u, r), .Task => draw_task(u, r) }
+    match u.at { .List => draw_list(u, r), .New => draw_new(u, r), .Task => if u.aside && r.cols >= WIDE { beside(u, r) } else { draw_task(u, r) } }
+}
+
+/// From so many columns on, the tasks stand beside the conversation, in so many.
+const WIDE: u64 = 100
+const BESIDE: u64 = 30
+
+/// The conversation with the tasks on its left. What counts as seen is the conversation's own business.
+fn beside(u: Ui, r: Room) -> Picture {
+    let f = draw_task(u, Room { cols: r.cols - BESIDE - 2, rows: r.rows, method: r.method })
+    let all = u.rows()
+    let at = all.find_index({ t => t.id == u.shown }) ?? 0
+    let from = if all.len() <= r.rows || at < r.rows / 2 { 0 } else { std.num.min(at - r.rows / 2, all.len() - r.rows) }
+    let lines: Vec<Vec<Bit>> = []
+    for i in 0..f.lines.len() {
+        let line: Vec<Bit> = []
+        if from + i < all.len() {
+            let t = all[from + i]
+            let (glyph, look) = glyph_of(t.state)
+            let text = r.fit("${if t.parent.is_empty() { "" } else { "↳ " }}${t.title}", BESIDE - 2)
+            let gap = " ".repeat(BESIDE - 2 - std.num.min(r.width(text), BESIDE - 2))
+            if t.id == u.shown { line.push(Bit { text: "$glyph $text$gap", look: .Picked }) } else {
+                line.push(Bit { text: "$glyph ", look })
+                line.push(Bit { text: "$text$gap" })
+            }
+        } else { line.push(Bit { text: " ".repeat(BESIDE) }) }
+        line.push(Bit { text: "│ ", look: .Dim })
+        for b in f.lines[i] { line.push(b.clone()) }
+        lines.push(line)
+    }
+    f.lines = lines
+    if f.cursor is .Some(c) { f.cursor = .Some((c.0 + BESIDE + 2, c.1)) }
+    f
 }
 
 fn draw_list(u: Ui, r: Room) -> Picture {
@@ -263,18 +296,20 @@ fn draw_list(u: Ui, r: Room) -> Picture {
     let all = u.rows()
     let waiting: u64 = 0
     for t in all { if t.state == "waiting" { waiting += 1 } }
-    r.title(mut f, u, "pleico${if u.place.server.is_empty() { "" } else { " at ${u.place.server}" }}${if waiting > 0 { "  $waiting waiting for you" } else { "" }}")
+    let elsewhere: u64 = 0
+    for t in u.list.tasks { if t.state == "waiting" { elsewhere += 1 } }
+    elsewhere -= waiting
+    r.title(mut f, u, "pleico${if u.place.server.is_empty() { "" } else { " at ${u.place.server}" }}${if u.only.is_empty() { "" } else { " · ${u.name_of(u.only)}" }}${if waiting > 0 { "  $waiting waiting for you" } else { "" }}${if elsewhere > 0 { "  $elsewhere waiting in other projects" } else { "" }}")
     let room = r.rows - f.lines.len() - if r.rows >= 4 { 1 } else { 0 }
     f.page = room
-    if all.is_empty() { r.wrap(mut f.lines, "", if u.loaded { "No tasks yet. n starts one." } else { "Loading…" }, .Dim) }
+    if all.is_empty() { r.wrap(mut f.lines, "", if u.loaded { if u.only.is_empty() { "No tasks yet. n starts one." } else { "No tasks in ${u.name_of(u.only)} yet. n starts one, a shows those of all projects." } } else { "Loading…" }, .Dim) }
     let at = all.find_index({ t => t.id == u.chosen }) ?? 0
     // The marked one in the middle, as far as there are enough around it.
     let from = if all.len() <= room || at < room / 2 { 0 } else { std.num.min(at - room / 2, all.len() - room) }
     for i in from..std.num.min(from + room, all.len()) {
         let t = all[i]
         let (glyph, look) = glyph_of(t.state)
-        let project = u.list.projects.find({ p => p.id == t.project })
-        let more = [word_of(t.state), if project is .Some(p) && !p.name.is_empty() { p.name.clone() } else { t.project.clone() }, t.machine.clone(), age(t.created, u.clock)].to_vec().filter({ x => !x.is_empty() })
+        let more = [word_of(t.state), if u.only.is_empty() { u.name_of(t.project) } else { "" }, t.machine.clone(), age(t.created, u.clock)].to_vec().filter({ x => !x.is_empty() })
         // The title goes first where there is little room.
         let facts = if r.cols < 60 { "" } else { r.fit(std.text.join(more, " · "), r.cols / 2) }
         let wide = r.cols - std.num.min(r.width(facts) + if facts.is_empty() { 2 } else { 4 }, r.cols - 1)
@@ -285,7 +320,7 @@ fn draw_list(u: Ui, r: Room) -> Picture {
     f.lines.truncate(r.rows - if r.rows >= 4 { 1 } else { 0 })
     if r.rows >= 4 {
         while f.lines.len() + 1 < r.rows { f.lines.push([]) }
-        f.lines.push(if u.note.is_empty() { one(r.fit("Enter open · n new task · Up/Down · q leave", r.cols), .Dim) } else { one(r.fit(u.note, r.cols), .Strong) })
+        f.lines.push(if u.note.is_empty() { one(r.fit("Enter open · n new task${if u.own_project().is_empty() { "" } else if u.only.is_empty() { " · a only ${u.name_of(u.own_project())}" } else { " · a all projects" }} · Up/Down · q leave", r.cols), .Dim) } else { one(r.fit(u.note, r.cols), .Strong) })
     }
     f
 }
@@ -306,7 +341,7 @@ fn draw_new(u: Ui, r: Room) -> Picture {
         body.push([Bit { text: r.fit("  ${names[i]}${" ".repeat(9 - names[i].len())}", r.cols), look: .Dim }, Bit { text: r.fit(if i == u.field { "‹ $value ›" } else { "  $value" }, if r.cols > 11 { r.cols - 11 } else { 0 }), look: if i == u.field { .Picked } else { .Plain } }])
     }
     body.push([])
-    r.wrap(mut body, "", if !u.place.server.is_empty() && u.place.project.is_empty() { "The folder you are in belongs to no project yet; `pleico local add . --project ID` lets tasks work in it." } else { "Say below what to do." }, .Dim)
+    r.wrap(mut body, "", if !u.place.server.is_empty() && u.place.project.is_empty() { "The folder you are in belongs to no project yet, so a task works on the server or in a project's folder elsewhere. Start this anew to offer the folder." } else { "Say below what to do." }, .Dim)
     let from = if line + 1 > room { line + 1 - room } else { 0 }
     for i in 0..room { f.lines.push(if from + i < body.len() { body[from + i].clone() } else { [] }) }
     f.page = room
@@ -338,8 +373,11 @@ fn draw_task(u: Ui, r: Room) -> Picture {
         all.push([])
         start = all.len()
         r.asks(mut all, q, n.project)
-        f.asked = "${q.id} ${r.cols}"
-        f.ask_lines = all.len() - start
+        // While a part is on its way nothing of it counts as seen, and what comes is shown from its beginning.
+        if q.more == 0 {
+            f.asked = "${q.id} ${r.cols}"
+            f.ask_lines = all.len() - start
+        }
     }
     let room = r.main_rows(t)
     f.page = room
@@ -432,6 +470,22 @@ test "an open request is there whole, and none of its arguments poses as another
     // What has waited longest is what is asked; others follow.
     u.now.requests = [OpenRequest { id: "m", kind: "merge", name: "x into main", text: "All of it", input: "+a" }]
     assert on_screen(u, 80, 24).contains("? Merge x into main?\n  All of it\n  +a\ny: merge")
+}
+
+test "where there is room, the tasks stand beside the conversation, which stays what it is" {
+    let u = at_task(.Some(OpenRequest { id: "r1", kind: "approval", name: "shell", text: "why", input: "{\"script\":${js("true\n".repeat(60))}}" }))
+    let r = Room { cols: 120, rows: 24 }
+    let p = draw(u, r)
+    let alone = draw_task(u, Room { cols: 120 - BESIDE - 2, rows: 24 })
+    assert p.asked == alone.asked && p.ask_lines == alone.ask_lines && p.ask_to == alone.ask_to && p.cols == alone.cols
+    let lines = text_of_picture(p)
+    assert lines[0].starts_with("? Task c") && lines[0].contains("│ ") && lines[1].starts_with("▶ Task a") && lines[2].starts_with("✓ Task b")
+    for l in lines { assert r.width(l) <= 120 }
+    assert (p.cursor ?? (0, 0)).0 == (alone.cursor ?? (0, 0)).0 + BESIDE + 2
+    u.noticed(p)
+    assert told(type_in(mut u, "y\n")) == "" && u.note.contains("seen all")
+    let _ = u.key('b', terminal.MOD_CTRL)
+    assert !text_of_picture(draw(u, r))[1].contains("│") && !text_of_picture(draw(at_task(.None), Room { cols: 99, rows: 24 }))[1].contains("│")
 }
 
 test "scrolling stays where one reads, and the cursor is where one types" {

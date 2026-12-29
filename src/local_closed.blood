@@ -1,0 +1,102 @@
+/// What a machine keeps closed to file tools: folders, files, and patterns such as `**/.env`. They hold for
+/// reading, writing, searching and listing, whatever link leads there, and in whatever case a name is
+/// written where the file system makes no difference.
+///
+/// In a pattern `*` stands for anything within a name and `**` for any number of folders, also none. One
+/// that doesn't begin at `/` or `~` fits at any depth. What is in a closed folder is closed.
+namespace pleico
+
+struct Closed {
+    /// Each as the user wrote it, and as it is compared.
+    entries: Vec<(str, str)>,
+    /// Whether the file system takes `A` for `a`.
+    fold: bool = false,
+}
+
+fn untilded(path: str) -> str needs { std.sys.Env } { if path == "~" { home() } else if path.starts_with("~/") { std.path.join(home(), path[2..path.len()].clone()) } else { path.clone() } }
+
+/// Why an entry can't be one; empty if it can. What would close nothing, unlike what it looks like, is said.
+fn bad_pattern(entry: str) -> str {
+    if entry.trim().is_empty() { return "an empty entry" }
+    if entry.contains("*") && has_any(entry, "[]{}?!") { return "$entry: a pattern can only have * and **, so write one for each case" }
+    ""
+}
+
+/// An entry with the links followed in what is in front of its first `*`.
+fn entry_path(entry: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let full = untilded(entry)
+    if !full.starts_with("/") { return if full.starts_with("**/") { full } else { "**/$full" } }
+    let star = full.find("*") catch { _ => return real_path(std.path.normalize(full)) }
+    let cut = std.text.rfind(full[0..star], "/") ?? 0
+    if cut == 0 { return full }
+    let front = real_path(std.path.normalize(full[0..cut].clone()))
+    "${if front == "/" { "" } else { front }}${full[cut..full.len()]}"
+}
+
+/// Whether the file system at a path takes other cases of a name for the same.
+fn ignores_case(path: str) -> bool needs { std.sys.Fs } {
+    let dir = path.clone()
+    while !(std.sys.Fs.exists(dir) ?? false) {
+        let up = std.path.parent(dir) catch { _ => return false }
+        if up == dir { return false }
+        dir = up.clone()
+    }
+    // A name in the folder tells most about it, else its own.
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] { if names.is_empty() && std.text.lower(e.name) != std.text.upper(e.name) { names.push(std.path.join(dir, e.name)) } }
+    let name = if names.is_empty() { dir.clone() } else { names[0].clone() }
+    let up = std.path.parent(name) catch { _ => return false }
+    let last = std.path.file_name(name) ?? ""
+    let other = if std.text.lower(last) != last { std.text.lower(last) } else { std.text.upper(last) }
+    if other == last { return false }
+    let a = std.sys.Fs.lstat(name) catch { _ => return false }
+    let b = std.sys.Fs.lstat(std.path.join(up, other)) catch { _ => return false }
+    a.inode == b.inode && a.dev == b.dev
+}
+
+fn closed_at(c: LocalConfig, path: str) -> Closed needs { std.sys.Fs, std.sys.Env } {
+    let out = Closed { entries: [(local_dir(), real_path(local_dir()))], fold: ignores_case(path) }
+    for p in c.closed { out.entries.push((p.clone(), entry_path(p))) }
+    if out.fold { for e in mut out.entries { e.1 = std.text.lower(e.1) } }
+    out
+}
+
+/// Whether a pattern's names, from the one numbered `i` on, fit those of a path from `j` on, or a folder that it is in.
+fn names_fit(pattern: Vec<str>, i: u64, path: Vec<str>, j: u64) -> bool {
+    if i == pattern.len() { return true }
+    if pattern[i] == "**" { return names_fit(pattern, i + 1, path, j) || (j < path.len() && names_fit(pattern, i, path, j + 1)) }
+    j < path.len() && glob(pattern[i], path[j]) && names_fit(pattern, i + 1, path, j + 1)
+}
+
+/// The entry that closes a path; empty if none does. The path is a whole one, with or without links in it.
+fn Closed.by(c: Closed, path: str) -> str {
+    let p = if c.fold { std.text.lower(path) } else { path.clone() }
+    for e in c.entries {
+        // A name with a star in it is a name as well.
+        if p == e.1 || p.starts_with("${e.1}/") { return e.0.clone() }
+        if e.1.contains("*") && names_fit(e.1.split("/"), 0, p.split("/"), 0) { return e.0.clone() }
+    }
+    ""
+}
+
+/// What keeps a path closed, as it is written or where it really leads.
+fn closed_by(c: LocalConfig, path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let shut = closed_at(c, path)
+    let why = shut.by(std.path.normalize(path))
+    if why.is_empty() { shut.by(real_path(path)) } else { why }
+}
+
+/// What is closed below a folder for the tools that show names or find things, wherever they run: nothing on the server.
+fn closed_below(dir: str) -> Closed needs { std.sys.Fs, std.sys.Env } fails { Fault } { if env_or("PLEICO_LOCAL", "") == "1" { closed_at(read_local()?, dir) } else { Closed { entries: [] } } }
+
+test "patterns close files in any folder, and what is written without one means what it did" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("PLEICO_DATA", "/state")])?) } {
+        for d in ["/home/u/code/x/deep", "/home/u/.ssh", "/home/u/.config/pleico-local"] { std.sys.Fs.make_dir_all(d)? }
+        let c = LocalConfig { closed: ["~/.ssh", "**/.env", "~/code/**/*.pem", "secrets", "/home/u/code/x/private/**", "/odd*name"] }
+        for bad in ["/home/u/.ssh", "/home/u/.ssh/id", "/home/u/code/x/.env", "/.env", "/home/u/code/x/.env/inside", "/home/u/code/a.pem", "/home/u/code/x/deep/a.pem", "/home/u/code/x/secrets/a", "/home/u/code/x/private", "/home/u/code/x/private/a/b", "/home/u/.config/pleico-local/config.json", "/odd*name/x", "/oddest-name"] { assert !closed_by(c, bad).is_empty() }
+        for good in ["/home/u/.sshx", "/home/u/code/x/.env.example", "/home/u/code/x/a.env", "/home/u/a.pem", "/home/u/code/x/a.pem.txt", "/home/u/code/x/privates", "/home/u/code/x"] { assert closed_by(c, good).is_empty() }
+        assert bad_pattern("**/*.{pem,key}") != "" && bad_pattern("~/a [b]") == "" && bad_pattern(" ") != ""
+        let fold = Closed { entries: [("**/.env", "**/.env"), ("~/.ssh", "/home/u/.ssh")], fold: true }
+        assert fold.by("/w/.ENV") != "" && fold.by("/Home/u/.SSH/id") != "" && Closed { entries: fold.entries }.by("/w/.ENV") == ""
+    }
+}

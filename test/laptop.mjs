@@ -51,5 +51,5 @@ export async function laptop(steps, { judge = () => "allow", project = {}, env: 
   const look = (id) => s.get(`/api/chats/${id}/events/0`);
   const until = async (id, what, ok) => { for (let i = 0, n = 0; i < 400; i++) { const r = await look(id); if (ok(r)) return r; if (r.events?.length !== n) { n = r.events?.length; i = 0; } await sleep(50); } assert.fail(`timed out waiting for ${what}: ${JSON.stringify((await look(id)).events.map((e) => [e.kind, e.name, (e.text ?? "").slice(0, 300)]), null, 1)}`); };
   const ends = (id, state = "done") => until(id, state, (r) => r.task.state === state);
-  return { ...s, p, judged, results, asked, home, folder, local, token, config, far, serve, down, db, serverDb, login, task, look, until, ends };
+  return { ...s, env, p, judged, results, asked, home, folder, local, token, config, far, serve, down, db, serverDb, login, task, look, until, ends };
 }
