@@ -296,7 +296,7 @@ fn mcp_version(req: http.Request) -> Option<mcp.Version> {
 
 fn mcp_route(req: http.Request) -> http.Response needs { World, Caller } fails { Fault, std.sys.IoError } {
     // Programs send no Origin. A page would be somebody else's.
-    if req.header("origin") is .Some(o) && !is_trusted(host_in(o), env_or("PLEICO_HOST", ""), true, "") { return error_response(403, "This API is not for web pages.") }
+    if req.header("origin") is .Some(o) && !is_trusted(host_in(o), host_names(), true, "") { return error_response(403, "This API is not for web pages.") }
     let token = token_of(req)? ?? return error_response(401, "This needs an API token: `pleico token add NAME`, sent as `Authorization: Bearer TOKEN`.").with_header("WWW-Authenticate", "Bearer")
     let version = mcp_version(req) ?? return error_response(400, "unsupported MCP-Protocol-Version")
     match mcp_answer(req, token, version, req.body_bytes(), true)? {

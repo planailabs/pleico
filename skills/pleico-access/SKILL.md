@@ -5,9 +5,9 @@ description: Using pleico from elsewhere - the password, sessions, a reverse pro
 
 # Access
 
-Without a password pleico only listens on its own machine, and refuses to start with `PLEICO_LISTEN_ALL` or `PLEICO_HOST`. `pleico passwd` sets one and ends all sessions. A login lasts 30 days in that browser; the settings show the sessions and end them. After five wrong passwords in a minute an address has to wait.
+Without a password pleico only listens on its own machine, and refuses to start with `PLEICO_LISTEN` (the IP address to listen on; `::` is every one, IPv6 and IPv4) for others to reach, or with `PLEICO_HOST`. `pleico passwd` sets one and ends all sessions. A login lasts 30 days in that browser; the settings show the sessions and end them. After five wrong passwords in a minute an address has to wait.
 
-Behind a reverse proxy with TLS, set `PLEICO_HOST` to the host name people use, and `PLEICO_PROXY` to the proxy's address, so that login tries are counted for each visitor and not for the proxy.
+Behind a reverse proxy with TLS, set `PLEICO_HOST` to the host name people use, or several with commas between them; under any other name pleico doesn't answer. Set `PLEICO_PROXY` to the proxy's address, so that login tries are counted for each visitor and not for the proxy.
 
 # API tokens and the MCP API
 

@@ -125,7 +125,7 @@ In a browser, a notification that waits for you has buttons, if the system suppo
 
 ## From elsewhere
 
-Set a password with `pleico passwd`. Then `PLEICO_LISTEN_ALL=1` listens on all addresses, `PLEICO_HOST` allows another host name, and `PLEICO_PROXY` is the address of your reverse proxy, so that login tries are counted per visitor. Use TLS: pleico itself speaks plain HTTP.
+Set a password with `pleico passwd`. Then `PLEICO_LISTEN` names the address to listen on: one of this machine's, `0.0.0.0` for every IPv4 one, or `::` for every one, IPv6 and IPv4. `PLEICO_HOST` has the names by which you open the page, such as `pleico.example, box.lan`; under any other pleico refuses to answer, because a foreign web page could have pointed that name here. `PLEICO_PROXY` is the address of your reverse proxy, so that login tries are counted per visitor. Use TLS: pleico itself speaks plain HTTP.
 
 `pleico token add NAME` makes a token for another agent of yours, which then uses `https://HOST/mcp`. It can do everything the page can, so give it only to an agent you would let use the page: it can change rules and read secrets, and what it writes counts as your words.
 
@@ -165,7 +165,7 @@ Add MCP servers on the **MCP** page, for every project or for one: remote ones (
 | `PLEICO_DATA` | State folder, default `~/.local/state/pleico`. Everything but memory files and job output is in `pleico.db`, a SQLite database |
 | `PLEICO_SOURCE` | The checkout to deploy from; set by itself when started inside one |
 | `PLEICO_CLAUDE_BIN` | Path of `claude` if it isn't on `PATH` |
-| `PLEICO_LISTEN_ALL=1`, `PLEICO_HOST`, `PLEICO_PROXY` | Listen on all interfaces, the host name to accept, and the address of a reverse proxy. The first two need a password |
+| `PLEICO_LISTEN`, `PLEICO_HOST`, `PLEICO_PROXY` | The IP address to listen on (default `127.0.0.1`), the host names to accept, with commas between them, and the address of a reverse proxy. The first two need a password, unless the address is this machine's own. `PLEICO_LISTEN_ALL=1` is the same as `PLEICO_LISTEN=0.0.0.0` |
 | `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | Other endpoints |
 
 Blood and its TLS are pre-alpha and unaudited. API keys for Anthropic and OpenAI travel over that TLS.

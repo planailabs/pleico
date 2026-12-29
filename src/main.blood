@@ -63,13 +63,13 @@ fn serve(p: u16, honor_restart: bool) -> u8 needs { World, std.sys.Signals, std.
     prune_jobs()?
     prune_calls()?
     set_setting("version", own_version()?)?
-    let addr = if env_or("PLEICO_LISTEN_ALL", "") == "1" { http.ANY_ADDR } else { http.LOOPBACK }
+    let address = own_address(p)?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
-    let options = http.ServerConfig { addr, port: p, tick_ms: .Some(500), drain_ms: 2000, config: http.Config { max_body: 8 * 1024 * 1024 } }
-    let (server, handle) = http.BoundServer.bind(options)?
+    let options = http.ServerConfig { port: p, tick_ms: .Some(500), drain_ms: 2000, config: http.Config { max_body: 8 * 1024 * 1024 } }
+    let (server, handle) = open_server(listen_ip()?, p, options)?
     handle.release()
-    std.sys.Stdio.eprintln("pleico: http://127.0.0.1:$p")
+    std.sys.Stdio.eprintln("pleico: $address")
     let last = std.sync.Shared.new_atomic<i32>(-1)
     defer std.sync.Shared.release<std.sync.Atomic<i32>>(move last)
     let watching = std.sync.Shared.new_atomic<i32>(0)
@@ -96,11 +96,14 @@ layer Ticks(honor_restart: bool): http.Ticker needs { World } {
     }
 }
 
-/// GETs a path of a local server; `None` if it doesn't answer with a 200.
-fn probe(p: u16, path: str) -> Option<str> needs { Machine } {
+/// GETs a path of a server on this machine; `None` if it doesn't answer with a 200.
+fn probe(at: std.sys.SocketAddr, path: str) -> Option<str> needs { Machine } {
     try {
-        let s = http.HttpStream.open(
-            http.ClientRequest.get("http://127.0.0.1:$p$path").with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 2000, total_ms: 4000 }),
+        // The http package doesn't connect to IPv6 addresses.
+        let fd = std.sys.Net.connect(at, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        let s = http.HttpStream.open_fd(
+            fd,
+            http.ClientRequest.get("http://localhost:${at.port()}$path").with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 2000, total_ms: 4000 }),
             http.StreamConfig { allow_http: true, allow_private_ips: true },
         )?
         defer http.HttpStream.close(move s)
@@ -153,9 +156,9 @@ fn smoke() -> u8 needs { Machine } fails { Fault, std.sys.IoError } {
     let dir = std.path.join(env_or("TMPDIR", "/tmp"), "pleico-smoke-${std.sys.Process.pid()}-${now_ms()}")
     std.sys.Fs.make_dir_all(dir)?
     defer std.sys.Fs.remove_tree(dir) ?? ()
-    let child = spawn_self(self_exe()?, ["serve"], ["PLEICO_PORT=$p", "PLEICO_DATA=$dir", "PLEICO_LISTEN_ALL=", "PLEICO_HOST="])?
+    let child = spawn_self(self_exe()?, ["serve"], ["PLEICO_PORT=$p", "PLEICO_DATA=$dir", "PLEICO_LISTEN=", "PLEICO_LISTEN_ALL=", "PLEICO_HOST="])?
     let ok = loop (tries: u64 = 0) {
-        if probe(p, "/") is .Some(page) { break page.contains("<title>pleico") }
+        if probe(std.sys.SocketAddr.localhost(p), "/") is .Some(page) { break page.contains("<title>pleico") }
         if tries > 50 { break false }
         std.sys.Clock.sleep(std.time.millis(100))
         continue(tries + 1)
@@ -236,6 +239,7 @@ fn Supervision.after(mut s: Supervision, healthy: bool, wants_restart: bool, ran
 fn run_release(signals: std.sys.SignalWatcher, p: u16, mut s: Supervision) -> bool needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } {
     set_setting("restart", "")?
     let exe = current_exe()?
+    let socket = own_socket(p)?
     let claude_port = free_port()?
     let token = random_token()?
     let service_env: Vec<str> = ["PLEICO_CLAUDE_PORT=$claude_port", "PLEICO_CLAUDE_TOKEN=$token", "PLEICO_DATA=${data_dir()}"]
@@ -270,7 +274,7 @@ fn run_release(signals: std.sys.SignalWatcher, p: u16, mut s: Supervision) -> bo
             service_started = now_ms()
         }
         if !healthy {
-            healthy = probe(p, "/healthz").is_some()
+            healthy = probe(socket, "/healthz").is_some()
             // Copying a large database before a change of its structure takes a while.
             if !healthy && is_locked(upgrade_lock()) { waited_from = now_ms() }
             if !healthy && now_ms() - waited_from > HEALTHY_WITHIN_MS { break }

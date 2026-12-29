@@ -168,14 +168,10 @@ fn post_decision(chat: str, req: http.Request) needs { World } fails { Fault, st
     decide_for_user(chat, a.id, "${if a.decision == "deny" { "deny" } else { "allow" }}\n${a.reason.trim()}")?
 }
 
-/// Only this machine's own pages may talk to the server. The Host check stops DNS rebinding.
+/// Only this machine's own pages, and those under the names that the user allows, may talk to the server. The
+/// Host check stops DNS rebinding, so there is no way to allow any name.
 /// The custom header stops other sites from posting: browsers won't send it across origins unasked.
-pub fn is_trusted(host: str, extra_host: str, is_get: bool, marker: str) -> bool {
-    let end = host.find(":") ?? host.len()
-    let name = host[0..end]
-    let known = name == "localhost" || name == "127.0.0.1" || (!extra_host.is_empty() && name == extra_host)
-    known && (is_get || marker == "1")
-}
+pub fn is_trusted(host: str, names: Vec<str>, is_get: bool, marker: str) -> bool { is_known_host(host, names) && (is_get || marker == "1") }
 
 pub fn all_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/", 0)?
@@ -258,8 +254,8 @@ pub layer Web: http.App needs { World, Caller } {
         if http.unmatched_response(req) is .Some(answer) { return answer }
         // The one route for other machines: any host name, no header, no session. The trigger's secret lets a call in.
         if req.route_id() == HOOK_ROUTE { return hook(req) }
-        let trusted = is_trusted(req.header("host") ?? "", env_or("PLEICO_HOST", ""), (req.method() is .Get && req.route_id() != LIVE) || is_for_programs(req.route_id()), req.header("x-pleico") ?? "")
-        if !trusted { return error_response(403, "This server only answers its own page. Set PLEICO_HOST to allow another host name.") }
+        let trusted = is_trusted(req.header("host") ?? "", host_names(), (req.method() is .Get && req.route_id() != LIVE) || is_for_programs(req.route_id()), req.header("x-pleico") ?? "")
+        if !trusted { return error_response(403, "This server only answers its own page. Set PLEICO_HOST to allow other host names.") }
         try {
             if refuse(req)? is .Some(answer) { answer } else { route(req)? }
         } catch {
@@ -551,12 +547,12 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
 fn is_chat_route(id: u32) -> bool { (id >= 4 && id <= 8) || id == 11 || id == 17 || (id >= 40 && id < 60) }
 
 test "only the page itself may use the API" {
-    assert is_trusted("localhost:7717", "", true, "")
-    assert is_trusted("127.0.0.1:7717", "", false, "1")
-    assert !is_trusted("127.0.0.1:7717", "", false, "")
-    assert !is_trusted("evil.example:7717", "", true, "")
-    assert !is_trusted("", "", true, "")
-    assert is_trusted("box.lan", "box.lan", true, "")
+    assert is_trusted("localhost:7717", [], true, "")
+    assert is_trusted("127.0.0.1:7717", [], false, "1")
+    assert !is_trusted("127.0.0.1:7717", [], false, "")
+    assert !is_trusted("evil.example:7717", [], true, "")
+    assert !is_trusted("", [], true, "")
+    assert is_trusted("box.lan", ["box.lan"], true, "")
 }
 
 test "a sign-in can only come back to the page it started from" {

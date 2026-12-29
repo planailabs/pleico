@@ -254,13 +254,13 @@ fn confirmed(yes: bool, question: str) -> bool needs { std.sys.Stdio } fails { s
     ok
 }
 
-fn server_answers() -> bool needs { World } fails { Fault } { probe(port()?, "/healthz").is_some() }
+fn server_answers() -> bool needs { World } fails { Fault } { probe(own_socket(port()?)?, "/healthz").is_some() }
 
 /// For what is written down now and done by the server's tick.
-fn mention_server() needs { World } fails { Fault } { if !server_answers()? { tell("No server answers at http://127.0.0.1:${port()?}, so this waits until `pleico up` runs.") } }
+fn mention_server() needs { World } fails { Fault } { if !server_answers()? { tell("No server answers at ${own_address(port()?)?}, so this waits until `pleico up` runs.") } }
 
 /// For what makes no sense to wait for without a server.
-fn need_server() needs { World } fails { Fault } { if !server_answers()? { fail Fault { message: "no server answers at http://127.0.0.1:${port()?}, and it is what does this. Start it with `pleico up`, or name its port in PLEICO_PORT" } } }
+fn need_server() needs { World } fails { Fault } { if !server_answers()? { fail Fault { message: "no server answers at ${own_address(port()?)?}, and it is what does this. Start it with `pleico up`, or name its address in PLEICO_LISTEN and PLEICO_PORT" } } }
 
 /// The first `pleico passwd` may come before the first start of the server. An older database is left
 /// to `up`, which knows how to go back.
@@ -559,7 +559,8 @@ fn change_project(id: str, given: Vec<str>) needs { World } fails { std.sys.IoEr
 
 fn show_status(json: bool) -> u8 needs { World } fails { std.sys.IoError, Fault } {
     let p = port()?
-    let up = probe(p, "/healthz").is_some()
+    let address = own_address(p)?
+    let up = probe(own_socket(p)?, "/healthz").is_some()
     let counts: Map<str, u64> = Map.new()
     for t in tasks_where(sql"1 = 1")? {
         let state = state_of(t.1)
@@ -569,7 +570,7 @@ fn show_status(json: bool) -> u8 needs { World } fails { std.sys.IoError, Fault 
     if json {
         put_line("{\"running\":$up,\"port\":$p,\"data\":${js(data_dir())},\"password\":${has_password()?},\"tasks\":${std.json.encode(counts)},\"copies\":[${std.text.join(copies.map({ c => "{\"path\":${js(c.path)},\"bytes\":${c.bytes},\"at\":${c.at.ns / 1000000}}" }), ",")}]}")?
     } else {
-        put_line(if up { "The server runs at http://127.0.0.1:$p" } else { "No server answers at http://127.0.0.1:$p" })?
+        put_line(if up { "The server runs at $address" } else { "No server answers at $address" })?
         put_line("State in ${data_dir()}; ${if has_password()? { "a password is set" } else { "no password, so only this machine may connect" }}")?
         for state in ["running", "waiting", "queued", "paused", "new", "done", "failed", "stopped", "cancelled"] { let n = counts.get(state) ?? 0; if n > 0 { put_line("$n $state")? } }
         if !copies.is_empty() { put_line("The database as it was before this version changed its structure, newest first (the README, \"Going back\", says how to use one):")? }
