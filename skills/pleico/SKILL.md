@@ -15,6 +15,7 @@ pleico runs coding agents for one user, on their own machine, through a web page
 | Projects | A folder with rules for tool calls, an environment, a model | `pleico-projects` |
 | Worktrees | A task's own copy of a git repository, merged after a review | `pleico-worktrees` |
 | Memory | Markdown notes that later chats see | `pleico-memory` |
+| Map | A graph of what a project's system is made of, for people and agents | `pleico-graph` |
 | Skills, rules, templates, plugins | Instructions that are loaded, applied, or started from | `pleico-skills` |
 | MCP servers | Tools of outside services | `pleico-mcp` |
 | Models | Providers, profiles, kinds of work, costs | `pleico-models` |

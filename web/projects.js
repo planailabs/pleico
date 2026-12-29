@@ -9,6 +9,7 @@ import { locks, services } from "./services.js";
 import { templatePanel } from "./library.js";
 import { vault } from "./outreach.js";
 import { mcp } from "./mcp.js";
+import { systemMap } from "./graph.js";
 import { folders } from "./machines.js";
 
 export let projects = [];
@@ -87,6 +88,7 @@ const TABS = {
     draw();
   }],
   new: ["New task", (box, p) => newTask(box, { fixed: p.id })],
+  graph: ["Map", (box, p, key) => systemMap(box, p, key)],
   templates: ["Templates", (box, p) => templatePanel.show(box, p.id)],
   worktrees: ["Worktrees", (box, p) => worktrees.show(box, p)],
   machines: ["Machines", (box, p) => folders.show(box, p)],
@@ -111,7 +113,7 @@ const TABS = {
     box.append(editForm(all, p, async (out) => { await change(p.id, out, all.map((f) => f.key)); }));
     row.append(button("Remove this project", () => {
       const warning = el("div", "warning");
-      warning.append(el("p", "", "pleico forgets its settings, secrets, services, triggers and cron entries. The folder, its tasks and its memory stay."),
+      warning.append(el("p", "", "pleico forgets its settings, secrets, services, triggers, cron entries and map. The folder, its tasks and its memory stay."),
         button("Remove it", async () => { try { await api("/projects/remove", { id: p.id }); await loadProjects(); go("projects"); } catch (e) { alert.textContent = e.message; } }), " ", button("Keep it", () => warning.remove()));
       row.after(warning);
     }));
@@ -119,7 +121,7 @@ const TABS = {
   }],
 };
 
-addPage("project", async (box, id, tab = "tasks") => {
+addPage("project", async (box, id, tab = "tasks", ...rest) => {
   await loadProjects();
   const p = projects.find((p) => p.id === id);
   if (!p) throw new Error("There is no such project.");
@@ -128,7 +130,7 @@ addPage("project", async (box, id, tab = "tasks") => {
   head.append(el("h1", "", p.name), el("span", "note", p.folder));
   const now = TABS[tab] ? tab : "tasks";
   box.append(head, tabs(`Parts of ${p.name}`, Object.entries(TABS).map(([t, [label]]) => [`project/${id}/${t}`, label]), `project/${id}/${now}`), body);
-  await TABS[now][1](body, p);
+  await TABS[now][1](body, p, ...rest);
 });
 
 // --- Knowledge: without a project, what every task has ---

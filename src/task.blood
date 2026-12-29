@@ -462,6 +462,8 @@ pub fn task_spawn(chat: str, input: str) -> str needs { World } fails { Fault, s
     t.workspace = me.workspace.clone()
     // Persistent worktrees are for the user to give out.
     t.worktree = ""
+    // Whoever only maps can't have others do more than that.
+    if me.kind == MAP_KIND { t.kind = MAP_KIND.clone() }
     let id = create_task(t, "task", chat)?
     let made = meta_of(id)?
     if made.outcome == "failed" && made.started == 0 {

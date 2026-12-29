@@ -75,10 +75,10 @@ After section 6. A **component** is a piece of work that came out of ideas; a ta
 
 ## 9. A map of the system
 
-- [ ] A graph for each project, with types and fields: a starter set that a project can extend, against which entries are checked; hierarchies; edges with types
-- [ ] A kind of work that maps the system on demand, architecture and important code, and updates what is there
-- [ ] Tools for every agent, and over `/mcp`: search, read, change
-- [ ] Mermaid diagrams of the whole or a part, on the page and as text
+- [x] A graph for each project, with types and fields: a starter set that a project can extend, against which entries are checked; hierarchies; edges with types
+- [x] A kind of work that maps the system on demand, architecture and important code, and updates what is there
+- [x] Tools for every agent, and over `/mcp`: search, read, change
+- [x] Mermaid diagrams of the whole or a part, on the page and as text
 
 ## 10. Critics
 

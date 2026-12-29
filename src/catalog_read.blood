@@ -1,0 +1,229 @@
+/// Reading the map of a system (catalog.blood): as text for a model, in parts that stay small however large
+/// the map is, and as JSON for the page.
+namespace pleico
+
+const LINES_A_PAGE: u64 = 60
+
+/// A map with its hierarchy: `at` has the place of each key in `nodes`, `inside` what is in each entry, and
+/// under the empty key what is on top.
+struct GraphView { nodes: Vec<GraphNode>, edges: Vec<GraphEdge>, at: std.Map<str, u64>, inside: std.Map<str, Vec<u64>> }
+
+fn view_graph(project: str) -> GraphView needs { sql.Db } fails { std.sys.IoError } { graph_view(read_nodes(project)?, read_edges(project)?) }
+
+fn graph_view(nodes: Vec<GraphNode>, edges: Vec<GraphEdge>) -> GraphView {
+    let at: std.Map<str, u64> = std.Map.new()
+    let inside: std.Map<str, Vec<u64>> = std.Map.new()
+    for i in 0..nodes.len() {
+        at.insert(nodes[i].key.clone(), i)
+        let list = inside.lookup(nodes[i].parent) ?? []
+        list.push(i)
+        inside.insert(nodes[i].parent.clone(), list)
+    }
+    GraphView { nodes: nodes.clone(), edges: edges.clone(), at, inside }
+}
+
+fn GraphView.find(v: GraphView, key: str) -> GraphNode fails { Fault } { v.nodes[v.at.lookup(key) ?? fail Fault { message: "there is no entry ${js(clip(key, 100))} in this map; look for it with search" }].clone() }
+
+/// What an entry is in, the outermost first.
+fn GraphView.path(v: GraphView, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = v.nodes[v.at.lookup(key) ?? return out].parent.clone()
+    while !at.is_empty() && out.len() < v.nodes.len() {
+        out.push(at.clone())
+        at = v.nodes[v.at.lookup(at) ?? break].parent.clone()
+    }
+    out.reverse()
+    out
+}
+
+/// Everything below an entry; for the empty key, all there is.
+fn GraphView.below(v: GraphView, key: str) -> std.Set<str> {
+    let out: std.Set<str> = std.Set.new()
+    let queue: Vec<str> = [key.clone()]
+    let next: u64 = 0
+    while next < queue.len() {
+        for i in v.inside.lookup(queue[next]) ?? [] { if out.insert(v.nodes[i].key.clone()) { queue.push(v.nodes[i].key.clone()) } }
+        next += 1
+    }
+    out
+}
+
+fn node_line(n: GraphNode) -> str {
+    let about = one_line(n.description, 140)
+    "${n.key} [${n.type}] ${n.title}${if about.is_empty() { "" } else { ": $about" }}"
+}
+
+/// Who wrote something, in words.
+fn written_by(by: str) -> str { if by.is_empty() { "the user" } else if by.starts_with("task:") { "the task ${by[5..by.len()]}" } else if by.starts_with("api:") { "an agent of the user's with the token ${by[4..by.len()]}" } else { by.clone() } }
+
+fn tree_lines(v: GraphView, key: str, depth: u64, indent: u64, mut out: Vec<str>) {
+    for i in v.inside.lookup(key) ?? [] {
+        let n = v.nodes[i]
+        let more = if depth <= 1 { v.below(n.key).len() } else { 0 }
+        out.push("${std.text.repeat("  ", indent)}${node_line(n)}${if more > 0 { " (+$more in it)" } else { "" }}")
+        if depth > 1 { tree_lines(v, n.key, depth - 1, indent + 1, mut out) }
+    }
+}
+
+/// A page of lines, and how to get the next one.
+fn graph_page(lines: Vec<str>, page: u64) -> str {
+    let pages = std.num.max((lines.len() + LINES_A_PAGE - 1) / LINES_A_PAGE, 1)
+    let from = std.num.min((std.num.max(page, 1) - 1) * LINES_A_PAGE, lines.len())
+    let text = std.text.join(lines.slice(from, std.num.min(from + LINES_A_PAGE, lines.len())), "\n")
+    if pages == 1 { text } else { "$text\n[page ${std.num.max(page, 1)} of $pages, ${lines.len()} lines; page gives the others]" }
+}
+
+/// How many entries there are of each type.
+fn counts_of(nodes: Vec<GraphNode>) -> str {
+    let names: Vec<str> = []
+    for n in nodes { if !names.contains(n.type) { names.push(n.type.clone()) } }
+    names.sort()
+    std.text.join(names.map({ t => "${nodes.filter({ n => n.type == t }).len()} $t" }), ", ")
+}
+
+fn tree_text(v: GraphView, depth: u64, page: u64) -> str {
+    if v.nodes.is_empty() { return "This project has no map of its system yet. graph_write adds to it; a subtask of the kind map draws all of it." }
+    let lines: Vec<str> = []
+    tree_lines(v, "", depth, 0, mut lines)
+    "${counted(v.nodes.len(), "entry", "entries")} (${counts_of(v.nodes)}) and ${counted(v.edges.len(), "edge", "edges")}. To a depth of $depth:\n${graph_page(lines, page)}"
+}
+
+fn edge_line(v: GraphView, e: GraphEdge, own: str) -> str {
+    let other = if e.source == own { e.target.clone() } else { e.source.clone() }
+    let n = v.nodes[v.at.lookup(other) ?? return e.name()]
+    let said = "${if e.label.is_empty() { "" } else { " (${e.label})" }}${if e.fields == "{}" { "" } else { " ${clip(e.fields, 300)}" }}"
+    if e.source == own { "${e.type} -> ${n.key} [${n.type}] ${n.title}$said" } else { "${n.key} [${n.type}] ${n.title} -> ${e.type} it$said" }
+}
+
+/// An entry with all it has, what it is in and what is in it, its edges, and with `around` above 1 what is so many steps away.
+fn node_text(v: GraphView, key: str, depth: u64, around: u64, only: Vec<str>, page: u64) -> str needs { World } fails { Fault } {
+    let n = v.find(key)?
+    let path = v.path(key).map({ k => k.clone() })
+    let out = "${n.key} [${n.type}] ${n.title}\n"
+    if !path.is_empty() { out.push("in: ${std.text.join(path, " > ")}\n") }
+    out.push("last written: ${show_time(n.at)}, by ${written_by(n.made_by)}\n")
+    if n.fields != "{}" { out.push("fields: ${n.fields}\n") }
+    if n.sources != "[]" { out.push("sources: ${std.text.join(texts(std.json.Value.parse(n.sources) ?? .Null) ?? [], ", ")}\n") }
+    if !n.description.is_empty() { out.push("\n${n.description}\n") }
+    let lines: Vec<str> = []
+    let kids: Vec<str> = []
+    tree_lines(v, key, depth, 1, mut kids)
+    if !kids.is_empty() {
+        lines.push("In it:")
+        for k in kids { lines.push(k.clone()) }
+    }
+    let links = v.edges.filter({ e => (e.source == key || e.target == key) && (only.is_empty() || only.contains(e.type)) })
+    if !links.is_empty() {
+        lines.push("Edges:")
+        for e in links { lines.push("  ${edge_line(v, e, key)}") }
+    }
+    let far = steps_away(v, [key.clone()], around, only)
+    for step in 2..=around {
+        let there = v.nodes.filter({ x => far.lookup(x.key) == .Some(step) })
+        if there.is_empty() { break }
+        lines.push("$step steps away:")
+        for x in there { lines.push("  ${node_line(x)}") }
+    }
+    if !lines.is_empty() { out.push("\n${graph_page(lines, page)}") }
+    out
+}
+
+/// How many edges lead from `start` to each entry within reach, whichever way they point.
+fn steps_away(v: GraphView, start: Vec<str>, most: u64, only: Vec<str>) -> std.Map<str, u64> {
+    let out: std.Map<str, u64> = std.Map.new()
+    for k in start { out.insert(k.clone(), 0) }
+    for step in 0..most {
+        let next: Vec<str> = []
+        for e in v.edges {
+            if !only.is_empty() && !only.contains(e.type) { continue }
+            let a = out.lookup(e.source)
+            let b = out.lookup(e.target)
+            if a == .Some(step) && b.is_none() { next.push(e.target.clone()) }
+            if b == .Some(step) && a.is_none() { next.push(e.source.clone()) }
+        }
+        if next.is_empty() { break }
+        for k in next { out.insert(k.clone(), step + 1) }
+    }
+    out
+}
+
+/// Entries that have all of the words somewhere, in any case; those with them in the key or title first.
+fn search_graph(v: GraphView, words: str, type: str, below: str) -> Vec<GraphNode> fails { Fault } {
+    if !below.is_empty() { let _ = v.find(below)? }
+    let wanted = std.text.lower(words).split(" ")
+    wanted.retain({ w => !w.is_empty() })
+    let part = v.below(below)
+    let first: Vec<GraphNode> = []
+    let rest: Vec<GraphNode> = []
+    for n in v.nodes {
+        if !part.contains(n.key) || (!type.is_empty() && n.type != type) { continue }
+        let name = std.text.lower("${n.key} ${n.title}")
+        if wanted.find_index({ w => !name.contains(w) }).is_none() { first.push(n.clone()); continue }
+        let all = std.text.lower("$name ${n.type} ${n.description} ${n.fields} ${n.sources}")
+        if wanted.find_index({ w => !all.contains(w) }).is_none() { rest.push(n.clone()) }
+    }
+    first.append_cloned(rest)
+    first
+}
+
+fn types_text(t: GraphTypes) -> str {
+    let out = "Types of entries:\n"
+    for x in t.nodes { out.push(type_line(x, false)) }
+    out.push("\nTypes of edges:\n")
+    for x in t.edges { out.push(type_line(x, true)) }
+    out.push("\nWhat an entry is in is its parent, not an edge.")
+    out
+}
+
+fn type_line(t: GraphType, edge: bool) -> str {
+    let fields = t.fields.map({ f => "${f.name} (${f.kind}${if f.options.is_empty() { "" } else { ": ${std.text.join(f.options, "|")}" }}${if f.needed { ", needed" } else { "" }})" })
+    let any = "anything"
+    let ends = if edge { " From: ${if t.from.is_empty() { any } else { std.text.join(t.from, ", ") }}. To: ${if t.to.is_empty() { any } else { std.text.join(t.to, ", ") }}." } else { "" }
+    "- ${t.name}: ${t.about}.$ends${if fields.is_empty() { "" } else { " Fields: ${std.text.join(fields, ", ")}." }}\n"
+}
+
+// --- For the page ---
+
+fn types_json(t: GraphTypes) -> str {
+    "{\"nodes\":[${std.text.join(t.nodes.map({ x => one_type_json(x) }), ",")}],\"edges\":[${std.text.join(t.edges.map({ x => one_type_json(x) }), ",")}]}"
+}
+
+fn one_type_json(t: GraphType) -> str { "{\"name\":${js(t.name)},\"own\":${t.own},\"def\":${t.def.encode()}}" }
+
+/// What the page needs to show the whole of a map and to draw parts of it: names, not contents.
+fn outline_json(project: str) -> str needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let nodes = read_nodes(project)?.map({ n => "{\"key\":${js(n.key)},\"type\":${js(n.type)},\"title\":${js(n.title)},\"parent\":${js(n.parent)}}" })
+    let last = row<GraphWriteRow>(sql"SELECT id, made_by, about, at, 0 AS changes FROM graph_writes WHERE project = $project ORDER BY id DESC LIMIT 1")?
+    let edges = number_of(sql"SELECT count(*) AS value FROM graph_edges WHERE project = $project")?
+    "{\"nodes\":[${std.text.join(nodes, ",")}],\"edges\":$edges,\"types\":${types_json(types_of(project)?)},\"last\":${if last is .Some(w) { std.json.encode(w) } else { "null" }}}"
+}
+
+fn entry_json(project: str, key: str) -> str needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let v = view_graph(project)?
+    let n = v.find(key)?
+    let links = v.edges.filter({ e => e.source == key || e.target == key }).map({ e => "{\"from\":${js(e.source)},\"type\":${js(e.type)},\"to\":${js(e.target)},\"label\":${js(e.label)},\"fields\":${e.fields},\"made_by\":${js(e.made_by)},\"at\":${e.at}}" })
+    "{\"key\":${js(n.key)},\"type\":${js(n.type)},\"title\":${js(n.title)},\"parent\":${js(n.parent)},\"description\":${js(n.description)},\"fields\":${n.fields},\"sources\":${n.sources},\"made_by\":${js(n.made_by)},\"at\":${n.at},\"edges\":[${std.text.join(links, ",")}]}"
+}
+
+@derive(sql.Row, std.Json) struct GraphWriteRow { id: i64, made_by: str, about: str, at: u64, changes: i64 }
+
+@derive(sql.Row) struct GraphChangeRow { id: i64, write: i64, what: str, key: str, was: str, now: str, made_by: str, about: str, at: u64 }
+
+/// The latest writes, or with a node or a write the single changes with what was there before and after; the
+/// newest first. `before`: only older ones.
+pub fn graph_history(project: str, node: str, write: i64, before: i64) -> str needs { sql.Db } fails { std.sys.IoError } {
+    let older = if before > 0 { before } else { std.i64.MAX }
+    if node.is_empty() && write == 0 {
+        return std.json.encode(rows<GraphWriteRow>(sql"SELECT w.id, w.made_by, w.about, w.at, (SELECT count(*) FROM graph_changes c WHERE c.write = w.id) AS changes FROM graph_writes w WHERE w.project = $project AND w.id < $older ORDER BY w.id DESC LIMIT 50")?)
+    }
+    let long = node.len().to_i64() + 1
+    let which = if write > 0 { sql"c.write = $write" } else { sql"((c.what = 'node' AND c.key = $node) OR (c.what = 'edge' AND (substr(c.key, 1, $long) = $node || ' ' OR substr(c.key, ${0 - long}) = ' ' || $node)))" }
+    let list = rows<GraphChangeRow>(sql"SELECT c.id, c.write, c.what, c.key, c.was, w.made_by, w.about, w.at, coalesce(
+        (SELECT n.was FROM graph_changes n WHERE n.project = c.project AND n.what = c.what AND n.key = c.key AND n.id > c.id ORDER BY n.id LIMIT 1),
+        CASE c.what
+        WHEN 'node' THEN (SELECT json_object('key', key, 'type', type, 'title', title, 'description', description, 'fields', json(fields), 'parent', coalesce(parent, ''), 'sources', json(sources)) FROM graph_nodes WHERE project = c.project AND key = c.key)
+        WHEN 'edge' THEN (SELECT json_object('from', source, 'type', type, 'to', target, 'label', label, 'fields', json(fields)) FROM graph_edges WHERE project = c.project AND source || ' ' || type || ' ' || target = c.key)
+        ELSE (SELECT def FROM graph_types WHERE project = c.project AND what || ' ' || name = c.key) END, '') AS now
+        FROM graph_changes c JOIN graph_writes w ON w.id = c.write WHERE c.project = $project AND $which AND c.id < $older ORDER BY c.id DESC LIMIT 200")?
+    "[${std.text.join(list.map({ c => "{\"id\":${c.id},\"write\":${c.write},\"what\":${js(c.what)},\"key\":${js(c.key)},\"was\":${if c.was.is_empty() { "null" } else { c.was }},\"now\":${if c.now.is_empty() { "null" } else { c.now }},\"made_by\":${js(c.made_by)},\"about\":${js(c.about)},\"at\":${c.at}}" }), ",")}]"
+}

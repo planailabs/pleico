@@ -30,6 +30,6 @@ test("critics on the page", { skip }, async () => {
   await page.see("Not answered yet");
   if (process.env.SHOTS) writeFileSync(`${process.env.SHOTS}/critics.png`, Buffer.from((await page.send("Page.captureScreenshot", { captureBeyondViewport: true })).data, "base64"));
   await page.visit("quick");
-  await page.until("the choice for a new task", `[...document.querySelector("[name=review_profile]").options].some((o) => o.value === "second")`);
+  await page.until("the choice for a new task", `[...(document.querySelector("[name=review_profile]")?.options ?? [])].some((o) => o.value === "second")`);
   assert.equal((await s.get(`/api/chats/${id}/critics`))[0].profile, "second");
 });

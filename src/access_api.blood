@@ -15,9 +15,10 @@ struct PageTool {
 fn input_of<T: std.JsonSchema>() -> std.json.Value { T.json_schema() }
 
 /// Routes without a tool here, and why.
-const NOT_TOOLS: [(u32, str); 34] = [
+const NOT_TOOLS: [(u32, str); 39] = [
     (TERMINAL, "for the terminal interface, with a token of its own"),
     (MACHINE_NEXT, "for the user's other machines, with a token of their own"), (MACHINE_ANSWER, "the same"), (MACHINE_OUTPUT, "the same"), (DOWNLOAD, "a program, not text"),
+    (290, "graph_read"), (291, "graph_read"), (292, "graph_read"), (293, "graph_write"), (294, "graph_types"),
     (0, "the page"), (1, "health"), (18, "the page's files"), (190, "the page's service worker"), (195, "for a browser that subscribes"),
     (15, "where a sign-in comes back to"), (HOOK_ROUTE, "for webhooks, with a secret of its own"), (LOGIN, "a token is the login"), (221, "a token has no session"), (PRESS, "for the buttons of notifications, with tokens of their own"), (MCP, "this API"),
     (134, "inbox has it"), (PIECE_IN, "audio from the page's microphone"), (PIECE_OUT, "its text"),
@@ -126,6 +127,11 @@ fn page_tools() -> Vec<PageTool> {
         PageTool { route: 171, name: "design_proposal", about: "What a design task proposes: a note, and items with a key, a type, why, and the def that task_start, cron_save, trigger_save or skill_save takes. made says what was created of it already; found is false while there is no proposal that can be read.", of: "task", reads: true },
         PageTool { route: 173, name: "design_create", about: "Create items of a design task's proposal, each by its key, and learn what became of each. Send its def along, changed or not, once you have read it: a trigger's script is allowed by that; without a def it is made as proposed, and a trigger waits to be allowed.", input: input_of<DesignChoice>() },
         PageTool { route: 172, name: "skill_save", about: "Write a new skill into a project's .agents/skills, or without a project for all.", input: input_of<SkillForm>() },
+        PageTool { route: 295, name: "graph_history", about: "What was changed in the map of a project's system, the newest first: the writes, or with node or write the single changes, with what was there before and after.", input: input_of<GraphHistoryAsk>(), reads: true },
+        PageTool { route: 296, name: "graph_undo", about: "Take back a write to a map, or make one entry again what it was before a change.", input: input_of<GraphUndoForm>() },
+        PageTool { route: 297, name: "graph_export", about: "The whole map of a project's system as JSON.", input: input_of<GraphOf>(), reads: true },
+        PageTool { route: 298, name: "graph_import", about: "Put an exported map into a project: adds and changes, and with replace also removes.", input: input_of<GraphImportForm>() },
+        PageTool { route: 299, name: "graph_map", about: "Start a task that maps a project's system, or brings one part of the map up to date.", input: input_of<GraphMapForm>() },
         PageTool { route: 191, name: "notification_list", about: "Notification channels and past notifications.", reads: true },
         PageTool { route: 192, name: "channel_save", about: "Add a channel for the apprise program, or change one.", input: input_of<PostedChannel>() },
         PageTool { route: 193, name: "channel_remove", about: "Remove a notification channel.", input: input_of<ChannelId>() },

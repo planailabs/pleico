@@ -1,0 +1,223 @@
+/// Diagrams of a map (catalog.blood) as Mermaid flowcharts: the hierarchy as nested subgraphs, and the
+/// edges between them. What is deeper than the diagram goes is drawn as what it is in, and so are its edges.
+///
+/// Titles and labels come from code and from agents, and Mermaid's language has no safe way to quote. So
+/// only plain characters are written as they are, all others as numbers (`mermaid_text`), and an entry's
+/// id is made from its key. Nothing in a title can end its label, begin a statement, or be markup or a link.
+namespace pleico
+
+struct GraphAsk {
+    /// The entry whose part is drawn; empty: the whole map.
+    root: str = "",
+    /// How many levels below it.
+    depth: u64 = 2,
+    /// How many edges away from the part something may be. Not for the whole, which has all of them.
+    around: u64 = 1,
+    /// Types of edges; none: all.
+    only: Vec<str> = [],
+    most: u64 = 120,
+}
+
+/// `ids`: which entry each id of the diagram stands for. `note`: what it doesn't show, in words.
+struct GraphPicture { text: str, ids: Vec<(str, str)> = [], note: str = "" }
+
+/// A text inside a quoted label. Letters of any script, digits and a few signs stay as they are; `#58;` is
+/// Mermaid's way to write a colon. Colons matter: some versions change lines with `style...:`. A dot or
+/// dash before a space would begin a list in others.
+fn mermaid_text(s: str) -> str {
+    let out = ""
+    let chars: Vec<std.text.Char> = []
+    for c in std.text.chars(s) { chars.push(c) }
+    for i in 0..chars.len() {
+        let c = chars[i]
+        let spaced = i + 1 == chars.len() || chars[i + 1] == 32
+        // Spaces of all kinds, and what can't be seen, become plain ones.
+        if c <= 32 || (c >= 127 && c <= 0xa0) || (c >= 0x2000 && c <= 0x200f) || (c >= 0x2028 && c <= 0x202f) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff { out.push(" "); continue }
+        let b = if c < 128 { c.to_u8() } else { 'a' }
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '/' || b == ',' || ((b == '.' || b == '-') && !spaced && i > 0)
+        // The last three are how Mermaid itself marks its numbers.
+        if plain && c != 0xb0 && c != 0xb6 && c != 0xfb02 { std.text.push_char(mut out, c) } else { out.push("#${c.to_u64()};") }
+    }
+    out
+}
+
+/// An id that no word of Mermaid's language begins with, and that is only given once.
+fn mermaid_id(key: str, mut taken: std.Set<str>) -> str {
+    let id = "n_"
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        id.push_byte(if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { b } else { '_' })
+    }
+    let one = id.clone()
+    let n: u64 = 1
+    while !taken.insert(one.clone()) {
+        n += 1
+        one = "${id}_$n"
+    }
+    one
+}
+
+/// How a type looks: what stands before and after its label.
+fn shape_of(shape: str) -> (str, str) {
+    match shape {
+        "round" => ("(", ")"),
+        "pill" => ("([", "])"),
+        "cylinder" => ("[(", ")]"),
+        "hexagon" => ("{{", "}}"),
+        "double" => ("[[", "]]"),
+        "sub" => ("[/", "/]"),
+        _ => ("[", "]"),
+    }
+}
+
+/// What is drawn: the entries, for each what it is in, and for all others which one stands for them.
+struct GraphPart { shown: std.Set<str>, stands: std.Map<str, str>, dist: std.Map<str, u64> }
+
+fn part_of(v: GraphView, ask: GraphAsk, depth: u64) -> GraphPart {
+    // The deepest level that is drawn, counted from the top of the map, for what is around the part as well.
+    let level = if ask.root.is_empty() { std.num.max(depth, 1) - 1 } else { v.path(ask.root).len() + depth }
+    let inside = v.below(ask.root)
+    if !ask.root.is_empty() { let _ = inside.insert(ask.root.clone()) }
+    let above = if ask.root.is_empty() { [] } else { v.path(ask.root) }
+    let start: Vec<str> = []
+    for n in v.nodes { if inside.contains(n.key) { start.push(n.key.clone()) } }
+    let dist = steps_away(v, start, if ask.root.is_empty() { 0 } else { ask.around }, ask.only)
+    let shown: std.Set<str> = std.Set.new()
+    let stands: std.Map<str, str> = std.Map.new()
+    for n in v.nodes {
+        if dist.lookup(n.key).is_none() || above.contains(n.key) { continue }
+        let path = v.path(n.key)
+        let by = if path.len() > level { path[level].clone() } else { n.key.clone() }
+        let _ = shown.insert(by.clone())
+        stands.insert(n.key.clone(), by)
+    }
+    GraphPart { shown, stands, dist }
+}
+
+fn draw_graph(v: GraphView, types: GraphTypes, ask: GraphAsk) -> GraphPicture fails { Fault } {
+    if !ask.root.is_empty() { let _ = v.find(ask.root)? }
+    for t in ask.only { if types.edges.find_index({ x => x.name == t }).is_none() { fail Fault { message: "there is no type of edge ${js(clip(t, 60))}; the types are ${names_of(types.edges)}" } } }
+    let least: u64 = if ask.root.is_empty() { 1 } else { 0 }
+    let depth = std.num.max(ask.depth, least)
+    let notes: Vec<str> = []
+    let part = part_of(v, ask, depth)
+    while part.shown.len() > ask.most && depth > least {
+        depth -= 1
+        part = part_of(v, ask, depth)
+    }
+    if depth < std.num.max(ask.depth, least) { notes.push("Drawn to a depth of $depth, because more would be over ${ask.most} entries") }
+    let order: Vec<str> = []
+    // The part itself first, so that what is cut is what is around it.
+    for near in [true, false] { for n in v.nodes { if part.shown.contains(n.key) && ((part.dist.lookup(n.key) ?? 1) == 0) == near { order.push(n.key.clone()) } } }
+    if order.len() > ask.most {
+        notes.push("Left out: ${counted(order.len() - ask.most, "more entry", "more entries")}")
+        order.truncate(ask.most)
+    }
+    let shown: std.Set<str> = std.Set.new()
+    for k in order { let _ = shown.insert(k.clone()) }
+
+    // Each is drawn in the nearest that is drawn.
+    let inside: std.Map<str, Vec<str>> = std.Map.new()
+    let above: std.Map<str, Vec<str>> = std.Map.new()
+    for k in order {
+        let path = v.path(k).filter({ p => shown.contains(p) })
+        let up = if path.is_empty() { "" } else { path[path.len() - 1].clone() }
+        let list = inside.lookup(up) ?? []
+        list.push(k.clone())
+        inside.insert(up, list)
+        above.insert(k.clone(), path)
+    }
+    let ids: std.Map<str, str> = std.Map.new()
+    let taken: std.Set<str> = std.Set.new()
+    let named: Vec<(str, str)> = []
+    for k in order {
+        let id = mermaid_id(k, mut taken)
+        ids.insert(k.clone(), id.clone())
+        named.push((id, k.clone()))
+    }
+    let out = "flowchart LR\n"
+    draw_inside(v, types, inside, ids, "", 1, mut out)
+
+    // Edges between the same two are one arrow.
+    let arrows: std.Map<str, Vec<str>> = std.Map.new()
+    let hidden: u64 = 0
+    for e in v.edges {
+        if !ask.only.is_empty() && !ask.only.contains(e.type) { continue }
+        let near = std.num.min(part.dist.lookup(e.source) ?? continue, part.dist.lookup(e.target) ?? continue)
+        if near > 0 && near >= ask.around { continue }
+        let from = part.stands.lookup(e.source) ?? continue
+        let to = part.stands.lookup(e.target) ?? continue
+        if !shown.contains(from) || !shown.contains(to) { continue }
+        // Mermaid can't draw an arrow from a box to what is in it.
+        if (from == to && (e.source != e.target || inside.contains(from))) || (above.lookup(from) ?? []).contains(to) || (above.lookup(to) ?? []).contains(from) { hidden += 1; continue }
+        let between = "${ids.lookup(from) ?? ""} -->|@| ${ids.lookup(to) ?? ""}"
+        let list = arrows.lookup(between) ?? []
+        let label = if e.label.is_empty() || from != e.source || to != e.target { e.type.clone() } else { "${e.type}, ${one_line(e.label, 60)}" }
+        if !list.contains(label) { list.push(label) }
+        arrows.insert(between, list)
+    }
+    for a in arrows.keys() { out.push("  ${a.replace("@", "\"${mermaid_text(std.text.join(arrows.lookup(a) ?? [], ", "))}\"")}\n") }
+    if hidden > 0 { notes.push("Not drawn: ${counted(hidden, "edge", "edges")} between an entry and what is in it, or inside one box") }
+    if order.is_empty() { notes.push("There is nothing to draw yet") }
+    GraphPicture { text: out, ids: named, note: if notes.is_empty() { "" } else { "${std.text.join(notes, ". ")}." } }
+}
+
+fn draw_inside(v: GraphView, types: GraphTypes, inside: std.Map<str, Vec<str>>, ids: std.Map<str, str>, key: str, indent: u64, mut out: str) {
+    let gap = std.text.repeat("  ", indent)
+    for k in inside.lookup(key) ?? [] {
+        let n = v.nodes[v.at.lookup(k) ?? continue]
+        let id = ids.lookup(k) ?? continue
+        let title = n.title[0..n.title.floor_char_boundary(std.num.min(n.title.len(), 80))]
+        let label = "\"${mermaid_text(title)}<br/>${mermaid_text(n.type)}\""
+        if inside.contains(k) {
+            out.push("${gap}subgraph $id[$label]\n")
+            draw_inside(v, types, inside, ids, k, indent + 1, mut out)
+            out.push("${gap}end\n")
+        } else {
+            let shape = shape_of(if types.nodes.find({ t => t.name == n.type }) is .Some(t) { t.shape.clone() } else { "box" })
+            out.push("$gap$id${shape.0}$label${shape.1}\n")
+        }
+    }
+}
+
+priv fn node(key: str, type: str, parent: str) -> GraphNode { GraphNode { key: key.clone(), type: type.clone(), title: std.text.upper(key), parent: parent.clone() } }
+
+priv fn edge(from: str, type: str, to: str) -> GraphEdge { GraphEdge { source: from.clone(), type: type.clone(), target: to.clone() } }
+
+test "nothing in a title gets out of its label" {
+    assert mermaid_text("Auth service, v2.1 / a-b") == "Auth service, v2.1 / a-b"
+    assert mermaid_text("a\"]; click x \"javascript:alert(1)\"") == "a#34;#93;#59; click x #34;javascript#58;alert#40;1#41;#34;"
+    assert mermaid_text("<img src=x>&amp;#35;`x`") == "#60;img src#61;x#62;#38;amp#59;#35;35#59;#96;x#96;"
+    assert mermaid_text("%%{init: {}}%%\nend") == "#37;#37;#123;init#58; #123;#125;#125;#37;#37; end"
+    assert mermaid_text("1. x") == "1#46; x" && mermaid_text("- x") == "#45; x" && mermaid_text("a.") == "a#46;"
+    assert mermaid_text("Größe 日本") == "Größe 日本" && mermaid_text("\u{fb02}\u{b0}\u{b0}60\u{b6}\u{df}\u{202e}x\u{200b}y") == "#64258;#176;#176;60#182;ß x y"
+}
+
+test "ids are no words of Mermaid's, and each is there once" {
+    let taken: std.Set<str> = std.Set.new()
+    assert mermaid_id("end", mut taken) == "n_end" && mermaid_id("a.b", mut taken) == "n_a_b" && mermaid_id("a_b", mut taken) == "n_a_b_2" && mermaid_id("a-b", mut taken) == "n_a_b_3" && mermaid_id("a.b_2", mut taken) == "n_a_b_2_2"
+}
+
+test "the hierarchy is nested, and what is too deep is drawn as what it is in" {
+    let v = graph_view([node("api", "service", ""), node("api.auth", "module", "api"), node("api.auth.login", "function", "api.auth"), node("api.mail", "module", "api"), node("db", "data-store", ""), node("db.users", "table", "db"), node("web", "service", "")],
+        [edge("api.auth.login", "reads", "db.users"), edge("api.auth.login", "writes", "db.users"), edge("api.auth", "uses", "api.mail"), edge("web", "calls", "api.auth.login"), edge("api", "calls", "api.mail")])
+    let base = starter()
+    let types = GraphTypes { edges: members(base.get("edges")?).map({ m => GraphType { name: m.0.clone() } }), nodes: [GraphType { name: "data-store", shape: "cylinder" }] }
+    let top = draw_graph(v, types, GraphAsk { depth: 1 })?
+    assert top.text == "flowchart LR\n  n_api[\"API<br/>service\"]\n  n_db[(\"DB<br/>data-store\")]\n  n_web[\"WEB<br/>service\"]\n  n_api -->|\"reads, writes\"| n_db\n  n_web -->|\"calls\"| n_api\n" && top.note.contains("2 edges")
+    let two = draw_graph(v, types, GraphAsk {})?
+    assert two.text.contains("  subgraph n_api[\"API<br/>service\"]\n    n_api_auth[\"API.AUTH<br/>module\"]\n    n_api_mail[") && two.text.contains("  end\n") && two.text.contains("n_api_auth -->|\"reads, writes\"| n_db_users") && two.text.contains("n_api_auth -->|\"uses\"| n_api_mail")
+    // A part has what is around it, but not what it is in.
+    let part = draw_graph(v, types, GraphAsk { root: "api.auth", depth: 1 })?
+    assert part.text.contains("subgraph n_api_auth[") && part.text.contains("n_web -->|\"calls\"| n_api_auth_login") && part.text.contains("n_api_mail[") && !part.text.contains("n_api[")
+    let alone = draw_graph(v, types, GraphAsk { root: "api.auth", depth: 1, around: 0 })?
+    assert alone.ids.map({ x => x.1.clone() }) == ["api.auth", "api.auth.login"]
+    let reads = draw_graph(v, types, GraphAsk { root: "db", depth: 1, only: ["reads"] })?
+    assert reads.text.contains("n_api_auth -->|\"reads\"| n_db_users") && !reads.text.contains("writes")
+    // With too much to show, it is less deep, and says so.
+    let few = draw_graph(v, types, GraphAsk { depth: 3, most: 3 })?
+    assert few.ids.len() == 3 && few.note.contains("depth of 1")
+    assert draw_graph(v, types, GraphAsk { most: 2 })?.note.contains("Left out: 1 more entry")
+    let wrong: Option<GraphPicture> = try draw_graph(v, types, GraphAsk { root: "gone" })
+    assert wrong.is_none()
+}

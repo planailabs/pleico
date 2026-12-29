@@ -17,7 +17,7 @@ End with one JSON block and nothing after it:
 {"findings":[{"severity":"serious","title":"one sentence","where":"src/a.ts:12","why":"what happens, and how you know"}]}
 ```"#
 
-pub fn critic_kind() -> Kind { Kind { name: "critic", prompt: CRITICISING, tools: ["read_file", "list_files", "find_files", "search", "shell", "load_skill", "todo", "note_*", "read_result"] } }
+pub fn critic_kind() -> Kind { Kind { name: "critic", prompt: CRITICISING, tools: ["read_file", "list_files", "find_files", "search", "graph_read", "shell", "load_skill", "todo", "note_*", "read_result"] } }
 
 @derive(sql.Row, std.Json)
 pub struct Finding { id: i64, task: str, critic: str, profile: str, severity: str, title: str, place: str, why: str, how: str, answer: str }

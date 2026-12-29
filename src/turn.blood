@@ -345,6 +345,7 @@ fn one_step(chat: str, start_in: str, ask: Ask) -> Step needs { World } fails { 
     for p in services_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
     for p in goals_context(chat)? { parts.push(p.clone()) }
     for p in library_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
+    for p in catalog_context(ask.project.id)? { parts.push(p.clone()) }
     for p in outreach_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
     for p in access_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
     let later = later_servers(ask.tools)?

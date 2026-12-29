@@ -1,0 +1,283 @@
+/// Who may ask for the map of a system (catalog.blood), and how: the tools of tasks and of agents outside,
+/// the page's routes, and the kind of work that maps.
+namespace pleico
+
+// --- The kind of work that maps ---
+
+/// A kind of work that is always there. One of the user's with this name only changes what it says itself.
+pub const MAP_KIND: str = "map"
+
+const MAPPER: str = r#"You map systems: you describe what a project is made of in its graph, which others, people and agents, read to find their way. You read files and write the graph; you change nothing else.
+
+1. Load the skill pleico-graph, which says how to write well. Then look at what is there: graph_types, and graph_read for the whole and for the part you were given.
+2. Read the code before you write about it, from the outside to the inside: what the system is, who uses it, what runs by itself, what it offers, where its data is, what it needs from others. Then the modules in each service, then the classes, functions, tables and routes that somebody has to know to understand how it works. Not every function: leave out what is plain from its name or only helps another.
+3. Change what is there rather than adding it twice: search before you add, and keep the keys. Correct what is wrong, and remove what is gone from the code. What people or other agents wrote and what still holds stays.
+4. Give each entry a description that says what it is for and what isn't plain from its name, and sources: the files with lines that show it. Draw an edge only where you have seen it in the code. Never guess: what you couldn't find out goes into your report, not into the graph.
+5. Write as you go, 20 to 100 entries at a time, parents with what is in them. If a write is refused, nothing of it was written; the answer names each thing that is wrong.
+6. If the system is large, map the outer levels yourself first, and then hand parts that don't overlap to subtasks with task_spawn and the kind map. Name the key of the part and the folders, and say that the edges to other parts are theirs to draw as well. Look over the whole when they are done.
+
+End with a short report: what you added, changed and removed, what you left out, and what you couldn't find out."#
+
+pub fn map_kind() -> Kind {
+    Kind { name: MAP_KIND.clone(), description: "Draw the map of the system", prompt: MAPPER, tools: ["read_file", "list_files", "find_files", "search", "load_skill", "memory_read", "memory_search", "todo", "note_*", "read_result", "graph_*", "task_spawn", "task_wait", "task_list", "task_message", "task_title"] }
+}
+
+@derive(std.Json, std.JsonSchema) struct GraphMapForm {
+    project: str,
+    /// The key of the part to bring up to date; empty: all of it.
+    part: str = "",
+    /// What to look at above all.
+    what: str = "",
+    profile: str = "",
+    /// One of the user's other machines that has the project.
+    machine: str = "",
+}
+
+/// Starts a task that maps a project's system. Its prompt is made of the user's words and of keys, which
+/// can't say anything; what stands in the graph is from agents, and is for the task to read.
+pub fn start_map(f: GraphMapForm, origin: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let p = own_graph(f.project)?
+    if !f.part.is_empty() { let _ = view_graph(p.id)?.find(f.part)? }
+    let prompt = if f.part.is_empty() { "Map this project's system in its graph: what isn't there yet, and what is no longer as it says." } else { "Bring one part of this project's map up to date: the entry ${f.part}, what is in it, and its edges." }
+    if !f.what.trim().is_empty() { prompt.push("\n\n${f.what.trim()}") }
+    create_task(NewTask { title: "Map ${if f.part.is_empty() { p.name.clone() } else { f.part.clone() }}", prompt, project: p.id.clone(), kind: MAP_KIND.clone(), profile: f.profile.clone(), machine: f.machine.clone() }, origin, "")?
+}
+
+// --- Tools ---
+
+/// The same three for tasks and for agents outside. `outside`: they have to name the project.
+fn graph_tools(outside: bool) -> Vec<ToolSpec> {
+    let project = if outside { r#""project":{"type":"string","description":"An id from project_list"}"# } else { r#""project":{"type":"string","description":"Another project than this one"}"# }
+    let needs = if outside { r#","required":["project"]"# } else { "" }
+    let type_def = r#"{"type":"object","additionalProperties":{"type":["object","null"]}}"#
+    [
+        ToolSpec {
+            name: "graph_read",
+            description: "Read the map of the project's system: entries (services, modules, data stores, functions and so on) in a hierarchy, with edges between them. Without arguments you get its outer levels. search finds entries that have all these words, type those of a type, both below node if it is given. node alone shows an entry with its description, sources, edges and what is in it. as mermaid gives a diagram of all or of node. depth: levels below (default 2, for a node 1); around: how many edges away (default 1); edges: only these types.",
+            schema: "{\"type\":\"object\",\"properties\":{\"search\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"},\"node\":{\"type\":\"string\",\"description\":\"A key, such as api.auth\"},\"depth\":{\"type\":\"integer\"},\"around\":{\"type\":\"integer\"},\"edges\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"as\":{\"type\":\"string\",\"enum\":[\"text\",\"mermaid\"]},\"page\":{\"type\":\"integer\"},$project}$needs}",
+        },
+        ToolSpec {
+            name: "graph_types",
+            description: "The types that entries and edges of the map can have, with their fields. With nodes or edges it changes them first, for this project: only what you name; null takes a type or a field away. A type of entries: {\"topic\": {\"about\": \"...\", \"shape\": \"box|round|pill|cylinder|hexagon|double|sub\", \"fields\": {\"owner\": {\"kind\": \"text|number|bool|choice|list\", \"needed\": true, \"options\": [], \"about\": \"\"}}}}. Edges have from and to, lists of types, instead of a shape.",
+            schema: "{\"type\":\"object\",\"properties\":{\"nodes\":$type_def,\"edges\":$type_def,$project}$needs}",
+        },
+        ToolSpec {
+            name: "graph_write",
+            description: "Add to the map of the project's system, change or remove, up to $MOST_AT_ONCE things at once, all or nothing. An entry or edge that exists only changes in what you name; a field that is null goes away. New entries need key, type and title. parent is the key of what it is in, empty for the top. sources are files with lines that show it: src/auth.ts:12-40. An edge is known by from, type and to. remove takes keys, {\"key\", \"all\": true} to take along what is in it and all edges, or {\"from\", \"type\", \"to\"}. Search before you add, so that nothing is there twice.",
+            schema: "{\"type\":\"object\",\"properties\":{\"nodes\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\",\"description\":\"Short and lasting, such as api.auth\"},\"type\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"parent\":{\"type\":\"string\"},\"description\":{\"type\":\"string\",\"description\":\"Markdown\"},\"fields\":{\"type\":\"object\"},\"sources\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"key\"]}},\"edges\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"},\"label\":{\"type\":\"string\"},\"fields\":{\"type\":\"object\"}},\"required\":[\"from\",\"type\",\"to\"]}},\"remove\":{\"type\":\"array\",\"items\":{\"type\":[\"string\",\"object\"]}},$project}$needs}",
+        },
+    ]
+}
+
+/// For the tasks of a project; those without one have no map.
+pub fn catalog_tools(project: str) -> Vec<ToolSpec> { if project.is_empty() { [] } else { graph_tools(false) } }
+
+fn is_graph_tool(name: str) -> bool { one_of(name, ["graph_read", "graph_types", "graph_write"]) }
+
+/// Whose map a task's call is about, and `abroad` if that is another project's: `project:ID`. What decides
+/// about a call and what runs it both ask this.
+struct GraphScope { project: str, abroad: str = "" }
+
+fn graph_scope(chat: str, input: str) -> GraphScope needs { sql.Db } fails { Fault, std.sys.IoError } {
+    let own = meta_of(chat)?.project
+    let wanted = opt_arg(input, "project")? ?? ""
+    if wanted.is_empty() || wanted == own {
+        if own.is_empty() { fail Fault { message: "this task belongs to no project, so it has no map" } }
+        return GraphScope { project: own }
+    }
+    GraphScope { project: read_project(wanted)?.id, abroad: "project:$wanted" }
+}
+
+/// What a rule's target is compared with: another project whose map a call is about.
+pub fn graph_target(chat: str, call: Call) -> Option<str> needs { sql.Db } { if is_graph_tool(call.name) { .Some((graph_scope(chat, call.input) catch { _ => return .Some("") }).abroad) } else { .None } }
+
+/// The map of a task's own project is free to read and to write.
+pub fn catalog_is_free(chat: str, call: Call) -> Option<bool> needs { sql.Db } fails { std.sys.IoError } {
+    if !is_graph_tool(call.name) { return .None }
+    // One that makes no sense fails by itself.
+    .Some((graph_scope(chat, call.input) catch { Fault { .. } => return .Some(true), _ => ? }).abroad.is_empty())
+}
+
+pub fn catalog_run(chat: str, call: Call) -> Option<(bool, str)> needs { World } fails { Fault, std.sys.IoError } {
+    if !is_graph_tool(call.name) { return .None }
+    let scope = graph_scope(chat, call.input)?
+    // What a task has seen stays out of a map that others read: its own project's secrets, and that one's.
+    let input = mask(scope.project, mask_for(chat, call.input)?)?
+    let said = graph_call(scope.project, "task:$chat", call.name, input)?
+    .Some((true, mask(scope.project, said)?))
+}
+
+/// Runs one of the three. `by` is who is noted for a change; empty for the user.
+fn graph_call(project: str, by: str, name: str, input: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let v = std.json.Value.parse(input) catch { _ => fail Fault { message: "the arguments are not a JSON object" } }
+    let given = std.json.object()
+    for m in members(v) { if m.0 != "project" { given.push(m.0, m.1.clone()) } }
+    let own = given.finish()
+    match name {
+        "graph_write" => {
+            if own.len() == 0 { fail Fault { message: "say what to write: nodes, edges or remove" } }
+            write_graph(project, by, own)?.say()
+        }
+        "graph_types" => {
+            let id = if own.len() == 0 { 0 } else { write_graph_types(project, by, own)? }
+            "${if own.len() == 0 { "" } else if id == 0 { "Nothing changed: they were like this already.\n\n" } else { "Write $id: the types are changed.\n\n" }}${types_text(types_of(project)?)}"
+        }
+        _ => read_graph(project, input, own)?,
+    }
+}
+
+fn read_graph(project: str, input: str, own: std.json.Value) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let p = Problems {}
+    strange(own, ["search", "type", "node", "depth", "around", "edges", "as", "page"], "graph_read", mut p)
+    if !p.list.is_empty() { fail Fault { message: p.list[0].clone() } }
+    let node = opt_arg(input, "node")? ?? ""
+    let words = opt_arg(input, "search")? ?? ""
+    let type = opt_arg(input, "type")? ?? ""
+    let page = arg_u64(input, "page", 1)?
+    let depth = std.num.min(arg_u64(input, "depth", if node.is_empty() { 2 } else { 1 })?, 50)
+    let around = std.num.min(arg_u64(input, "around", 1)?, 10)
+    let only = texts(own.get("edges") ?? std.json.Value.parse("[]") ?? .Null) ?? fail Fault { message: "edges has to be a list of types" }
+    let v = view_graph(project)?
+    let how = opt_arg(input, "as")? ?? "text"
+    if !one_of(how, ["text", "mermaid"]) { fail Fault { message: "as is text or mermaid" } }
+    if how == "mermaid" {
+        if !words.is_empty() || !type.is_empty() { fail Fault { message: "a diagram is of all or of node; search gives text" } }
+        let d = draw_graph(v, types_of(project)?, GraphAsk { root: node, depth, around, only })?
+        return "${d.text}${if d.note.is_empty() { "" } else { "\n(${d.note})" }}"
+    }
+    if !words.trim().is_empty() || !type.is_empty() {
+        let found = search_graph(v, words, type, node)?
+        if found.is_empty() { return "Nothing fits. Try fewer words, or others." }
+        return "${counted(found.len(), "entry", "entries")}:\n${graph_page(found.map({ n => "${node_line(n)}${if n.parent.is_empty() { "" } else { " (in ${n.parent})" }}" }), page)}"
+    }
+    if node.is_empty() { tree_text(v, std.num.max(depth, 1), page) } else { node_text(v, node, depth, around, only, page)? }
+}
+
+/// Tells tasks that there is a map. Only whether, because each change would be told again.
+pub fn catalog_context(project: str) -> Vec<Part> needs { sql.Db } fails { std.sys.IoError } {
+    if project.is_empty() || number_of(sql"SELECT EXISTS (SELECT 1 FROM graph_nodes WHERE project = $project) AS value")? == 0 { return [] }
+    [Part { name: "The map of the system", text: "This project has a map of its system: what it is made of, how the parts are connected, and which files show it. graph_read shows and searches it. It was right when it was written; if you find something in it that is wrong, or your work changes it, correct that with graph_write (the skill pleico-graph says how)." }]
+}
+
+// --- The page, agents outside and the command line ---
+
+@derive(std.Json, std.JsonSchema) struct GraphOf { project: str }
+@derive(std.Json) struct GraphEntryAsk { project: str, key: str }
+@derive(std.Json) struct GraphOutlineAsk { project: str, search: str = "", type: str = "", below: str = "" }
+@derive(std.Json) struct GraphDrawAsk { project: str, node: str = "", depth: u64 = 2, around: u64 = 1, edges: Vec<str> = [], most: u64 = 400 }
+@derive(std.Json, std.JsonSchema) struct GraphHistoryAsk {
+    project: str,
+    /// Only what happened to this entry and its edges.
+    node: str = "",
+    /// The single changes of this write.
+    write: i64 = 0,
+    /// Only what is older than this id.
+    before: i64 = 0,
+}
+@derive(std.Json, std.JsonSchema) struct GraphUndoForm {
+    project: str,
+    /// A whole write, as graph_history gives it.
+    write: i64 = 0,
+    /// Or a single change, by its id: the entry becomes again what it was before that.
+    change: i64 = 0,
+}
+@derive(std.Json, std.JsonSchema) struct GraphImportForm {
+    project: str,
+    /// What graph_export gave.
+    graph: std.json.Value,
+    /// Remove what isn't in it.
+    replace: bool = false,
+}
+
+/// A project that can have a map.
+fn own_graph(id: str) -> Project needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if id.is_empty() { fail Fault { message: "only a project has a map; name one" } }
+    read_project(id)?
+}
+
+/// Routes 290 to 299.
+pub fn catalog_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Post, "/api/graph", 290)?
+    b.add(.Post, "/api/graph/entry", 291)?
+    b.add(.Post, "/api/graph/draw", 292)?
+    b.add(.Post, "/api/graph/write", 293)?
+    b.add(.Post, "/api/graph/types", 294)?
+    b.add(.Post, "/api/graph/history", 295)?
+    b.add(.Post, "/api/graph/undo", 296)?
+    b.add(.Post, "/api/graph/export", 297)?
+    b.add(.Post, "/api/graph/import", 298)?
+    b.add(.Post, "/api/graph/map", 299)?
+}
+
+fn write_json(w: GraphWrite) -> str { "{\"write\":${w.id},\"added\":${w.added},\"changed\":${w.changed},\"removed\":${w.removed},\"same\":${w.same},\"text\":${js(w.say())}}" }
+
+/// What a route's body has besides the project.
+fn without_project(req: http.Request) -> (str, std.json.Value) fails { Fault } {
+    let v = body<std.json.Value>(req)?
+    let rest = std.json.object()
+    for m in members(v) { if m.0 != "project" { rest.push(m.0, m.1.clone()) } }
+    (word(v, "project"), rest.finish())
+}
+
+pub fn catalog_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let text = match req.route_id() {
+        290 => {
+            let a = body<GraphOutlineAsk>(req)?
+            let p = own_graph(a.project)?.id
+            if a.search.trim().is_empty() && a.type.is_empty() { outline_json(p)? } else { std.json.encode(search_graph(view_graph(p)?, a.search, a.type, a.below)?.map({ n => n.key.clone() })) }
+        }
+        291 => {
+            let a = body<GraphEntryAsk>(req)?
+            entry_json(own_graph(a.project)?.id, a.key)?
+        }
+        292 => {
+            let a = body<GraphDrawAsk>(req)?
+            let p = own_graph(a.project)?.id
+            let d = draw_graph(view_graph(p)?, types_of(p)?, GraphAsk { root: a.node.clone(), depth: std.num.min(a.depth, 50), around: std.num.min(a.around, 10), only: a.edges.clone(), most: std.num.clamp(a.most, 1, 1000) })?
+            "{\"text\":${js(d.text)},\"ids\":{${std.text.join(d.ids.map({ x => "${js(x.0)}:${js(x.1)}" }), ",")}},\"note\":${js(d.note)}}"
+        }
+        293 => {
+            let (project, rest) = without_project(req)?
+            write_json(write_graph(own_graph(project)?.id, "", rest)?)
+        }
+        294 => {
+            let (project, rest) = without_project(req)?
+            let p = own_graph(project)?.id
+            if rest.len() > 0 { let _ = write_graph_types(p, "", rest)? }
+            types_json(types_of(p)?)
+        }
+        295 => {
+            let a = body<GraphHistoryAsk>(req)?
+            graph_history(own_graph(a.project)?.id, a.node, a.write, a.before)?
+        }
+        296 => {
+            let a = body<GraphUndoForm>(req)?
+            if (a.write > 0) == (a.change > 0) { fail Fault { message: "name a write or a change" } }
+            write_json(undo_graph(own_graph(a.project)?.id, "", a.write, a.change)?)
+        }
+        297 => export_graph(own_graph(body<GraphOf>(req)?.project)?.id)?,
+        298 => {
+            let a = body<GraphImportForm>(req)?
+            write_json(import_graph(own_graph(a.project)?.id, "", a.graph, a.replace)?)
+        }
+        299 => {
+            let id = start_map(body<GraphMapForm>(req)?, "")?
+            tend_now()
+            return json_response(201, "{\"id\":${js(id)}}")
+        }
+        _ => return error_response(404, "not found"),
+    }
+    json_response(200, text)
+}
+
+test "a mapper reads files and writes the graph, and nothing else" {
+    let k = map_kind()
+    for t in ["read_file", "search", "graph_read", "graph_write", "graph_types", "task_spawn"] { assert k.allows(t) }
+    for t in ["shell", "write_file", "edit_file", "memory_write", "job_start", "worktree_start", "deploy", "secret_get", "ask", "srv__tool"] { assert !k.allows(t) }
+    // One of the user's keeps its name and says only what it wants to be different.
+    let c = default_config()
+    assert c.kind("map").prompt == MAPPER
+    c.kinds.push(Kind { name: "map", profile: "openai", prompt: "In German." })
+    let own = c.kind("map")
+    assert own.profile == "openai" && own.prompt.starts_with(MAPPER) && own.prompt.ends_with("In German.") && !own.allows("shell")
+}

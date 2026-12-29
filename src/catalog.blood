@@ -1,0 +1,875 @@
+/// The map of a project's system: a graph of entries and edges, with types that say what each may have.
+/// This file has the types, what is stored, and the one way to change it. Reading is in catalog_read.blood,
+/// diagrams are in catalog_mermaid.blood, and who may ask for it in catalog_tools.blood.
+///
+/// Every agent may write, several at once. So a write names what it changes and leaves the rest, is
+/// checked against the graph as it is in that moment, and happens as a whole or not at all. What was there
+/// before is kept by triggers (`graph_changes`), and undoing is a write like any other.
+namespace pleico
+
+const MOST_NODES: u64 = 5000
+const MOST_EDGES: u64 = 20000
+/// Of one write of an agent: more is hard to get right, and hard to undo.
+const MOST_AT_ONCE: u64 = 500
+const MOST_PROBLEMS: u64 = 40
+
+// --- Types ---
+
+/// What there is from the start. A project keeps only its differences, so new versions can make this better.
+/// from and to: the types that an edge may join; none: any.
+const STARTER: str = r#"{
+"nodes": {
+  "system": {"about": "A whole product or platform; what everything else is in", "shape": "double"},
+  "service": {"about": "Something that runs by itself: a server, a daemon, an app, a job", "shape": "round", "fields": {"language": {"kind": "text"}, "runs": {"kind": "text", "about": "Where, and how it is started"}, "port": {"kind": "number"}}},
+  "module": {"about": "A part of the code with a purpose of its own: a package, a folder, a file", "shape": "box", "fields": {"language": {"kind": "text"}}},
+  "data-store": {"about": "Where data is kept: a database, a queue, a cache, a folder", "shape": "cylinder", "fields": {"engine": {"kind": "text", "about": "Such as SQLite, Redis or S3"}}},
+  "interface": {"about": "What a part offers to others: an API, a protocol, a command line, a format", "shape": "hexagon", "fields": {"protocol": {"kind": "text", "about": "Such as HTTP, MCP or gRPC"}}},
+  "external-service": {"about": "Something others run that this system needs", "shape": "sub", "fields": {"url": {"kind": "text"}}},
+  "person": {"about": "Who uses or looks after it: a role, not a name", "shape": "pill"},
+  "class": {"about": "A type of the code that matters: a class, a struct, a trait", "shape": "box"},
+  "function": {"about": "A function that matters to how it works", "shape": "box", "fields": {"signature": {"kind": "text"}}},
+  "table": {"about": "A table or collection in a data store", "shape": "cylinder"},
+  "route": {"about": "One address of an API, or one command", "shape": "hexagon", "fields": {"method": {"kind": "text"}, "path": {"kind": "text"}}}
+},
+"edges": {
+  "uses": {"about": "Needs it to work; when none of the others says it better"},
+  "calls": {"about": "Calls it, or sends it requests", "from": ["person", "system", "service", "module", "interface", "external-service", "class", "function", "route"], "to": ["system", "service", "module", "interface", "external-service", "class", "function", "route"]},
+  "reads": {"about": "Reads data from it", "from": ["system", "service", "module", "interface", "external-service", "class", "function", "route"], "to": ["data-store", "table", "external-service"]},
+  "writes": {"about": "Changes data in it", "from": ["system", "service", "module", "interface", "external-service", "class", "function", "route"], "to": ["data-store", "table", "external-service"]},
+  "offers": {"about": "Has this interface or route for others", "from": ["system", "service", "module", "external-service", "class", "function"], "to": ["interface", "route"]}
+}}"#
+
+/// A field of a type. kind: text, number, bool, choice (one of options) or list (of texts).
+struct GraphField { name: str, kind: str = "text", needed: bool = false, options: Vec<str> = [], about: str = "" }
+
+/// A type of entries, or of edges: only those have from and to, and only entries a shape.
+struct GraphType { name: str, about: str = "", shape: str = "box", from: Vec<str> = [], to: Vec<str> = [], fields: Vec<GraphField> = [], def: std.json.Value = .Null, own: bool = false }
+
+pub struct GraphTypes { nodes: Vec<GraphType> = [], edges: Vec<GraphType> = [] }
+
+const SHAPES: [str; 7] = ["box", "round", "pill", "cylinder", "hexagon", "double", "sub"]
+const FIELD_KINDS: [str; 5] = ["text", "number", "bool", "choice", "list"]
+
+/// The fields of a JSON object, in their order.
+fn members(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push((keys[i].clone(), values[i].clone())) } }
+    out
+}
+
+fn elements(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+/// A JSON merge patch (RFC 7386). `keep`: the result is itself a patch, so what it takes away stays named.
+fn merged(base: std.json.Value, patch: std.json.Value, keep: bool) -> std.json.Value {
+    if !patch.is_object() { return patch.clone() }
+    let out = std.json.object()
+    for m in members(base) {
+        if patch.get_view(m.0) is .Some(p) {
+            if !p.is_null() { out.push(m.0, merged(m.1, p, keep)) } else if keep { out.push(m.0, .Null) }
+        } else { out.push(m.0, m.1.clone()) }
+    }
+    for m in members(patch) {
+        if base.get_view(m.0).is_some() { continue }
+        if !m.1.is_null() { out.push(m.0, merged(.Null, m.1, keep)) } else if keep { out.push(m.0, .Null) }
+    }
+    out.finish()
+}
+
+fn starter() -> std.json.Value { std.json.Value.parse(STARTER) ?? .Null }
+
+fn is_key(s: str) -> bool {
+    if s.is_empty() || s.len() > 100 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (i > 0 && (c == '.' || c == '-' || c == '_'))) { return false }
+    }
+    true
+}
+
+fn is_type_name(s: str) -> bool { is_key(s) && !s.contains(".") && s.len() <= 40 }
+
+/// One line that shows as it is.
+fn is_line(s: str, max: u64) -> bool {
+    if s.trim().is_empty() || s.len() > max { return false }
+    for i in 0..s.len() { if s.byte(i) < ' ' || s.byte(i) == 127 { return false } }
+    true
+}
+
+/// Reads a type's definition; says what is wrong with it.
+fn read_graph_type(edge: bool, name: str, def: std.json.Value) -> GraphType fails { Fault } {
+    let what = "the type $name"
+    if !is_type_name(name) { fail Fault { message: "a type's name may have lowercase letters, digits and dashes, 40 at most: ${clip(name, 60)}" } }
+    if !def.is_object() { fail Fault { message: "$what has to be an object" } }
+    let t = GraphType { name: name.clone(), def: def.clone() }
+    for m in members(def) {
+        match m.0 {
+            "about" => t.about = m.1.as_str() ?? fail Fault { message: "about of $what has to be a text" },
+            "shape" if !edge => {
+                t.shape = m.1.as_str() ?? ""
+                if !SHAPES.to_vec().contains(t.shape) { fail Fault { message: "the shape of $what can be ${std.text.join(SHAPES.to_vec(), ", ")}" } }
+            }
+            "from" | "to" if edge => {
+                let names = texts(m.1) ?? fail Fault { message: "${m.0} of $what has to be a list of types; an empty one stands for any" }
+                if m.0 == "from" { t.from = names } else { t.to = names }
+            }
+            "fields" => for f in members(m.1) { t.fields.push(read_graph_field(what, f.0, f.1)?) },
+            // Of a starter type that a project doesn't want.
+            "off" => {}
+            _ => fail Fault { message: "$what can't have ${js(m.0)}; it has about, ${if edge { "from, to" } else { "shape" }} and fields" },
+        }
+    }
+    if t.about.len() > 1000 { fail Fault { message: "about of $what is too long" } }
+    if t.fields.len() > 40 { fail Fault { message: "$what has more than 40 fields" } }
+    t
+}
+
+fn read_graph_field(what: str, name: str, def: std.json.Value) -> GraphField fails { Fault } {
+    let here = "the field $name of $what"
+    if !is_type_name(name) { fail Fault { message: "a field's name may have lowercase letters, digits, - and _: ${clip(name, 60)}, of $what" } }
+    if !def.is_object() { fail Fault { message: "$here has to be an object such as {\"kind\": \"text\"}" } }
+    let f = GraphField { name: name.clone() }
+    for m in members(def) {
+        match m.0 {
+            "kind" => f.kind = m.1.as_str() ?? "",
+            "needed" => f.needed = m.1.as_bool() ?? fail Fault { message: "needed of $here has to be true or false" },
+            "options" => f.options = texts(m.1) ?? fail Fault { message: "options of $here has to be a list of texts" },
+            "about" => f.about = m.1.as_str() ?? fail Fault { message: "about of $here has to be a text" },
+            _ => fail Fault { message: "$here can't have ${js(m.0)}; it has kind, needed, options and about" },
+        }
+    }
+    if !FIELD_KINDS.to_vec().contains(f.kind) { fail Fault { message: "the kind of $here can be ${std.text.join(FIELD_KINDS.to_vec(), ", ")}" } }
+    if (f.kind == "choice") == f.options.is_empty() { fail Fault { message: "$here needs options if its kind is choice, and only then" } }
+    f
+}
+
+/// A list of texts, or none if it is something else.
+fn texts(v: std.json.Value) -> Option<Vec<str>> {
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for e in elements(v) { out.push(e.as_str() ?? return .None) }
+    .Some(out)
+}
+
+@derive(sql.Row) struct TypeRow { what: str, name: str, def: str }
+
+/// A project's types: those of the code with its differences, and its own.
+fn types_of(project: str) -> GraphTypes needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let out = GraphTypes {}
+    let own = rows<TypeRow>(sql"SELECT what, name, def FROM graph_types WHERE project = $project ORDER BY name")?
+    let base = starter()
+    for edge in [false, true] {
+        let first = base.get(if edge { "edges" } else { "nodes" }) ?? .Null
+        let list: Vec<GraphType> = []
+        for m in members(first) {
+            let mine = own.find({ o => (o.what == "edge") == edge && o.name == m.0 })
+            let def = if mine is .Some(o) { merged(m.1, std.json.Value.parse(o.def) ?? .Null, false) } else { m.1.clone() }
+            if def.get_view("off").is_some() { continue }
+            let t = read_graph_type(edge, m.0, def)?
+            t.own = mine.is_some()
+            list.push(t)
+        }
+        for o in own {
+            if (o.what == "edge") != edge || first.get_view(o.name).is_some() { continue }
+            let t = read_graph_type(edge, o.name, merged(.Null, std.json.Value.parse(o.def) ?? .Null, false))?
+            t.own = true
+            list.push(t)
+        }
+        if edge { out.edges = list } else { out.nodes = list }
+    }
+    out
+}
+
+fn names_of(types: Vec<GraphType>) -> str { std.text.join(types.map({ t => t.name.clone() }), ", ") }
+
+// --- Entries and edges, and what is wrong with them ---
+
+@derive(sql.Row)
+pub struct GraphNode { key: str, type: str, title: str, description: str = "", fields: str = "{}", parent: str = "", sources: str = "[]", made_by: str = "", at: u64 = 0 }
+
+@derive(sql.Row)
+pub struct GraphEdge { source: str, type: str, target: str, label: str = "", fields: str = "{}", made_by: str = "", at: u64 = 0 }
+
+fn GraphEdge.name(e: GraphEdge) -> str { "${e.source} ${e.type} ${e.target}" }
+
+fn read_nodes(project: str) -> Vec<GraphNode> needs { sql.Db } fails { std.sys.IoError } {
+    rows<GraphNode>(sql"SELECT n.key, n.type, n.title, n.description, n.fields, coalesce(n.parent, '') AS parent, n.sources, w.made_by, w.at FROM graph_nodes n JOIN graph_writes w ON w.id = n.write WHERE n.project = $project ORDER BY n.key")?
+}
+
+fn read_edges(project: str) -> Vec<GraphEdge> needs { sql.Db } fails { std.sys.IoError } {
+    rows<GraphEdge>(sql"SELECT e.source, e.type, e.target, e.label, e.fields, w.made_by, w.at FROM graph_edges e JOIN graph_writes w ON w.id = e.write WHERE e.project = $project ORDER BY e.source, e.type, e.target")?
+}
+
+fn field_names(t: GraphType) -> str { if t.fields.is_empty() { "it has none" } else { "it has ${std.text.join(t.fields.map({ f => f.name.clone() }), ", ")}" } }
+
+/// What is wrong with the fields of an entry or an edge.
+fn wrong_fields(t: GraphType, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = std.json.Value.parse(text) ?? .Null
+    for m in members(v) {
+        let f = t.fields.find({ f => f.name == m.0 })
+        if f is .Some(f) {
+            let ok = match f.kind {
+                "number" => m.1.is_number(),
+                "bool" => m.1.is_bool(),
+                "choice" => f.options.contains(m.1.as_str() ?? ""),
+                "list" => texts(m.1).is_some(),
+                _ => m.1.is_str(),
+            }
+            if !ok { out.push("the field ${f.name} has to be ${match f.kind { "number" => "a number", "bool" => "true or false", "choice" => "one of ${std.text.join(f.options, ", ")}", "list" => "a list of texts", _ => "a text" }}, not ${clip(m.1.encode(), 80)}") }
+        } else { out.push("the type ${t.name} has no field ${js(clip(m.0, 60))}; ${field_names(t)}") }
+    }
+    for f in t.fields { if f.needed && v.get_view(f.name).is_none() { out.push("the type ${t.name} needs the field ${f.name}") } }
+    out
+}
+
+fn wrong_with_node(types: GraphTypes, n: GraphNode) -> Vec<str> {
+    let t = types.nodes.find({ t => t.name == n.type }) ?? return ["there is no type ${js(clip(n.type, 60))}; the types are ${names_of(types.nodes)}"]
+    wrong_fields(t, n.fields)
+}
+
+/// `from` and `to`: the types of the entries at its ends.
+fn wrong_with_edge(types: GraphTypes, e: GraphEdge, from: str, to: str) -> Vec<str> {
+    if e.type == "contains" { return ["contains isn't an edge: what an entry is in is its parent"] }
+    let t = types.edges.find({ t => t.name == e.type }) ?? return ["there is no type of edge ${js(clip(e.type, 60))}; the types are ${names_of(types.edges)}"]
+    let out = wrong_fields(t, e.fields)
+    if !t.from.is_empty() && !t.from.contains(from) { out.push("${e.type} can't start at a $from (${e.source}), only at ${std.text.join(t.from, ", ")}") }
+    if !t.to.is_empty() && !t.to.contains(to) { out.push("${e.type} can't lead to a $to (${e.target}), only to ${std.text.join(t.to, ", ")}") }
+    out
+}
+
+// --- Changing it ---
+
+/// What a write did. `id` is 0 if everything was so already.
+pub struct GraphWrite { id: i64 = 0, added: u64 = 0, changed: u64 = 0, removed: u64 = 0, same: u64 = 0 }
+
+pub fn GraphWrite.say(w: GraphWrite) -> str {
+    if w.id == 0 { return "Nothing changed: all of it was there like this already." }
+    let out: Vec<str> = []
+    for x in [("added", w.added), ("changed", w.changed), ("removed", w.removed), ("were so already", w.same)] { if x.1 > 0 { out.push("${x.1} ${x.0}") } }
+    "Write ${w.id}: ${std.text.join(out, ", ")}."
+}
+
+/// Begins a write. The triggers put every change down as part of the project's newest.
+fn new_write(project: str, by: str, about: str) -> i64 needs { World } fails { std.sys.IoError } {
+    let _ = change(sql"INSERT INTO graph_writes (project, made_by, about, at) VALUES ($project, $by, $about, ${now_ms()})")?
+    number_of(sql"SELECT max(id) AS value FROM graph_writes WHERE project = $project")?
+}
+
+/// Collects what is wrong, so that an agent hears of all of it at once.
+struct Problems { list: Vec<str> = [], more: u64 = 0 }
+
+fn Problems.add(mut p: Problems, at: str, what: str) { if p.list.len() < MOST_PROBLEMS { p.list.push(if at.is_empty() { what.clone() } else { "$at: $what" }) } else { p.more += 1 } }
+
+fn Problems.check(p: Problems) fails { Fault } {
+    if p.list.is_empty() { return }
+    fail Fault { message: "Nothing was changed, because of this:\n- ${std.text.join(p.list, "\n- ")}${if p.more > 0 { "\n(and ${p.more} more)" } else { "" }}" }
+}
+
+/// A text that may be left out. Null counts as that.
+fn maybe_text(v: std.json.Value, key: str, at: str, mut p: Problems) -> Option<str> {
+    let x = v.get_view(key) ?? return .None
+    if x.is_null() { return .None }
+    if x.as_str() is .Some(s) { return .Some(s.clone()) }
+    p.add(at, "$key has to be a text")
+    .None
+}
+
+fn strange(v: std.json.Value, known: Vec<str>, at: str, mut p: Problems) { for m in members(v) { if !known.contains(m.0) { p.add(at, "there is no ${js(clip(m.0, 60))} here, only ${std.text.join(known, ", ")}") } } }
+
+fn list_in(v: std.json.Value, key: str, mut p: Problems) -> Vec<std.json.Value> {
+    let x = v.get_view(key) ?? return []
+    if x.is_null() { return [] }
+    if !x.is_array() { p.add("", "$key has to be a list") }
+    elements(x)
+}
+
+/// The graph while a write is worked out. `node_at` and `edge_at` say where in the lists something is; what is gone is only gone from there.
+struct Draft { nodes: Vec<GraphNode>, edges: Vec<GraphEdge>, node_at: std.Map<str, u64>, edge_at: std.Map<str, u64> }
+
+fn draft_of(nodes: Vec<GraphNode>, edges: Vec<GraphEdge>) -> Draft {
+    let node_at: std.Map<str, u64> = std.Map.new()
+    let edge_at: std.Map<str, u64> = std.Map.new()
+    for i in 0..nodes.len() { node_at.insert(nodes[i].key.clone(), i) }
+    for i in 0..edges.len() { edge_at.insert(edges[i].name(), i) }
+    Draft { nodes: nodes.clone(), edges: edges.clone(), node_at, edge_at }
+}
+
+/// `whole`: an entry is put back as it is given, instead of changing only what is named. `large`: of any size.
+/// `begun`: the write that this is a part of; 0: one of its own, if anything changes.
+struct WriteHow { whole: bool = false, large: bool = false, begun: i64 = 0, about: str = "" }
+
+/// Applies `{nodes, edges, remove}`; the caller has a transaction open.
+fn change_entries(project: str, by: str, v: std.json.Value, how: WriteHow) -> GraphWrite needs { World } fails { std.sys.IoError, Fault } {
+    let p = Problems {}
+    if !v.is_object() { fail Fault { message: "a write is an object with nodes, edges and remove" } }
+    strange(v, ["nodes", "edges", "remove"], "", mut p)
+    let size: u64 = 0
+    for part in members(v) { size += elements(part.1).len() }
+    if !how.large && size > MOST_AT_ONCE { fail Fault { message: "more than $MOST_AT_ONCE things in one write; split it, with parents and the ends of edges first" } }
+    let types = types_of(project)?
+    let old = draft_of(read_nodes(project)?, read_edges(project)?)
+    let d = old.clone()
+    let said: std.Set<str> = std.Set.new()
+    let out = GraphWrite { id: how.begun }
+
+    // What goes, first in name only: what is left has to fit together in the end.
+    let gone: std.Set<str> = std.Set.new()
+    let with_all: Vec<str> = []
+    let away = list_in(v, "remove", mut p)
+    for i in 0..away.len() {
+        let r = away[i]
+        let at = "remove[$i]"
+        if r.is_object() && r.get_view("from").is_some() {
+            strange(r, ["from", "type", "to"], at, mut p)
+            let name = "${word(r, "from")} ${word(r, "type")} ${word(r, "to")}"
+            if !said.insert(name.clone()) { p.add(at, "$name is in this write twice") }
+            if !d.edge_at.contains(name) { p.add(at, "there is no edge $name") } else { let _ = d.edge_at.remove(name) }
+            continue
+        }
+        let key = r.as_str() ?? word(r, "key")
+        if !r.is_str() { strange(r, ["key", "all"], at, mut p) }
+        if !said.insert(key.clone()) { p.add(at, "$key is in this write twice") }
+        if !d.node_at.contains(key) { p.add(at, "there is no entry ${js(clip(key, 100))}"); continue }
+        let _ = gone.insert(key.clone())
+        if (r.get("all") ?? .Null).as_bool() == .Some(true) { with_all.push(key.clone()) }
+    }
+
+    let given = list_in(v, "nodes", mut p)
+    let touched: Vec<(str, str)> = []
+    // Those whose edges have to be looked at again.
+    let retyped: std.Set<str> = std.Set.new()
+    for i in 0..given.len() {
+        let g = given[i]
+        let key = word(g, "key")
+        let at = "nodes[$i] ${clip(key, 100)}"
+        if !is_key(key) { p.add(at, "an entry needs a key of lowercase letters, digits, dots, - and _, 100 at most, such as api.auth"); continue }
+        strange(g, ["key", "type", "title", "description", "parent", "fields", "sources"], at, mut p)
+        if !said.insert(key.clone()) { p.add(at, "it is in this write twice"); continue }
+        let had = d.node_at.lookup(key)
+        let n = if had is .Some(x) && !how.whole { d.nodes[x].clone() } else { GraphNode { key: key.clone(), type: "", title: "" } }
+        if maybe_text(g, "type", at, mut p) is .Some(t) { n.type = t.clone() }
+        if maybe_text(g, "title", at, mut p) is .Some(t) { n.title = t.trim().clone() }
+        if maybe_text(g, "description", at, mut p) is .Some(t) { n.description = t.trim().clone() }
+        if maybe_text(g, "parent", at, mut p) is .Some(t) { n.parent = t.clone() }
+        if g.get_view("sources") is .Some(s) && !s.is_null() {
+            if texts(s) is .Some(list) {
+                for one in list { if !is_line(one, 300) { p.add(at, "a source is one line, such as src/server.c:120-140") } }
+                if list.len() > 50 { p.add(at, "it has more than 50 sources") }
+                n.sources = std.json.encode(list)
+            } else { p.add(at, "sources has to be a list of texts, such as src/server.c:120-140") }
+        }
+        if g.get_view("fields") is .Some(f) && !f.is_null() {
+            if f.is_object() { n.fields = merged(std.json.Value.parse(n.fields) ?? .Null, f, false).encode() } else { p.add(at, "fields has to be an object") }
+        }
+        if (had.is_none() || how.whole) && (n.type.is_empty() || n.title.is_empty()) { p.add(at, "a new entry needs a type and a title"); continue }
+        if !is_line(n.title, 200) { p.add(at, "a title is one line of at most 200 characters") }
+        if n.description.len() > 20000 { p.add(at, "the description is longer than 20000 characters; describe its parts in entries of their own") }
+        if n.fields.len() > 20000 { p.add(at, "its fields are too long") }
+        for w in wrong_with_node(types, n) { p.add(at, w) }
+        if had is .Some(x) { if d.nodes[x].type != n.type { let _ = retyped.insert(key.clone()) } }
+        if had is .Some(x) { d.nodes[x] = n } else {
+            d.node_at.insert(key.clone(), d.nodes.len())
+            d.nodes.push(n)
+        }
+        touched.push((key, at))
+    }
+
+    // Everything below what goes with all, by where it is after this write.
+    let below = children_in(d)
+    let queue = with_all.clone()
+    let next: u64 = 0
+    while next < queue.len() {
+        for c in below.lookup(queue[next]) ?? [] { if gone.insert(c.clone()) { queue.push(c.clone()) } }
+        next += 1
+    }
+    for t in touched { if gone.contains(t.0) { p.add(t.1, "it can't be written and removed at once; it is below something that goes with all") } }
+
+    let links = list_in(v, "edges", mut p)
+    let new_edges: Vec<(str, str)> = []
+    let edge_said: std.Map<str, str> = std.Map.new()
+    for i in 0..links.len() {
+        let g = links[i]
+        let e = GraphEdge { source: word(g, "from"), type: word(g, "type"), target: word(g, "to") }
+        let name = e.name()
+        let at = "edges[$i] ${clip(name, 250)}"
+        strange(g, ["from", "type", "to", "label", "fields"], at, mut p)
+        if e.source.is_empty() || e.type.is_empty() || e.target.is_empty() { p.add(at, "an edge needs from, type and to"); continue }
+        if !said.insert(name.clone()) { p.add(at, "it is in this write twice"); continue }
+        let had = d.edge_at.lookup(name)
+        if had is .Some(x) && !how.whole { e = d.edges[x].clone() }
+        if maybe_text(g, "label", at, mut p) is .Some(t) {
+            e.label = t.trim().clone()
+            if !e.label.is_empty() && !is_line(e.label, 200) { p.add(at, "a label is one line of at most 200 characters") }
+        }
+        if g.get_view("fields") is .Some(f) && !f.is_null() {
+            if f.is_object() { e.fields = merged(std.json.Value.parse(e.fields) ?? .Null, f, false).encode() } else { p.add(at, "fields has to be an object") }
+        }
+        if e.fields.len() > 20000 { p.add(at, "its fields are too long") }
+        if had is .Some(x) { d.edges[x] = e } else {
+            d.edge_at.insert(name.clone(), d.edges.len())
+            d.edges.push(e)
+        }
+        edge_said.insert(name.clone(), at.clone())
+        new_edges.push((name, at))
+    }
+
+    // Now the whole of it: nothing may be left hanging.
+    for k in gone.items() { let _ = d.node_at.remove(k) }
+    for t in touched {
+        let n = d.nodes[d.node_at.lookup(t.0) ?? continue]
+        if !n.parent.is_empty() && !d.node_at.contains(n.parent) { p.add(t.1, "there is no entry ${js(clip(n.parent, 100))} to be its parent") }
+        if in_circle(d, n.key) { p.add(t.1, "it would be inside itself, by its parent ${n.parent}") }
+    }
+    for k in gone.items() {
+        if with_all.contains(k) { continue }
+        let left = (below.lookup(k) ?? []).filter({ c => !gone.contains(c) })
+        if !left.is_empty() { p.add("remove $k", "${if left.len() == 1 { "1 entry is" } else { "${left.len()} entries are" }} in it (${some_of(left)}); remove or move them as well, or say {\"key\": ${js(k)}, \"all\": true} to remove all that is in it with every edge") }
+    }
+    let hanging: std.Map<str, Vec<str>> = std.Map.new()
+    for name in d.edge_at.keys() {
+        let e = d.edges[d.edge_at.lookup(name) ?? continue]
+        let from = d.node_at.lookup(e.source)
+        let to = d.node_at.lookup(e.target)
+        let mine = edge_said.lookup(name)
+        if from is .Some(a) && to is .Some(b) {
+            // One that was there and whose ends keep their types is as good as it was.
+            if mine.is_some() || retyped.contains(e.source) || retyped.contains(e.target) { for w in wrong_with_edge(types, e, d.nodes[a].type, d.nodes[b].type) { p.add(mine ?? "the edge $name", w) } }
+            continue
+        }
+        if mine is .Some(m) {
+            for end in [e.source.clone(), e.target.clone()] { if !d.node_at.contains(end) { p.add(m, "there is no entry ${js(clip(end, 100))}") } }
+            continue
+        }
+        let lost = if from.is_none() { e.source.clone() } else { e.target.clone() }
+        if queue.contains(e.source) || queue.contains(e.target) { let _ = d.edge_at.remove(name) } else {
+            let list = hanging.lookup(lost) ?? []
+            list.push(name.clone())
+            hanging.insert(lost, list)
+        }
+    }
+    for k in hanging.keys() {
+        let list = hanging.lookup(k) ?? []
+        p.add("remove $k", "it has ${counted(list.len(), "edge", "edges")} (${some_of(list)}); remove that as well, or say {\"key\": ${js(k)}, \"all\": true}")
+    }
+    if d.node_at.len() > MOST_NODES { p.add("", "a map can have $MOST_NODES entries at most") }
+    if d.edge_at.len() > MOST_EDGES { p.add("", "a map can have $MOST_EDGES edges at most") }
+    p.check()?
+
+    // Only what is really different is written, so that "last written" means something.
+    for name in old.edge_at.keys() {
+        if d.edge_at.contains(name) { continue }
+        if out.id == 0 { out.id = new_write(project, by, how.about)? }
+        let e = old.edges[old.edge_at.lookup(name) ?? continue]
+        out.removed += change(sql"DELETE FROM graph_edges WHERE project = $project AND source = ${e.source} AND type = ${e.type} AND target = ${e.target}")?.to_u64()
+    }
+    for k in gone.items() {
+        if out.id == 0 { out.id = new_write(project, by, how.about)? }
+        out.removed += change(sql"DELETE FROM graph_nodes WHERE project = $project AND key = $k")?.to_u64()
+    }
+    for t in touched {
+        let n = d.nodes[d.node_at.lookup(t.0) ?? continue]
+        let had = old.node_at.lookup(t.0)
+        if had is .Some(x) {
+            let o = old.nodes[x]
+            if o.type == n.type && o.title == n.title && o.description == n.description && o.fields == n.fields && o.parent == n.parent && o.sources == n.sources { out.same += 1; continue }
+        }
+        if out.id == 0 { out.id = new_write(project, by, how.about)? }
+        if had.is_some() { out.changed += 1 } else { out.added += 1 }
+        let _ = change(sql"INSERT INTO graph_nodes (project, key, type, title, description, fields, parent, sources, write) VALUES ($project, ${n.key}, ${n.type}, ${n.title}, ${n.description}, ${n.fields}, nullif(${n.parent}, ''), ${n.sources}, ${out.id}) ON CONFLICT (project, key) DO UPDATE SET type = excluded.type, title = excluded.title, description = excluded.description, fields = excluded.fields, parent = excluded.parent, sources = excluded.sources, write = excluded.write")?
+    }
+    for t in new_edges {
+        let e = d.edges[d.edge_at.lookup(t.0) ?? continue]
+        let had = old.edge_at.lookup(t.0)
+        if had is .Some(x) { if old.edges[x].label == e.label && old.edges[x].fields == e.fields { out.same += 1; continue } }
+        if out.id == 0 { out.id = new_write(project, by, how.about)? }
+        if had.is_some() { out.changed += 1 } else { out.added += 1 }
+        let _ = change(sql"INSERT INTO graph_edges (project, source, type, target, label, fields, write) VALUES ($project, ${e.source}, ${e.type}, ${e.target}, ${e.label}, ${e.fields}, ${out.id}) ON CONFLICT (project, source, type, target) DO UPDATE SET label = excluded.label, fields = excluded.fields, write = excluded.write")?
+    }
+    out
+}
+
+/// `1 entry`, `2 entries`
+fn counted(n: u64, one: str, many: str) -> str { "$n ${if n == 1 { one } else { many }}" }
+
+fn some_of(list: Vec<str>) -> str { "${std.text.join(list.slice(0, std.num.min(list.len(), 5)), "; ")}${if list.len() > 5 { "; ..." } else { "" }}" }
+
+/// The keys of what is in each entry.
+fn children_in(d: Draft) -> std.Map<str, Vec<str>> {
+    let out: std.Map<str, Vec<str>> = std.Map.new()
+    for n in d.nodes {
+        if n.parent.is_empty() { continue }
+        let list = out.lookup(n.parent) ?? []
+        list.push(n.key.clone())
+        out.insert(n.parent.clone(), list)
+    }
+    out
+}
+
+fn in_circle(d: Draft, key: str) -> bool {
+    let at = key.clone()
+    for _ in 0..d.nodes.len() {
+        at = d.nodes[d.node_at.lookup(at) ?? return false].parent.clone()
+        if at.is_empty() { return false }
+        if at == key { return true }
+    }
+    // It isn't in the circle itself, but below one.
+    true
+}
+
+// --- Changing types ---
+
+/// How a type is to be stored; an empty `def` takes it away.
+struct TypeChange { what: str, name: str, def: str }
+
+/// What `{nodes: {NAME: patch}, edges: {NAME: patch}}` makes of the types that are stored. Null takes a type away.
+fn type_changes(project: str, v: std.json.Value) -> Vec<TypeChange> needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if !v.is_object() { fail Fault { message: "types are an object with nodes and edges" } }
+    let base = starter()
+    let types = types_of(project)?
+    let out: Vec<TypeChange> = []
+    for part in members(v) {
+        if !one_of(part.0, ["nodes", "edges"]) { fail Fault { message: "there is no ${js(clip(part.0, 60))} here, only nodes and edges" } }
+        if part.1.is_null() { continue }
+        if !part.1.is_object() { fail Fault { message: "${part.0} has to be an object with a type by each name" } }
+        let edge = part.0 == "edges"
+        let what = if edge { "edge" } else { "node" }
+        let first = base.get(part.0) ?? .Null
+        for m in members(part.1) {
+            let stored = text_of(sql"SELECT def AS value FROM graph_types WHERE project = $project AND what = $what AND name = ${m.0}")? ?? ""
+            let had = if stored.is_empty() { std.json.Value.Null } else { std.json.Value.parse(stored) ?? .Null }
+            let start = first.get(m.0) ?? .Null
+            let known = !stored.is_empty() || !start.is_null()
+            if m.1.is_null() {
+                if !known { fail Fault { message: "there is no type called ${clip(m.0, 60)}" } }
+                let def = if start.is_null() { "" } else { "{\"off\":true}" }
+                if def != stored { out.push(TypeChange { what: what.clone(), name: m.0.clone(), def }) }
+                continue
+            }
+            if !m.1.is_object() { fail Fault { message: "the type ${clip(m.0, 60)} has to be an object, or null to take it away" } }
+            if edge && m.0 == "contains" { fail Fault { message: "contains is said by an entry's parent, so no edge can be called that" } }
+            // Whoever describes a type wants it.
+            let next = merged(had, m.1, !start.is_null())
+            if m.1.get_view("off").is_none() { next = merged(next, std.json.Value.parse("{\"off\":null}") ?? .Null, false) }
+            let whole = merged(start, next, false)
+            let t = read_graph_type(edge, m.0, whole)?
+            if edge { for end in [("from", t.from.clone()), ("to", t.to.clone())] { if m.1.get_view(end.0).is_some() { for n in end.1 {
+                if types.nodes.find_index({ x => x.name == n }).is_none() && (v.get("nodes") ?? .Null).get_view(n).is_none() { fail Fault { message: "${end.0} of the type ${m.0} names ${js(clip(n, 60))}, and there is no such type of entry" } }
+            } } } }
+            let def = if whole.encode() == start.encode() { "" } else { next.encode() }
+            if def.len() > 20000 { fail Fault { message: "the type ${m.0} is too long" } }
+            if def != stored { out.push(TypeChange { what: what.clone(), name: m.0.clone(), def }) }
+        }
+    }
+    out
+}
+
+fn store_types(project: str, list: Vec<TypeChange>) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    for c in list {
+        let _ = if c.def.is_empty() { change(sql"DELETE FROM graph_types WHERE project = $project AND what = ${c.what} AND name = ${c.name}")? } else {
+            change(sql"INSERT INTO graph_types (project, what, name, def) VALUES ($project, ${c.what}, ${c.name}, ${c.def}) ON CONFLICT (project, what, name) DO UPDATE SET def = excluded.def")?
+        }
+    }
+    if number_of(sql"SELECT count(*) AS value FROM graph_types WHERE project = $project")? > 200 { fail Fault { message: "a project can have 200 types of its own at most" } }
+}
+
+/// Fails if entries or edges no longer fit their types, and did `before`.
+fn still_fits(project: str, before: GraphTypes) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let now = types_of(project)?
+    let p = Problems {}
+    let of: std.Map<str, str> = std.Map.new()
+    for n in read_nodes(project)? {
+        of.insert(n.key.clone(), n.type.clone())
+        if !wrong_with_node(before, n).is_empty() { continue }
+        for w in wrong_with_node(now, n) { p.add(n.key, w) }
+    }
+    for e in read_edges(project)? {
+        let from = of.lookup(e.source) ?? ""
+        let to = of.lookup(e.target) ?? ""
+        if !wrong_with_edge(before, e, from, to).is_empty() { continue }
+        for w in wrong_with_edge(now, e, from, to) { p.add(e.name(), w) }
+    }
+    if p.list.is_empty() { return }
+    p.add("", "Change these first. A field can become needed once every entry of its type has it")
+    p.check()?
+}
+
+// --- Whole writes ---
+
+/// Changes entries and edges, all or nothing. `v` is `{nodes, edges, remove}`.
+pub fn write_graph(project: str, by: str, v: std.json.Value) -> GraphWrite needs { World } fails { std.sys.IoError, Fault } {
+    sql.tx_write({ mut tx =>
+        let _ = tx
+        change_entries(project, by, v, WriteHow {})?
+    }) catch {
+        Fault { message, .. } => fail Fault { message },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        e => fail as_io(e),
+    }
+}
+
+/// Changes types, all or nothing. What is in the graph has to fit them afterwards.
+pub fn write_graph_types(project: str, by: str, v: std.json.Value) -> i64 needs { World } fails { std.sys.IoError, Fault } {
+    sql.tx_write({ mut tx =>
+        let _ = tx
+        let list = type_changes(project, v)?
+        if list.is_empty() { return 0 }
+        let before = types_of(project)?
+        let id = new_write(project, by, "types")?
+        store_types(project, list)?
+        still_fits(project, before)?
+        id
+    }) catch {
+        Fault { message, .. } => fail Fault { message },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        e => fail as_io(e),
+    }
+}
+
+@derive(sql.Row) struct GraphChange { id: i64, write: i64, what: str, key: str, was: str, made_by: str, about: str, at: u64 }
+
+/// Puts back what was before a write, or before one change of it. Of a whole write only if nothing in it has
+/// changed since, because that would be undone as well without anybody noticing.
+pub fn undo_graph(project: str, by: str, write: i64, change_id: i64) -> GraphWrite needs { World } fails { std.sys.IoError, Fault } {
+    sql.tx_write({ mut tx =>
+        let _ = tx
+        let list = rows<GraphChange>(sql"SELECT c.id, c.write, c.what, c.key, c.was, w.made_by, w.about, w.at FROM graph_changes c JOIN graph_writes w ON w.id = c.write WHERE c.project = $project AND ${if change_id > 0 { sql"c.id = $change_id" } else { sql"c.write = $write" }} ORDER BY c.id")?
+        if list.is_empty() { fail Fault { message: "there is no such change in this map" } }
+        let p = Problems {}
+        if change_id <= 0 {
+            for c in list {
+                if number_of(sql"SELECT count(*) AS value FROM graph_changes WHERE project = $project AND what = ${c.what} AND key = ${c.key} AND write > $write")? > 0 { p.add(c.key, "it was changed again later; undo that first, or go back with this one alone") }
+            }
+        }
+        p.check()?
+        let types: Vec<TypeChange> = []
+        let nodes: Vec<str> = []
+        let edges: Vec<str> = []
+        let away: Vec<str> = []
+        for c in list {
+            match c.what {
+                "type" => {
+                    let gap = c.key.find(" ") ?? 0
+                    types.push(TypeChange { what: c.key[0..gap].clone(), name: c.key[gap + 1..c.key.len()].clone(), def: c.was.clone() })
+                }
+                "node" => {
+                    if !c.was.is_empty() { nodes.push(c.was.clone()) } else if number_of(sql"SELECT count(*) AS value FROM graph_nodes WHERE project = $project AND key = ${c.key}")? > 0 { away.push(js(c.key)) }
+                }
+                _ => {
+                    let e = c.key.split(" ")
+                    if !c.was.is_empty() { edges.push(c.was.clone()) } else if e.len() == 3 && number_of(sql"SELECT count(*) AS value FROM graph_edges WHERE project = $project AND source = ${e[0]} AND type = ${e[1]} AND target = ${e[2]}")? > 0 { away.push("{\"from\":${js(e[0])},\"type\":${js(e[1])},\"to\":${js(e[2])}}") }
+                }
+            }
+        }
+        let how = WriteHow { whole: true, large: true, about: if change_id > 0 { "back to before write ${list[0].write}" } else { "undid write $write" } }
+        let before = types_of(project)?
+        if !types.is_empty() {
+            how.begun = new_write(project, by, how.about)?
+            store_types(project, types)?
+        }
+        let text = "{\"nodes\":[${std.text.join(nodes, ",")}],\"edges\":[${std.text.join(edges, ",")}],\"remove\":[${std.text.join(away, ",")}]}"
+        let done = change_entries(project, by, std.json.Value.parse(text) catch { _ => fail Fault { message: "what was kept of this change is damaged" } }, how)?
+        done.changed += types.len()
+        if !types.is_empty() { still_fits(project, before)? }
+        done
+    }) catch {
+        Fault { message, .. } => fail Fault { message },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        e => fail as_io(e),
+    }
+}
+
+// --- As a file ---
+
+fn node_json(n: GraphNode) -> str {
+    "{\"key\":${js(n.key)},\"type\":${js(n.type)},\"title\":${js(n.title)}${if n.parent.is_empty() { "" } else { ",\"parent\":${js(n.parent)}" }}${if n.description.is_empty() { "" } else { ",\"description\":${js(n.description)}" }}${if n.fields == "{}" { "" } else { ",\"fields\":${n.fields}" }}${if n.sources == "[]" { "" } else { ",\"sources\":${n.sources}" }}}"
+}
+
+fn edge_json(e: GraphEdge) -> str {
+    "{\"from\":${js(e.source)},\"type\":${js(e.type)},\"to\":${js(e.target)}${if e.label.is_empty() { "" } else { ",\"label\":${js(e.label)}" }}${if e.fields == "{}" { "" } else { ",\"fields\":${e.fields}" }}}"
+}
+
+/// The whole graph as JSON, with a line for each entry, so that versions of it can be compared.
+pub fn export_graph(project: str) -> str needs { sql.Db } fails { std.sys.IoError } {
+    let parts: Vec<str> = []
+    for what in ["node", "edge"] {
+        let own = rows<TypeRow>(sql"SELECT what, name, def FROM graph_types WHERE project = $project AND what = $what ORDER BY name")?
+        parts.push("${js("${what}s")}:{${std.text.join(own.map({ t => "${js(t.name)}:${t.def}" }), ",")}}")
+    }
+    "{\"pleico_graph\":1,\n\"types\":{${std.text.join(parts, ",")}},\n\"nodes\":[\n${std.text.join(read_nodes(project)?.map({ n => node_json(n) }), ",\n")}\n],\n\"edges\":[\n${std.text.join(read_edges(project)?.map({ e => edge_json(e) }), ",\n")}\n]}\n"
+}
+
+/// Adds what an export has, and changes what is there already. `replace`: what it doesn't have goes.
+pub fn import_graph(project: str, by: str, v: std.json.Value, replace: bool) -> GraphWrite needs { World } fails { std.sys.IoError, Fault } {
+    if v.get_view("pleico_graph").is_none() { fail Fault { message: "this is no export of a map: it has no pleico_graph" } }
+    if (v.get("pleico_graph") ?? .Null).as_u64() != .Some(1) { fail Fault { message: "this map comes from a newer pleico" } }
+    sql.tx_write({ mut tx =>
+        let _ = tx
+        let before = types_of(project)?
+        let how = WriteHow { whole: replace, large: true, about: if replace { "import instead of what was there" } else { "import" } }
+        let list: Vec<TypeChange> = []
+        let given = v.get("types") ?? .Null
+        if replace {
+            for t in rows<TypeRow>(sql"SELECT what, name, def FROM graph_types WHERE project = $project")? {
+                if (given.get(if t.what == "edge" { "edges" } else { "nodes" }) ?? .Null).get_view(t.name).is_none() { list.push(TypeChange { what: t.what.clone(), name: t.name.clone(), def: "" }) }
+            }
+        }
+        if !given.is_null() { for c in type_changes(project, given)? { list.push(c.clone()) } }
+        if !list.is_empty() {
+            how.begun = new_write(project, by, how.about)?
+            store_types(project, list)?
+        }
+        let away: Vec<str> = []
+        if replace {
+            let nodes: std.Set<str> = std.Set.new()
+            let edges: std.Set<str> = std.Set.new()
+            for n in elements(v.get("nodes") ?? .Null) { let _ = nodes.insert(word(n, "key")) }
+            for e in elements(v.get("edges") ?? .Null) { let _ = edges.insert("${word(e, "from")} ${word(e, "type")} ${word(e, "to")}") }
+            for n in read_nodes(project)? { if !nodes.contains(n.key) { away.push(js(n.key)) } }
+            for e in read_edges(project)? { if !edges.contains(e.name()) { away.push("{\"from\":${js(e.source)},\"type\":${js(e.type)},\"to\":${js(e.target)}}") } }
+        }
+        let text = "{\"nodes\":${(v.get("nodes") ?? .Null).encode()},\"edges\":${(v.get("edges") ?? .Null).encode()},\"remove\":[${std.text.join(away, ",")}]}"
+        let done = change_entries(project, by, std.json.Value.parse(text) catch { _ => fail Fault { message: "this export is damaged" } }, how)?
+        done.changed += list.len()
+        if !list.is_empty() { still_fits(project, before)? }
+        done
+    }) catch {
+        Fault { message, .. } => fail Fault { message },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        e => fail as_io(e),
+    }
+}
+
+// --- Tests ---
+
+priv fn value(text: str) -> std.json.Value { std.json.Value.parse(text) ?? .Null }
+
+priv fn problem(text: str) -> str needs { World } { try { write_graph("p", "", value(text))?.say() } catch { Fault { message, .. } => message, std.sys.IoError { path, .. } => path } }
+
+priv fn test_project() needs { World } fails { std.sys.IoError } {
+    migrate()?
+    for id in ["p", "q"] { let _ = change(sql"INSERT INTO projects (id, name, folder) VALUES ($id, $id, ${"/$id"})")? }
+}
+
+test "a patch changes what it names, and as a stored difference it remembers what it takes away" {
+    let base = value(r#"{"a":1,"f":{"x":{"k":1},"y":2}}"#)
+    assert merged(base, value(r#"{"f":{"y":null,"z":{"n":null,"m":1}}}"#), false).encode() == r#"{"a":1,"f":{"x":{"k":1},"z":{"m":1}}}"#
+    let kept = merged(value(r#"{"about":"b"}"#), value(r#"{"f":{"y":null}}"#), true)
+    assert kept.encode() == r#"{"about":"b","f":{"y":null}}"# && merged(base, kept, false).encode() == r#"{"a":1,"f":{"x":{"k":1}},"about":"b"}"#
+}
+
+test "the types that come with pleico are sound, and name each other rightly" {
+    let base = starter()
+    let names = members(base.get("nodes")?).map({ m => m.0.clone() })
+    assert names.len() == 11
+    for m in members(base.get("nodes")?) { let _ = read_graph_type(false, m.0, m.1)? }
+    for m in members(base.get("edges")?) {
+        let t = read_graph_type(true, m.0, m.1)?
+        for n in t.from { assert names.contains(n) }
+        for n in t.to { assert names.contains(n) }
+    }
+}
+
+test "keys are plain, and titles one line" {
+    for good in ["api", "api.auth", "a_b-c.1"] { assert is_key(good) }
+    for bad in ["", ".a", "A", "a b", "a/b", "ä", "a\"b", "a\n"] { assert !is_key(bad) }
+    assert is_line("a <b> \"c\"", 20) && !is_line("a\nb", 20) && !is_line(" ", 20) && !is_line("abc", 2)
+}
+
+test "a write is checked as a whole, says all that is wrong, and changes nothing then" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+        test_project()?
+        // In any order: a parent and the ends of an edge may come later.
+        assert problem(r#"{"edges":[{"from":"web","type":"calls","to":"api","label":"JSON"}],"nodes":[{"key":"api.auth","type":"module","title":"Auth","parent":"api"},{"key":"api","type":"service","title":"API","fields":{"port":80}},{"key":"web","type":"service","title":"Web"},{"key":"db","type":"data-store","title":"DB"}]}"#) == "Write 1: 5 added."
+        let said = problem(r#"{"nodes":[{"key":"x","type":"svc","title":"X"},{"key":"Y","type":"service","title":"Y"},{"key":"z","type":"service"},{"key":"api","fields":{"port":"80","color":"red"},"parent":"api.auth","colour":1},{"key":"w","type":"service","title":"W","parent":"nowhere"}],"edges":[{"from":"db","type":"calls","to":"api"},{"from":"api","type":"likes","to":"db"},{"from":"api","type":"reads","to":"gone"},{"from":"api","type":"contains","to":"db"}],"remove":["nothing"],"more":1}"#)
+        for part in [
+            "Nothing was changed", "nodes[0] x: there is no type \"svc\"; the types are system, service", "nodes[1] Y: an entry needs a key of lowercase", "nodes[2] z: a new entry needs a type and a title",
+            "nodes[3] api: the field port has to be a number, not \"80\"", "nodes[3] api: the type service has no field \"color\"; it has language, runs, port", "nodes[3] api: there is no \"colour\" here", "nodes[3] api: it would be inside itself",
+            "nodes[4] w: there is no entry \"nowhere\" to be its parent", "edges[0] db calls api: calls can't start at a data-store (db), only at person", "edges[1] api likes db: there is no type of edge \"likes\"", "edges[2] api reads gone: there is no entry \"gone\"",
+            "contains isn't an edge", "remove[0]: there is no entry \"nothing\"", "there is no \"more\" here",
+        ] {
+            if !said.contains(part) { std.sys.Stdio.eprintln("missing: $part\nin: $said") }
+            assert said.contains(part)
+        }
+        assert read_nodes("p")?.len() == 4 && number_of(sql"SELECT count(*) AS value FROM graph_writes")? == 1
+        // What isn't named stays, null takes a field away, and what is the same is no change.
+        assert problem(r#"{"nodes":[{"key":"api","description":"Answers","fields":{"language":"Blood"}},{"key":"web","title":"Web"}]}"#) == "Write 2: 1 changed, 1 were so already."
+        let api = read_nodes("p")?.find({ n => n.key == "api" }) ?? return assert false
+        assert api.title == "API" && api.fields == r#"{"port":80,"language":"Blood"}"# && api.description == "Answers"
+        assert problem(r#"{"nodes":[{"key":"api","fields":{"port":null}}]}"#) == "Write 3: 1 changed." && problem(r#"{"nodes":[{"key":"web","title":"Web"}]}"#).starts_with("Nothing changed")
+        // Another type has to fit the edges that are there.
+        assert problem(r#"{"nodes":[{"key":"web","type":"table"}]}"#).contains("the edge web calls api: calls can't start at a table")
+        // Removing says what is in it, and what leads there.
+        let kept = problem(r#"{"remove":["api"]}"#)
+        assert kept.contains("1 entry is in it (api.auth)") && kept.contains("it has 1 edge (web calls api)")
+        assert problem(r#"{"remove":[{"key":"api","all":true}],"nodes":[{"key":"api.auth","title":"A"}]}"#).contains("written and removed at once")
+        assert problem(r#"{"remove":["api"],"nodes":[{"key":"api.auth","parent":""}],"edges":[]}"#).contains("it has 1 edge")
+        assert problem(r#"{"remove":[{"key":"api","all":true}]}"#) == "Write 4: 3 removed."
+        // Undone, it is all there again; and that can be undone as well.
+        assert undo_graph("p", "", 4, 0)?.added == 3 && read_nodes("p")?.len() == 4 && read_edges("p")?[0].label == "JSON"
+        assert undo_graph("p", "", 5, 0)?.removed == 3
+        let again: Option<GraphWrite> = try undo_graph("p", "", 4, 0)
+        assert again.is_none() && read_nodes("q")?.is_empty()
+        // A project goes with its map, and nothing of that is in the way.
+        let _ = change(sql"DELETE FROM projects WHERE id = 'p'")?
+        for t in ["graph_nodes", "graph_edges", "graph_writes", "graph_changes"] { assert number_of(sql"SELECT count(*) AS value FROM ${sql.ident(t)}")? == 0 }
+    }
+}
+
+test "kinds of work that may search may use the map after an update, and nothing else changes" {
+    provide { std.sys.Host, Lite, Store(":memory:") } {
+        migrate()?
+        let c = default_config()
+        for k in mut c.kinds { k.tools.retain({ t => t != "graph_*" }) }
+        save_config(c)?
+        sql.exec_script(GRAPH[GRAPH.find("UPDATE settings") ?? 0..GRAPH.len()].clone())?
+        let now = read_config()?
+        for k in now.kinds { assert k.tools.contains("graph_*") == k.tools.contains("search") }
+        for k in mut now.kinds { k.tools.retain({ t => t != "graph_*" }) }
+        assert std.json.encode(now) == std.json.encode(c)
+    }
+}
+
+test "a project's types differ from pleico's only where it says so, and what is there has to fit" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+        test_project()?
+        let set = r#"{"nodes":{"service":{"fields":{"owner":{"kind":"choice","options":["a","b"]},"port":null}},"topic":{"about":"A queue's topic","shape":"pill"},"person":null},"edges":{"uses":{"to":["topic"]}}}"#
+        assert write_graph_types("p", "", value(set))? == 1 && write_graph_types("p", "", value(set))? == 0
+        let t = types_of("p")?
+        let service = t.nodes.find({ x => x.name == "service" }) ?? return assert false
+        assert service.own && service.fields.map({ f => f.name.clone() }) == ["language", "runs", "owner"] && service.about.starts_with("Something that runs")
+        assert t.nodes.find_index({ x => x.name == "person" }).is_none() && t.nodes.find_index({ x => x.name == "topic" }).is_some() && types_of("q")?.nodes.len() == 11
+        // Stored is the difference alone.
+        assert text_of(sql"SELECT def AS value FROM graph_types WHERE name = 'service'")? == .Some(r#"{"fields":{"owner":{"kind":"choice","options":["a","b"]},"port":null}}"#)
+        assert problem(r#"{"nodes":[{"key":"s","type":"service","title":"S","fields":{"owner":"c"}}]}"#).contains("the field owner has to be one of a, b")
+        assert problem(r#"{"nodes":[{"key":"s","type":"service","title":"S","fields":{"owner":"a"}},{"key":"t","type":"topic","title":"T"}],"edges":[{"from":"s","type":"uses","to":"t"}]}"#).contains("3 added")
+        for bad in [
+            (r#"{"nodes":{"topic":null}}"#, "t: there is no type \"topic\""), (r#"{"nodes":{"service":{"fields":{"owner":null}}}}"#, "s: the type service has no field \"owner\""),
+            (r#"{"nodes":{"service":{"fields":{"tier":{"kind":"text","needed":true}}}}}"#, "s: the type service needs the field tier"), (r#"{"edges":{"uses":{"to":["service"]}}}"#, "uses can't lead to a topic"),
+            (r#"{"edges":{"uses":{"to":["servce"]}}}"#, "there is no such type of entry"), (r#"{"nodes":{"x":{"shape":"star"}}}"#, "the shape of the type x"), (r#"{"nodes":{"x":{"fields":{"a":{"kind":"choice"}}}}}"#, "needs options"),
+            (r#"{"nodes":{"X":{}}}"#, "a type's name"), (r#"{"edges":{"contains":{}}}"#, "by an entry's parent"), (r#"{"nodes":{"gone":null}}"#, "there is no type called gone"),
+        ] {
+            let said = try {
+                let _ = write_graph_types("p", "", value(bad.0))?
+                "nothing"
+            } catch { Fault { message, .. } => message, _ => ? }
+            if !said.contains(bad.1) { std.sys.Stdio.eprintln("${bad.0}: $said") }
+            assert said.contains(bad.1)
+        }
+        // A type that is taken back to how it came is no difference any more.
+        let _ = write_graph_types("p", "", value(r#"{"nodes":{"person":{}}}"#))?
+        assert number_of(sql"SELECT count(*) AS value FROM graph_types WHERE name = 'person'")? == 0 && types_of("p")?.nodes.find_index({ x => x.name == "person" }).is_some()
+        // The export brings everything to another project, also twice.
+        let file = value(export_graph("p")?)
+        assert import_graph("q", "", file, false)?.added == 3 && import_graph("q", "", file, false)?.id == 0 && export_graph("q")? == export_graph("p")?
+        let _ = write_graph("q", "", value(r#"{"nodes":[{"key":"extra","type":"person","title":"E"},{"key":"s","description":"More"}]}"#))?
+        let back = import_graph("q", "", file, true)?
+        assert back.removed == 1 && back.changed == 1 && export_graph("q")? == export_graph("p")?
+        // Undoing the types' first write is refused while something needs it.
+        let undone: Option<GraphWrite> = try undo_graph("p", "", 1, 0)
+        assert undone.is_none()
+    }
+}

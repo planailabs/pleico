@@ -30,6 +30,8 @@ const USAGE: str = r#"usage: pleico COMMAND
   machine         other machines for tasks: list, add, renew, remove, secrets, build
   local           on such a machine: login, logout, add, remove, list, status, serve, tui,
                   install, uninstall, stop, update
+  graph           the map of a project's system: show, search, mermaid, map, types, export,
+                  import, history, undo
   state-machine   functions that steer tasks: list, show, save, allow, try, remove
   speech          speech to text for the page: show, use, download, remove
   plugin          list, add, update, remove

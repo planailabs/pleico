@@ -47,6 +47,20 @@ A project is a folder with its own rules, memory, environment, dev shell and mod
 - **Skills** are found in `.agents/skills`, `.claude/skills` and `.codex/skills`, in the project and in your home folder.
 - **Memory** is markdown the agent keeps for later chats, one for everything and one per project. You can read and edit it under Memory in the project, or in the settings.
 
+## The map of a system
+
+A project can have a map of its system: what it is made of (services, modules, data stores, interfaces, functions and so on), how the parts are connected, and which files show it. Under **Map** in the project you see it as a list and as a picture, all of it or one part, change it by hand, and copy it as Mermaid.
+
+- **Map the system** starts a task that reads the project and writes the map; **Update this part** does it for one entry. Nothing is updated by itself, and each entry says when it was written and by whom.
+- **Every task** of the project can read and correct it, and so can your agents over `/mcp`. Each write is checked and kept, so you can go back.
+- **Types** say which entries, edges and fields there can be. Change them for a project as you need them.
+
+```sh
+pleico graph map web "The payment flow above all"
+pleico graph show web api.auth
+pleico graph mermaid web --depth 2 > system.mmd
+```
+
 ## Tasks
 
 Every chat is a task. You can write to it while it works, and it reads your message before its next step.
