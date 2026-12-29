@@ -37,6 +37,7 @@ What is easiest to break:
 - Live output leaves the server only through `piece_of` in `src/live.blood`, or a secret split between two pieces gets out.
 - Read a call's arguments with the function its tool uses (`path_of`, `history_scope`), so that what is judged is what runs.
 - Text on the page is `textContent`, or goes through `markdown()`. Nothing else makes HTML of it.
+- A map's picture goes through `drawing()` in `web/graph.js`, and every name in a diagram through `mermaid_text`.
 - A new field in a trigger's definition is left out while empty (`omit_empty`), or every allowed trigger waits for approval again.
 - A new command goes into `CLI_VERBS`, so that a task can't run it unasked.
 - A new route needs a tool in `src/access_api.blood`; a test says so.
