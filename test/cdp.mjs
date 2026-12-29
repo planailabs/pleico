@@ -15,6 +15,9 @@ function findBrowser() {
       try { accessSync(path.join(dir, name), constants.X_OK); return path.join(dir, name); } catch {}
 }
 
+// More arguments, one per line. The browser starts as soon as this file is loaded, so a test that needs
+// some sets them first and then imports it with `await import`.
+const more = (process.env.PLEICO_BROWSER_FLAGS ?? "").split("\n").filter(Boolean);
 const browserPath = findBrowser();
 export const skip = browserPath ? false : "no Chromium found; set PLEICO_CHROMIUM";
 let browser, profile, address;
@@ -25,7 +28,7 @@ before(async () => {
   if (skip) return;
   profile = mkdtempSync(path.join(tmpdir(), "pleico-browser-"));
   // Its own sandbox can't start inside Nix's; the only page it opens is ours.
-  browser = spawn(browserPath, ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--host-resolver-rules=MAP pleico.example 127.0.0.1", "--ignore-certificate-errors", "about:blank"], { env: { ...process.env, HOME: profile }, stdio: ["ignore", "ignore", "pipe"], detached: true });
+  browser = spawn(browserPath, ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--host-resolver-rules=MAP pleico.example 127.0.0.1", "--ignore-certificate-errors", ...more, "about:blank"], { env: { ...process.env, HOME: profile }, stdio: ["ignore", "ignore", "pipe"], detached: true });
   let err = "";
   browser.stderr.on("data", (d) => { err += d; address ??= /ws:\/\/([^/]+)\//.exec(err)?.[1]; });
   for (let i = 0; i < 200 && !address; i++) await sleep(100);

@@ -1,0 +1,212 @@
+/// Speech to text for the page's microphones: which engine there is, and the way of the audio to the
+/// Node service (`speech.mjs`), which has it transcribed. Nothing here writes audio or its text down.
+namespace pleico
+
+@derive(std.Json)
+struct Speech {
+    /// Empty: none. whisper: whisper-server, run by pleico. server: one at `url`. deepseek: its API.
+    engine: str = "",
+    /// For whisper the name of a downloaded model; for a server what it calls its model.
+    model: str = "",
+    url: str = "",
+}
+
+/// What DeepSeek lists for an hour of audio, in dollars. It counts whole seconds of each piece.
+const DEEPSEEK_HOUR: f64 = 0.116
+
+fn read_speech() -> Speech needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let text = get_setting("speech")?
+    if text.is_empty() { return Speech {} }
+    std.json.decode<Speech>(text) catch { b => fail Fault { message: "the stored settings for speech to text are damaged: ${b.format()}" } }
+}
+
+/// Where an engine's key is among those of the providers. No provider's name has a colon.
+fn speech_key_name(engine: str) -> str { "speech:$engine" }
+
+fn speech_key(s: Speech) -> str needs { sql.Db, std.sys.Env } fails { std.sys.IoError } {
+    let own = stored_key(speech_key_name(s.engine))?
+    if own.is_empty() && s.engine == "deepseek" { env_or("DEEPSEEK_API_KEY", "") } else { own }
+}
+
+/// An empty `key` leaves the engine's as it is, and - forgets it.
+fn save_speech(s: Speech, key: str) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if !one_of(s.engine, ["", "whisper", "server", "deepseek"]) { fail Fault { message: "the engine is whisper, server or deepseek, not ${s.engine}" } }
+    if s.model.len() > 100 { fail Fault { message: "the model's name is too long" } }
+    if s.engine == "whisper" && s.model.is_empty() { fail Fault { message: "choose a model for whisper" } }
+    if s.engine == "server" {
+        if !s.url.starts_with("https://") && !is_private_host(s.url) { fail Fault { message: "the address must start with https:// (http:// only for your own network)" } }
+        if s.url.contains("@") { fail Fault { message: "the address must not have a password in it; enter it as the key" } }
+        if s.url.ends_with("/audio/transcriptions") && s.model.is_empty() { fail Fault { message: "this address needs the name of a model, such as whisper-1" } }
+    }
+    // A key is for the address it was entered for.
+    if s.engine == "server" && s.url != read_speech()?.url { store_key(speech_key_name("server"), "")? }
+    if !key.is_empty() {
+        if !one_of(s.engine, ["server", "deepseek"]) { fail Fault { message: "this engine takes no key" } }
+        store_key(speech_key_name(s.engine), if key == "-" { "" } else { key.clone() })?
+    }
+    set_setting("speech", std.json.encode(s))?
+}
+
+@derive(std.Json) struct SpeechModel { name: str, about: str, size: u64, state: str, have: u64, problem: str }
+@derive(std.Json) struct SpeechStatus { program: bool = false, models: Vec<SpeechModel> = [] }
+
+fn speech_status() -> SpeechStatus needs { World } fails { Fault, std.sys.IoError } {
+    std.json.decode<SpeechStatus>(service_ask("/speech/status", "{}")?) catch { _ => fail Fault { message: "the Node service sent JSON this app can't read" } }
+}
+
+/// Why nothing can be transcribed; empty if it can.
+fn speech_missing(s: Speech, now: SpeechStatus, problem: str) -> str needs { sql.Db, std.sys.Env } fails { std.sys.IoError } {
+    if s.engine.is_empty() { return "No engine for speech to text is set up." }
+    if !problem.is_empty() { return problem.clone() }
+    if s.engine == "deepseek" && speech_key(s)?.is_empty() { return "DeepSeek needs an API key." }
+    if s.engine != "whisper" { return "" }
+    if !now.program { return "whisper-server is not installed." }
+    if now.models.find_index({ m => m.name == s.model && m.state == "ready" }).is_some() { "" } else { "The model ${s.model} isn't downloaded." }
+}
+
+/// For the page and the command line. Of a key only whether there is one.
+fn speech_json() -> str needs { World } fails { Fault, std.sys.IoError } {
+    let s = read_speech()?
+    let problem = ""
+    let now = speech_status() catch {
+        Fault { message, .. } => {
+            problem = message
+            SpeechStatus {}
+        }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+    }
+    let why = speech_missing(s, now, problem)?
+    let keys: Vec<str> = []
+    for engine in ["server", "deepseek"] {
+        let has = if !stored_key(speech_key_name(engine))?.is_empty() { "stored" } else if engine == "deepseek" && !env_or("DEEPSEEK_API_KEY", "").is_empty() { "environment" } else { "missing" }
+        keys.push("${js(engine)}:${js(has)}")
+    }
+    let seconds = number_of(sql"SELECT coalesce((SELECT CAST(value AS INTEGER) FROM settings WHERE name = 'speech_seconds'), 0) AS value")?
+    "{\"engine\":${js(s.engine)},\"model\":${js(s.model)},\"url\":${js(s.url)},\"ready\":${why.is_empty()},\"why\":${js(why)},\"keys\":{${std.text.join(keys, ",")}},\"problem\":${js(problem)},\"program\":${now.program},\"models\":${std.json.encode(now.models)},\"deepseek\":{\"seconds\":$seconds,\"cost\":${seconds.to_f64() / 3600.0 * DEEPSEEK_HOUR},\"hour\":$DEEPSEEK_HOUR}}"
+}
+
+fn speech_model(name: str, action: str) needs { World } fails { Fault, std.sys.IoError } { let _ = service_ask("/speech/model", "{\"name\":${js(name)},\"action\":${js(action)}}")? }
+
+// --- Routes ---
+
+const PIECE_IN: u32 = 273
+const PIECE_OUT: u32 = 274
+
+@derive(std.Json, std.JsonSchema) struct SpeechForm { engine: str, model: str = "", url: str = "", key: str = "" }
+@derive(std.Json, std.JsonSchema) struct SpeechModelAction { name: str, action: str }
+@derive(std.Json) struct PieceText { state: str, text: str = "", seconds: f64 = 0.0, engine: str = "", problem: str = "" }
+
+/// Routes 270 to 279.
+pub fn speech_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/speech", 270)?
+    b.add(.Post, "/api/speech", 271)?
+    b.add(.Post, "/api/speech/model", 272)?
+    b.add(.Post, "/api/speech/pieces", PIECE_IN)?
+    b.add(.Post, "/api/speech/pieces/{id}", PIECE_OUT)?
+}
+
+pub fn speech_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError } {
+    match req.route_id() {
+        270 => return json_response(200, speech_json()?),
+        271 => {
+            let f = body<SpeechForm>(req)?
+            save_speech(Speech { engine: f.engine.clone(), model: f.model.trim().clone(), url: f.url.trim().clone() }, f.key.trim())?
+        }
+        272 => {
+            let a = body<SpeechModelAction>(req)?
+            speech_model(a.name, a.action)?
+        }
+        // The body is the WAV file. The service only takes it in here; the page asks for the text.
+        273 => {
+            let s = read_speech()?
+            if s.engine.is_empty() { fail Fault { message: "No engine for speech to text is set up. Choose one in the settings." } }
+            return json_response(202, service_ask("/speech/transcribe", "{\"engine\":${js(s.engine)},\"model\":${js(s.model)},\"url\":${js(s.url)},\"key\":${js(speech_key(s)?)},\"audio\":\"${std.enc.base64_str(req.body_bytes(), .Standard)}\"}")?)
+        }
+        274 => {
+            let text = service_ask("/speech/result", "{\"id\":${js(req.param(0) ?? "")}}")?
+            let p = std.json.decode<PieceText>(text) catch { _ => fail Fault { message: "the Node service sent JSON this app can't read" } }
+            if p.state == "done" && p.engine == "deepseek" {
+                let seconds = std.f64.ceil(p.seconds).to_i64()
+                let _ = change(sql"INSERT INTO settings (name, value) VALUES ('speech_seconds', $seconds) ON CONFLICT (name) DO UPDATE SET value = CAST(value AS INTEGER) + $seconds")?
+            }
+            return json_response(200, text)
+        }
+        _ => return error_response(404, "not found"),
+    }
+    json_response(200, "{}")
+}
+
+// --- The command line ---
+
+@derive(cli.Command)
+enum SpeechCli {
+    @cli.Command(help: "Show which engine is used, whether it can work, and the models for whisper")
+    Show { @cli.Command(help: "Print JSON") json: bool },
+    @cli.Command(help: "Choose the engine")
+    Use {
+        @cli.Command(positional: true, help: "whisper (run by pleico), server (a whisper-server or OpenAI-compatible one elsewhere), deepseek or off") engine: str,
+        @cli.Command(help: "For whisper one of those that show lists; for a server what it calls its model") model: Option<str>,
+        @cli.Command(help: "For server: its address, such as http://box.lan:8080 or https://example.com/v1/audio/transcriptions") url: Option<str>,
+        @cli.Command(help: "Enter a key for server or deepseek. It is typed without echo, or read from standard input; - forgets it") key: bool,
+    },
+    @cli.Command(help: "Download a model for whisper, and wait for it. This needs a running `pleico up`")
+    Download { @cli.Command(positional: true, help: "One of those that show lists") model: str },
+    @cli.Command(help: "Remove a downloaded model")
+    Remove { @cli.Command(positional: true, help: "Its name") model: str },
+}
+
+fn speech_command(c: SpeechCli) needs { World, std.sys.Tty } fails { std.sys.IoError, Fault } {
+    match c {
+        .Show { json } => {
+            if json { return put_line(speech_json()?)? }
+            let s = read_speech()?
+            if s.engine.is_empty() { put_line("off")? } else { put_line("${s.engine}${if s.model.is_empty() { "" } else { "  ${s.model}" }}${if s.engine == "server" { "  ${s.url}" } else { "" }}")? }
+            let now = speech_status()?
+            let why = speech_missing(s, now, "")?
+            if !why.is_empty() && !s.engine.is_empty() { tell(why) }
+            for m in now.models { put_line("${m.name}  ${m.size / 1000000} MB  ${m.state}  ${m.about}${if m.problem.is_empty() { "" } else { "  ${m.problem}" }}")? }
+        }
+        .Use { engine, model, url, key } => {
+            let s = Speech { engine: if engine == "off" { "" } else { engine.clone() }, model: (model ?? "").clone(), url: (url ?? "").clone() }
+            // Before anybody types something in vain.
+            save_speech(s, "")?
+            if key { save_speech(s, hidden_input("Key: ", 2000)?.trim())? }
+        }
+        .Download { model } => {
+            speech_model(model, "download")?
+            loop {
+                let m = speech_status()?.models.find({ m => m.name == model }) ?? fail Fault { message: "there is no model called $model" }
+                if m.state == "ready" { break }
+                if m.state != "loading" { fail Fault { message: if m.problem.is_empty() { "the download was cancelled" } else { m.problem.clone() } } }
+                std.sys.Clock.sleep(std.time.millis(300))
+            }
+        }
+        .Remove { model } => speech_model(model, "remove")?,
+    }
+}
+
+test "an engine is only taken with what it needs, and its key is never shown" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+        migrate()?
+        assert speech_missing(read_speech()?, SpeechStatus {}, "")?.contains("No engine")
+        for bad in [Speech { engine: "siri" }, Speech { engine: "whisper" }, Speech { engine: "server" }, Speech { engine: "server", url: "http://example.com/" }, Speech { engine: "server", url: "https://me:pw@example.com/" }, Speech { engine: "server", url: "https://example.com/v1/audio/transcriptions" }] {
+            let saved: Option<()> = try save_speech(bad, "")
+            assert saved.is_none()
+        }
+        let keyed: Option<()> = try save_speech(Speech { engine: "whisper", model: "tiny" }, "k")
+        assert keyed.is_none()
+        let s = Speech { engine: "whisper", model: "tiny" }
+        save_speech(s, "")?
+        let now = SpeechStatus { program: true, models: [SpeechModel { name: "tiny", about: "", size: 1, state: "loading", have: 0, problem: "" }] }
+        assert speech_missing(s, now, "")?.contains("tiny isn't downloaded") && speech_missing(s, SpeechStatus {}, "")?.contains("not installed")
+        for m in mut now.models { m.state = "ready" }
+        assert speech_missing(s, now, "")?.is_empty() && speech_missing(s, now, "down")? == "down"
+        let d = Speech { engine: "deepseek" }
+        save_speech(d, "sk-mine")?
+        save_speech(d, "")?
+        assert speech_key(d)? == "sk-mine" && speech_missing(d, SpeechStatus {}, "")?.is_empty()
+        assert !speech_json()?.contains("sk-mine") && speech_json()?.contains("\"deepseek\":\"stored\"")
+        save_speech(d, "-")?
+        assert stored_key("speech:deepseek")?.is_empty()
+    }
+}

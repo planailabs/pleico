@@ -7,6 +7,7 @@ import { BUSY } from "./services.js";
 import { designForm, templateForm } from "./library.js";
 import { isPlanner } from "./goals.js";
 import { machineOf } from "./states.js";
+import { dictation } from "./dictate.js";
 
 const LIMITS = [
   ["tokens", "Tokens", [["200k", 200e3], ["1M", 1e6], ["5M", 5e6], ["20M", 20e6]]],
@@ -76,6 +77,10 @@ export async function newTask(box, { fixed, project: first, template }) {
 
   const own = () => projects.find((p) => p.id === project.value), budget = limits(fixed ? {} : kept.budget, (key) => own()?.budget[key]), skills = skillPicker();
   const rows = { project: labeled("Project", project), folder: labeled("Folder to work in", folder), worktree: labeled("Works in", worktree), prompt: labeled("What to do", prompt), busy: labeled("When one of them is busy", busy) };
+  const speak = dictation(prompt), said = el("div"), spoken = el("div", "row-inline dictate");
+  spoken.append(speak.button, speak.status);
+  said.append(rows.prompt, spoken);
+  rows.prompt = said;
   let templates = [], filled = () => ({});
   const usual = () => own()?.kind || config.default_kind;
   const name = () => { kind.options[0].textContent = `The usual one (${usual() || "any work"})`; profile.options[0].textContent = `The default (${config.kinds.find((k) => k.name === (kind.value || usual()))?.profile || own()?.profile || config.default_profile})`;

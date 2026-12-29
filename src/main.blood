@@ -27,6 +27,7 @@ const USAGE: str = r#"usage: pleico COMMAND
   machine         other machines for tasks: list, add, renew, remove, secrets
   local           on such a machine: login, logout, add, remove, list, status, serve
   state-machine   functions that steer tasks: list, show, save, allow, try, remove
+  speech          speech to text for the page: show, use, download, remove
   plugin          list, add, update, remove
   secret          set, list, get, remove
   mcp             MCP servers: list, add, enable, disable, refresh, sign-in, remove

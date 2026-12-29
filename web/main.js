@@ -5,13 +5,14 @@ import { pluginPanel, templatePanel } from "./library.js";
 import { news, vault } from "./outreach.js";
 import { sweeper } from "./services.js";
 import { access, offerLogout } from "./access.js";
+import { speech } from "./dictate.js";
 import { lookAtInbox } from "./inbox.js";
 import "./task.js";
 import "./new.js";
 import "./mcp.js";
 import "./states.js";
 
-const SETTINGS = { notifications: news, plugins: pluginPanel, templates: templatePanel, tasks: general, models, sweeper, secrets: vault, access, memory };
+const SETTINGS = { notifications: news, plugins: pluginPanel, templates: templatePanel, tasks: general, models, speech, sweeper, secrets: vault, access, memory };
 addPage("settings", async (box, wanted) => {
   box.append(Object.assign(document.createElement("h1"), { textContent: "Settings" }));
   await Promise.all(Object.entries(SETTINGS).map(([name, panel]) => panel.show(box, name === "memory" || name === "secrets" || name === "templates" ? "" : undefined)));

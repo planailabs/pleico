@@ -75,6 +75,16 @@ Scripts that a task wrote or that came with a repository run only after you have
 
 **Templates** are prompts with fields, from `.agents/templates` or kept by pleico. **Plugins** are git repositories whose skills, rules and templates every task gets; add only what you trust. **Design a prompt** works a rough goal out with you, and proposes a task, or also cron entries, triggers and skills; you change what you like, tick what you want, and create it in one go. **Docs** explain pleico, to you and to the agent.
 
+## Dictating
+
+Text boxes for prompts have a button **Dictate**: speak, and the text comes in where the cursor is, piece by piece while you go on. You can change it, and nothing is sent by itself. Choose an engine under **Speech to text** in the settings, or with `pleico speech`:
+
+- **Whisper** on the computer pleico runs on. The audio stays there. It needs `whisper-server` on `PATH`, from whisper.cpp (`whisper-cpp` in Nix and Homebrew; it isn't part of pleico, because it takes 1 GB there), and a model, which pleico downloads when you say so: 78 MB to 3.1 GB.
+- **A server elsewhere:** a `whisper-server`, or anything that speaks OpenAI's transcription API.
+- **DeepSeek**, for $0.116 an hour by its price list, with an API key.
+
+pleico never writes audio to the disk or a log. Browsers give the microphone only to pages with https, or on localhost, and a proxy must not forbid it with a `Permissions-Policy` header.
+
 ## Notifications and secrets
 
 The inbox has what is new. To hear of it elsewhere, subscribe a browser in the settings (needs https or localhost), or add [Apprise](https://github.com/caronc/apprise) URLs (needs `apprise` on `PATH`). Each channel gets the kinds of news you choose.
