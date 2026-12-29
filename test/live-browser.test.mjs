@@ -45,8 +45,9 @@ test("jobs in the page", { concurrency: true, skip }, async (t) => {
     t.test("a terminal has colours, takes the window's size, runs full-screen programs, and can be left", async () => {
       const s = await start({}), page = await terminal(s);
       await write(page, "printf '\\033[31mr%sd\\033[0m\\n' e");
-      await page.until("red text", `[...document.querySelectorAll("#job-screen .xterm-rows span")].some((e) => e.textContent === "red" && e.classList.contains("xterm-fg-1"))`);
-      const [red, plain] = await page.js(`["red", "> "].map((t) => getComputedStyle([...document.querySelectorAll("#job-screen .xterm-rows span")].find((e) => e.textContent.startsWith(t))).color)`);
+      // Without a fixed-width font each letter may have a span of its own.
+      await page.until("red text", `[...document.querySelectorAll("#job-screen .xterm-rows > div")].some((row) => [...row.querySelectorAll(".xterm-fg-1")].map((e) => e.textContent).join("") === "red")`);
+      const [red, plain] = await page.js(`[".xterm-fg-1", "span:not(.xterm-fg-1)"].map((q) => getComputedStyle(document.querySelector("#job-screen .xterm-rows " + q)).color)`);
       assert.notEqual(red, plain);
 
       const size = `${TERM}.rows + " " + ${TERM}.cols`, before = await page.js(size);
