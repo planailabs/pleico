@@ -180,6 +180,18 @@ The command line (`access_cli*.blood`) works on the database and calls what the 
 
 SQLite is linked into the binary. The linker must not see the shared library, or nothing finds it at run time; hence `nix/sqlite-static.nix` and `LIBRARY_PATH`. `vendor/pty` is Blood's own package, unchanged but for its tests: Blood refuses C code of external packages when the system's headers are in the Nix store.
 
+## Files for other machines
+
+`nix/static.nix` builds the same program as one file that needs nothing from Nix: static for Linux on x86-64 and ARM, and for macOS on ARM, which only needs `libSystem`. All three are built on x86-64 Linux; `nix build .#downloads` has them with their SHA-256 sums.
+
+- **Clang compiles and zig links.** Blood brings no libc for another system, and Nix's compiler would link this machine's. zig has musl and Apple's `libSystem`, and signs what it links for macOS ad hoc, without which an ARM Mac refuses it. So `BLOOD_CC` is a small script that passes on what Blood asks for. SQLite is compiled by zig for each, with the options that the package for this machine has.
+- **The processor is named** (`BLOOD_CPU`). By default Blood uses instructions that x86 before 2013 and a Raspberry Pi 4 don't have, and the program would just die there. macOS has to be 15 or newer, which is what Blood compiles for.
+- **Nothing may touch the file afterwards**, or its signature is void; and Nix refuses it if a path of the Nix store is in it.
+- **What such a file expects of its machine:** `bash` (3.2 will do), `chmod`, for most work `git` and `rg`. Root certificates come from the usual places under `/etc` on Linux, and from the keychain on macOS; `SSL_CERT_FILE` isn't read. Without any, each HTTPS request fails and says so. Names are looked up by musl on Linux: `/etc/hosts` and the servers in `/etc/resolv.conf`, but no plugins of `nsswitch.conf`, so usually no `.local` names.
+- The page and the skills are not in the file; only `serve` needs them (`PLEICO_SHARE`).
+
+While it builds, each Linux file runs `smoke` in an emulator of an old processor, which any newer instruction would end. Nothing here can run the one for macOS. `nix flake check` builds them all, which takes some minutes.
+
 ## Tests
 
 End-to-end tests run the real binary against fake providers, a real git, and Chromium. Each server has a state folder and a reserved port of its own. A test must not rely on time passing: when one fails only under load, there is a race, so far as often in pleico as in the test.
