@@ -27,7 +27,7 @@ test("what something is doing is written only by its state machine", () => {
     ["jobs", "set_job", "job.blood", "advance_job", "background|seen|ended"],
     ["automation_runs", "", "automation_run.blood", "advance_run", "started|ended|waits|waits_since|error"],
     ["triggers", "set_trigger", "automation_trigger.blood", "advance_trigger", "enabled|waits|approved|failures|ends"],
-    ["syncs", "", "automation_sync.blood", "advance_sync", "status|fixer|last_run|last_ok"],
+    ["syncs", "", "automation_sync.blood", "advance_sync", "status|fixer|last_run|last_ok|told"],
     ["services", "set_daemon", "services_run.blood", "advance_service", "status|run|enabled|restart|failures|next_start"],
   ];
   for (const f of readdirSync(src).filter((f) => f.endsWith(".blood") && f !== "schema.blood")) {

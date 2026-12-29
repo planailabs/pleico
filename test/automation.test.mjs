@@ -372,6 +372,8 @@ test("git sync", { concurrency: true }, async (t) => {
     return { ...x, remote, sync, set, round, theirs, mine, tip: () => git(remote, "rev-parse", "main"), head: () => git(x.s.workspace, "rev-parse", "HEAD") };
   }
 
+  const news = async (x) => (await x.s.get("/api/notifications")).history.filter((n) => n.kind === "sync").map((n) => n.title).reverse();
+
   await Promise.all([
     t.test("it pushes, takes over, and does both; hooks stay out", async () => {
       const x = await cloned();
@@ -399,6 +401,14 @@ test("git sync", { concurrency: true }, async (t) => {
       assert.equal(git(x.s.workspace, "status", "--porcelain"), "");
       await x.set({ remote: "nowhere" });
       assert.match((await x.round("error")).message, /no remote called nowhere/);
+      await x.round("error");
+      // Once for all of them, and again after a round that went well.
+      assert.deepEqual(await news(x), ["Sync failed: p"]);
+      await x.set({});
+      await x.round("ok");
+      await x.set({ remote: "nowhere" });
+      await x.round("error");
+      assert.deepEqual(await news(x), ["Sync failed: p", "Sync failed: p"]);
       // Someone is at work there.
       await x.set({});
       await x.say("hello");
@@ -436,6 +446,8 @@ test("git sync", { concurrency: true }, async (t) => {
       assert.match((await wait("stuck", async () => { const s = await x.sync(); return s.status === "stuck" && s; })).message, /still isn't clean/);
       await sleep(1100);
       assert.equal((await x.tasks("git-sync:")).length, 1);
+      const { history } = await x.s.get("/api/notifications");
+      assert.deepEqual(history.filter((n) => n.kind === "sync").map((n) => [n.title, n.task]), [["Sync is stuck: p", fixer]]);
       const again = await x.round("fixing");
       assert.notEqual(again.fixer, fixer);
     }),

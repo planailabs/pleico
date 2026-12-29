@@ -4,35 +4,67 @@
 /// Web Push goes through the Node service, everything else through the `apprise` program.
 namespace pleico
 
+/// The route that a notification's button posts to. It needs no login, because the token is the authority.
+const PRESS: u32 = 197
+const BUTTON_MS: u64 = 24 * 3600 * 1000
+
 /// After this many tries a delivery is given up, a few hours after the first.
 const MOST_TRIES: u64 = 10
 
 @derive(sql.Row) struct Notification { id: i64, kind: str, title: str, body: str, task: str, at: u64 }
+@derive(sql.Row) struct Offer { request: str, choices: str }
+@derive(sql.Row) struct Button { task: str, done: str }
 @derive(sql.Row) struct Channel { id: str, type: str, name: str, target: str, kinds: str, enabled: bool }
 @derive(sql.Row) struct Delivery { notification: i64, channel: str, tries: u64 }
 @derive(sql.Row) struct Fate { notification: i64, name: str, state: str, tries: u64, problem: str }
 @derive(std.Json, std.JsonSchema) struct PostedChannel { id: str = "", type: str, name: str, target: str = "", kinds: Vec<str> = [], enabled: bool = true }
 @derive(std.Json, std.JsonSchema) struct ChannelId { id: str }
 @derive(std.Json, std.JsonSchema) struct PageAddress { address: str }
+@derive(std.Json) struct PressedButton { token: str }
 @derive(std.Json) struct PushKeys { p256dh: str, auth: str }
 @derive(std.Json) struct Subscription { endpoint: str, keys: PushKeys }
 
 // --- Writing them down ---
 
+/// An answer that a notification offers as a button.
+@derive(std.Json)
+struct Choice {
+    title: str, answer: str,
+    /// What the user hears once it is given.
+    done: str,
+    /// It lets nothing happen, so it needs no full view of what is asked.
+    refuses: bool = false,
+}
+
+/// The longest text that the user can be expected to see all of; systems cut notifications as well.
+const SHOWN_WHOLE: u64 = 500
+const LINES_WHOLE: u64 = 10
+
 /// Tells the user something. `kind` decides which channels get it: done, failed, waiting, budget,
 /// model, secret, or whatever the caller calls it. `task` is a task's id to link to, or empty.
 pub fn notify(kind: str, title: str, body: str, task: str) needs { World } fails { std.sys.IoError } {
+    write_news(text_of(sql"SELECT project AS value FROM tasks WHERE id = $task")? ?? "", kind, title, body, task, "", [])?
+}
+
+/// `project`: whose secrets the text could have. `request` and `choices` are for what the user can
+/// decide right there.
+fn write_news(project: str, kind: str, title: str, body: str, task: str, request: str, choices: Vec<Choice>) needs { World } fails { std.sys.IoError } {
     // Being unable to look for secrets must not keep the news itself back, only its text.
-    let texts: Option<Vec<str>> = try { Option.Some(hidden_texts(text_of(sql"SELECT project AS value FROM tasks WHERE id = $task")? ?? "")?) } catch { _ => Option.None }
+    let texts: Option<Vec<str>> = try { Option.Some(hidden_texts(project)?) } catch { _ => Option.None }
     let head = match texts {
         .Some(t) => one_line(mask_texts(t, title), 200),
         .None => "pleico: $kind",
     }
     let text = match texts {
-        .Some(t) => clip(mask_texts(t, body), 4000),
+        // Where there is something to allow, nothing in it may hide or reorder the rest.
+        .Some(t) => if request.is_empty() { mask_texts(t, body) } else { visible(mask_texts(t, body)) },
         .None => "The details can't be shown here, because the secrets can't be read. Look at the page.",
     }
-    let id = number_of(sql"INSERT INTO notifications (kind, title, body, task, at) VALUES ($kind, $head, $text, $task, ${now_ms()}) RETURNING id AS value")?
+    // Nobody can agree to what they don't see.
+    let whole = texts.is_some() && text.len() <= SHOWN_WHOLE && text.split("\n").len() <= LINES_WHOLE
+    let offered = choices.clone()
+    offered.retain({ c => c.refuses || (whole && mask_texts(texts ?? [], c.title) == c.title) })
+    let id = number_of(sql"INSERT INTO notifications (kind, title, body, task, at, request, choices) VALUES ($kind, $head, ${clip(text, 4000)}, $task, ${now_ms()}, $request, ${std.json.encode(offered)}) RETURNING id AS value")?
     let _ = change(sql"INSERT INTO deliveries (notification, channel) SELECT $id, id FROM notify_channels WHERE enabled = 1 AND (kinds = '[]' OR EXISTS (SELECT 1 FROM json_each(kinds) WHERE value = $kind))")?
 }
 
@@ -55,8 +87,83 @@ pub fn notify_end(chat: str, outcome: str, report: str) needs { World } fails { 
 /// A task has asked the user something: `id` is that of the event with the question.
 pub fn notify_waiting(chat: str, id: str, what: str) needs { World } fails { std.sys.IoError } {
     let title = text_of(sql"SELECT title AS value FROM tasks WHERE id = $chat")? ?? chat.clone()
-    let about = text_of(sql"SELECT CASE WHEN name = '' THEN text ELSE name || char(10) || text END AS value FROM events WHERE task = $chat AND ref = $id ORDER BY id DESC LIMIT 1")? ?? ""
-    notify("waiting", "$title waits for $what", about, chat)?
+    let project = text_of(sql"SELECT project AS value FROM tasks WHERE id = $chat")? ?? ""
+    let about = ""
+    let choices: Vec<Choice> = []
+    if row<RequestRow>(sql"SELECT ref, kind, name, text, input FROM events q WHERE q.task = $chat AND q.ref = $id AND ${undecided()} ORDER BY q.id DESC LIMIT 1")? is .Some(r) {
+        match r.kind {
+            "question" => {
+                let options: Vec<str> = std.json.decode<Vec<str>>(r.input) ?? []
+                about = r.text.clone()
+                for o in options { about.push("\n- $o") }
+                // A label that isn't the whole answer would put words into the user's mouth.
+                for i in 0..std.num.min(options.len(), 2) {
+                    let o = options[i].trim()
+                    if !o.is_empty() && o.len() <= 60 && !o.contains("\n") && visible(o) == o { choices.push(Choice { title: o.clone(), answer: o.clone(), done: "Answered: $o" }) }
+                }
+            }
+            "merge_request" => {
+                about = "${r.name}\n${r.text}"
+                choices.push(Choice { title: "Merge", answer: "allow\n", done: "It will be merged." })
+            }
+            _ => {
+                // The call first: what comes last is what a system leaves out.
+                about = "${r.name}\n${call_in_words(r.input)}\n${r.text}"
+                choices.push(Choice { title: "Allow once", answer: "allow\n", done: "Allowed once." })
+                choices.push(Choice { title: "Deny", answer: "deny\n", done: "Denied.", refuses: true })
+            }
+        }
+    }
+    write_news(project, "waiting", "$title waits for $what", about, chat, id, choices)?
+}
+
+/// All that a call has in it, the way it is easiest to read: a script as it is, then every other
+/// field, also one that is there twice.
+fn call_in_words(input: str) -> str {
+    let script = ""
+    let more = ""
+    let bytes = std.bytes.of_str(input)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        while c.next_field()? is .Some(f) {
+            let raw = std.text.from_utf8_lossy(f.value.raw()?)
+            let text = std.json.decode<str>(raw) ?? raw
+            if f.key_eq("script") { script.push("$text\n") } else { more.push("${f.key_str()?}: ${if text.contains("\n") { raw } else { text }}\n") }
+        }
+    } catch { _ => return input.clone() }
+    "$script$more".trim_end().clone()
+}
+
+// --- Buttons ---
+
+/// The buttons a push message takes along, as JSON. Each has a token that is made here and is nowhere
+/// but in the message; pleico keeps its hash. Whatever goes through apprise has none.
+fn buttons_of(n: Notification) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let out: Vec<str> = []
+    if row<Offer>(sql"SELECT request, choices FROM notifications WHERE id = ${n.id}")? is .Some(o) {
+        for c in std.json.decode<Vec<Choice>>(o.choices) ?? [] {
+            let token = std.text.to_hex(std.sys.Random.bytes(32) catch { _ => fail Fault { message: "no random numbers available" } })
+            if change(sql"INSERT INTO action_tokens (hash, task, request, answer, done, expires) SELECT ${hash_of(token)}, t.id, ${o.request}, ${c.answer}, ${c.done}, ${now_ms() + BUTTON_MS} FROM tasks t WHERE t.id = ${n.task} AND ${waits_for(sql"t.id", sql"${o.request}")}")? > 0 {
+                out.push("{\"title\":${js(c.title)},\"token\":${js(token)}}")
+            }
+        }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Whether a task waits for the user to decide exactly this request.
+fn waits_for(task: sql.Query, request: sql.Query) -> sql.Query { sql"EXISTS (SELECT 1 FROM tasks w JOIN events q ON q.task = w.id WHERE w.id = $task AND w.phase = 'waiting' AND q.ref = $request AND ${undecided()})" }
+
+/// Gives the answer that a token stands for, and returns what to tell the user. `None` if it can't:
+/// why, the caller must not learn. The one statement checks the token and the request and decides;
+/// the decision takes all tokens of the request with it (the trigger `decided`).
+fn press(token: str) -> Option<str> needs { World } fails { std.sys.IoError } {
+    let hash = hash_of(token)
+    let b = row<Button>(sql"SELECT task, done FROM action_tokens WHERE hash = $hash")? ?? return .None
+    // The turn may have died a moment ago, and nobody would read the answer.
+    if !is_running(b.task) { return .None }
+    if change(sql"INSERT INTO decisions (id, task, answer) SELECT a.request, a.task, a.answer FROM action_tokens a WHERE a.hash = $hash AND a.expires > ${now_ms()} AND ${waits_for(sql"a.task", sql"a.request")} ON CONFLICT (id) DO NOTHING")? == 0 { return .None }
+    .Some(b.done.clone())
 }
 
 // --- Sending ---
@@ -84,6 +191,7 @@ pub fn notify_main() -> u8 needs { World } fails { Fault, std.sys.IoError } {
     if !mine { return 0 }
     let month: u64 = 2592000000
     let _ = change(sql"DELETE FROM notifications WHERE at < ${now_ms().to_i64() - month.to_i64()}")?
+    let _ = change(sql"DELETE FROM action_tokens WHERE expires <= ${now_ms()}")?
     while row<Delivery>(sql"SELECT notification, channel, tries FROM deliveries WHERE state = 'waiting' AND due <= ${now_ms()} ORDER BY due, notification LIMIT 1")? is .Some(d) {
         let problem = try {
             send_out(d)?
@@ -112,7 +220,7 @@ fn send_out(d: Delivery) needs { World } fails { Fault, std.sys.IoError } {
     let address = get_setting("address")?
     if c.type == "push" {
         // Push services take 4 KB at most.
-        let payload = "{\"id\":${n.id},\"title\":${js(n.title)},\"body\":${js(clip(n.body, 1200))},\"task\":${js(n.task)}}"
+        let payload = "{\"id\":${n.id},\"title\":${js(n.title)},\"body\":${js(clip(n.body, 1200))},\"task\":${js(n.task)},\"buttons\":${buttons_of(n)?}}"
         let subject = if address.starts_with("https://") { address.clone() } else { "mailto:pleico@example.com" }
         let answer = service_ask("/push/send", "{\"subscription\":${c.target},\"payload\":${js(payload)},\"subject\":${js(subject)},\"urgent\":${one_of(n.kind, ["waiting", "failed"])}}")?
         let bytes = std.bytes.of_str(answer)
@@ -210,7 +318,7 @@ pub fn test_channel(id: str) -> i64 needs { World } fails { Fault, std.sys.IoErr
     n
 }
 
-/// Routes 191 to 196.
+/// Routes 191 to 197.
 pub fn notify_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError } {
     match req.route_id() {
         191 => return json_response(200, "{\"channels\":${list_channels()?},\"history\":${list_history()?},\"address\":${js(get_setting("address")?)}}"),
@@ -218,6 +326,10 @@ pub fn notify_route(req: http.Request) -> http.Response needs { World } fails { 
         193 => { let _ = change(sql"DELETE FROM notify_channels WHERE id = ${body<ChannelId>(req)?.id}")? }
         194 => { let _ = test_channel(body<ChannelId>(req)?.id)? }
         195 => return json_response(200, service_ask("/push/key", "{}")?),
+        PRESS => return match press(body<PressedButton>(req)?.token)? {
+            .Some(done) => json_response(200, "{\"done\":${js(done)}}"),
+            .None => error_response(410, "This button no longer works. Open the task to see how it stands."),
+        },
         _ => {
             let typed = body<PageAddress>(req)?.address.trim()
             while typed.ends_with("/") { typed = typed[0..typed.len() - 1].clone() }
@@ -230,6 +342,12 @@ pub fn notify_route(req: http.Request) -> http.Response needs { World } fails { 
 
 test "tries get rarer, up to an hour" {
     assert pause_after(1) == 2000 && pause_after(2) == 6000 && pause_after(3) == 18000 && pause_after(9) == 3600000
+}
+
+test "a call in words leaves nothing out" {
+    assert call_in_words(r#"{"timeout":5,"script":"make\nmake test"}"#) == "make\nmake test\ntimeout: 5"
+    assert call_in_words(r#"{"script":"ls","script":"rm x"}"#) == "ls\nrm x"
+    assert call_in_words(r#"{"path":"a","text":"x\ny","list":[1]}"#) == "path: a\ntext: \"x\\ny\"\nlist: [1]" && call_in_words("{bad") == "{bad"
 }
 
 test "only one plain URL gets into apprise's file, and the page sees only its service" {

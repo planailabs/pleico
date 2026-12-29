@@ -12,11 +12,12 @@ const LOGIN: u32 = 220
 pub const MCP: u32 = 230
 
 /// Routes that need no session, although there is a password. Everything else does.
-const OPEN: [u32; 4] = [
+const OPEN: [u32; 5] = [
     1, // health, which then says nothing but ok
     15, // back from a sign-in at an MCP server: another site sends the browser here, so there is no cookie
     LOGIN,
     MCP, // needs a token
+    PRESS, // a notification's button, with a token for just this one answer
 ]
 
 /// Routes that other programs post to, not the page. Each checks a secret of its own.

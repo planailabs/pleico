@@ -285,12 +285,12 @@ fn may_run(r: AutomationRun) -> bool needs { World } fails { Fault, std.sys.IoEr
         "wait" => {
             if r.phase == "queued" {
                 let _ = advance_run(r.id, .Wait { locks: n.locks.clone() })?
-                if r.kind == "sync" { advance_sync(r.project, r.name, .Wait { why: why.clone() })? }
+                if r.kind == "sync" { let _ = advance_sync(r.project, r.name, .Wait { why: why.clone() })? }
             } else if n.longest_ms > 0 && now_ms() > r.waits_since + n.longest_ms { fail_run(r, "It waited ${n.longest_ms / 60000} minutes, but $why")? }
         }
         "skip" => {
             if r.kind == "sync" {
-                advance_sync(r.project, r.name, .Skip { why: why.clone() })?
+                let _ = advance_sync(r.project, r.name, .Skip { why: why.clone() })?
             } else {
                 let t = read_trigger(r.project, r.name)?
                 advance_trigger(t, .Skip { next: next_poll(trigger_def(t)?, now_ms())? })?
@@ -298,9 +298,9 @@ fn may_run(r: AutomationRun) -> bool needs { World } fails { Fault, std.sys.IoEr
             end_run(r, "", "Skipped, because $why")?
         }
         _ => {
-            let news = r.kind != "sync" || find_sync(r.project, r.name)?.status != "error"
             fail_run(r, "It failed, because $why")?
-            if news { notify(if r.kind == "sync" { "sync" } else { "trigger" }, "${title_of(r.id)?} did not run", "It counts as failed, because $why", "")? }
+            // For a sync, that did.
+            if r.kind != "sync" { notify("trigger", "${title_of(r.id)?} did not run", "It counts as failed, because $why", "")? }
         }
     }
     false
@@ -326,7 +326,7 @@ fn fail_run(r: AutomationRun, why: str) needs { World } fails { Fault, std.sys.I
     // It may have ended since the caller looked, and must not count twice.
     if !one_of(read_run(r.id)?.phase, ["queued", "waiting", "running"]) { return }
     if r.kind == "sync" {
-        advance_sync(r.project, r.name, if r.phase == "running" { .Fail { why: why.clone() } } else { .Unstarted { why: why.clone() } })?
+        sync_trouble(r.project, r.name, if r.phase == "running" { .Fail { why: why.clone() } } else { .Unstarted { why: why.clone() } }, "")?
     } else if r.kind == "merge" {
         // Without a wait, whoever asked for it is told.
         if r.waits_since > 0 { notify("merge", "The worktree ${r.name} was not merged", why, "")? }
