@@ -61,7 +61,8 @@ in
 stdenv.mkDerivation {
   pname = "pleico";
   version = "0.1.0";
-  src = fs.toSource { inherit root; fileset = fs.unions [ ../package.blood ../package.lock ../workspace.blood ../vendor ../native ../src ../web ../test ../skills ]; };
+  # The README has steps that a test follows.
+  src = fs.toSource { inherit root; fileset = fs.unions [ ../README.md ../package.blood ../package.lock ../workspace.blood ../vendor ../native ../src ../web ../test ../skills ]; };
   nativeBuildInputs = [ blood ];
   nativeCheckInputs = [ nodejs_22 ripgrep git ];
   env.LIBRARY_PATH = "${sqliteStatic}/lib";

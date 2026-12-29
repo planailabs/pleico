@@ -8,6 +8,7 @@
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" ];
       each = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in {
+      nixosModules.default = import ./nix/module.nix self;
       packages = each (pkgs:
         let
           blood = pkgs.callPackage ./nix/blood.nix { };
@@ -25,6 +26,17 @@
           browser = pkgs.callPackage ./nix/browser-check.nix { inherit pleico; };
         } // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
           inherit (self.packages.x86_64-linux) downloads;
+          # That the module makes a system, without building one.
+          module = let
+            system = nixpkgs.lib.nixosSystem {
+              system = "x86_64-linux";
+              modules = [ self.nixosModules.default {
+                boot.isContainer = true;
+                system.stateVersion = nixpkgs.lib.trivial.release;
+                services.pleico = { enable = true; address = "::"; port = 80; openFirewall = true; hostNames = [ "a.lan" "b.example" ]; };
+              } ];
+            };
+          in pkgs.writeText "pleico-module" (builtins.unsafeDiscardStringContext "${system.config.system.build.toplevel.drvPath}\n${system.config.systemd.units."pleico.service".text}");
         });
       devShells = each (pkgs: {
         default = pkgs.mkShell {
