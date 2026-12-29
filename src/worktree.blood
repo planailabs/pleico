@@ -468,14 +468,14 @@ pub fn ask_merge(project: Project, name: str, strategy: str) -> (str, str) needs
     if open_runs("merge", project.id, name)? > 0 { fail Fault { message: "it is being merged already, or waits for a lock to be" } }
     let id = add_run("merge", project.id, name, strategy, false)?
     // Marked as started, so that the server's tick leaves it alone.
-    if change(sql"UPDATE automation_runs SET started = ${now_ms()} WHERE id = $id AND started = 0")? == 0 { return ("", "it was started elsewhere") }
+    if !advance_run(id, .Start)? { return ("", "it was started elsewhere") }
     if !take_run_locks(id, title_of(id)?, locks)? {
         let busy = who_holds(id, locks)?
         if project.locking.merge_on_busy == "fail" {
             end_run(read_run(id)?, "It needs a lock that is busy: $busy", "")?
             fail Fault { message: "not merged, because merging here needs a lock that is busy: $busy" }
         }
-        let _ = change(sql"UPDATE automation_runs SET started = 0, waits = ${std.json.encode(locks)}, waits_since = ${now_ms()} WHERE id = $id")?
+        let _ = advance_run(id, .Wait { locks: locks.clone() })?
         return ("", "it needs a lock: $busy")
     }
     let _ = automation_main(id)?
@@ -491,7 +491,8 @@ fn run_merge(r: AutomationRun) needs { World } fails { std.sys.IoError, Fault } 
 pub fn merge_note(project: str, name: str) -> str needs { sql.Db } fails { std.sys.IoError } {
     let r = row<AutomationRun>(sql"SELECT * FROM automation_runs WHERE kind = 'merge' AND project = $project AND name = $name ORDER BY id DESC LIMIT 1")? ?? return ""
     if r.waits_since == 0 { return "" }
-    if r.ended == 0 { return if r.started > 0 { "is being merged" } else { "is merged once the lock is free: ${waits_words(r)}" } }
+    if r.phase == "running" { return "is being merged" }
+    if one_of(r.phase, ["queued", "waiting"]) { return "is merged once the lock is free: ${waits_words(r)}" }
     if r.error.is_empty() { "" } else { "the last merge failed: ${r.error}" }
 }
 

@@ -496,7 +496,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
             "job_kill" => {
                 let id = arg_str(call.input, "job")?
                 let _ = own_job(chat, id)?
-                set_job(id, sql"seen = 1")?
+                let _ = advance_job(id, .Watch)?
                 kill_job(id)?
                 (true, "ended")
             }

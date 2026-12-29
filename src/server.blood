@@ -482,7 +482,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         63 => {
             let id = req.param(0) ?? ""
             let _ = read_job(id)?
-            set_job(id, sql"background = 1")?
+            if !advance_job(id, .Detach)? { fail Fault { message: "this job has ended" } }
             json_response(200, "{}")
         }
         64 => {

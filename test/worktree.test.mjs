@@ -232,9 +232,9 @@ test("a task's own worktree", { concurrency: true }, async (t) => {
       await w.post(`/api/chats/${id}/retry`);
       const e = await w.asked(id);
       process.kill(-Number(readFileSync(path.join(w.state, "run", `${id}.pid`), "utf8")), "SIGKILL");
-      // Another turn takes over, hears of the interruption, and asks for the merge again.
+      // Another turn takes over and asks for the merge again, as nothing of it had begun.
       const again = await w.asked(id, "merge_request", 2);
-      assert.ok(again.id !== e.id && (await w.look(id)).results.at(-1).text.startsWith("Command interrupted"));
+      assert.notEqual(again.id, e.id);
       assert.equal(git(w.repo, "log", "--format=%s"), "first");
       await w.post(`/api/chats/${id}/pause`);
       await w.decide(id, again, "allow");

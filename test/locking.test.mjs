@@ -215,6 +215,12 @@ test("a busy lock", { concurrency: true }, async (t) => {
       await s.ok("/api/syncs/run", { project: "p", place: "" });
       await wait("the wait", async () => (await sync()).status === "waiting");
       assert.ok((await s.locks()).some((u) => u.waits && u.title === "the sync of the folder in p"));
+      // Switched off, nothing waits any more, and it doesn't say so either.
+      await set({ on_busy: "wait", enabled: false });
+      assert.deepEqual([(await sync()).status, (await s.locks()).some((u) => u.waits)], ["", false]);
+      await set({ on_busy: "wait" });
+      await s.ok("/api/syncs/run", { project: "p", place: "" }).catch(() => {});
+      await wait("the wait", async () => (await sync()).status === "waiting");
       await s.ok("/api/locks/release", { project: "p", name: "deploy" });
       const done = await wait("the round", async () => { const x = await sync(); return x.status === "ok" && x; });
       assert.match(done.message, /Pushed main/);

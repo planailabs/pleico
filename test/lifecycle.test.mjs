@@ -19,11 +19,26 @@ async function setup(script, change) {
   return { ...s, p, task, until, go, list, db };
 }
 
-test("only the state machine writes what a task is doing", () => {
-  const src = path.resolve(import.meta.dirname, "../src"), columns = "active|waiting|wake|start_now|queued|holds|crashes|state|outcome";
-  for (const f of readdirSync(src).filter((f) => f.endsWith(".blood") && f !== "lifecycle.blood")) {
-    const code = readFileSync(path.join(src, f), "utf8").split(/^(?:priv fn|test ")/m)[0];
-    for (const [text] of code.matchAll(/(set_task\([^\n]*|UPDATE tasks SET[^\n]*)/g)) assert.doesNotMatch(text.split(" WHERE ")[0], new RegExp(`\\b(${columns}) = `), `${f}: ${text}`);
+test("what something is doing is written only by its state machine", () => {
+  const src = path.resolve(import.meta.dirname, "../src");
+  // The columns that a state is made of, the function that writes them, and helpers that write any column.
+  const machines = [
+    ["tasks", "set_task", "lifecycle.blood", "advance", "active|waiting|wake|start_now|queued|holds|crashes|state|outcome"],
+    ["jobs", "set_job", "job.blood", "advance_job", "background|seen|ended"],
+    ["automation_runs", "", "automation_run.blood", "advance_run", "started|ended|waits|waits_since|error"],
+    ["triggers", "set_trigger", "automation_trigger.blood", "advance_trigger", "enabled|waits|approved|failures|ends"],
+    ["syncs", "", "automation_sync.blood", "advance_sync", "status|fixer|last_run|last_ok"],
+    ["services", "set_daemon", "services_run.blood", "advance_service", "status|run|enabled|restart|failures|next_start"],
+  ];
+  for (const f of readdirSync(src).filter((f) => f.endsWith(".blood") && f !== "schema.blood")) {
+    // Tests may put things into any state.
+    const code = readFileSync(path.join(src, f), "utf8").replace(/^(?:priv fn|test ")[^]*?^}/gm, "");
+    for (const [table, setter, home, advance, columns] of machines) {
+      const body = f === home ? code.replace(new RegExp(`^(?:pub )?fn ${advance}\\([^]*?^}`, "m"), "") : code;
+      assert.ok(f !== home || body !== code, `${advance} is not in ${home}`);
+      const writes = new RegExp(`(?:UPDATE ${table} SET${setter && `|\\b${setter}\\(`})[^\n]*`, "g");
+      for (const [text] of body.matchAll(writes)) assert.doesNotMatch(text.split(" WHERE ")[0], new RegExp(`\\b(?:${columns}) = `), `${f}: ${text}`);
+    }
   }
 });
 

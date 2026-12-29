@@ -5,10 +5,8 @@ import { projects } from "./projects.js";
 let mcpForm = null, drawnServers = "", only = "";
 
 function serverStatus(s) {
-  if (s.busy) return "Connecting…";
-  if (!s.enabled) return "Switched off.";
-  if (s.problem) return s.problem;
-  if (!s.signedIn) return s.signInUrl ? "Waiting for you to sign in." : "Not signed in.";
+  const words = { busy: "Connecting…", off: "Switched off.", problem: s.problem, "signing-in": "Waiting for you to sign in.", "signed-out": "Not signed in." }[s.phase];
+  if (words) return words;
   return `${s.tools.length} tools: ${s.tools.slice(0, 60).join(", ")}${s.tools.length > 60 ? ` and ${s.tools.length - 60} more` : ""}`;
 }
 
@@ -20,8 +18,8 @@ function drawServers(all) {
   $("servers").replaceChildren(...servers.map((s) => {
     const box = el("div", "server");
     box.append(el("strong", "", s.name), el("div", "note", [s.url || s.command, s.header, s.env.length && `sets ${s.env.join(", ")}`, s.scopes && `scopes ${s.scopes}`].filter(Boolean).join(" · ")),
-      el("div", "note", [s.project ? `Only for ${projects.find((p) => p.id === s.project)?.name ?? s.project}` : "For every project", s.description].filter(Boolean).join(" · ")), el("div", s.problem && !s.busy ? "bad" : "", serverStatus(s)));
-    if (s.signInUrl && !s.busy) {
+      el("div", "note", [s.project ? `Only for ${projects.find((p) => p.id === s.project)?.name ?? s.project}` : "For every project", s.description].filter(Boolean).join(" · ")), el("div", s.phase === "problem" ? "bad" : "", serverStatus(s)));
+    if (s.phase === "signing-in") {
       const a = el("a", "", `Open the sign-in page of ${s.name}`);
       a.href = s.signInUrl; a.target = "_blank"; a.rel = "noopener noreferrer";
       box.append(a);

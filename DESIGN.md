@@ -47,11 +47,30 @@ Every chat is a task (`task.blood`). Its log, `events`, is append-only, and ever
   - A limit on use, and no fallback: the turn ends and the task is queued until the limit ends (`held_until`), so it holds no place meanwhile. The provider says when that is, or the pauses grow to an hour. A balance or a cap that is used up is no such limit.
 - **If a turn dies,** the tick notices, because the task is `running` and nobody holds the lock. Another turn takes over at once (`Revive`), up to three times an hour; then the task fails. It begins with `recover_calls`, because a provider wants a result for every call:
   - A command outlives its turn. `jobs.call` says which call it belongs to, so the new turn waits for it, or takes the result if it has ended meanwhile.
+  - A merge is asked for again, because it either has not begun or left nothing to merge.
   - `running_call` is written before a call runs. A call that isn't that one never began, such as one that waited for approval, and runs now. What only reads runs again, and a question still stands.
   - For anything else the model hears "Command interrupted" and has to look itself. An interrupted `secret_set` is never run again, because the log doesn't have the value.
 - **If a job's runner dies,** as when the computer goes down, `lost_jobs` notices in the same way. A background job's task gets a message; a call that waits gets "Command interrupted".
 - **Why there is no daemon for commands:** each has a runner of its own (`pleico job`), which survives everything that a daemon would, and takes only its own command along when it dies.
 - **Subtasks** report to their parent with a message. They never wait for a free place, or a parent waiting for them would block it.
+
+## State machines
+
+What has a life of its own has one list of states, and one function that moves it, in a single statement that names what it is allowed from. The caller learns whether it happened, so of two processes only one goes on. Nothing else writes these columns; `test/lifecycle.test.mjs` looks for that, and each has a test with every move from every state.
+
+| What | States | Moved by |
+|---|---|---|
+| Task | `phase` | `advance`, `lifecycle.blood` |
+| Run of a trigger, sync or merge | `phase`: queued, waiting, running, done, failed | `advance_run`, `automation_run.blood` |
+| Trigger | `phase`: off, approval, failing, on | `advance_trigger`, `automation_trigger.blood` |
+| Git sync | `status`: waiting, ok, skipped, error, fixing, stuck | `advance_sync`, `automation_sync.blood` |
+| Service | `status`: approval, starting, up, stopping, backoff, stopped | `advance_service`, `services_run.blood` |
+| Job | running or how it ended, and who hears of that | `advance_job`, `job.blood` |
+| MCP server | busy, off, problem, signing-in, signed-out, ready | `phaseOf`, `mcp.mjs`; overtaken work has no say |
+
+A `phase` is a generated column, so releases before it can go on writing what it is made from. What only decides, without keeping anything, is a function without side effects: `after_step` and `after_fault` for a turn, `Supervision.after` for `up`, `follow` for what the Agent SDK says of a turn.
+
+Not everything with a flag is one. A cron entry is on or off and may have one run queued; a delivery is waiting, sent or failed and has a single writer; a proposal of the sweeper is decided once. More would only be more to read. A merge is not kept either: up to the merge itself nothing has an effect, so after an interruption it is simply asked for again.
 
 ## What the model sees
 

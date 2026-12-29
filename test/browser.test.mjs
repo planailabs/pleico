@@ -1,7 +1,7 @@
 // The page in a real browser. `nix flake check` always runs it.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { sleep, fakeProvider, anthropic, verdict, isReview, start, startService } from "./helpers.mjs";
 import { endpoint, open, skip } from "./cdp.mjs";
@@ -97,6 +97,19 @@ test("the page", { concurrency: true, skip }, async (t) => {
       assert.equal(await page.js(`document.getElementById("profile").value`), "renamed");
       await page.js(`{ const e = document.getElementById("profile"); e.value = "openai"; e.dispatchEvent(new Event("change")); }`);
       await page.see("You switched this chat to openai.");
+      page.close();
+    }),
+
+    t.test("after a turn died, only what still waits can be answered", async () => {
+      const s = await start({ ANTHROPIC_BASE_URL: (await fakeProvider((b) => (isReview(b) ? verdict("ask") : anthropic({ tool: { id: `t${b.messages.length}`, name: "shell", input: { script: "true" } } })))).url });
+      const { id } = await s.post("/api/chats", { workspace: s.workspace, prompt: "go" });
+      const page = await open(s.base);
+      await page.visit(`task/${id}`);
+      const asks = `document.querySelectorAll("#asks .ask").length`;
+      await page.until("the request", `${asks} === 1`);
+      process.kill(-Number(readFileSync(path.join(s.state, "run", `${id}.pid`), "utf8")), "SIGKILL");
+      await page.see("Another one takes over.");
+      await page.until("the second request in the log, and one that is open", `[...document.querySelectorAll(".ask")].length === 2 && ${asks} === 1`);
       page.close();
     }),
 

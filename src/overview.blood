@@ -20,7 +20,7 @@ pub fn list_chats() -> str needs { World } fails { std.sys.IoError } {
 /// What waits for the user besides tasks, and how much it is altogether. The page asks for it all the
 /// time, so it has to be quick.
 pub fn inbox_json() -> str needs { World } fails { Fault, std.sys.IoError } {
-    let triggers = rows<TriggerRow>(sql"SELECT * FROM triggers WHERE waits = 1 AND enabled = 1 ORDER BY project, name")?.map({ t => "{\"project\":${js(t.project)},\"trigger\":${trigger_json(t)}}" })
+    let triggers = rows<TriggerRow>(sql"SELECT * FROM triggers WHERE phase = 'approval' ORDER BY project, name")?.map({ t => "{\"project\":${js(t.project)},\"trigger\":${trigger_json(t)}}" })
     let services = rows<Daemon>(sql"SELECT * FROM services WHERE enabled = 1 AND (status = 'approval' OR failures >= $REPAIR_AFTER) ORDER BY project, name")?.map({ d => "{\"digest\":${js(daemon_digest(d))},\"service\":${std.json.encode(d)}}" })
     let news = rows<News>(sql"SELECT id, kind, title, body, task, at FROM notifications WHERE seen = 0 ORDER BY id DESC LIMIT 100")?
     let sweep = number_of(sql"SELECT count(*) AS value FROM sweep_items WHERE decided = ''")?

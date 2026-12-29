@@ -64,10 +64,13 @@ function choices(request, options) {
 }
 
 function render(e) {
+  // Whoever asked died with its turn, and asks again if need be. A question still stands.
+  if (e.name === "revived") for (const [asked, { box }] of [...open]) if (!box.dataset.question) settle(asked);
   switch (e.kind) {
     case "user": return e.by ? fold(`Message from ${sender(e.by)}`, e.text) : el("div", "user", e.text);
     case "question": {
       const box = el("div", "ask"), form = el("form", "row-inline"), input = el("input");
+      box.dataset.question = "yes";
       box.append(markdown(e.text));
       const answer = (text) => attempt(() => api(`/chats/${id}/answer`, { id: e.id, text }));
       input.setAttribute("aria-label", "Your answer"); input.placeholder = "Your answer";

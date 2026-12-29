@@ -25,7 +25,7 @@ fn whole_lines(mut buffer: std.bytes.Bytes, all: bool) -> str {
 /// Whether the script should go on: nobody changed, removed, switched off or forbade the trigger. A
 /// database that can't be read right now changes nothing.
 fn still_watched(r: AutomationRun, t: TriggerRow) -> bool needs { sql.Db } {
-    let n: Result<i64, std.sys.IoError> = try number_of(sql"SELECT count(*) AS value FROM triggers WHERE project = ${t.project} AND name = ${t.name} AND enabled = 1 AND waits = 0 AND def = ${t.def} AND approved = ${t.approved} AND EXISTS (SELECT 1 FROM automation_runs WHERE id = ${r.id} AND ended = 0)")
+    let n: Result<i64, std.sys.IoError> = try number_of(sql"SELECT count(*) AS value FROM triggers WHERE project = ${t.project} AND name = ${t.name} AND phase IN ('on', 'failing') AND def = ${t.def} AND approved = ${t.approved} AND EXISTS (SELECT 1 FROM automation_runs WHERE id = ${r.id} AND ended = 0)")
     match n {
         .Ok(n) => n > 0,
         .Err(_) => true,
@@ -86,7 +86,7 @@ fn follow_script(mut child: std.sys.IoChild, r: AutomationRun, t: TriggerRow, d:
         if !settled && now > started + STABLE_MS {
             // What happened before it ran this long is forgotten.
             settled = true
-            set_trigger(t, sql"problem = CASE WHEN failures > 0 THEN '' ELSE problem END, failures = 0, ends = 0, repair = ''")?
+            advance_trigger(t, .Settle)?
         }
         if now < next_look || exit.is_some() { continue }
         next_look = now + 500
@@ -96,7 +96,7 @@ fn follow_script(mut child: std.sys.IoChild, r: AutomationRun, t: TriggerRow, d:
         }
         if w.log != shown {
             shown = w.log.clone()
-            let _ = change(sql"UPDATE automation_runs SET output = ${clip(shown, WATCH_LOG)} WHERE id = ${r.id} AND ended = 0") ?? 0
+            let _ = change(sql"UPDATE automation_runs SET output = ${clip(shown, WATCH_LOG)} WHERE id = ${r.id} AND phase = 'running'") ?? 0
         }
     }
     w.error = match exit {

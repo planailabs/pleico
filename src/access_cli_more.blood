@@ -188,7 +188,12 @@ fn mcp_command(c: McpCli) -> u8 needs { World, std.sys.Tty } fails { std.sys.IoE
                 let whose = event_text(s, "project")
                 if project is .Some(id) && !whose.is_empty() && whose != id { continue }
                 let problem = event_text(s, "problem")
-                let state = if event_text(s, "enabled") != "true" { "off" } else if event_text(s, "busy") == "true" { "busy" } else if !problem.is_empty() { one_line(problem, 300) } else if event_text(s, "signedIn") != "true" { "needs you to sign in" } else { "${(s.get("tools") ?? .Null).len()} tools" }
+                let state = match event_text(s, "phase") {
+                    "problem" => one_line(problem, 300),
+                    "signing-in" | "signed-out" => "needs you to sign in",
+                    "ready" => "${(s.get("tools") ?? .Null).len()} tools",
+                    _ => event_text(s, "phase"),
+                }
                 found.add(s.encode(), "${event_text(s, "name")}  ${event_text(s, "url")}${event_text(s, "command")}  $state${if whose.is_empty() { "" } else { "  [$whose]" }}")
             }
             put_found(found, json, "No MCP servers.")?

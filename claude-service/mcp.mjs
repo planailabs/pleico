@@ -66,8 +66,21 @@ export function resultText(result) {
 export function createMcp(dir) {
   const clients = new Map(); // name -> {key, client: Promise<Client>}
   const signIns = new Map(); // state -> {name, provider, expires}
-  const busy = new Set();
-  const signInUrls = new Map(); // name -> the page the user has to open
+  const works = new Map(); // name -> what is being done with it right now; anything else that ends has no say any more
+  const signInPages = new Map(); // name -> {url, expires}: the page the user has to open
+
+  /**
+   * How a server stands: busy (something slow is being done), off, problem, signing-in (the user has to
+   * open a page), signed-out, or ready.
+   */
+  function phaseOf(name, s) {
+    if (works.has(name)) return "busy";
+    if (!s.enabled) return "off";
+    if (s.problem) return "problem";
+    if (s.auth !== "oauth" || s.tokens) return "ready";
+    return signInPages.get(name)?.expires > Date.now() ? "signing-in" : "signed-out";
+  }
+  const mustBeIdle = (name) => { if (works.has(name)) throw new McpError(`${name} is still busy.`); };
 
   // pleico makes the database and its tables; it may be a moment later than this service.
   let opened;
@@ -228,7 +241,11 @@ export function createMcp(dir) {
 
   async function refresh(name) {
     server(name);
+    let key;
+    // Another server may have taken its name since, or it another address.
+    const changed = () => { try { return key !== undefined && settings(name).key !== key; } catch { return true; } };
     try {
+      ({ key } = settings(name));
       const found = await withClient(name, async (c) => {
         const all = [];
         let cursor;
@@ -239,25 +256,27 @@ export function createMcp(dir) {
         } while (cursor);
         return all;
       });
+      if (changed()) throw new McpError(`${name} was changed meanwhile; refresh it again.`);
       const names = toolNames(name, found.map((t) => t.name));
       saveTools(name, found.map((t, i) => ({ name: names[i], description: (t.description ?? t.title ?? t.name).slice(0, 4000), schema: JSON.stringify(t.inputSchema), tool: t.name })));
       update(name, { problem: undefined });
     } catch (e) {
-      update(name, { problem: e.message });
+      if (!changed()) update(name, { problem: e.message });
       throw e;
     }
   }
 
   /** Runs something slow without anyone waiting; how it went shows up in `list`. */
   function background(name, work) {
-    if (busy.has(name)) throw new McpError(`${name} is still busy.`);
-    busy.add(name);
-    signInUrls.delete(name);
+    mustBeIdle(name);
+    const mine = {};
+    works.set(name, mine);
+    signInPages.delete(name);
     update(name, { problem: undefined });
-    return Promise.resolve().then(work).catch((e) => {
+    return Promise.resolve().then(() => works.get(name) === mine && work()).catch((e) => {
       if (!(e instanceof McpError)) console.error(e);
-      update(name, { problem: e.message });
-    }).finally(() => busy.delete(name));
+      if (works.get(name) === mine) update(name, { problem: e.message });
+    }).finally(() => { if (works.get(name) === mine) works.delete(name); });
   }
 
   const api = {
@@ -265,7 +284,7 @@ export function createMcp(dir) {
       const tools = db().prepare("SELECT server, tool FROM mcp_tools ORDER BY name").all();
       return db().prepare("SELECT * FROM mcp_servers ORDER BY name").all().map((row) => [row.name, fromRow(row)]).map(([name, s]) => ({
         name, url: s.url ?? "", auth: s.auth, project: s.project ?? "", enabled: !!s.enabled, description: s.description ?? "", offer: s.offer, scopes: s.scopes ?? "",
-        header: s.header ? `${s.header}: ${s.headerValue}` : "", command: s.command ? [s.command, ...s.args].join(" ") : "", env: (s.env ?? []).map((v) => v.name), signedIn: s.auth !== "oauth" || !!s.tokens, problem: s.problem ?? "", busy: busy.has(name), signInUrl: signInUrls.get(name) ?? "",
+        header: s.header ? `${s.header}: ${s.headerValue}` : "", command: s.command ? [s.command, ...s.args].join(" ") : "", env: (s.env ?? []).map((v) => v.name), signedIn: s.auth !== "oauth" || !!s.tokens, problem: s.problem ?? "", busy: works.has(name), phase: phaseOf(name, s), signInUrl: phaseOf(name, s) === "signing-in" ? signInPages.get(name).url : "",
         tools: tools.filter((t) => t.server === name).map((t) => t.tool),
       }));
     },
@@ -301,6 +320,7 @@ export function createMcp(dir) {
     /** The slow steps, for the page: they return at once. */
     start: {
       add: (b) => {
+        mustBeIdle(b.name);
         api.save(b);
         background(b.name, () => (b.auth === "oauth" ? api.start.askUser(b.name, b.redirect) : api.refresh(b.name)));
       },
@@ -313,10 +333,12 @@ export function createMcp(dir) {
       },
       askUser: async (name, redirect) => {
         const url = await api.signIn(name, redirect);
-        if (url) signInUrls.set(name, url);
+        if (url) signInPages.set(name, { url, expires: Date.now() + SIGN_IN_WITHIN_MS });
       },
       finish: (query) => {
         const q = new URLSearchParams(query);
+        // First of all, because a state works only once.
+        mustBeIdle(signIns.get(q.get("state"))?.name);
         const pending = api.take(q.get("state"));
         background(pending.name, () => api.complete(pending, q.get("code"), q.get("error_description") ?? q.get("error")));
       },
@@ -325,7 +347,8 @@ export function createMcp(dir) {
     remove: (name) => {
       // Its tools go with it.
       db().prepare("DELETE FROM mcp_servers WHERE name = ?").run(name ?? "");
-      signInUrls.delete(name);
+      signInPages.delete(name);
+      works.delete(name);
       drop(name);
     },
 

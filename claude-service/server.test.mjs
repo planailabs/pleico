@@ -95,6 +95,9 @@ test("limits, a full context and a cut reply are told apart", async () => {
     [[{ type: "assistant", error: "overloaded", message: {} }, failed], "failed", { message: "no", kind: "limit", until: 0 }],
     [[{ ...failed, terminal_reason: "prompt_too_long" }], "failed", { message: "no", kind: "full", until: 0 }],
     [[{ type: "assistant", error: "max_output_tokens", message: {} }, failed], "done", { cut: true }],
+    // It went on by itself after all.
+    [[{ type: "assistant", error: "max_output_tokens", message: {} }, { type: "assistant", message: {} }, { type: "result", subtype: "success", result: "ok" }], "done", {}],
+    [[{ type: "assistant", error: "overloaded", message: {} }, { type: "assistant", message: {} }, failed], "failed", { message: "no", kind: "", until: 0 }],
   ];
   for (const [messages, event, data] of cases) {
     const { server, post } = await start(async function* () { yield* messages; });

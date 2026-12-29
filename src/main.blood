@@ -187,11 +187,39 @@ fn roll_back() -> bool needs { World } fails { std.sys.IoError } {
     true
 }
 
+/// What `up` remembers from one start of the server to the next.
+struct Supervision {
+    /// The release that is about to start was deployed just now.
+    deployed: bool = false,
+    /// Some server has worked since `up` started, so the port and the like are fine.
+    worked: bool = false,
+    /// Ends in a row that nobody asked for.
+    crashes: u64 = 0,
+}
+
+enum AfterServer { Again, Later { ms: u64 }, RollBack, GiveUp }
+
+/// What to do once a server has ended. `healthy`: it has answered; `ran_ms`: for how long it ran.
+fn Supervision.after(mut s: Supervision, healthy: bool, wants_restart: bool, ran_ms: u64) -> AfterServer {
+    let deployed = s.deployed
+    s.deployed = false
+    s.worked = s.worked || healthy
+    if wants_restart {
+        s.crashes = 0
+        return .Again
+    }
+    if !healthy && deployed { return .RollBack }
+    if !s.worked { return .GiveUp }
+    // One slow or failed start is no reason to give up what worked before.
+    s.crashes = if healthy && ran_ms > 60000 { 1 } else { s.crashes + 1 }
+    .Later { ms: std.num.min(1000 * (1u64 << std.num.min(s.crashes - 1, 6)), 60000) }
+}
+
 /// Runs the current release until it stops. True: start again; false: we were told to quit.
 ///
 /// The Claude service gets a new port each time and the old one finishes its open turns before
 /// it exits, so a turn that deploys keeps its connection.
-fn run_release(signals: std.sys.SignalWatcher, p: u16, after_deploy: bool) -> bool needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } {
+fn run_release(signals: std.sys.SignalWatcher, p: u16, mut s: Supervision) -> bool needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } {
     set_setting("restart", "")?
     let exe = current_exe()?
     let claude_port = free_port()?
@@ -246,14 +274,22 @@ fn run_release(signals: std.sys.SignalWatcher, p: u16, after_deploy: bool) -> bo
         }
     }
     if quit { return false }
-    if !healthy && after_deploy {
-        std.sys.Stdio.eprintln("pleico: the new release is not healthy; rolling back")
-        if !roll_back()? { fail Fault { message: "the server does not start, and there is no release to go back to" } }
-    } else if !healthy {
-        fail Fault { message: "the server does not start; is port $p in use?" }
-    } else if !wants_restart {
-        std.sys.Stdio.eprintln("pleico: the server stopped unexpectedly; starting it again")
-        std.sys.Clock.sleep(std.time.millis(1000))
+    let next = s.after(healthy, wants_restart, now_ms() - started)
+    match next {
+        .Again => {}
+        .Later { ms } => {
+            std.sys.Stdio.eprintln("pleico: ${if healthy { "the server stopped unexpectedly" } else { "the server did not start" }}; starting it again")
+            // Told to quit meanwhile, it does.
+            for _ in 0..ms / 100 {
+                if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { return false }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+        }
+        .RollBack => {
+            std.sys.Stdio.eprintln("pleico: the new release is not healthy; rolling back")
+            if !roll_back()? { fail Fault { message: "the server does not start, and there is no release to go back to" } }
+        }
+        .GiveUp => fail Fault { message: "the server does not start; is port $p in use?" },
     }
     true
 }
@@ -279,10 +315,10 @@ fn up() -> u8 needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } 
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
     let release = std.sys.Fs.read_link(std.path.join(releases_dir(), "current")) ?? ""
-    let deployed = false
-    while run_release(signals, p, deployed)? {
+    let s = Supervision {}
+    while run_release(signals, p, mut s)? {
         let now = std.sys.Fs.read_link(std.path.join(releases_dir(), "current")) ?? ""
-        deployed = now != release
+        s.deployed = now != release
         release = now
     }
     0
@@ -353,4 +389,22 @@ pub fn main() -> u8 {
             _ => 1,
         }
     }
+}
+
+test "after the server has ended" {
+    let s = Supervision {}
+    // The first start fails: something is wrong here that starting again won't cure.
+    assert s.after(false, false, 100) is .GiveUp
+    assert s.after(true, true, 100) is .Again
+    // It worked before, so it is tried again, ever later.
+    assert s.after(false, false, 15000) is .Later { ms } && ms == 1000
+    assert s.after(true, false, 500) is .Later { ms } && ms == 2000
+    for _ in 0..20 { let _ = s.after(true, false, 500) }
+    assert s.after(true, false, 500) is .Later { ms } && ms == 60000
+    assert s.after(true, false, 90000) is .Later { ms } && ms == 1000
+    // Only a release that was just deployed is rolled back, and one that asks for a restart at once isn't broken.
+    s.deployed = true
+    assert s.after(false, false, 100) is .RollBack && s.after(false, false, 100) is .Later { .. }
+    s.deployed = true
+    assert s.after(false, true, 100) is .Again && !s.deployed
 }

@@ -1,0 +1,97 @@
+/// Runs: one for each time that a trigger's script, a sync, or the merge of a persistent worktree is due.
+/// Each has a process of its own, `pleico automation ID`. This is their state machine: the database
+/// works out the phase (migration 15), and only `advance_run` changes what it is made from.
+///
+///   queued    waits for the server to start it
+///   waiting   needs a lock that is busy
+///   running   its process is at work, or is about to be
+///   done, failed
+namespace pleico
+
+@derive(sql.Row)
+struct AutomationRun { id: str, project: str, kind: str, name: str, input: str, started: u64, ended: u64, error: str, output: str, watch: bool, waits: str, waits_since: u64, phase: str }
+
+enum RunMove {
+    Start,
+    /// Somebody else took a lock in between, so it hasn't started after all.
+    Yield,
+    Wait { locks: Vec<WantedLock> },
+    /// Also from the queue, when it can't or needn't start.
+    End { error: str, output: str },
+}
+
+/// Isn't over.
+fn run_open() -> sql.Query { sql"phase IN ('queued', 'waiting', 'running')" }
+
+/// Makes a move, in one statement. False: the run isn't in a phase that allows it, and nothing has changed.
+fn advance_run(id: str, m: RunMove) -> bool needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
+    let (from, columns) = match m {
+        .Start => (sql"phase IN ('queued', 'waiting')", sql"started = ${now_ms()}"),
+        .Yield => (sql"phase = 'running'", sql"started = 0"),
+        .Wait { locks } => (run_open(), sql"started = 0, waits = ${std.json.encode(locks)}, waits_since = CASE waits_since WHEN 0 THEN ${now_ms()} ELSE waits_since END"),
+        .End { error, output } => (run_open(), sql"ended = ${now_ms()}, input = '', error = ${clip(error, 2000)}, output = ${clip(output, 20000)}"),
+    }
+    change(sql"UPDATE automation_runs SET $columns WHERE id = $id AND ($from)")? > 0
+}
+
+fn open_runs(kind: str, project: str, name: str) -> i64 needs { sql.Db } fails { std.sys.IoError } {
+    number_of(sql"SELECT count(*) AS value FROM automation_runs WHERE ${run_open()} AND kind = $kind AND project = $project AND name = $name")?
+}
+
+fn add_run(kind: str, project: str, name: str, input: str, watch: bool) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let id = new_id("u")?
+    let _ = change(sql"INSERT INTO automation_runs (id, project, kind, name, input, watch) VALUES ($id, $project, $kind, $name, $input, $watch)")?
+    id
+}
+
+fn read_run(id: str) -> AutomationRun needs { sql.Db } fails { std.sys.IoError, Fault } { row<AutomationRun>(sql"SELECT * FROM automation_runs WHERE id = $id")? ?? fail Fault { message: "there is no run $id" } }
+
+/// Keeps how a run went, and the 20 latest of its kind.
+fn end_run(r: AutomationRun, error: str, output: str) needs { World } fails { std.sys.IoError } {
+    if !advance_run(r.id, .End { error: error.clone(), output: output.clone() })? { return }
+    free_run_locks(r.id)?
+    let _ = change(sql"DELETE FROM automation_runs WHERE kind = ${r.kind} AND project = ${r.project} AND name = ${r.name} AND ended > 0 AND id NOT IN (SELECT id FROM automation_runs WHERE kind = ${r.kind} AND project = ${r.project} AND name = ${r.name} ORDER BY id DESC LIMIT 20)")?
+}
+
+/// Forgets what hasn't started, because what it is for was switched off. What runs goes on.
+fn drop_queued(kind: str, project: str, name: str) needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"DELETE FROM automation_runs WHERE phase IN ('queued', 'waiting') AND kind = $kind AND project = $project AND name = $name")? }
+
+/// The locks a run waits for; empty if it doesn't.
+fn waits_words(r: AutomationRun) -> str {
+    if r.phase != "waiting" { return "" }
+    std.text.join((std.json.decode<Vec<WantedLock>>(r.waits) ?? []).map({ l => lock_label(l.project, l.name, l.shared) }), ", ")
+}
+
+test "every move of a run from every phase" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+        migrate()?
+        let _ = change(sql"INSERT INTO projects (id, name, folder) VALUES ('p', 'P', '/')")?
+        let phases: Vec<(str, sql.Query)> = [
+            ("queued", sql"started = 0"), ("waiting", sql"waits = '[]'"), ("running", sql"started = 5"), ("done", sql"started = 5, ended = 6"), ("failed", sql"started = 5, ended = 6, error = 'x'"),
+        ]
+        // The phase after the move, in the order above. "-": not allowed.
+        let table: Vec<(RunMove, str)> = [
+            (.Start, "running running - - -"),
+            (.Yield, "- - queued - -"),
+            (.Wait { locks: [] }, "waiting waiting waiting - -"),
+            (.End { error: "", output: "" }, "done done done - -"),
+            (.End { error: "x", output: "" }, "failed failed failed - -"),
+        ]
+        for (m, row) in table {
+            let want = row.split(" ")
+            for i in 0..phases.len() {
+                let _ = change(sql"DELETE FROM automation_runs")?
+                let _ = change(sql"INSERT INTO automation_runs (id, project, kind, name) VALUES ('u1', 'p', 'trigger', 't')")?
+                let _ = change(sql"UPDATE automation_runs SET ${phases[i].1} WHERE id = 'u1'")?
+                assert read_run("u1")?.phase == phases[i].0
+                let moved = advance_run("u1", m)?
+                assert moved == (want[i] != "-") && read_run("u1")?.phase == (if moved { want[i].clone() } else { phases[i].0.clone() })
+            }
+        }
+        // One that waited and lost the race for its lock goes on waiting, and since when it did.
+        let _ = change(sql"UPDATE automation_runs SET started = 0, ended = 0, error = '', waits = '[]', waits_since = 7 WHERE id = 'u1'")?
+        assert advance_run("u1", .Start)? && advance_run("u1", .Yield)? && read_run("u1")?.phase == "waiting" && advance_run("u1", .Wait { locks: [] })? && read_run("u1")?.waits_since == 7
+        drop_queued("trigger", "p", "t")?
+        assert open_runs("trigger", "p", "t")? == 0
+    }
+}

@@ -149,7 +149,7 @@ function showSecret(box, project, t, { secret }, send) {
   box.querySelector("div").append(s);
 }
 
-const STATUS = { ok: "in sync", waiting: "waits", skipped: "skipped", fixing: "a task is at it", stuck: "stuck", error: "failed" };
+const STATUS = { ok: "in sync", waiting: "waits for a lock", waiting: "waits", skipped: "skipped", fixing: "a task is at it", stuck: "stuck", error: "failed" };
 
 function drawSync(project, { settings: s, branch, problem, running }) {
   const name = s.place ? `Worktree ${s.place}` : "Folder", bad = s.status === "error" || s.status === "stuck";

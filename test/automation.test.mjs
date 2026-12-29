@@ -316,6 +316,19 @@ test("webhooks", async (t) => {
     assert.equal((await call("plain", { "x-gitlab-token": fresh }, body)).status, 409);
   });
 
+  await t.test("calls that wait when it is switched off start nothing", async () => {
+    await x.save({ mode: "webhook", every: "", script: 'echo x >> begun; while ! test -e go-on; do sleep 0.05; done; echo \'{"key":"slow","vars":{}}\'' }, "slow");
+    const { secret } = await x.act("secret", "slow");
+    for (let i = 0; i < 3; i++) assert.equal((await call("slow", { authorization: `Bearer ${secret}`, "x-request-id": `r${i}` }, body)).status, 202);
+    const begun = () => { try { return readFileSync(path.join(x.s.workspace, "begun"), "utf8"); } catch { return ""; } };
+    await wait("the first one", begun);
+    await x.act("off", "slow");
+    writeFileSync(path.join(x.s.workspace, "go-on"), "");
+    await wait("its end", async () => (await x.runs("slow")).every((r) => r.ended));
+    await sleep(1200);
+    assert.deepEqual([begun(), (await x.runs("slow")).length], ["x\n", 1]);
+  });
+
   await t.test("a script gets the call without what let it in", async () => {
     const s = (await x.act("secret", "filter")).secret;
     assert.equal((await call("filter", { authorization: `Bearer ${s}`, "x-kind": "build" }, "not json")).status, 202);

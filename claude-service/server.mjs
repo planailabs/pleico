@@ -63,6 +63,25 @@ async function readJson(req) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
+/**
+ * What the SDK's messages say about how a turn went. It recovers from much by itself, so only what comes
+ * after the last sound reply counts. kind: "" | limit | full | cut; `failure` is empty once it ended well.
+ */
+export function follow(state, m) {
+  const sound = { ...state, kind: "", until: 0 };
+  if (m.type === "rate_limit_event") return m.rate_limit_info.status === "rejected" ? { ...state, kind: "limit", until: (m.rate_limit_info.resetsAt ?? 0) * 1000 } : state.kind === "limit" ? sound : state;
+  if (m.type === "assistant") {
+    if (!m.error) return sound;
+    if (m.error === "max_output_tokens") return { ...sound, kind: "cut" };
+    return ["rate_limit", "overloaded"].includes(m.error) ? { ...state, kind: "limit" } : sound;
+  }
+  if (m.type === "result") {
+    const failure = m.subtype === "success" && !m.is_error ? "" : (m.result ?? m.errors?.join("; ") ?? m.subtype);
+    return { ...state, failure, ...(m.terminal_reason === "prompt_too_long" && { kind: "full", until: 0 }) };
+  }
+  return state;
+}
+
 export function createService({ token, query = sdkQuery, claudePath = findClaude, mcp, push }) {
   const pending = new Map();
   let open = 0;
@@ -125,19 +144,17 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
       if (ask.session) options.resume = ask.session;
       if (ask.session && ask.noCalls) options.forkSession = true;
 
-      let failure = "Claude ended without a result.", thought = false, kind = "", until = 0, cut = false;
+      let state = { failure: "Claude ended without a result.", kind: "", until: 0 }, thought = false;
       for await (const m of query({ prompt: ask.prompt, options })) {
+        state = follow(state, m);
         if (m.type === "system" && m.subtype === "init") send("session", { id: m.session_id });
         else if (m.type === "stream_event" && m.event.type === "content_block_delta" && m.event.delta.type === "text_delta") send("text", { text: m.event.delta.text });
         else if (m.type === "stream_event" && m.event.type === "content_block_start" && m.event.content_block.type === "thinking") { if (thought) send("thinking", { text: "\n\n" }); }
         else if (m.type === "stream_event" && m.event.type === "content_block_delta" && m.event.delta.type === "thinking_delta") { if (m.event.delta.thinking) { thought = true; send("thinking", { text: m.event.delta.thinking }); } }
-        else if (m.type === "rate_limit_event") { if (m.rate_limit_info.status === "rejected") { kind = "limit"; until = (m.rate_limit_info.resetsAt ?? 0) * 1000; } else if (kind === "limit") { kind = ""; until = 0; } }
-        else if (m.type === "assistant" && m.error) { if (m.error === "max_output_tokens") cut = true; else if (["rate_limit", "overloaded"].includes(m.error)) kind = "limit"; }
-        else if (m.type === "assistant" && m.message.usage) send("usage", { tokens: contextTokens(m.message.usage) });
-        else if (m.type === "result") { if (m.terminal_reason === "prompt_too_long") kind = "full"; failure = m.subtype === "success" && !m.is_error ? "" : (m.result ?? m.errors?.join("; ") ?? m.subtype); }
+        else if (m.type === "assistant" && m.message?.usage) send("usage", { tokens: contextTokens(m.message.usage) });
       }
-      if (cut) send("done", { cut });
-      else if (failure) send("failed", { message: failure, kind, until });
+      if (state.kind === "cut") send("done", { cut: true });
+      else if (state.failure) send("failed", { message: state.failure, kind: state.kind, until: state.until });
       else send("done", {});
     } catch (e) {
       if (!res.destroyed) send("failed", { message: String(e?.message ?? e) });

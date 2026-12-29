@@ -178,10 +178,11 @@ fn act_on_trigger(a: TriggerAction) -> str needs { World } fails { Fault, std.sy
     let t = read_trigger(a.project, a.name)?
     match a.action {
         "run" => { let _ = run_now(t)? }
-        "on" => set_trigger(t, sql"enabled = 1, failures = 0, ends = 0, repair = '', problem = '', next_run = ${first_poll(trigger_def(t)?)?}")?,
+        "on" => advance_trigger(t, .On { next: first_poll(trigger_def(t)?)? })?,
         "off" => {
-            set_trigger(t, sql"enabled = 0")?
-            drop_waiting("trigger", t.project, t.name)?
+            advance_trigger(t, .Off)?
+            // Such as calls of a webhook, which were let in while it was on.
+            drop_queued("trigger", t.project, t.name)?
         }
         "repo" | "db" => move_trigger(read_project(t.project)?, t.name, a.action)?,
         "allow" => approve_trigger(t, a.hash)?,
@@ -230,8 +231,8 @@ const RUNS_AT_ONCE: i64 = 8
 /// Starts waiting runs, one at a time for each trigger, sync or worktree. Scripts that watch have no
 /// end, so they don't count, and neither does what waits for a lock.
 fn start_runs() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
-    let room = RUNS_AT_ONCE - number_of(sql"SELECT count(*) AS value FROM automation_runs WHERE ended = 0 AND started > 0 AND watch = 0")?
-    for r in rows<AutomationRun>(sql"SELECT * FROM automation_runs WHERE id IN (SELECT min(id) FROM automation_runs r WHERE ended = 0 AND started = 0 AND NOT EXISTS (SELECT 1 FROM automation_runs o WHERE o.ended = 0 AND o.started > 0 AND o.project = r.project AND o.kind = r.kind AND o.name = r.name) GROUP BY project, kind, name) ORDER BY id")? {
+    let room = RUNS_AT_ONCE - number_of(sql"SELECT count(*) AS value FROM automation_runs WHERE phase = 'running' AND watch = 0")?
+    for r in rows<AutomationRun>(sql"SELECT * FROM automation_runs WHERE id IN (SELECT min(id) FROM automation_runs r WHERE phase IN ('queued', 'waiting') AND NOT EXISTS (SELECT 1 FROM automation_runs o WHERE o.phase = 'running' AND o.project = r.project AND o.kind = r.kind AND o.name = r.name) GROUP BY project, kind, name) ORDER BY id")? {
         if room < 1 && !r.watch { continue }
         let may = try { may_run(r)? } catch {
             Fault { message, .. } => {
@@ -273,27 +274,26 @@ fn may_run(r: AutomationRun) -> bool needs { World } fails { Fault, std.sys.IoEr
     let n = needs_of(r)?
     let busy = who_holds(r.id, n.locks)?
     if busy.is_empty() {
-        if change(sql"UPDATE automation_runs SET started = ${now_ms()} WHERE id = ${r.id} AND started = 0")? == 0 { return false }
+        if !advance_run(r.id, .Start)? { return false }
         if take_run_locks(r.id, title_of(r.id)?, n.locks)? { return true }
         // Somebody was faster; look again at the next tick.
-        let _ = change(sql"UPDATE automation_runs SET started = 0 WHERE id = ${r.id}")?
+        let _ = advance_run(r.id, .Yield)?
         return false
     }
     let why = "it needs a lock that is busy: $busy"
     match n.on_busy {
         "wait" => {
-            if r.waits_since == 0 {
-                let _ = change(sql"UPDATE automation_runs SET waits = ${std.json.encode(n.locks)}, waits_since = ${now_ms()} WHERE id = ${r.id}")?
-                if r.kind == "sync" { let _ = change(sql"UPDATE syncs SET status = 'waiting', message = ${"Waits, because $why"} WHERE project = ${r.project} AND place = ${r.name}")? }
+            if r.phase == "queued" {
+                let _ = advance_run(r.id, .Wait { locks: n.locks.clone() })?
+                if r.kind == "sync" { advance_sync(r.project, r.name, .Wait { why: why.clone() })? }
             } else if n.longest_ms > 0 && now_ms() > r.waits_since + n.longest_ms { fail_run(r, "It waited ${n.longest_ms / 60000} minutes, but $why")? }
         }
         "skip" => {
             if r.kind == "sync" {
-                let s = find_sync(r.project, r.name)?
-                set_sync(s, "skipped", "The last round was skipped, because $why. The next one tries again.", s.fixer)?
+                advance_sync(r.project, r.name, .Skip { why: why.clone() })?
             } else {
                 let t = read_trigger(r.project, r.name)?
-                set_trigger(t, sql"next_run = ${next_poll(trigger_def(t)?, now_ms())?}")?
+                advance_trigger(t, .Skip { next: next_poll(trigger_def(t)?, now_ms())? })?
             }
             end_run(r, "", "Skipped, because $why")?
         }
@@ -308,34 +308,25 @@ fn may_run(r: AutomationRun) -> bool needs { World } fails { Fault, std.sys.IoEr
 
 fn title_of(run: str) -> str needs { sql.Db } fails { std.sys.IoError } { text_of(sql"SELECT ${run_title()} AS value FROM automation_runs r WHERE id = $run")? ?? "a run" }
 
-/// Forgets what waits for a lock, because it isn't wanted any more.
-fn drop_waiting(kind: str, project: str, name: str) needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"DELETE FROM automation_runs WHERE ended = 0 AND started = 0 AND waits <> '' AND kind = $kind AND project = $project AND name = $name")? }
-
-/// The locks a run waits for; empty if it doesn't.
-fn waits_words(r: AutomationRun) -> str {
-    if r.started > 0 || r.ended > 0 || r.waits.is_empty() { return "" }
-    std.text.join((std.json.decode<Vec<WantedLock>>(r.waits) ?? []).map({ l => lock_label(l.project, l.name, l.shared) }), ", ")
-}
-
 /// Notices runs whose process is gone without a word, and ends those that hang.
 fn collect_runs() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
-    for r in rows<AutomationRun>(sql"SELECT * FROM automation_runs WHERE ended = 0 AND started > 0")? {
+    for r in rows<AutomationRun>(sql"SELECT * FROM automation_runs WHERE phase = 'running'")? {
         if now_ms() < r.started + 5000 { continue }
         if is_locked(run_file(r.id, "lock")) {
             // A script has its own time limit; this is for git.
             if r.kind == "sync" && now_ms() > r.started + LONGEST_ROUND_MS { kill_noted(run_file(r.id, "pid"))? }
             continue
         }
-        // It may have ended between the two looks.
-        if read_run(r.id)?.ended > 0 { continue }
         fail_run(r, "The run ended unexpectedly or took too long.")?
         drop_run_files(r.id)?
     }
 }
 
 fn fail_run(r: AutomationRun, why: str) needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    // It may have ended since the caller looked, and must not count twice.
+    if !one_of(read_run(r.id)?.phase, ["queued", "waiting", "running"]) { return }
     if r.kind == "sync" {
-        if row<Sync>(sql"SELECT * FROM syncs WHERE project = ${r.project} AND place = ${r.name}")? is .Some(s) { set_sync(s, "error", why, if r.started == 0 { s.fixer.clone() } else { "" })? }
+        advance_sync(r.project, r.name, if r.phase == "running" { .Fail { why: why.clone() } } else { .Unstarted { why: why.clone() } })?
     } else if r.kind == "merge" {
         // Without a wait, whoever asked for it is told.
         if r.waits_since > 0 { notify("merge", "The worktree ${r.name} was not merged", why, "")? }
@@ -358,7 +349,7 @@ pub fn automation_main(id: str) -> u8 needs { World } fails { Fault, std.sys.IoE
         std.sys.Clock.sleep(std.time.millis(10))
     }
     let r = read_run(id)?
-    if r.ended > 0 { return 0 }
+    if r.phase != "running" { return 0 }
     let problem = try {
         if r.kind == "sync" { run_sync(r)? } else if r.kind == "merge" { run_merge(r)? } else { run_trigger(r)? }
         ""

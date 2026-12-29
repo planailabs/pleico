@@ -6,7 +6,7 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { sdkClient } from "../claude-service/fakes.mjs";
-import { anthropic, fakeProvider, isReview, sleep, start, startService, verdict } from "./helpers.mjs";
+import { anthropic, fakeProvider, pleico, isReview, sleep, start, startService, verdict } from "./helpers.mjs";
 
 const use = (name, input, id = "call-1") => anthropic({ tool: { id, name, input } });
 const answers = (body) => body.messages.filter((m) => m.role === "assistant").length;
@@ -35,7 +35,7 @@ async function setup(script, review = () => verdict("allow"), service = {}, chan
   const down = async () => { const gone = new Promise((r) => s.child.once("exit", r)); s.child.kill("SIGKILL"); await gone; };
   const up = async () => { s = await start({ ...env, PLEICO_DATA: state }); };
   const go = async () => (await s.post("/api/chats", { workspace, prompt: "go" })).id;
-  return { p, root, wait, task, until, db, group, jobs, runner, down, up, go, file, read, post: (...a) => s.post(...a) };
+  return { p, root, state, wait, task, until, db, group, jobs, runner, down, up, go, file, read, post: (...a) => s.post(...a) };
 }
 const results = (r) => r.events.filter((e) => e.kind === "tool_result");
 
@@ -89,6 +89,9 @@ test("a task goes on where its turn died", { concurrency: true }, async (t) => {
       const requests = async () => (await s.task(id)).events.filter((e) => e.kind === "approval_request");
       await s.wait("the second request", async () => (await requests()).length === 2);
       await s.until(id, "waiting");
+      // Nobody would hear an answer to the first one.
+      const open = JSON.parse((await pleico(s.state, ["api", "task_get", JSON.stringify({ task: id })])).out).requests;
+      assert.deepEqual(open.map((r) => r.id), [(await requests())[1].id]);
       await s.post(`/api/chats/${id}/decisions`, { id: (await requests())[1].id, decision: "allow", reason: "" });
       const r = await s.until(id, "done");
       assert.deepEqual([s.read("runs"), results(r).length, !!results(r)[0].error], ["x\n", 1, false]);

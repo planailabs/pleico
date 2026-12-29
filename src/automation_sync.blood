@@ -12,7 +12,7 @@ struct Sync {
     remote: str = "", branch: str = "",
     /// For the task that sorts things out.
     notes: str = "",
-    /// ok, skipped, fixing, stuck or error
+    /// See SyncMove.
     status: str = "", message: str = "", last_run: u64 = 0, last_ok: u64 = 0, fixer: str = "",
     /// What a round holds, with commas, and what happens when that is busy: wait, skip (the usual) or fail.
     locks: str = "", on_busy: str = "",
@@ -43,7 +43,10 @@ fn save_sync(s: Sync) needs { World } fails { Fault, std.sys.IoError } {
     check_sync(s)?
     let _ = branch_of(sync_folder(project, s.place)?)?
     let _ = change(sql"INSERT INTO syncs (project, place, enabled, every, strategy, remote, branch, notes, locks, on_busy) VALUES (${s.project}, ${s.place}, ${s.enabled}, ${s.every}, ${s.strategy}, ${s.remote}, ${s.branch}, ${s.notes}, ${s.locks}, ${s.on_busy}) ON CONFLICT (project, place) DO UPDATE SET enabled = excluded.enabled, every = excluded.every, strategy = excluded.strategy, remote = excluded.remote, branch = excluded.branch, notes = excluded.notes, locks = excluded.locks, on_busy = excluded.on_busy")?
-    if !s.enabled { drop_waiting("sync", s.project, s.place)? }
+    if !s.enabled {
+        drop_queued("sync", s.project, s.place)?
+        advance_sync(s.project, s.place, .Forget)?
+    }
 }
 
 fn sync_folder(project: Project, place: str) -> str needs { sql.Db } fails { std.sys.IoError, Fault } { if place.is_empty() { project.folder.clone() } else { find_worktree(project.id, place)?.path } }
@@ -146,8 +149,40 @@ fn sync_round(dir: str, s: Sync) -> Round needs { World } fails { std.sys.IoErro
 
 fn find_sync(project: str, place: str) -> Sync needs { sql.Db } fails { std.sys.IoError, Fault } { row<Sync>(sql"SELECT * FROM syncs WHERE project = $project AND place = $place")? ?? fail Fault { message: "there are no sync settings for this place yet; save them first" } }
 
-fn set_sync(s: Sync, status: str, message: str, fixer: str) needs { World } fails { std.sys.IoError } {
-    let _ = change(sql"UPDATE syncs SET status = $status, message = ${clip(message, 3000)}, fixer = $fixer, last_run = ${now_ms()}, last_ok = CASE $status WHEN 'ok' THEN ${now_ms()} ELSE last_ok END WHERE project = ${s.project} AND place = ${s.place}")?
+/// How a sync stands, and what changes that. The fixer is the task that was started because of trouble;
+/// while one is named, the next round that finds the same trouble doesn't start another.
+///
+///   (empty)   no round yet
+///   waiting   a round needs a lock that is busy
+///   ok, skipped, error
+///   fixing    a task is at it; a round follows as soon as that is over
+///   stuck     the task didn't solve it, so no more rounds until the user asks for one
+enum SyncMove {
+    Wait { why: str },
+    /// The round that waited isn't wanted any more.
+    Forget,
+    Skip { why: str },
+    Finish { text: str },
+    Fail { why: str },
+    /// It failed before it looked at anything, so the fixer's work hasn't been judged.
+    Unstarted { why: str },
+    Fix { task: str, why: str },
+    GiveUp { why: str },
+}
+
+fn advance_sync(project: str, place: str, m: SyncMove) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
+    let now = now_ms()
+    let columns = match m {
+        .Wait { why } => sql"status = 'waiting', message = ${"Waits, because $why"}",
+        .Forget => sql"status = CASE status WHEN 'waiting' THEN '' ELSE status END, message = CASE status WHEN 'waiting' THEN '' ELSE message END",
+        .Skip { why } => sql"status = 'skipped', message = ${"The last round was skipped, because $why. The next one tries again."}, last_run = $now",
+        .Finish { text } => sql"status = 'ok', message = $text, fixer = '', last_run = $now, last_ok = $now",
+        .Fail { why } => sql"status = 'error', message = ${clip(why, 3000)}, fixer = '', last_run = $now",
+        .Unstarted { why } => sql"status = 'error', message = ${clip(why, 3000)}, last_run = $now",
+        .Fix { task, why } => sql"status = 'fixing', message = ${clip(why, 3000)}, fixer = $task, last_run = $now",
+        .GiveUp { why } => sql"status = 'stuck', message = ${clip(why, 3000)}, fixer = '', last_run = $now",
+    }
+    let _ = change(sql"UPDATE syncs SET $columns WHERE project = $project AND place = $place")?
 }
 
 fn is_over(task: str) -> bool needs { sql.Db } fails { std.sys.IoError } { number_of(sql"SELECT count(*) AS value FROM tasks WHERE id = $task AND ${unfinished()}")? == 0 }
@@ -160,24 +195,24 @@ fn run_sync(r: AutomationRun) needs { World } fails { Fault, std.sys.IoError, st
     let file = apply_sync_file(mut s, dir)
     let at_work = number_of(sql"SELECT count(*) AS value FROM tasks WHERE workspace = $dir AND parent IS NULL AND ${unfinished()}")?
     if at_work > 0 {
-        set_sync(s, "skipped", "$at_work tasks work there or are paused; the next round tries again.", "")?
+        advance_sync(s.project, s.place, .Skip { why: "$at_work tasks work there or are paused" })?
         return end_run(r, "", "skipped")?
     }
     let result = try { sync_round(dir, s)? } catch { Fault { message, .. } => Round.Failed { text: message }, _ => ? }
     let needs_task = match result {
         .Fine { text } => {
-            set_sync(s, "ok", text, "")?
+            advance_sync(s.project, s.place, .Finish { text: text.clone() })?
             return end_run(r, "", text)?
         }
         .Failed { text } => {
-            set_sync(s, "error", text, "")?
+            advance_sync(s.project, s.place, .Fail { why: text.clone() })?
             return end_run(r, text, "")?
         }
         .Conflict { how, text } => ("The $how stopped on conflicts. Resolve them so that both sides keep what they meant, finish the $how, and run the tests that bear on it. If it can't be resolved sensibly, abort it and say why.", text.clone()),
         .Dirty { text } => ("There are uncommitted changes, and no task works there. Commit what belongs to the branch, remove what is junk, stash what you can't tell, and say what you did.", text.clone()),
     }
     if !s.fixer.is_empty() {
-        set_sync(s, "stuck", "Task ${s.fixer} ended, but the checkout still isn't clean. Sync again once it is, or to have another task try.", "")?
+        advance_sync(s.project, s.place, .GiveUp { why: "Task ${s.fixer} ended, but the checkout still isn't clean. Sync again once it is, or to have another task try." })?
         return end_run(r, "stuck", needs_task.1)?
     }
     let messages: Vec<Message> = [Message { text: if s.notes.trim().is_empty() { SYNC_WISH.clone() } else { "$SYNC_WISH\n\n${s.notes.trim()}" } }]
@@ -185,11 +220,11 @@ fn run_sync(r: AutomationRun) needs { World } fails { Fault, std.sys.IoError, st
     let kind = if read_config()?.kind("code").name.is_empty() { "" } else { "code" }
     try {
         let id = start_from(NewTask { project: project.id.clone(), worktree: s.place.clone(), kind, title: "Sync ${if s.place.is_empty() { project.name.clone() } else { s.place.clone() }} with its remote" }, "git-sync:${project.id}/${s.place}", messages)?
-        set_sync(s, "fixing", "Task $id sorts it out. ${needs_task.0}", id)?
+        advance_sync(s.project, s.place, .Fix { task: id.clone(), why: "Task $id sorts it out. ${needs_task.0}" })?
         end_run(r, "", "started task $id")?
     } catch {
         Fault { message, .. } => {
-            set_sync(s, "error", "It needs a task, which didn't start: $message", "")?
+            advance_sync(s.project, s.place, .Fail { why: "It needs a task, which didn't start: $message" })?
             end_run(r, message, "")?
         }
         _ => ?,
@@ -248,5 +283,27 @@ test "a file in the repository can say how, not whether or where to" {
             let g = apply_sync_file(mut t, "/w")
             assert g.problem.contains("ignored") && t.strategy == "rebase" && !t.enabled && t.remote.is_empty() && t.every == "15m"
         }
+    }
+}
+
+test "what each move makes of a sync and its fixer" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+        migrate()?
+        let _ = change(sql"INSERT INTO projects (id, name, folder) VALUES ('p', 'P', '/')")?
+        let table: Vec<(SyncMove, str, str)> = [
+            (.Wait { why: "x" }, "waiting", "c1"), (.Forget, "", "c1"), (.Skip { why: "x" }, "skipped", "c1"), (.Unstarted { why: "x" }, "error", "c1"),
+            (.Finish { text: "x" }, "ok", ""), (.Fail { why: "x" }, "error", ""), (.Fix { task: "c2", why: "x" }, "fixing", "c2"), (.GiveUp { why: "x" }, "stuck", ""),
+        ]
+        for (m, status, fixer) in table {
+            let _ = change(sql"DELETE FROM syncs")?
+            let _ = change(sql"INSERT INTO syncs (project, place, every, strategy, status, fixer) VALUES ('p', '', '15m', 'rebase', 'waiting', 'c1')")?
+            advance_sync("p", "", m)?
+            let s = find_sync("p", "")?
+            assert s.status == status && s.fixer == fixer && (s.last_ok > 0) == (status == "ok")
+        }
+        // Only what waits is forgotten.
+        let _ = change(sql"UPDATE syncs SET status = 'stuck'")?
+        advance_sync("p", "", .Forget)?
+        assert find_sync("p", "")?.status == "stuck"
     }
 }

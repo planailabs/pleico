@@ -48,6 +48,32 @@ pub const INTERRUPTED: str = "interrupted"
 
 const CUT_OFF: str = "Command interrupted: pleico or the computer stopped in the middle of it, so it may have run in part. Look what it has done before you run it again."
 
+/// Who hears of the end of a job. A task that waits for a command gets its result; for one in the
+/// background there is a message, unless the task is looking (`seen`). The end and these flags change in
+/// single statements, so that the end can't fall between two of them and be told to nobody.
+enum JobMove {
+    /// Nobody waits for it any more, so its end becomes a message.
+    Detach,
+    /// Somebody waits for its end, or has caused it.
+    Watch,
+    Unwatch,
+    End { how: str },
+}
+
+/// False: it has ended already, and nothing has changed.
+fn advance_job(id: str, m: JobMove) -> bool needs { sql.Db } fails { std.sys.IoError } {
+    let columns = match m {
+        .Detach => sql"background = 1",
+        .Watch => sql"seen = 1",
+        .Unwatch => sql"seen = 0",
+        .End { how } => sql"ended = $how",
+    }
+    change(sql"UPDATE jobs SET $columns WHERE id = $id AND ended = ''")? > 0
+}
+
+/// Whether the task has to be told of the end of a job.
+fn end_is_news(j: Job) -> bool { j.background && !j.personal && !j.seen }
+
 /// `running`, or how it ended.
 pub fn job_state(j: Job) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !j.ended.is_empty() { return j.ended.clone() }
@@ -154,8 +180,7 @@ pub fn job_main(id: str) -> u8 needs { World, pty.PtySys, std.os.Libc } fails { 
     let cmd = project_shell(project, scratch_dir(j.chat), j.cwd, j.script, j.devshell) catch {
         Fault { message, .. } => {
             std.sys.write_text(job_log(id), message)?
-            set_job(id, sql"ended = 'not started'")?
-            if j.background && !j.personal { post_message(j.chat, "Job \"${j.name}\" ($id) could not start: $message", "job:$id")? }
+            if advance_job(id, .End { how: "not started" })? && end_is_news(read_job(id)?) { post_message(j.chat, "Job \"${j.name}\" ($id) could not start: $message", "job:$id")? }
             return 1
         }
         _ => ?
@@ -170,11 +195,11 @@ pub fn job_main(id: str) -> u8 needs { World, pty.PtySys, std.os.Libc } fails { 
     let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; exec \"$$@\"", "bash", run_file(id, "pid"), cmd.program.clone()]
     for a in cmd.args { args.push(a.clone()) }
     let how = if j.terminal { run_terminal(id, j, cmd, args)? } else { run_command(id, cmd, args)? }
-    // `lost_jobs` may have been faster, if this process was asleep.
-    set_job(id, sql"ended = $how")?
+    // `lost_jobs` was faster if this process was asleep, and has told the task.
+    let first = advance_job(id, .End { how: how.clone() })?
     for f in ["pid", "lock", "log"] { forget(run_file(id, f))? }
     let now = read_job(id)?
-    if now.personal || !now.background || now.seen { return 0 }
+    if !first || !end_is_news(now) { return 0 }
     let what = if j.terminal { "Terminal" } else { "Job" }
     post_message(j.chat, "$what \"${j.name}\" ($id) ended: $how. The end of its output:\n\n${clip(job_output(id, j.project, 4000)?, 3000)}", "job:$id") catch { Fault { .. } => return 0, _ => ? }
     0
@@ -349,13 +374,19 @@ pub fn await_job(chat: str, id: str, project: Project, timeout_s: u64) -> (bool,
     while true {
         let j = read_job(id)?
         let state = job_state(j)
+        // It may have ended well after it was read here, and only then let go of its lock.
+        if state == INTERRUPTED && j.ended.is_empty() {
+            let _ = advance_job(id, .End { how: INTERRUPTED })?
+            continue
+        }
         if state != "running" {
             let out = job_output(id, project.id, 20000000)?
             return (state == "exit status 0", "${keep_result(chat, out, 30000)?}\n[${if state == INTERRUPTED { CUT_OFF } else { state }}]")
         }
         let moved = j.background
         if moved || now_ms() > end {
-            set_job(id, sql"background = 1")?
+            // It ended in this very moment, so there is a result after all.
+            if !moved && !advance_job(id, .Detach)? { continue }
             let why = if moved { "The user moved it to the background; it may be stuck or waiting for input" } else { "It is still running after $timeout_s seconds and goes on in the background" }
             return (true, "$why, as job $id. job_output, job_wait, job_input and job_kill take it from here, and its end comes as a message. So far:\n\n${clip(job_output(id, project.id, 20000)?, 10000)}")
         }
@@ -383,12 +414,12 @@ pub fn job_wait(chat: str, id: str, timeout_s: u64) -> str needs { World } fails
     let _ = own_job(chat, id)?
     let end = now_ms() + std.num.clamp(timeout_s, 1, 86400) * 1000
     // Whoever waits for the end needn't be told of it again.
-    set_job(id, sql"seen = 1")?
+    let _ = advance_job(id, .Watch)?
     while now_ms() < end && job_state(read_job(id)?) == "running" {
         if user_wrote(chat)? { break }
         std.sys.Clock.sleep(std.time.millis(200))
     }
-    if job_state(read_job(id)?) == "running" { set_job(id, sql"seen = 0")? }
+    let _ = advance_job(id, .Unwatch)?
     for x in read_inbox(chat)? { if x.1.from == "job:$id" { drop_message(x.0)? } }
     job_read(chat, id, "", 200)?
 }
@@ -415,9 +446,9 @@ pub fn terminal_open(chat: str, workspace: str, project: Project, script: str, r
 /// Notices jobs whose runner is gone, and tells their tasks. Nobody else would: the runner is who does.
 pub fn lost_jobs() needs { World } fails { Fault, std.sys.IoError } {
     for j in rows<Job>(sql"SELECT * FROM jobs WHERE ended = ''")? {
-        if job_state(j) != INTERRUPTED || change(sql"UPDATE jobs SET ended = $INTERRUPTED WHERE id = ${j.id} AND ended = ''")? == 0 { continue }
+        if job_state(j) != INTERRUPTED || !advance_job(j.id, .End { how: INTERRUPTED })? { continue }
         // Whoever waits for it sees that itself.
-        if j.personal || !j.background || j.seen { continue }
+        if !end_is_news(read_job(j.id)?) { continue }
         post_message(j.chat, "${if j.terminal { "Terminal" } else { "Job" }} \"${j.name}\" (${j.id}): $CUT_OFF The end of its output:\n\n${clip(job_output(j.id, j.project, 4000)?, 3000)}", "job:${j.id}") catch { Fault { .. } => {}, _ => ? }
     }
 }
@@ -443,5 +474,23 @@ test "a screen is what is left after all the escapes" {
         put("/d/jobs/j1.log", "one\r\ntwo\u{1b}[1A\rONE\u{1b}[31m!")?
         let s = screen_of("j1", Job { chat: "", name: "", script: "", cwd: "", rows: 5, cols: 20 }, 0)?
         assert s.text.starts_with("ONE!\ntwo") && s.row == 0 && s.col == 4
+    }
+}
+
+test "the end of a job is told once, or is the result" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+        migrate()?
+        let _ = change(sql"INSERT INTO tasks (id, title, workspace, created) VALUES ('c1', 'T', '/', 1)")?
+        let fresh = sql"INSERT INTO jobs (id, task, name, script, cwd, created) VALUES ('j1', 'c1', 'n', 's', '/', 1)"
+        let _ = change(fresh)?
+        // Ended first: it can't go to the background any more, so whoever waits takes the result.
+        assert advance_job("j1", .End { how: "exit status 0" })? && !advance_job("j1", .Detach)? && !end_is_news(read_job("j1")?) && !advance_job("j1", .End { how: "x" })?
+        let _ = change(sql"DELETE FROM jobs")?
+        let _ = change(fresh)?
+        // Detached first: the end is news.
+        assert advance_job("j1", .Detach)? && advance_job("j1", .End { how: "exit status 0" })? && end_is_news(read_job("j1")?)
+        let _ = change(sql"DELETE FROM jobs")?
+        let _ = change(fresh)?
+        assert advance_job("j1", .Detach)? && advance_job("j1", .Watch)? && advance_job("j1", .End { how: "exit status 0" })? && !advance_job("j1", .Unwatch)? && !end_is_news(read_job("j1")?)
     }
 }

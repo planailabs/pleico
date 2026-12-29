@@ -299,6 +299,21 @@ ALTER TABLE tasks ADD COLUMN crashes INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE tasks ADD COLUMN crashed_at INTEGER NOT NULL DEFAULT 0;
 "#
 
+const MACHINES: str = r#"
+-- What a run is doing (automation_run.blood) and how a trigger stands (automation_trigger.blood).
+ALTER TABLE automation_runs ADD COLUMN phase TEXT GENERATED ALWAYS AS (CASE
+    WHEN ended > 0 AND error <> '' THEN 'failed'
+    WHEN ended > 0 THEN 'done'
+    WHEN started > 0 THEN 'running'
+    WHEN waits <> '' THEN 'waiting'
+    ELSE 'queued' END) VIRTUAL;
+ALTER TABLE triggers ADD COLUMN phase TEXT GENERATED ALWAYS AS (CASE
+    WHEN enabled = 0 THEN 'off'
+    WHEN waits = 1 THEN 'approval'
+    WHEN failures > 0 THEN 'failing'
+    ELSE 'on' END) VIRTUAL;
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -315,6 +330,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 12, name: "locking", up: LOCKING },
         sql.Migration { version: 13, name: "phases", up: PHASES },
         sql.Migration { version: 14, name: "recovery", up: RECOVERY },
+        sql.Migration { version: 15, name: "machines", up: MACHINES },
     ]
     let _ = sql.migrate(all.view_of()) catch {
         sql.Error.MigrationMismatch { version } => fail std.sys.IoError { kind: .Invalid, path: "pleico.db: migration $version is not the one that was applied" },

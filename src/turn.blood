@@ -81,6 +81,9 @@ fn recover_calls(chat: str, ask: Ask, open: Vec<Call>) -> bool needs { World } f
             // The log doesn't have the value of a new secret, so that can't be made up for.
         } else if (c.id != cut_off && c.name != "secret_set") || one_of(meant(c).name, REPEATABLE.to_vec()) {
             if handle_call(chat, meta_of(chat)?.workspace, ask, c)?.moved { moved = true }
+        } else if c.name == "worktree_merge" && !meta_of(chat)?.branch.is_empty() {
+            // Up to the merge itself nothing has an effect, and once it is made there is nothing left to merge.
+            if handle_call(chat, meta_of(chat)?.workspace, ask, c)?.moved { moved = true }
         } else if c.name == "ask" && open_question(chat)? is .Some(q) {
             // The question still stands.
             log_result(chat, c, Outcome { ok: true, text: await_answer(chat, q.id)? }, "")?

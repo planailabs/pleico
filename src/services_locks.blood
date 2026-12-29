@@ -285,7 +285,7 @@ pub fn lock_release(chat: str, project: str, name: str) -> str needs { World } f
 fn lock_uses() -> Vec<LockUse> needs { sql.Db } fails { std.sys.IoError } {
     let holds = sql"SELECT project, name, CASE is_task WHEN 1 THEN holder ELSE '' END AS task, title, shared, since, 0 AS waits FROM lock_holders"
     let tasks = sql"SELECT w.project, w.name, w.task, t.title, w.shared, w.since, 1 FROM lock_waits w JOIN tasks t ON t.id = w.task"
-    let runs = sql"SELECT w.value ->> 'project', w.value ->> 'name', '', ${run_title()}, w.value ->> 'shared', r.waits_since, 1 FROM automation_runs r, json_each(r.waits) w WHERE r.ended = 0 AND r.started = 0 AND r.waits <> ''"
+    let runs = sql"SELECT w.value ->> 'project', w.value ->> 'name', '', ${run_title()}, w.value ->> 'shared', r.waits_since, 1 FROM automation_runs r, json_each(r.waits) w WHERE r.phase = 'waiting'"
     rows<LockUse>(sql"SELECT * FROM ($holds UNION ALL $tasks UNION ALL $runs) ORDER BY project, name, waits, since")?
 }
 
@@ -319,7 +319,7 @@ pub fn tidy_locks() needs { World } fails { std.sys.IoError } {
     let _ = change(sql"DELETE FROM lock_waits WHERE task IN (SELECT id FROM tasks WHERE NOT ${at_work()})")?
     for h in rows<IdRow>(sql"SELECT DISTINCT holder AS id FROM locks")? { if tree_over(h.id)? { let _ = change(sql"DELETE FROM locks WHERE holder = ${h.id}")? } }
     // A run whose process died is ended by `collect_runs`.
-    let _ = change(sql"DELETE FROM run_locks WHERE holder NOT IN (SELECT id FROM automation_runs WHERE ended = 0 AND started > 0)")?
+    let _ = change(sql"DELETE FROM run_locks WHERE holder NOT IN (SELECT id FROM automation_runs WHERE phase = 'running')")?
 }
 
 /// The user takes a lock away from whoever holds it, and they are told.

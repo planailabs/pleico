@@ -61,7 +61,7 @@ struct TaskView {
 pub fn open_requests(id: str) -> Vec<OpenRequest> needs { sql.Db } fails { std.sys.IoError, Fault } {
     let m = meta_of(id)?
     if !m.active || m.waiting.is_empty() { return [] }
-    let found = rows<RequestRow>(sql"SELECT ref, kind, name, text, input FROM events WHERE task = $id AND kind IN ('approval_request', 'merge_request', 'question') AND ref NOT IN (SELECT id FROM decisions WHERE task = $id) AND id > (SELECT coalesce(max(id), 0) FROM events WHERE task = $id AND (kind IN ('user', 'error') OR (kind = 'notice' AND text IN ('Stopped.', 'Cancelled.')))) ORDER BY id")?
+    let found = rows<RequestRow>(sql"SELECT ref, kind, name, text, input FROM events q WHERE task = $id AND kind IN ('approval_request', 'merge_request', 'question') AND ref NOT IN (SELECT id FROM decisions WHERE task = $id) AND id > (SELECT coalesce(max(id), 0) FROM events WHERE task = $id AND (kind IN ('user', 'error') OR (kind = 'notice' AND (text IN ('Stopped.', 'Cancelled.') OR (name = 'revived' AND q.kind <> 'question'))))) ORDER BY id")?
     found.map({ r => OpenRequest { id: r.ref.clone(), kind: if r.kind == "question" { "question" } else if r.kind == "merge_request" { "merge" } else { "approval" }, name: r.name.clone(), text: r.text.clone(), input: clip(r.input, 60000) } })
 }
 

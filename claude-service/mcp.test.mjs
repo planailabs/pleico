@@ -199,3 +199,29 @@ test("push: keys are made once, the browser can read the message, and a gone one
   await assert.rejects(send(), /answered 500: so be it/);
   await assert.rejects(push.send({ subscription: { endpoint: "http://127.0.0.1/" } }), /https/);
 });
+
+test("each state of a server, and work that is overtaken", async (t) => {
+  const { mcp, remote } = await setup(t, "oauth");
+  mcp.save({ name: "auth", url: remote.url, auth: "oauth" });
+  const phase = () => mcp.list()[0]?.phase;
+  const idle = async () => { while (phase() === "busy") await new Promise((r) => setTimeout(r, 10)); return phase(); };
+  assert.equal(phase(), "signed-out");
+  mcp.start.signIn("auth", REDIRECT);
+  assert.equal(phase(), "busy");
+  assert.throws(() => mcp.start.refresh("auth"), /still busy/);
+  assert.equal(await idle(), "signing-in");
+  assert.match(mcp.list()[0].signInUrl, /^http/);
+  await finish(mcp, await approve(mcp.list()[0].signInUrl));
+  assert.deepEqual([await idle(), mcp.list()[0].signInUrl], ["ready", ""]);
+  mcp.disable("auth");
+  assert.equal(phase(), "off");
+  // Removed while it is being asked: that has no say about a new one with the same name.
+  mcp.start.enable("auth");
+  mcp.remove("auth");
+  mcp.save({ name: "auth", url: "http://127.0.0.1:9/mcp", auth: "none" });
+  assert.equal(phase(), "ready");
+  await new Promise((r) => setTimeout(r, 300));
+  assert.deepEqual([phase(), mcp.list()[0].tools], ["ready", []]);
+  mcp.start.refresh("auth");
+  assert.equal(await idle(), "problem");
+});

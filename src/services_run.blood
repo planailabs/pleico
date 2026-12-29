@@ -33,7 +33,7 @@ pub struct Daemon {
     /// The digest of the text that the user has allowed.
     approved: str = "",
     restart: bool = false,
-    /// approval, starting, up, stopping, backoff or stopped
+    /// See ServiceMove.
     status: str = "",
     since: u64 = 0,
     run: str = "", failures: u64 = 0, next_start: u64 = 0, last_error: str = "",
@@ -73,7 +73,51 @@ pub fn find_daemon(project: str, name: str) -> Daemon needs { sql.Db } fails { s
 
 fn set_daemon(d: Daemon, columns: sql.Query) needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"UPDATE services SET $columns WHERE project = ${d.project} AND name = ${d.name}")? }
 
-fn set_status(d: Daemon, status: str) needs { World } fails { std.sys.IoError } { if d.status != status { set_daemon(d, sql"status = $status, since = ${now_ms()}")? } }
+/// How a service stands, and what changes that. `run` names the process that looks after it now, and is
+/// set in starting, up and stopping.
+///
+///   (empty)    about to start, as nothing keeps it
+///   approval   the user hasn't allowed its text
+///   starting, up, stopping
+///   backoff    it failed, and starts again at `next_start`
+///   stopped    switched off
+enum ServiceMove {
+    /// Switched on by somebody, with a clean slate. One that runs goes on, unless it is to start `again`.
+    TurnOn { again: bool },
+    TurnOff,
+    /// What the server sees while it doesn't run.
+    AwaitApproval, Rest,
+    Launch { run: str },
+    ComeUp, Stop,
+    /// Up for a while, so that earlier failures don't count any more.
+    Settle,
+    /// Its process is done, because it was asked to be, or by itself.
+    End,
+    /// It starts again after `wait_ms`.
+    Fail { why: str, wait_ms: u64 },
+}
+
+/// Makes a move in one statement. False: the service isn't in a state that allows it, or another process
+/// looks after it by now, and nothing has changed.
+fn advance_service(d: Daemon, m: ServiceMove) -> bool needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
+    let mine = sql"run = ${d.run} AND run <> ''"
+    let now = now_ms()
+    let (from, columns) = match m {
+        .TurnOn { again } => (sql"1", sql"enabled = 1, failures = 0, next_start = 0, last_error = '', restart = CASE WHEN run <> '' AND $again THEN 1 ELSE restart END"),
+        // The process that looks after it sees this within a moment.
+        .TurnOff => (sql"1", sql"enabled = 0, next_start = 0"),
+        .AwaitApproval => (sql"run = '' AND enabled = 1 AND status <> 'approval'", sql"status = 'approval', since = $now"),
+        .Rest => (sql"run = '' AND enabled = 0 AND status <> 'stopped'", sql"status = 'stopped', since = $now"),
+        .Launch { run } => (sql"run = '' AND enabled = 1", sql"run = $run, status = 'starting', since = $now, restart = 0"),
+        .ComeUp => (sql"$mine AND status = 'starting'", sql"status = 'up', since = $now"),
+        .Stop => (sql"$mine AND status IN ('starting', 'up')", sql"status = 'stopping', since = $now"),
+        .Settle => (sql"$mine AND status = 'up'", sql"failures = 0, last_error = ''"),
+        .End => (mine, sql"run = '', restart = 0, status = CASE enabled WHEN 1 THEN '' ELSE 'stopped' END, since = $now"),
+        // Switched off meanwhile, it doesn't matter how it ended.
+        .Fail { why, wait_ms } => (sql"$mine AND enabled = 1", sql"run = '', restart = 0, failures = failures + 1, last_error = $why, status = 'backoff', since = $now, next_start = ${now + wait_ms}"),
+    }
+    change(sql"UPDATE services SET $columns WHERE project = ${d.project} AND name = ${d.name} AND ($from)")? > 0
+}
 
 /// Writes what a service is, and leaves how it stands. Its failures don't count for other text.
 fn put_daemon(d: Daemon) needs { sql.Db } fails { std.sys.IoError } {
@@ -95,12 +139,12 @@ pub fn save_daemon(project: Project, ask: NewDaemon, by: str) needs { sql.Db } f
 }
 
 /// Switches it on, with a clean slate. One that runs already is left alone unless `again`.
-pub fn start_daemon(d: Daemon, again: bool) needs { sql.Db } fails { std.sys.IoError } {
-    set_daemon(d, sql"enabled = 1, failures = 0, next_start = 0, last_error = '', restart = CASE WHEN run <> '' AND $again THEN 1 ELSE restart END")?
+pub fn start_daemon(d: Daemon, again: bool) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
+    let _ = advance_service(d, .TurnOn { again })?
 }
 
 /// Switches it off. The process that looks after it stops it within a moment.
-pub fn stop_daemon(d: Daemon) needs { sql.Db } fails { std.sys.IoError } { set_daemon(d, sql"enabled = 0, next_start = 0")? }
+pub fn stop_daemon(d: Daemon) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } { let _ = advance_service(d, .TurnOff)? }
 
 pub fn remove_daemon(d: Daemon) needs { sql.Db } fails { std.sys.IoError, Fault } {
     if d.source == "repo" { fail Fault { message: "${d.name} is defined in the repository; remove .agents/services/${d.name} there, or stop the service" } }
@@ -108,7 +152,7 @@ pub fn remove_daemon(d: Daemon) needs { sql.Db } fails { std.sys.IoError, Fault 
 }
 
 /// The user allows the text they were shown, and only that.
-pub fn approve_daemon(d: Daemon, digest: str) needs { sql.Db } fails { std.sys.IoError, Fault } {
+pub fn approve_daemon(d: Daemon, digest: str) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError, Fault } {
     if digest != daemon_digest(d) { fail Fault { message: "the script has changed since you saw it; read it again" } }
     set_daemon(d, sql"approved = $digest")?
     start_daemon(d, false)?
@@ -216,10 +260,9 @@ pub fn tend_daemons() needs { World } fails { Fault, std.sys.IoError } {
             // It notes how it ended before it lets go of the lock, so look again.
             if number_of(sql"SELECT count(*) AS value FROM services WHERE run = ${d.run}")? > 0 { end_service_run(d.run, "the process that looked after it was killed", true)? }
         } else if !d.enabled {
-            set_status(d, "stopped")?
+            let _ = advance_service(d, .Rest)?
         } else if d.approved != daemon_digest(d) {
-            if d.status != "approval" { notify("service", "The service ${d.name} waits for you", "Its script is new or has changed. It is in the inbox; it runs once you allow it.", "")? }
-            set_status(d, "approval")?
+            if advance_service(d, .AwaitApproval)? { notify("service", "The service ${d.name} waits for you", "Its script is new or has changed. It is in the inbox; it runs once you allow it.", "")? }
         } else if d.next_start <= now_ms() {
             launch(d)?
         }
@@ -229,7 +272,7 @@ pub fn tend_daemons() needs { World } fails { Fault, std.sys.IoError } {
 fn launch(d: Daemon) needs { World } fails { Fault, std.sys.IoError } {
     let run = new_id("s")?
     // Only one start can win.
-    if change(sql"UPDATE services SET run = $run, status = 'starting', since = ${now_ms()}, restart = 0 WHERE project = ${d.project} AND name = ${d.name} AND run = '' AND enabled = 1")? == 0 { return }
+    if !advance_service(d, .Launch { run: run.clone() })? { return }
     let _ = change(sql"INSERT INTO service_runs (id, project, name, started) VALUES ($run, ${d.project}, ${d.name}, ${now_ms()})")?
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: run_file(run, "log"), append: true }, stderr: .MergeStdout, own_group: false, reset_sigpipe: true, detached: true }
     let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "attend", run.clone()]), options)?
@@ -241,14 +284,11 @@ fn end_service_run(run: str, how: str, failed: bool) needs { World } fails { Fau
     let now = now_ms()
     let _ = change(sql"UPDATE service_runs SET ended = $now, how = $how WHERE id = $run")?
     if row<Daemon>(sql"SELECT * FROM services WHERE run = $run")? is .Some(d) {
-        if failed && d.enabled {
-            let n = d.failures + 1
-            set_daemon(d, sql"run = '', restart = 0, failures = $n, last_error = $how, status = 'backoff', since = $now, next_start = ${now + backoff_ms(n)}")?
+        let n = d.failures + 1
+        if failed && advance_service(d, .Fail { why: how.clone(), wait_ms: backoff_ms(n) })? {
             // Once for each time that it starts to fail.
             if n == REPAIR_AFTER { repair_daemon(d, how)? }
-        } else {
-            set_daemon(d, sql"run = '', restart = 0, status = CASE enabled WHEN 1 THEN 'starting' ELSE 'stopped' END, since = $now")?
-        }
+        } else { let _ = advance_service(d, .End)? }
     }
     for f in ["pid", "script", "check", "lock", "log"] { forget(run_file(run, f))? }
     // Of runs long gone, and of services and projects that were removed.
@@ -397,15 +437,14 @@ fn watch_run(mut child: std.sys.IoChild, first: Daemon, project: Project, run: s
             if up && bad >= BAD_CHECKS { return "it stopped answering: $last" }
         }
         if !up && now_ms() > started + d.ready_timeout * 1000 { return "it did not come up within ${d.ready_timeout} seconds${if last.is_empty() { "" } else { ": $last" }}" }
-        if up && d.failures > 0 && now >= d.since + STABLE_MS { set_daemon(d, sql"failures = 0, last_error = ''")? }
+        if up && d.failures > 0 && now >= d.since + STABLE_MS { let _ = advance_service(d, .Settle)? }
         trim_log(job_log(run))?
     }
     ""
 }
 
 fn came_up(d: Daemon, run: str) needs { World } fails { std.sys.IoError } {
-    let _ = change(sql"UPDATE service_runs SET up = ${now_ms()} WHERE id = $run")?
-    set_status(d, "up")?
+    if advance_service(d, .ComeUp)? { let _ = change(sql"UPDATE service_runs SET up = ${now_ms()} WHERE id = $run")? }
 }
 
 /// A service may print for months. Of 20 MB the last one stays; the writer appends, so it goes on.
@@ -427,7 +466,7 @@ fn run_daemon(d: Daemon, run: str) -> str needs { World } fails { std.sys.IoErro
         std.sys.IoError { kind, path } => "${kind.message()}: $path",
     }
     if (child.wait_within(0) catch { _ => .None }) is .None {
-        let _ = change(sql"UPDATE services SET status = 'stopping', since = ${now_ms()} WHERE run = $run") ?? 0
+        let _ = advance_service(d, .Stop) ?? false
         kill_group(pid, "TERM")
         let _ = child.wait_within(d.stop_timeout * 1000000000) catch { _ => .None }
     }
@@ -472,4 +511,42 @@ test "an approval is for the exact text, check and place" {
 
 test "times" {
     assert seconds_of("", "x", 7)? == 7 && seconds_of("30", "x", 7)? == 30 && seconds_of("5m", "x", 7)? == 300 && seconds_of("1h", "x", 7)? == 3600 && (try seconds_of("soon", "x", 7)).is_err() && (try seconds_of("99999999999999999999h", "x", 7)).is_err()
+}
+
+test "every move of a service from every state" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+        migrate()?
+        let _ = change(sql"INSERT INTO projects (id, name, folder) VALUES ('p', 'P', '/')")?
+        let states = ["", "approval", "starting", "up", "stopping", "backoff", "stopped"]
+        // The state after the move, in the order above. "-": not allowed, "0": empty.
+        let table: Vec<(ServiceMove, str)> = [
+            (.TurnOn { again: true }, "0 approval starting up stopping backoff stopped"),
+            (.TurnOff, "0 approval starting up stopping backoff stopped"),
+            (.AwaitApproval, "approval - - - - approval -"),
+            (.Rest, "- - - - - - -"),
+            (.Launch { run: "s2" }, "starting starting - - - starting -"),
+            (.ComeUp, "- - up - - - -"),
+            (.Stop, "- - stopping stopping - - -"),
+            (.Settle, "- - - up - - -"),
+            (.End, "- - 0 0 0 - -"),
+            (.Fail { why: "x", wait_ms: 9 }, "- - backoff backoff backoff - -"),
+        ]
+        for (m, row) in table {
+            let want = row.split(" ")
+            for i in 0..states.len() {
+                let runs = one_of(states[i], ["starting", "up", "stopping"])
+                let _ = change(sql"DELETE FROM services")?
+                let _ = change(sql"INSERT INTO services (project, name, script, status, run, enabled) VALUES ('p', 'a', 'x', ${states[i]}, ${if runs { "s1" } else { "" }}, ${states[i] != "stopped"})")?
+                let moved = advance_service(find_daemon("p", "a")?, m)?
+                let now = find_daemon("p", "a")?
+                assert moved == (want[i] != "-") && now.status == (if want[i] == "0" { "" } else if moved { want[i].clone() } else { states[i].clone() })
+                assert (now.run != "") == one_of(now.status, ["starting", "up", "stopping"])
+            }
+        }
+        // Switched off while it runs: it ends as stopped, also if it fails; and a process of an earlier run has no say.
+        let _ = change(sql"UPDATE services SET status = 'up', run = 's1', enabled = 1, failures = 0")?
+        let old = find_daemon("p", "a")?
+        assert advance_service(old, .TurnOff)? && !advance_service(old, .Fail { why: "x", wait_ms: 9 })? && advance_service(old, .End)? && find_daemon("p", "a")?.status == "stopped"
+        assert advance_service(old, .TurnOn { again: false })? && advance_service(old, .Launch { run: "s2" })? && !advance_service(old, .ComeUp)? && !advance_service(old, .End)?
+    }
 }
