@@ -1,6 +1,6 @@
 # Porting reagent
 
-pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature below gets built, in Blood, in stages that each work, are tested and are pushed. There is no import of reagent's data. Its machines, checkouts on them, devices and `reagent-local` are left out on purpose. reagent's `DESIGN.md` describes how each feature behaves there.
+pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature below gets built, in Blood, in stages that each work, are tested and are pushed. There is no import of reagent's data. reagent's `DESIGN.md` describes how each feature behaves there.
 
 ## 1. LLM profiles
 
@@ -49,6 +49,10 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 - [x] Changing a message that isn't read yet, pausing after a turn, tasks without a project's limits, the usual kind of work, sharing a worktree or not
 - [ ] The designer creates several things at once; the sweeper closes what is outdated by itself
 - [x] Other settings of a model; the reason for a call, for whoever approves it
+
+## 6. Other machines
+
+- [ ] Tasks on the user's other machines, with a program there that connects out: [MACHINES.md](MACHINES.md) has the plan
 
 ## Different on purpose
 
