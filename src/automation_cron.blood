@@ -86,11 +86,7 @@ fn start_from(move ask: NewTask, origin: str, messages: Vec<Message>) -> str nee
     let all: Vec<Message> = []
     for s in ask.skills { all.push(Message { text: load_skill(m.workspace, read_project(m.project)?, s)?, from: "pleico" }) }
     for x in messages { all.push(Message { text: x.text.clone(), from: x.from.clone() }) }
-    for x in all {
-        let _ = change(sql"INSERT INTO messages (id, task, text, sender, at) VALUES (${new_id("m")?}, $id, ${x.text}, ${x.from}, ${now_ms()})")?
-        // They are read in the order of their ids, which start with the time.
-        std.sys.Clock.sleep(std.time.millis(2))
-    }
+    for x in all { queue_message(id, x.text, x.from)? }
     wake(id)?
     id
 }

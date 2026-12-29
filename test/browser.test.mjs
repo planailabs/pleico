@@ -31,7 +31,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
         await page.until("the question", `document.querySelector("#pinned .ask")?.checkVisibility() && document.getElementById("pinned").innerText.includes("Allow shell?")`);
         await page.click(choice);
         await page.see(`You: ${choice.toLowerCase()}`);
-        await page.click("Send"); // Back once the turn is over; an empty message sends nothing.
+        await page.until("the end of the turn", `document.getElementById("facts").textContent.startsWith("done")`);
         assert.equal(existsSync(file), exists);
         assert.equal(await page.js(`document.querySelectorAll(".ask button").length`), 0);
         assert.equal(await page.js(`document.querySelectorAll("#log .ask").length`), exists ? 2 : 1);
@@ -40,6 +40,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.see("<img src=x");
       assert.equal(await page.js(`document.querySelectorAll("#log img").length`), 0);
       // A reload brings the same chat back, named after its first message.
+      await page.until("the end of the turn", `document.getElementById("facts").textContent.startsWith("done") && !document.getElementById("log").innerText.includes("Working…")`);
       const before = await page.js(`document.getElementById("log").innerText`);
       await page.send("Page.reload");
       await sleep(200);
@@ -76,7 +77,8 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.type("#edit-dialog [name=price_input]", "2.5");
       await page.click("Save");
       await page.see("local / my-model");
-      await choose("default_profile", "mine");
+      await page.js(`document.querySelector('[aria-label="Set as default provider local"]').click()`);
+      await page.see("The default, with the profile mine");
       await page.until("the default to be saved", `fetch("/api/config").then((r) => r.json()).then((c) => c.config.default_profile === "mine")`);
       // Renaming carries every reference along; removing something in use is refused.
       await page.js(`document.querySelector('[aria-label="Edit profile mine"]').click()`);
@@ -99,7 +101,8 @@ test("the page", { concurrency: true, skip }, async (t) => {
     }),
 
     t.test("a project with a rule and a memory file, a chat in it, and Always", async () => {
-      const p = await fakeProvider((body) => (body.messages.at(-1).content.at(-1).type === "tool_result" ? anthropic({ text: "Finished." }) : anthropic({ tool: { name: "shell", input: { script: "touch made" } } })));
+      const label = async (text) => { const b = `document.querySelector('[aria-label="${text}"]')`; await page.until(text, `!!${b}`); await page.js(`${b}.click()`); };
+      const p = await fakeProvider((body) => (body.messages.at(-1).content.at(-1).type === "tool_result" ? anthropic({ thinking: "I <b>wonder</b>", text: "Finished." }) : anthropic({ tool: { name: "shell", input: { script: "touch made" } } })));
       const s = await start({ ANTHROPIC_BASE_URL: p.url });
       const page = await open(s.base);
       await page.click("Projects");
@@ -130,8 +133,18 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.see("Read: Memory of this project");
       await page.click("Always allow this");
       await page.see("Finished.");
+      await page.until("its thinking", `document.querySelector(".thoughts:not([open]) .message")?.textContent === "I <b>wonder</b>"`);
       assert.equal((await s.get("/api/projects"))[0].rules[0].command, "touch made");
-      await page.click("My site");
+      // The project gets a provider of its own, and gives it up again.
+      const profile = async () => (await s.get("/api/projects"))[0].profile;
+      await page.visit("project/site/settings");
+      await page.see("The default, with the profile anthropic, as for every project");
+      await label("Set openai as default for this project");
+      await page.click("Use the one for every project");
+      assert.ok((await s.get("/api/config")).config.default_profile === "anthropic");
+      await page.see("as for every project");
+      assert.equal(await profile(), "");
+      await page.click("Tasks");
       await page.until("its task", `document.querySelector(".task-row .title")?.textContent === "make it"`);
       page.close();
     }),

@@ -9,7 +9,8 @@ fn Ran.said(r: Ran) -> str { "${r.out}\n${r.err}".trim().clone() }
 
 /// Runs git without a terminal or a pager.
 pub fn git(dir: str, move args: Vec<str>) -> Ran needs { World } fails { std.sys.IoError } {
-    let all: Vec<str> = ["-c", "core.quotepath=off", "-c", "color.ui=never"]
+    // A monitor is a program that a repository's settings name, and would run with every call.
+    let all: Vec<str> = ["-c", "core.quotepath=off", "-c", "color.ui=never", "-c", "core.fsmonitor=false"]
     for a in args { all.push(a.clone()) }
     let cmd = command("git", all)
     cmd.cwd = dir.clone()
@@ -47,7 +48,7 @@ pub fn standing(path: str, base: str) -> Standing needs { World } fails { std.sy
 /// The change a branch makes, uncommitted parts included.
 pub fn change_of(path: str, base: str, stat: bool) -> str needs { World } fails { std.sys.IoError, Fault } {
     let from = must(path, ["merge-base", "refs/heads/$base", "HEAD"])?.trim().clone()
-    let args: Vec<str> = ["diff", "--no-ext-diff", from]
+    let args: Vec<str> = ["diff", "--no-ext-diff", "--no-textconv", from]
     if stat { args.push("--stat") }
     let out = must(path, args)?
     let new = must(path, ["ls-files", "--others", "--exclude-standard", "--full-name", ":/"])?

@@ -72,6 +72,35 @@ const LISTS = {
   },
 };
 
+/**
+ * What makes a provider the default: the profile that is used without another choice is one of its own.
+ * Asks which, if it has several, and for a first one, if it has none. `set` gets the profile's name.
+ */
+function chooseDefault(provider, set) {
+  const own = config.profiles.filter((p) => p.provider === provider).map((p) => p.name);
+  if (own.length === 1) return set(own[0]);
+  if (own.length) return editItem(`Use ${provider} by default`, [{ key: "profile", label: "With the profile", type: "select", options: own }], { profile: own[0] }, (out) => set(out.profile));
+  const spec = LISTS.profiles;
+  return editItem(`A profile for ${provider}`, spec.fields(), { ...spec.blank(), name: provider, provider }, async (out) => { await save((c) => { c.profiles.push(out); }); await set(out.name); });
+}
+
+const providerOf = (profile) => config.profiles.find((p) => p.name === profile)?.provider;
+
+/** The providers to choose a default from. `chosen` is a profile's name, or empty if `inherited` counts. */
+export function defaultProvider(chosen, inherited, set) {
+  const s = section("Default provider"), now = providerOf(chosen || inherited);
+  s.append(...config.providers.map((p) => {
+    const row = el("div", "item"), text = el("div");
+    text.append(el("strong", "", p.name), el("div", "note", p.name === now ? `The default, with the profile ${chosen || inherited}${chosen ? "" : ", as for every project"}` : LISTS.providers.about(p)));
+    row.append(text);
+    if (p.name !== now || !chosen) row.append(named(button("Set as default", () => set((f) => chooseDefault(p.name, f))), `Set ${p.name} as default for this project`));
+    return row;
+  }));
+  if (chosen) s.append(button("Use the one for every project", () => set((f) => f(""))));
+  return s;
+}
+const named = (b, label) => { b.setAttribute("aria-label", label); return b; };
+
 const MULTILINE = ["textarea", "lines", "env"];
 
 function rulesField(f, rules) {
@@ -204,7 +233,12 @@ export const models = panel((body) => {
       const row = el("div", "item"), text = el("div");
       text.append(el("strong", "", item.name), el("div", "note", spec.about(item)));
       const act = (label, f) => { const b = button(label, f); b.setAttribute("aria-label", `${label} ${spec.one} ${item.name}`); return b; };
-      row.append(text, act("Edit", () => edit(list, i)), act("Remove", () => models.attempt(() => save((c) => c[list].splice(i, 1)))));
+      const used = list === "profiles" ? config.default_profile === item.name : list === "providers" && providerOf(config.default_profile) === item.name;
+      if (used && list === "providers") text.append(el("div", "note", `The default, with the profile ${config.default_profile}`));
+      const set = (name) => save((c) => { c.default_profile = name; });
+      row.append(text);
+      if (!used && list !== "kinds") row.append(act("Set as default", () => models.attempt(() => (list === "profiles" ? set(item.name) : chooseDefault(item.name, set)))));
+      row.append(act("Edit", () => edit(list, i)), act("Remove", () => models.attempt(() => save((c) => c[list].splice(i, 1)))));
       return row;
     }));
     return s;

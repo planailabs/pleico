@@ -1,6 +1,6 @@
 // Projects, and what the agent knows in them: skills, rules and memory.
 import { addPage, api, button, el, go, link, panel, section, tabs } from "./core.js";
-import { config, editForm, editItem } from "./settings.js";
+import { config, defaultProvider, editForm, editItem } from "./settings.js";
 import { isActive, loadTasks, treeRows } from "./tasks.js";
 import { newTask } from "./new.js";
 import { worktrees } from "./worktrees.js";
@@ -98,6 +98,11 @@ const TABS = {
   settings: ["Settings", (box, p) => {
     const all = fields(), row = el("div", "row-inline"), alert = el("p", "bad");
     alert.setAttribute("role", "alert");
+    // `choose` asks for a profile, if need be, and hands it to what is done with it.
+    box.append(defaultProvider(p.profile, config.default_profile, async (choose) => {
+      alert.textContent = "";
+      try { await choose(async (profile) => { await change(p.id, { profile }, ["profile"]); go(`project/${p.id}/settings`); }); } catch (e) { alert.textContent = e.message; }
+    }));
     box.append(editForm(all, p, async (out) => { await change(p.id, out, all.map((f) => f.key)); }));
     row.append(button("Remove this project", () => {
       const warning = el("div", "warning");

@@ -52,6 +52,8 @@ pub fn list_jobs(chat: str) -> Vec<Job> needs { sql.Db } fails { std.sys.IoError
 
 pub fn start_job(move j: Job, background: bool) -> str needs { World } fails { Fault, std.sys.IoError } {
     let id = new_id("j")?
+    // Often the first line of the script, which may have a secret in it.
+    j.name = mask(j.project, j.name)?
     std.sys.write_text(job_log(id), "")?
     let _ = change(sql"INSERT INTO jobs (id, task, name, script, cwd, project, devshell, terminal, lines, cols, created, personal, background) VALUES ($id, ${j.chat}, ${j.name}, ${j.script}, ${j.cwd}, ${j.project}, ${j.devshell}, ${j.terminal}, ${j.rows}, ${j.cols}, ${now_ms()}, ${j.personal}, $background)")?
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: run_file(id, "log"), append: true }, stderr: .MergeStdout, own_group: false, reset_sigpipe: true, detached: true }
@@ -69,28 +71,41 @@ pub fn job_input(id: str, text: str, close: bool) needs { World } fails { Fault,
     if close { send_input(id, "close", "")? }
 }
 
-pub fn kill_job(id: str) needs { World } fails { Fault, std.sys.IoError } {
-    let j = read_job(id)?
-    // It may not have noted its process group yet.
-    for _ in 0..50 {
-        if job_state(j) != "running" { return }
-        if exists(run_file(id, "pid")) { break }
+pub fn kill_job(id: str) needs { World } fails { Fault, std.sys.IoError } { kill_jobs([read_job(id)?])? }
+
+/// Ends jobs, all at once and without waiting long, because the server does this too: what doesn't
+/// listen is killed two seconds later by a process of its own.
+fn kill_jobs(jobs: Vec<Job>) needs { World } fails { Fault, std.sys.IoError } {
+    let pids: Vec<u64> = []
+    for j in jobs {
+        // It may not have noted its process group yet.
+        for _ in 0..50 {
+            if job_state(read_job(j.id)?) != "running" || exists(run_file(j.id, "pid")) { break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        if job_state(read_job(j.id)?) != "running" { continue }
+        let pid = std.num.parse_u64((std.sys.Fs.read_text(run_file(j.id, "pid")) ?? "").trim()) ?? 0
+        if pid < 2 { continue }
+        // An interactive shell only listens to the end of its terminal.
+        if j.terminal { kill_group(pid, "HUP") }
+        kill_group(pid, "TERM")
+        pids.push(pid)
+    }
+    for _ in 0..15 {
+        let left: u64 = 0
+        for j in jobs { if read_job(j.id)?.ended.is_empty() { left += 1 } }
+        if left == 0 { return }
         std.sys.Clock.sleep(std.time.millis(20))
-        j = read_job(id)?
     }
-    let pid = std.num.parse_u64((std.sys.Fs.read_text(run_file(id, "pid")) ?? "").trim()) ?? 0
-    kill_group(pid, "TERM")
-    for _ in 0..40 {
-        if !read_job(id)?.ended.is_empty() { return }
-        std.sys.Clock.sleep(std.time.millis(50))
+    for pid in pids {
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
+        let bash = std.sys.spawn_io(command("bash", ["-c", "{ sleep 2; kill -KILL -- -$pid; } &"]), options)?
+        let _ = bash.wait()?
     }
-    kill_group(pid, "KILL")
 }
 
 /// Ends what a stopped turn was waiting for; with `all`, its background jobs and terminals too.
-pub fn kill_jobs_of(chat: str, all: bool) needs { World } fails { Fault, std.sys.IoError } {
-    for j in rows<Job>(sql"SELECT * FROM jobs WHERE task = $chat AND ended = '' AND background <= $all")? { if job_state(j) == "running" { kill_job(j.id)? } }
-}
+pub fn kill_jobs_of(chat: str, all: bool) needs { World } fails { Fault, std.sys.IoError } { kill_jobs(rows<Job>(sql"SELECT * FROM jobs WHERE task = $chat AND ended = '' AND background <= $all")?)? }
 
 /// The end of what a job of `project` printed, without that project's secrets.
 pub fn job_output(id: str, project: str, limit: u64) -> str needs { std.sys.Fs, std.sys.Env, sql.Db } fails { Fault, std.sys.IoError } {
@@ -296,6 +311,7 @@ pub fn quiet_screen(id: str, quiet_ms: u64) -> str needs { World } fails { Fault
 fn own_job(chat: str, id: str) -> Job needs { World } fails { Fault, std.sys.IoError } {
     let j = read_job(id)?
     if j.chat != chat { fail Fault { message: "$id belongs to another task" } }
+    if j.personal { fail Fault { message: "$id is a terminal of the user's own" } }
     j
 }
 
@@ -329,7 +345,7 @@ pub fn shell_tool(chat: str, workspace: str, project: Project, script: str, time
 
 pub fn job_list_text(chat: str) -> str needs { World } fails { std.sys.IoError } {
     let out = ""
-    for j in list_jobs(chat)? { out.push("${j.id}  ${if j.terminal { "terminal  " } else { "" }}${job_state(j)}  ${j.name}\n") }
+    for j in list_jobs(chat)? { if !j.personal { out.push("${j.id}  ${if j.terminal { "terminal  " } else { "" }}${job_state(j)}  ${j.name}\n") } }
     if out.is_empty() { "No jobs." } else { out }
 }
 

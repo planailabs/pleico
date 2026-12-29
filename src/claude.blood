@@ -118,6 +118,7 @@ pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, limit: u64
         expect_ok(mut s)?
         let p = http.SseParser.new()
         let text = ""
+        let thought = ""
         let all = ""
         let tokens: u64 = 0
         while next_event(mut s, mut p)? is .Some(ev) {
@@ -131,11 +132,16 @@ pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, limit: u64
                     all.push(t)
                     say(ask, t)?
                 }
+                "thinking" => {
+                    let t = c.str_or("text", "")?
+                    thought.push(t)
+                    think(ask, t)?
+                }
                 "usage" => tokens = c.u64_or("tokens", 0)?,
                 "tool_call" => {
                     let call = Call { id: c.str_or("id", "")?, name: c.str_or("name", "")?, input: std.text.from_utf8_lossy(c.field("input")?.raw()?) }
-                    append_event(chat, Event { kind: "assistant", by: key.clone(), text: std.mem.take(mut text), calls: [without_value(call)], tokens })?
-                    if ask.live { set_task(chat, sql"live = ''")? }
+                    append_event(chat, Event { kind: "assistant", by: key.clone(), text: std.mem.take(mut text), thinking: std.mem.take(mut thought).trim().clone(), calls: [without_value(call)], tokens })?
+                    if ask.live { set_task(chat, sql"live = '', live_thinking = ''")? }
                     let r = handle_call(chat, meta_of(chat)?.workspace, ask, call)?
                     if r.moved { return ClaudeEnd { text: all, tokens, moved: true } }
                     if limit > 0 && tokens + r.text.len() / 3 > limit { return ClaudeEnd { text: all, tokens, over_limit: true } }
@@ -150,7 +156,7 @@ pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, limit: u64
                 }
                 "failed" => fail Fault { message: c.str_or("message", "the Claude service failed")?, fallback: true },
                 "done" => {
-                    if !chat.is_empty() { append_event(chat, Event { kind: "assistant", by: key.clone(), text, tokens })? }
+                    if !chat.is_empty() { append_event(chat, Event { kind: "assistant", by: key.clone(), text, thinking: thought.trim().clone(), tokens })? }
                     return ClaudeEnd { text: all, tokens }
                 }
                 _ => {}

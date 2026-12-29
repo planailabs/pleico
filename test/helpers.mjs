@@ -1,9 +1,10 @@
 // Shared by the end-to-end tests: fake providers, and a pleico server with its own state.
+import { setMaxListeners } from "node:events";
 import { after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { mkdtempSync, rmSync, rmdirSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createService } from "../claude-service/server.mjs";
@@ -13,19 +14,30 @@ import { createPush } from "../claude-service/push.mjs";
 const bin = process.env.PLEICO_BIN ?? assert.fail("set PLEICO_BIN to a built pleico");
 const share = path.resolve(import.meta.dirname, "..");
 export const cleanups = [];
+setMaxListeners(0, process); // one for each reserved port
 after(() => { for (const f of cleanups.reverse()) f(); });
 
 export const listen = (server) => new Promise((r) => server.listen(0, "127.0.0.1", () => r(server.address().port)));
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const REVIEWER = "You are the safety reviewer";
 
-/** Not from the range the system hands out by itself, or another test's server could take it first. */
+/**
+ * Not from the range the system hands out by itself, and reserved by a folder, because between looking
+ * and listening another test could take it, and then both would talk to one server.
+ */
 export async function freePort() {
+  const kept = path.join(tmpdir(), "pleico-test-ports");
+  mkdirSync(kept, { recursive: true });
   for (;;) {
-    const port = 11000 + Math.floor(Math.random() * 9000);
+    const port = 11000 + Math.floor(Math.random() * 9000), mine = path.join(kept, String(port));
+    try { mkdirSync(mine); } catch {
+      // Left by a run that was killed.
+      try { if (Date.now() - statSync(mine).mtimeMs > 600000) rmdirSync(mine); } catch { /* somebody else did */ }
+      continue;
+    }
+    process.once("exit", () => { try { rmdirSync(mine); } catch { /* gone already */ } });
     const s = http.createServer();
-    const ok = await new Promise((r) => { s.once("error", () => r(false)); s.listen(port, "127.0.0.1", () => r(true)); });
-    if (!ok) continue;
+    if (!(await new Promise((r) => { s.once("error", () => r(false)); s.listen(port, "127.0.0.1", () => r(true)); }))) continue;
     await new Promise((r) => s.close(r));
     return port;
   }

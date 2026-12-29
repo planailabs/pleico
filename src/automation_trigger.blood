@@ -166,6 +166,8 @@ fn read_repo_trigger(dir: str) -> TriggerDef needs { std.sys.Fs } fails { Fault 
 /// ponytail: reads the files at every tick; compare modification times if projects get many.
 fn scan_repo(project: Project) -> Vec<str> needs { World } fails { std.sys.IoError } {
     let problems: Vec<str> = []
+    // Moved or not mounted: that says nothing about its triggers.
+    if !exists(project.folder) { return ["the folder ${project.folder} isn't there"] }
     let seen: Vec<str> = []
     for place in [".agents/triggers", ".agent/triggers"] {
         let top = std.path.join(project.folder, place)

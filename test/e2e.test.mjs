@@ -432,7 +432,7 @@ test("tasks", { concurrency: true }, async (t) => {
       assert.deepEqual([sub.title, sub.kind, sub.state], ["Look", "explore", "done"]);
       assert.equal(report.by, `task:${sub.id}`);
       const review = p.requests.find((r) => isReview(r.body)).body.messages[0].content[0].text;
-      assert.match(review, /<user_messages>\n- USER-WISH, says the parent\n<\/user_messages>\n<task_from_another_agent>\nSUB-PROMPT/);
+      assert.match(review, /<user_messages>\n- USER-WISH, says the parent\n<\/user_messages>\n<task_from_another_agent>\n"SUB-PROMPT"/);
       // To the parent's model it is a message from a task, not the user's word.
       assert.ok(texts(p.requests.at(-1).body).some((x) => x.startsWith(`<message from="task:${sub.id}">`)));
     }),
@@ -698,6 +698,7 @@ test("the other providers", { concurrency: true }, async (t) => {
           text = "got";
           for (const c of calls) text += ` ${(await client.callTool(c)).content[0].text}`;
         }
+        for (const thinking of ["I ", "wonder"]) yield { type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking } } };
         yield { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text } } };
         yield { type: "assistant", message: { usage: { input_tokens: 10, output_tokens: 1 } } };
         yield { type: "result", subtype: "success", result: text };
@@ -710,6 +711,8 @@ test("the other providers", { concurrency: true }, async (t) => {
       await connected(s, "srv");
       await s.say("use a tool");
       let events = await s.idle();
+      assert.equal(events.at(-1).thinking, "I wonder");
+      assert.deepEqual(seen[0].options.thinking, { type: "adaptive", display: "summarized" });
       assert.match(events.at(-1).text, /got from-shell[^]*echo {"item":{"tags":\["b"\]}}/);
       assert.ok(events.some((e) => e.kind === "approval") && events.at(-1).tokens === 11);
       await s.say("second");
@@ -752,4 +755,44 @@ test("a task that is about to start never looks idle, and only one turn takes a 
   assert.equal(await turn(), 0);
   assert.equal(asked, 1);
   db.close();
+});
+
+test("thinking is asked for, kept to read, and sent back as each provider wants it", { concurrency: true }, async (t) => {
+  await Promise.all([
+    t.test("Claude: a summary for tasks, none for the approver's questions", async () => {
+      const p = await fakeProvider((body) => (isReview(body) ? verdict("allow") : body.messages.length === 1 ? anthropic({ thinking: "hmm", tool: { name: "shell", input: { script: "true" } } }) : anthropic({ text: "ok" })));
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      await s.say("go");
+      const events = await s.idle();
+      assert.equal(events.find((e) => e.kind === "assistant").thinking, "hmm");
+      for (const r of p.requests) assert.equal(r.body.thinking.display, isReview(r.body) ? undefined : "summarized");
+    }),
+
+    t.test("OpenAI: with a summary, or without one if the organization may not have it", async () => {
+      const done = (text) => [{ type: "response.reasoning_summary_part.added" }, { type: "response.reasoning_summary_text.delta", delta: "First, " }, { type: "response.reasoning_summary_text.delta", delta: "add." }, { type: "response.output_text.delta", delta: text },
+        { type: "response.output_item.done", item: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } }, { type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 5 } } }];
+      for (const allowed of [true, false]) {
+        const p = await fakeProvider((body) => (!allowed && body.reasoning.summary ? { status: 400, error: { error: { message: "Your organization must be verified to generate reasoning summaries." } } } : done("42")));
+        const s = await start({ OPENAI_BASE_URL: p.url }, (c) => { c.default_profile = "openai"; });
+        await s.say("go");
+        const events = await s.idle();
+        assert.deepEqual([events.at(-1).text, events.at(-1).thinking], ["42", "First, add."]);
+        assert.deepEqual(p.requests.map((r) => r.body.reasoning.summary), allowed ? ["auto"] : ["auto", undefined]);
+      }
+    }),
+
+    t.test("DeepSeek: every reply's reasoning goes back, or it refuses the next request", async () => {
+      const p = await fakeProvider((body) => {
+        if (body.messages.some((m) => m.role === "assistant" && !m.reasoning_content)) return { status: 400, error: { error: { message: "reasoning_content must be passed back" } } };
+        return [{ choices: [{ delta: { reasoning_content: "let me " } }] }, { choices: [{ delta: { reasoning_content: "see" } }] }, { choices: [{ delta: { content: "Hello" }, finish_reason: "stop" }] }];
+      });
+      const s = await start({}, (c, profile) => { c.providers.push({ name: "deep", kind: "chat", base_url: p.url, key_env: "" }); c.profiles.push({ ...profile("openai"), name: "deep", provider: "deep", model: "deepseek" }); c.default_profile = "deep"; });
+      await s.say("one");
+      await s.idle();
+      await s.say("two");
+      const events = await s.until("the second reply", (r) => !r.running && r.events.filter((e) => e.kind === "assistant").length === 2);
+      assert.deepEqual(events.filter((e) => e.kind === "assistant").map((e) => e.thinking), ["let me see", "let me see"]);
+      assert.equal(p.requests[1].body.messages.find((m) => m.role === "assistant").reasoning_content, "let me see");
+    }),
+  ]);
 });

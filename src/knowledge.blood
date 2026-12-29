@@ -86,6 +86,16 @@ pub struct Skill {
     own: bool = false,
 }
 
+/// Whether a file of the project is a link that leads out of it. A repository could show a task any
+/// file that way, without anybody being asked.
+fn leads_out(workspace: str, project: Project, path: str) -> bool needs { std.sys.Fs } {
+    let near: Vec<str> = [workspace.clone()]
+    if !project.folder.is_empty() { near.push(project.folder.clone()) }
+    if near.find_index({ n => path.starts_with("$n/") }).is_none() { return false }
+    for n in near { if is_inside(n, path) { return false } }
+    true
+}
+
 fn skill_places(workspace: str, project: Project) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
     let near: Vec<str> = [workspace.clone()]
@@ -115,7 +125,7 @@ fn skills_in(place: str) -> Vec<Skill> needs { std.sys.Fs } {
 /// All skills a chat can load, the nearer one winning on a name; but nothing hides pleico's own.
 pub fn find_skills(workspace: str, project: Project) -> Vec<Skill> needs { std.sys.Fs, std.sys.Env } {
     let all = own_docs()
-    for place in skill_places(workspace, project) { for s in skills_in(place) { all.push(s.clone()) } }
+    for place in skill_places(workspace, project) { for s in skills_in(place) { if !leads_out(workspace, project, std.path.join(s.dir, "SKILL.md")) { all.push(s.clone()) } } }
     for s in plugin_skills() { all.push(s.clone()) }
     let out: Vec<Skill> = []
     for s in all { if out.find_index({ o => o.name == s.name }).is_none() { out.push(s.clone()) } }
@@ -156,7 +166,7 @@ pub fn find_agent_rules(workspace: str, project: Project) -> Vec<AgentRule> need
     places.push(std.path.join(home(), ".agents/rules"))
     places.push(std.path.join(data_dir(), "rules"))
     let all: Vec<AgentRule> = []
-    for place in places { for r in rules_in(place) { all.push(r.clone()) } }
+    for place in places { for r in rules_in(place) { if !leads_out(workspace, project, r.path) { all.push(r.clone()) } } }
     for r in plugin_rules() { all.push(r.clone()) }
     let out: Vec<AgentRule> = []
     for r in all { if out.find_index({ o => o.name == r.name }).is_none() { out.push(r.clone()) } }
@@ -174,10 +184,10 @@ pub fn memory_dir(project: Project) -> str needs { std.sys.Env } {
     if project.memory == "repo" { std.path.join(project.folder, ".pleico/memory") } else { std.path.join(data_dir(), "memory/projects/${project.id}") }
 }
 
-fn memory_scope(project: Project, scope: str) -> str needs { std.sys.Env } fails { Fault } {
+fn memory_scope(project: Project, scope: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fault } {
     match scope {
         "global" => memory_dir(Project { id: "" }),
-        "project" => if project.id.is_empty() { fail Fault { message: "this chat has no project; use the global scope" } } else { memory_dir(project) },
+        "project" => if project.id.is_empty() { fail Fault { message: "this chat has no project; use the global scope" } } else if leads_out(project.folder, project, std.path.join(memory_dir(project), "INDEX.md")) { fail Fault { message: "the memory in the repository is a link that leads out of it" } } else { memory_dir(project) },
         _ => fail Fault { message: "the scope is global or project" },
     }
 }
@@ -297,6 +307,7 @@ pub fn context_parts(events: Vec<Event>, workspace: str, project: Project, scrat
         }
     }
     for f in files {
+        if leads_out(workspace, project, f) { continue }
         let text = read_or_empty(f)
         if !text.trim().is_empty() { out.push(Part { name: "Instructions from $f", text: clip(text, PART_LIMIT) }) }
     }
@@ -313,7 +324,8 @@ pub fn context_parts(events: Vec<Event>, workspace: str, project: Project, scrat
     let shared = read_or_empty(std.path.join(memory_dir(Project { id: "" }), "INDEX.md"))
     if !shared.is_empty() { out.push(Part { name: "Global memory", text: clip(shared, PART_LIMIT) }) }
     if !project.id.is_empty() {
-        let own = read_or_empty(std.path.join(memory_dir(project), "INDEX.md"))
+        let index = std.path.join(memory_dir(project), "INDEX.md")
+        let own = if leads_out(workspace, project, index) { "" } else { read_or_empty(index) }
         if !own.is_empty() { out.push(Part { name: "Memory of this project", text: clip(own, PART_LIMIT) }) }
     }
     let todo = todo_text(events)

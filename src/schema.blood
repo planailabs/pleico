@@ -234,6 +234,12 @@ ALTER TABLE notifications ADD COLUMN seen INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX events_used ON events (task, kind, tokens, cost, at);
 "#
 
+const THINKING: str = r#"
+-- What the model thought before it spoke, for people to read. What goes back to the model is in raw.
+ALTER TABLE events ADD COLUMN thinking TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN live_thinking TEXT NOT NULL DEFAULT '';
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -244,6 +250,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 6, name: "outreach", up: OUTREACH },
         sql.Migration { version: 7, name: "access", up: ACCESS },
         sql.Migration { version: 8, name: "overview", up: OVERVIEW },
+        sql.Migration { version: 9, name: "thinking", up: THINKING },
     ]
     let _ = sql.migrate(all.view_of()) catch {
         sql.Error.MigrationMismatch { version } => fail std.sys.IoError { kind: .Invalid, path: "pleico.db: migration $version is not the one that was applied" },

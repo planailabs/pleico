@@ -36,6 +36,8 @@ pub fn wake(chat: str) needs { sql.Db } fails { std.sys.IoError } { set_task(cha
 /// Makes a task. With a prompt it starts as soon as there is room; without, at its first message.
 pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     let ask = from_template(asked)?
+    // Persistent worktrees are for the user to give out, not for a template.
+    if !parent.is_empty() { ask.worktree = "" }
     let config = read_config()?
     let project = read_project(ask.project)?
     // A subtask works where its parent does, also in the parent's worktree.
@@ -59,14 +61,14 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
     }
     let id = new_id("c")?
     insert_task(id, Meta {
-        title: if ask.title.trim().is_empty() { "New task" } else { one_line(ask.title, 120) }, workspace: dir.clone(), created: now_ms(),
+        title: if !ask.title.trim().is_empty() { one_line(ask.title, 120) } else if !ask.prompt.trim().is_empty() { one_line(ask.prompt, 60) } else { "New task" }, workspace: dir.clone(), created: now_ms(),
         profile: ask.profile.clone(), kind: ask.kind.clone(), project: project.id.clone(), origin: origin.clone(), parent: parent.clone(), budget, worktree: ask.worktree.clone(),
     })?
     want_locks(id, locks)?
     if !ask.prompt.trim().is_empty() {
-        let text = ask.prompt.clone()
-        for s in ask.skills { text.push("\n\n<skill name=${js(s)}>\n${load_skill(dir, project, s)?}\n</skill>") }
-        post_message(id, text, if parent.is_empty() { "" } else { "task:$parent" })?
+        // Skills come from files, so they are not the user's words.
+        for s in ask.skills { queue_message(id, load_skill(dir, project, s)?, "pleico")? }
+        post_message(id, ask.prompt, if parent.is_empty() { "" } else { "task:$parent" })?
     }
     id
 }
@@ -84,6 +86,13 @@ pub fn one_line(text: str, max: u64) -> str {
 }
 
 // --- Messages ---
+
+/// Puts a message into the inbox without starting the task.
+pub fn queue_message(chat: str, text: str, from: str) needs { World } fails { Fault, std.sys.IoError } {
+    let _ = change(sql"INSERT INTO messages (id, task, text, sender, at) VALUES (${new_id("m")?}, $chat, $text, $from, ${now_ms()})")?
+    // They are read in the order of their ids, which start with the time.
+    std.sys.Clock.sleep(std.time.millis(2))
+}
 
 /// Queues a message. `from` is empty for the user, else who it is from, such as `task:ID`.
 pub fn post_message(chat: str, text: str, from: str) needs { World } fails { Fault, std.sys.IoError } {
@@ -122,7 +131,7 @@ pub fn take_messages(chat: str) -> str needs { World } fails { std.sys.IoError }
 }
 
 /// Messages that aren't the user's say so to the model.
-pub fn message_text(text: str, from: str) -> str { if from.is_empty() { text.clone() } else { "<message from=${js(from)}>\n$text\n</message>" } }
+pub fn message_text(text: str, from: str) -> str { if from.is_empty() { text.clone() } else { "<message from=${js(from)}>\n${without_tags(text)}\n</message>" } }
 
 // --- Starting ---
 
@@ -159,10 +168,12 @@ pub fn tend() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
         // A running turn takes its messages itself; look again when it is done.
         if is_running(t.id) { continue }
         let meta = meta_of(t.id)?
-        if one_of(meta.state, ["paused", "cancelled"]) || (meta.wake < 2 && read_inbox(t.id)?.is_empty()) {
+        if one_of(meta.state, ["paused", "cancelled"]) {
             set_task(t.id, sql"wake = 0")?
             continue
         }
+        // Looking and forgetting in one statement: a message may be coming in this very moment.
+        if meta.wake < 2 && read_inbox(t.id)?.is_empty() && change(sql"UPDATE tasks SET wake = 0 WHERE id = ${t.id} AND wake = 1 AND NOT EXISTS (SELECT 1 FROM messages WHERE task = ${t.id})")? > 0 { continue }
         if config is .None { config = .Some(read_config()?) }
         let wait = if meta.start_now { "" } else { why_wait(t.id, meta, config ?? read_config()?)? }
         // Last, because it takes the locks if they are free. Not even the user's "start now" passes a busy one.
@@ -202,12 +213,12 @@ pub fn start_turn(chat: str, compact_only: bool) needs { World } fails { std.sys
 pub fn begin_turn(chat: str, compact_only: bool) -> bool needs { World } fails { std.sys.IoError } {
     let when = if compact_only { sql"1" } else { sql"wake > 0 AND state NOT IN ('paused', 'cancelled')" }
     let wake = if compact_only { sql"wake" } else { sql"0" }
-    change(sql"UPDATE tasks SET active = 1, wake = $wake, waiting = '', live = '', started = CASE started WHEN 0 THEN ${now_ms()} ELSE started END, queued = '', start_now = 0, outcome = '' WHERE id = $chat AND $when")? > 0
+    change(sql"UPDATE tasks SET active = 1, wake = $wake, waiting = '', live = '', live_thinking = '', started = CASE started WHEN 0 THEN ${now_ms()} ELSE started END, queued = '', start_now = 0, outcome = '' WHERE id = $chat AND $when")? > 0
 }
 
 /// Records how a turn ended, and tells the parent.
 pub fn end_task(chat: str, outcome: str, report: str) needs { World } fails { Fault, std.sys.IoError } {
-    set_task(chat, sql"active = 0, waiting = '', live = '', outcome = $outcome, report = ${clip(report, 20000)}")?
+    set_task(chat, sql"active = 0, waiting = '', live = '', live_thinking = '', outcome = $outcome, report = ${clip(report, 20000)}")?
     notify_end(chat, outcome, report)?
     let m = meta_of(chat)?
     // A review's report is a decision about a merge, which takes it from here.
@@ -220,7 +231,8 @@ pub fn end_task(chat: str, outcome: str, report: str) needs { World } fails { Fa
         "paused" => "is paused:",
         _ => "was stopped by the user.",
     }
-    post_message(m.parent, "Subtask \"${m.title}\" ($chat) $said\n\n$report", "task:$chat")?
+    // It may have worked in another project, whose secrets the parent doesn't know.
+    post_message(m.parent, "Subtask \"${m.title}\" ($chat) $said\n\n${mask_for(chat, report)?}", "task:$chat")?
 }
 
 // --- Stopping ---
@@ -234,7 +246,8 @@ pub fn kill_noted(path: str) needs { World } fails { std.sys.IoError } {
 
 /// Kills the turn first: once it is gone, nothing new can start.
 pub fn stop_turn(chat: str, state: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
-    set_task(chat, sql"state = $state")?
+    // One that was about to start isn't any more, and must not count as busy.
+    set_task(chat, sql"state = $state, wake = 0")?
     if is_running(chat) {
         kill_noted(run_file(chat, "pid"))?
         kill_noted(run_file(chat, "child"))?
@@ -379,7 +392,7 @@ pub fn task_wait(chat: str, id: str, timeout_s: u64) -> str needs { World } fail
         if !one_of(state, ["running", "waiting", "queued"]) {
             // Its report is here now, so it needn't come as a message as well.
             for x in read_inbox(chat)? { if x.1.from == "task:$id" { drop_message(x.0)? } }
-            return "${describe(id, m)}\n\n${m.report}"
+            return "${describe(id, m)}\n\n${mask_for(id, m.report)?}"
         }
         // The user's messages shouldn't have to wait for a subtask.
         if user_wrote(chat)? { return "Stopped waiting, because the user wrote. ${describe(id, m)}" }
@@ -407,9 +420,13 @@ pub fn raise_budget(chat: str, id: str, input: str) needs { World } fails { Faul
     if !is_id(id) || !is_under(id, chat) { fail Fault { message: "$id is not a subtask of this task" } }
     let more = std.json.decode<Budget>(input) catch { _ => fail Fault { message: "tokens and minutes are whole numbers, cost is in dollars" } }
     if more.cost < 0.0 { fail Fault { message: "a budget can only be raised" } }
+    let m = meta_of(id)?
+    let used = spent(read_events(id)?, m.started, now_ms())
+    let was_over = !over_budget(used, m.budget).is_empty()
     // A limit that isn't there needs no raising.
     set_task(id, sql"budget_tokens = CASE budget_tokens WHEN 0 THEN 0 ELSE budget_tokens + ${more.tokens} END, budget_cost = CASE budget_cost WHEN 0 THEN 0 ELSE budget_cost + ${more.cost} END, budget_minutes = CASE budget_minutes WHEN 0 THEN 0 ELSE budget_minutes + ${more.minutes} END")?
-    if meta_of(id)?.state == "paused" { resume_task(id)? }
+    // If the user paused it, that stands.
+    if m.state == "paused" && was_over && over_budget(used, meta_of(id)?.budget).is_empty() { resume_task(id)? }
 }
 
 @derive(sql.Row) struct Hit { task: str, kind: str, text: str }

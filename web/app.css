@@ -77,6 +77,8 @@ th { font-weight: 600; color: var(--dim); font-size: 13.5px; }
 #log > * { margin: 0 0 14px; }
 .user { background: var(--panel); border-radius: 8px; padding: 10px 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .assistant, .message { white-space: pre-wrap; overflow-wrap: anywhere; }
+.thoughts { border-width: 0 0 0 3px; border-radius: 0; margin-bottom: 8px; color: var(--dim); }
+.thoughts summary { font-size: 13.5px; }
 .ask { border: 2px solid var(--accent); border-radius: 8px; padding: 12px 14px; margin: 8px 0; }
 .ask p { margin: 0 0 6px; }
 #asks .ask { border: 0; padding: 8px 0 0; margin: 0; }

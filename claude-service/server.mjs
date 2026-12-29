@@ -100,6 +100,8 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
         abortController,
         model: ask.model,
         effort: ask.effort,
+        // The session keeps the thinking itself; this is what people can read of it. The 4.5 models don't know this kind.
+        ...(/-4-5/.test(ask.model) ? {} : { thinking: { type: "adaptive", display: "summarized" } }),
         systemPrompt: ask.system,
         cwd: ask.cwd,
         env: subscriptionEnv(),
@@ -123,10 +125,12 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
       if (ask.session) options.resume = ask.session;
       if (ask.session && ask.noCalls) options.forkSession = true;
 
-      let failure = "Claude ended without a result.";
+      let failure = "Claude ended without a result.", thought = false;
       for await (const m of query({ prompt: ask.prompt, options })) {
         if (m.type === "system" && m.subtype === "init") send("session", { id: m.session_id });
         else if (m.type === "stream_event" && m.event.type === "content_block_delta" && m.event.delta.type === "text_delta") send("text", { text: m.event.delta.text });
+        else if (m.type === "stream_event" && m.event.type === "content_block_start" && m.event.content_block.type === "thinking") { if (thought) send("thinking", { text: "\n\n" }); }
+        else if (m.type === "stream_event" && m.event.type === "content_block_delta" && m.event.delta.type === "thinking_delta") { if (m.event.delta.thinking) { thought = true; send("thinking", { text: m.event.delta.thinking }); } }
         else if (m.type === "assistant" && m.message.usage) send("usage", { tokens: contextTokens(m.message.usage) });
         else if (m.type === "result") failure = m.subtype === "success" && !m.is_error ? "" : (m.result ?? m.errors?.join("; ") ?? m.subtype);
       }

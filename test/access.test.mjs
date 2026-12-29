@@ -448,6 +448,10 @@ test("a task can't use the command line to speak for the user", async () => {
   });
   const s = await start({ ANTHROPIC_BASE_URL: p.url });
   await s.say("go");
+  // It goes to the user first; even if they allow it, the command line itself refuses.
+  const request = (await s.until("the question", (r) => r.events.at(-1).kind === "approval_request")).at(-1);
+  assert.match(request.text, /pleico's own command line/);
+  await s.post(`/api/chats/${s.id}/decisions`, { id: request.id, decision: "allow" });
   const events = await s.idle();
   const result = events.find((e) => e.kind === "tool_result").text;
   assert.match(result, /command line is for the user/);

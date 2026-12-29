@@ -211,8 +211,8 @@ fn one_step(chat: str, start_in: str, ask: Ask, mut stand_in: str) -> bool needs
         return end.over_limit || end.moved
     }
     let r = step(ctx, ask)?
-    append_event(chat, Event { kind: "assistant", by: ask.key(), text: r.text.clone(), raw: raw_without_value(r.raw, r.calls)?, calls: r.calls.map({ c => without_value(c) }), tokens: r.usage.total(), cost: ask.profile.cost(r.usage) })?
-    set_task(chat, sql"live = ''")?
+    append_event(chat, Event { kind: "assistant", by: ask.key(), text: r.text.clone(), thinking: r.thinking.clone(), raw: raw_without_value(r.raw, r.calls)?, calls: r.calls.map({ c => without_value(c) }), tokens: r.usage.total(), cost: ask.profile.cost(r.usage) })?
+    set_task(chat, sql"live = '', live_thinking = ''")?
     if !r.cut_short.is_empty() { append_event(chat, Event { kind: "notice", text: r.cut_short.clone() })? }
     let moved = false
     for c in r.calls {

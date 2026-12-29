@@ -111,7 +111,7 @@ pub fn is_settled(id: str) -> bool needs { World } fails { std.sys.IoError, Faul
 @derive(std.Json) struct McpProfileArgs { task: str, profile: str }
 @derive(std.Json) struct McpMemoryArgs { project: str = "", file: str = "" }
 @derive(std.Json) struct McpJobArgs { job: str, bytes: u64 = 20000 }
-@derive(std.Json) struct McpEvent { n: i64, kind: str, text: str, name: str, input: str, error: bool, at: u64 }
+@derive(std.Json) struct McpEvent { n: i64, kind: str, text: str, @std.Json(omit_empty) thinking: str, name: str, input: str, error: bool, at: u64 }
 
 fn mcp_args<T: std.Json>(input: str) -> T fails { Fault } { std.json.decode<T>(input) catch { b => fail Fault { message: "bad arguments: ${b.format()}" } } }
 
@@ -170,7 +170,7 @@ fn run_mcp_tool(token: str, name: str, input: str, may_wait: bool) -> ToolAnswer
                 next = e.0
                 if one_of(e.1.kind, ["session", "context"]) { continue }
                 let calls = e.1.calls.map({ c => "${c.name} ${clip(c.input, 2000)}" })
-                let one = std.json.encode(McpEvent { n: e.0, kind: e.1.kind.clone(), text: clip(e.1.text, 8000), name: e.1.name.clone(), input: if calls.is_empty() { clip(e.1.input, 4000) } else { std.text.join(calls, "\n") }, error: e.1.error, at: e.1.at })
+                let one = std.json.encode(McpEvent { n: e.0, kind: e.1.kind.clone(), text: clip(e.1.text, 8000), thinking: clip(e.1.thinking, 4000), name: e.1.name.clone(), input: if calls.is_empty() { clip(e.1.input, 4000) } else { std.text.join(calls, "\n") }, error: e.1.error, at: e.1.at })
                 size += one.len()
                 out.push(one)
             }

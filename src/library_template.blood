@@ -128,7 +128,7 @@ pub fn parse_template(name: str, source: str, text: str) -> Template {
 
 fn templates_in(dir: str, source: str) -> Vec<Template> needs { std.sys.Fs } {
     let out: Vec<Template> = []
-    for file in markdown_under(dir, "", 0) { if file.ends_with(".md") { out.push(parse_template(file[0..file.len() - 3].clone(), source, read_or_empty(std.path.join(dir, file)))) } }
+    for file in markdown_under(dir, "", 0) { if file.ends_with(".md") && is_inside(dir, std.path.join(dir, file)) { out.push(parse_template(file[0..file.len() - 3].clone(), source, read_or_empty(std.path.join(dir, file)))) } }
     out
 }
 
@@ -136,7 +136,7 @@ fn templates_in(dir: str, source: str) -> Vec<Template> needs { std.sys.Fs } {
 /// choosing one means that project.
 pub fn find_templates(project: Project) -> Vec<Template> needs { std.sys.Fs, std.sys.Env, sql.Db } fails { std.sys.IoError } {
     let all: Vec<Template> = []
-    if !project.folder.is_empty() { for d in [".agents/templates", ".agent/templates"] { for t in templates_in(std.path.join(project.folder, d), "project") { all.push(t.clone()) } } }
+    if !project.folder.is_empty() { for d in [".agents/templates", ".agent/templates"] { if !leads_out(project.folder, project, std.path.join(project.folder, d)) { for t in templates_in(std.path.join(project.folder, d), "project") { all.push(t.clone()) } } } }
     for k in rows<KeptTemplate>(sql"SELECT id, project, name, text FROM templates ORDER BY CASE project WHEN ${project.id} THEN 0 WHEN '' THEN 1 ELSE 2 END, name, id")? {
         let t = parse_template(k.name, "pleico", k.text)
         t.id = k.id

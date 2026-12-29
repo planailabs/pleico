@@ -19,6 +19,8 @@ pub struct Fault {
 pub struct Event {
     kind: str,
     @std.Json(omit_empty) text: str = "",
+    /// What the model thought before, in readable form; often a summary. Never sent back from here.
+    @std.Json(omit_empty) thinking: str = "",
     /// The provider's own output items, replayed to it byte for byte.
     @std.Json(omit_empty) raw: str = "",
     /// The `Ask.key` that wrote an assistant event; who a user event is from, if not the user.
@@ -154,22 +156,22 @@ pub fn tasks_where(filter: sql.Query) -> Vec<(str, Meta)> needs { sql.Db } fails
 // --- Logs ---
 
 @derive(sql.Row)
-struct EventRow { id: i64, kind: str, text: str, raw: str, author: str, calls: str, ref: str, name: str, input: str, error: bool, tokens: u64, cost: f64, at: u64 }
+struct EventRow { id: i64, kind: str, text: str, thinking: str, raw: str, author: str, calls: str, ref: str, name: str, input: str, error: bool, tokens: u64, cost: f64, at: u64 }
 
 fn to_event(r: EventRow) -> Event fails { Fault } {
     let calls: Vec<Call> = if r.calls == "[]" { [] } else { std.json.decode<Vec<Call>>(r.calls) catch { _ => fail Fault { message: "event ${r.id} is damaged" } } }
-    Event { kind: r.kind.clone(), text: r.text.clone(), raw: r.raw.clone(), by: r.author.clone(), calls, id: r.ref.clone(), name: r.name.clone(), input: r.input.clone(), error: r.error, tokens: r.tokens, cost: r.cost, at: r.at }
+    Event { kind: r.kind.clone(), text: r.text.clone(), thinking: r.thinking.clone(), raw: r.raw.clone(), by: r.author.clone(), calls, id: r.ref.clone(), name: r.name.clone(), input: r.input.clone(), error: r.error, tokens: r.tokens, cost: r.cost, at: r.at }
 }
 
 pub fn append_event(task: str, e: Event) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
     let calls = if e.calls.is_empty() { "[]" } else { std.json.encode(e.calls) }
-    let _ = change(sql"INSERT INTO events (task, kind, text, raw, author, calls, ref, name, input, error, tokens, cost, at) VALUES ($task, ${e.kind}, ${e.text}, ${e.raw}, ${e.by}, $calls, ${e.id}, ${e.name}, ${e.input}, ${e.error}, ${e.tokens}, ${e.cost}, ${now_ms()})")?
+    let _ = change(sql"INSERT INTO events (task, kind, text, thinking, raw, author, calls, ref, name, input, error, tokens, cost, at) VALUES ($task, ${e.kind}, ${e.text}, ${e.thinking}, ${e.raw}, ${e.by}, $calls, ${e.id}, ${e.name}, ${e.input}, ${e.error}, ${e.tokens}, ${e.cost}, ${now_ms()})")?
 }
 
 /// The log from after event `after` on, with the events' numbers.
 pub fn events_after(task: str, after: i64) -> Vec<(i64, Event)> needs { sql.Db } fails { std.sys.IoError, Fault } {
     let out: Vec<(i64, Event)> = []
-    for r in rows<EventRow>(sql"SELECT id, kind, text, raw, author, calls, ref, name, input, error, tokens, cost, at FROM events WHERE task = $task AND id > $after ORDER BY id")? { out.push((r.id, to_event(r)?)) }
+    for r in rows<EventRow>(sql"SELECT id, kind, text, thinking, raw, author, calls, ref, name, input, error, tokens, cost, at FROM events WHERE task = $task AND id > $after ORDER BY id")? { out.push((r.id, to_event(r)?)) }
     out
 }
 

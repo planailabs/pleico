@@ -29,6 +29,13 @@ function firstLine(input) {
   return line.length > 110 ? line.slice(0, 110) + "…" : line;
 }
 
+function thoughts(text, open) {
+  const d = el("details", "thoughts");
+  d.open = open;
+  d.append(el("summary", "", "Thinking"), el("div", "message", text));
+  return d;
+}
+
 /** Puts a question on top of the page; the node returned keeps its place in the conversation. */
 function ask(request, box) {
   const slot = el("div");
@@ -74,6 +81,7 @@ function render(e) {
     }
     case "assistant": {
       const box = el("div");
+      if (e.thinking) box.append(thoughts(e.thinking, false));
       if (e.text) box.append(el("div", "assistant", e.text));
       for (const c of e.calls ?? []) box.append(fold(`${c.name} ${firstLine(c.input)}`, pretty(c.input)));
       return box.childNodes.length ? box : null;
@@ -140,7 +148,13 @@ async function poll(mine) {
         if (e.kind === "compact") context = "just compacted";
       }
       next = r.next;
-      if (r.live) { live = el("div", "assistant", r.live); live.setAttribute("aria-live", "off"); log.append(live); }
+      if (r.live || r.thinking) {
+        live = el("div");
+        live.setAttribute("aria-live", "off");
+        if (r.thinking) live.append(thoughts(r.thinking, !r.live));
+        if (r.live) live.append(el("div", "assistant", r.live));
+        log.append(live);
+      }
       else if (r.running && !open.size) { live = el("div", "note", "Working…"); log.append(live); }
       if (!r.running) for (const request of [...open.keys()]) settle(request);
       running = r.running;

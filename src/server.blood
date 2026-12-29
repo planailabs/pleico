@@ -36,8 +36,9 @@ fn events_since(chat: str, after: i64) -> str needs { World } fails { std.sys.Io
         events.push(std.json.encode(without_secrets(hidden, e.1)))
     }
     let live = if running { mask_texts(hidden, text_of(sql"SELECT live AS value FROM tasks WHERE id = $chat")? ?? "") } else { "" }
+    let thinking = if running { mask_texts(hidden, text_of(sql"SELECT live_thinking AS value FROM tasks WHERE id = $chat")? ?? "") } else { "" }
     let task = "{\"state\":${js(state_of(chat, m))},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"branch\":${js(m.branch)},\"base\":${js(m.base)},\"workspace\":${js(m.workspace)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
-    "{\"running\":$running,\"task\":$task,\"next\":$next,\"live\":${js(live)},\"events\":[${std.text.join(events, ",")}]}"
+    "{\"running\":$running,\"task\":$task,\"next\":$next,\"live\":${js(live)},\"thinking\":${js(thinking)},\"events\":[${std.text.join(events, ",")}]}"
 }
 
 fn body<T: std.Json>(req: http.Request) -> T fails { Fault } {
@@ -104,18 +105,15 @@ fn clone_task(chat: str) -> str needs { World } fails { Fault, std.sys.IoError, 
         project: m.project.clone(), title: m.title.clone(), budget: m.budget, locks: wanted_locks(chat)?,
     }
     let origin = if m.origin == "design" { "design" } else { "" }
-    // What automation and outside events said keeps its senders, or the clone would take it for the user's word.
-    if !m.origin.is_empty() && m.parent.is_empty() {
-        let messages: Vec<Message> = []
-        for e in events {
-            if e.kind == "assistant" { break }
-            if e.kind == "user" { messages.push(Message { text: e.text.clone(), from: e.by.clone() }) }
-        }
-        if !messages.is_empty() { return start_from(ask, origin, messages)? }
+    // What other tasks, automation and outside events said keeps its senders, or the clone would take
+    // it for the user's word.
+    let messages: Vec<Message> = []
+    for e in events {
+        if e.kind == "assistant" { break }
+        if e.kind == "user" { messages.push(Message { text: e.text.clone(), from: e.by.clone() }) }
     }
-    let first = events.find({ e => e.kind == "user" }) ?? fail Fault { message: "this task has no message to start from" }
-    ask.prompt = first.text.clone()
-    create_task(ask, origin, "")?
+    if messages.is_empty() { fail Fault { message: "this task has no message to start from" } }
+    start_from(ask, origin, messages)?
 }
 
 /// Puts rules that allow just this call in front of the project's others.
@@ -128,7 +126,7 @@ fn always_allow(chat: str, request: str) needs { World } fails { Fault, std.sys.
     let call = Call { id: "", name: e.name.clone(), input: e.input.clone() }
     let script = command_of(call)
     let rules = rules_for_always(if script.is_empty() { call.name.clone() } else { "shell" }, script, target_of(meta.workspace, all_tools(project.id)?, call))
-    if rules.is_empty() || call.name == "worktree_drop" || needs_person(data_dir(), meta.workspace, call) { fail Fault { message: "no rule can say exactly this; allow it once instead" } }
+    if rules.is_empty() || call.name == "worktree_drop" || !only_a_person(meta.workspace, call).is_empty() || !other_project(project, call)?.is_empty() { fail Fault { message: "no rule can say exactly this; allow it once instead" } }
     for r in project.rules { rules.push(r.clone()) }
     project.rules = rules
     save_project(move project)?

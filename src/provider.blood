@@ -5,6 +5,8 @@ namespace pleico
 /// One model reply.
 pub struct Reply {
     text: str,
+    /// What it thought before, for people to read. `raw` has what the provider wants back.
+    thinking: str = "",
     /// JSON array of the provider's own output items.
     raw: str,
     calls: Vec<Call>,
@@ -66,6 +68,10 @@ fn say(ask: Ask, text: str) needs { sql.Db } fails { std.sys.IoError } {
     if ask.live && !text.is_empty() { set_task(ask.chat, sql"live = live || $text")? }
 }
 
+fn think(ask: Ask, text: str) needs { sql.Db } fails { std.sys.IoError } {
+    if ask.live && !text.is_empty() { set_task(ask.chat, sql"live_thinking = live_thinking || $text")? }
+}
+
 /// Sets a header without ever repeating its value in an error.
 pub fn with_secret(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { Fault } {
     req.with_header(name, value) catch { _ => fail Fault { message: "the value for the $name header has characters that aren't allowed there" } }
@@ -97,7 +103,7 @@ pub fn next_event(mut s: http.HttpStream, mut p: http.SseParser) -> Option<http.
 struct Block { start: str, kind: str, text: str = "", signature: str = "", input: str = "" }
 
 /// Everything `message_start` to `message_stop` adds up to.
-pub struct AnthropicStream { blocks: Vec<Block> = [], usage: Usage = Usage {}, stop: str = "" }
+pub struct AnthropicStream { blocks: Vec<Block> = [], thought: str = "", usage: Usage = Usage {}, stop: str = "" }
 
 /// Feeds one SSE data payload; returns text to show right away.
 pub fn AnthropicStream.feed(mut a: AnthropicStream, data: str) -> str fails { std.json.Bad, Fault } {
@@ -111,6 +117,7 @@ pub fn AnthropicStream.feed(mut a: AnthropicStream, data: str) -> str fails { st
         }
         "content_block_start" => {
             let b = c.field("content_block")?
+            if b.str_or("type", "")? == "thinking" && !a.thought.is_empty() { a.thought.push("\n\n") }
             a.blocks.push(Block { start: std.text.from_utf8_lossy(b.raw()?), kind: b.str_or("type", "")?, text: b.str_or("text", "")? })
             ""
         }
@@ -125,7 +132,9 @@ pub fn AnthropicStream.feed(mut a: AnthropicStream, data: str) -> str fails { st
                     t
                 }
                 "thinking_delta" => {
-                    a.blocks[last].text.push(d.str_or("thinking", "")?)
+                    let t = d.str_or("thinking", "")?
+                    a.blocks[last].text.push(t)
+                    a.thought.push(t)
                     ""
                 }
                 "signature_delta" => {
@@ -185,7 +194,7 @@ pub fn AnthropicStream.finish(a: AnthropicStream) -> Reply fails { std.json.Bad,
         "model_context_window_exceeded" => "The context window is full. Compact the chat and try again.",
         _ => "",
     }
-    Reply { text, raw: "[${std.text.join(raw, ",")}]", calls, usage: a.usage, cut_short }
+    Reply { text, thinking: a.thought.trim().clone(), raw: "[${std.text.join(raw, ",")}]", calls, usage: a.usage, cut_short }
 }
 
 /// The `messages` array. Tool results in a row share one user message.
@@ -230,7 +239,8 @@ fn has_server_fallback(model: str) -> bool {
 
 pub fn anthropic_body(ctx: Context, ask: Ask, model: str) -> str {
     let b = "{\"model\":${js(model)},\"max_tokens\":${ask.profile.max_output},\"stream\":true,\"cache_control\":{\"type\":\"ephemeral\"}"
-    b.push(",\"thinking\":{\"type\":\"adaptive\"}")
+    // Newer models leave the summary out unless asked. It changes neither the thinking nor its price.
+    b.push(if ask.live { ",\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"}" } else { ",\"thinking\":{\"type\":\"adaptive\"}" })
     if !ask.profile.effort.is_empty() { b.push(",\"output_config\":{\"effort\":${js(ask.profile.effort)}}") }
     if has_server_fallback(model) { b.push(",\"fallbacks\":\"default\"") }
     b.push(",\"system\":[{\"type\":\"text\",\"text\":${js(ask.system)},\"cache_control\":{\"type\":\"ephemeral\"}}]")
@@ -257,13 +267,17 @@ fn anthropic_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs
     expect_ok(mut s)?
     let p = http.SseParser.new()
     let a = AnthropicStream {}
-    while next_event(mut s, mut p)? is .Some(ev) { say(ask, a.feed(ev.data)?)? }
+    while next_event(mut s, mut p)? is .Some(ev) {
+        let before = a.thought.len()
+        say(ask, a.feed(ev.data)?)?
+        think(ask, a.thought[before..a.thought.len()])?
+    }
     a.finish()?
 }
 
 // --- OpenAI ---
 
-pub struct OpenAIStream { items: Vec<str> = [], text: str = "", calls: Vec<Call> = [], usage: Usage = Usage {}, done: bool = false, cut_short: str = "" }
+pub struct OpenAIStream { items: Vec<str> = [], text: str = "", thought: str = "", calls: Vec<Call> = [], usage: Usage = Usage {}, done: bool = false, cut_short: str = "" }
 
 pub fn OpenAIStream.feed(mut o: OpenAIStream, data: str) -> str fails { std.json.Bad, Fault } {
     let bytes = std.bytes.of_str(data)
@@ -273,6 +287,14 @@ pub fn OpenAIStream.feed(mut o: OpenAIStream, data: str) -> str fails { std.json
             let t = c.str_or("delta", "")?
             o.text.push(t)
             t
+        }
+        "response.reasoning_summary_part.added" => {
+            if !o.thought.is_empty() { o.thought.push("\n\n") }
+            ""
+        }
+        "response.reasoning_summary_text.delta" => {
+            o.thought.push(c.str_or("delta", "")?)
+            ""
         }
         "response.output_item.done" => {
             let item = c.field("item")?
@@ -310,7 +332,7 @@ pub fn OpenAIStream.feed(mut o: OpenAIStream, data: str) -> str fails { std.json
 
 pub fn OpenAIStream.finish(o: OpenAIStream) -> Reply fails { Fault } {
     if !o.done { fail Fault { message: "the reply ended early", retry: true } }
-    Reply { text: o.text.clone(), raw: "[${std.text.join(o.items, ",")}]", calls: o.calls.clone(), usage: o.usage, cut_short: o.cut_short.clone() }
+    Reply { text: o.text.clone(), thinking: o.thought.trim().clone(), raw: "[${std.text.join(o.items, ",")}]", calls: o.calls.clone(), usage: o.usage, cut_short: o.cut_short.clone() }
 }
 
 pub fn openai_input(ctx: Context, extra: str) -> str {
@@ -336,9 +358,9 @@ pub fn openai_input(ctx: Context, extra: str) -> str {
     "[${std.text.join(out, ",")}]"
 }
 
-pub fn openai_body(ctx: Context, ask: Ask, model: str) -> str {
+pub fn openai_body(ctx: Context, ask: Ask, model: str, summary: bool) -> str {
     let b = "{\"model\":${js(model)},\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"]"
-    if !ask.profile.effort.is_empty() { b.push(",\"reasoning\":{\"effort\":${js(ask.profile.effort)}}") }
+    if !ask.profile.effort.is_empty() { b.push(",\"reasoning\":{\"effort\":${js(ask.profile.effort)}${if summary { ",\"summary\":\"auto\"" } else { "" }}}") }
     b.push(",\"max_output_tokens\":${ask.profile.max_output},\"instructions\":${js(ask.system)}")
     if !ask.tools.is_empty() {
         let tools: Vec<str> = []
@@ -353,8 +375,21 @@ pub fn openai_body(ctx: Context, ask: Ask, model: str) -> str {
 }
 
 fn openai_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs { World } fails { Fault, std.sys.IoError, std.json.Bad } {
+    if !ask.live { return openai_try(ctx, ask, at, key, false)? }
+    openai_try(ctx, ask, at, key, true) catch {
+        // Only verified organizations get summaries, and not every model has them. The work can go on without.
+        Fault { message, retry, fallback } => {
+            if retry || !std.text.lower(message).contains("summar") { fail Fault { message, retry, fallback } }
+            openai_try(ctx, ask, at, key, false)?
+        }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        _ => ?,
+    }
+}
+
+fn openai_try(ctx: Context, ask: Ask, at: Provider, key: str, summary: bool) -> Reply needs { World } fails { Fault, std.sys.IoError, std.json.Bad } {
     let base = if at.base_url.is_empty() { env_or("OPENAI_BASE_URL", "https://api.openai.com/v1") } else { at.base_url.clone() }
-    let req = with_secret(http.ClientRequest.post("$base/responses"), "Authorization", "Bearer $key")?.with_json_body(openai_body(ctx, ask, ask.profile.model))
+    let req = with_secret(http.ClientRequest.post("$base/responses"), "Authorization", "Bearer $key")?.with_json_body(openai_body(ctx, ask, ask.profile.model, summary))
     let s = stream_open(move req)?
     defer http.HttpStream.close(move s)
     expect_ok(mut s)?
@@ -362,7 +397,9 @@ fn openai_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs { 
     let o = OpenAIStream {}
     while next_event(mut s, mut p)? is .Some(ev) {
         if ev.data == "[DONE]" { break }
+        let before = o.thought.len()
         say(ask, o.feed(ev.data)?)?
+        think(ask, o.thought[before..o.thought.len()])?
     }
     o.finish()?
 }
@@ -371,7 +408,10 @@ fn openai_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs { 
 
 struct PartialCall { id: str = "", name: str = "", input: str = "" }
 
-pub struct ChatStream { text: str = "", thinking: str = "", calls: Vec<PartialCall> = [], usage: Usage = Usage {}, finish: str = "" }
+/// A piece of OpenRouter's `reasoning_details`, put together from its chunks.
+struct Detail { start: str, kind: str, index: u64, text: str, signature: str }
+
+pub struct ChatStream { text: str = "", thinking: str = "", thinking_key: str = "", details: Vec<Detail> = [], calls: Vec<PartialCall> = [], usage: Usage = Usage {}, finish: str = "" }
 
 fn str_of(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
     // Many servers send null where others leave a field out.
@@ -398,7 +438,30 @@ pub fn ChatStream.feed(mut s: ChatStream, data: str) -> str fails { std.json.Bad
     if !finish.is_empty() { s.finish = finish }
     let d = choice.opt_field("delta")? ?? return ""
     if d.kind()? != std.json.Kind.Object { return "" }
-    s.thinking.push(str_of(d, "reasoning_content")?)
+    // DeepSeek calls it one thing, Ollama, vLLM and OpenRouter the other.
+    let thought = ""
+    for name in ["reasoning_content", "reasoning"] {
+        let t = str_of(d, name)?
+        if t.is_empty() || !thought.is_empty() { continue }
+        thought = t
+        s.thinking_key = name.clone()
+    }
+    if d.opt_field("reasoning_details")? is .Some(list) && list.kind()? == std.json.Kind.Array {
+        let each = list
+        while each.next_elem()? is .Some(x) {
+            let kind = str_of(x, "type")?
+            let text = if kind == "reasoning.summary" { str_of(x, "summary")? } else { str_of(x, "text")? }
+            if thought.is_empty() || s.thinking_key.is_empty() { thought.push(text) }
+            let index = x.u64_or("index", 0) ?? 0
+            let signature = str_of(x, "signature")?
+            let last = s.details.len()
+            if last > 0 && s.details[last - 1].kind == kind && s.details[last - 1].index == index && kind != "reasoning.encrypted" {
+                s.details[last - 1].text.push(text)
+                if !signature.is_empty() { s.details[last - 1].signature = signature }
+            } else { s.details.push(Detail { start: std.text.from_utf8_lossy(x.raw()?), kind, index, text, signature }) }
+        }
+    }
+    s.thinking.push(thought)
     if d.opt_field("tool_calls")? is .Some(list) && list.kind()? == std.json.Kind.Array {
         let each = list
         while each.next_elem()? is .Some(t) {
@@ -420,7 +483,7 @@ pub fn ChatStream.feed(mut s: ChatStream, data: str) -> str fails { std.json.Bad
     text
 }
 
-pub fn ChatStream.finish_reply(s: ChatStream) -> Reply fails { Fault } {
+pub fn ChatStream.finish_reply(s: ChatStream) -> Reply fails { std.json.Bad, Fault } {
     if s.finish.is_empty() { fail Fault { message: "the reply ended early", retry: true, fallback: true } }
     let calls: Vec<Call> = []
     let raw_calls: Vec<str> = []
@@ -434,8 +497,22 @@ pub fn ChatStream.finish_reply(s: ChatStream) -> Reply fails { Fault } {
         raw_calls.push("{\"id\":${js(id)},\"type\":\"function\",\"function\":{\"name\":${js(c.name)},\"arguments\":${js(if ok { input } else { "{}" })}}}")
     }
     let raw = "[{\"role\":\"assistant\",\"content\":${js(s.text)}"
-    // Reasoning models that think between tool calls want their thoughts back.
-    if !s.thinking.is_empty() && !calls.is_empty() { raw.push(",\"reasoning_content\":${js(s.thinking)}") }
+    // Reasoning models want their thoughts back, in the form they came in. DeepSeek refuses a request
+    // with tools that leaves any out, also of a reply without a call.
+    if !s.details.is_empty() {
+        let details: Vec<str> = []
+        for x in s.details {
+            details.push(match x.kind {
+                "reasoning.text" => {
+                    let one = patch(x.start, "text", js(x.text))?
+                    if x.signature.is_empty() { one } else { patch(one, "signature", js(x.signature))? }
+                }
+                "reasoning.summary" => patch(x.start, "summary", js(x.text))?,
+                _ => x.start.clone(),
+            })
+        }
+        raw.push(",\"reasoning_details\":[${std.text.join(details, ",")}]")
+    } else if !s.thinking.is_empty() { raw.push(",${js(s.thinking_key)}:${js(s.thinking)}") }
     if !raw_calls.is_empty() { raw.push(",\"tool_calls\":[${std.text.join(raw_calls, ",")}]") }
     raw.push("}]")
     if s.text.is_empty() && calls.is_empty() { raw = "[]" }
@@ -444,7 +521,7 @@ pub fn ChatStream.finish_reply(s: ChatStream) -> Reply fails { Fault } {
         "content_filter" => "The provider's filter cut the reply short.",
         _ => "",
     }
-    Reply { text: s.text.clone(), raw, calls, usage: s.usage, cut_short }
+    Reply { text: s.text.clone(), thinking: s.thinking.trim().clone(), raw, calls, usage: s.usage, cut_short }
 }
 
 /// User texts in a row become one message: some chat templates insist on taking turns.
@@ -501,7 +578,9 @@ fn chat_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs { Wo
     let c = ChatStream {}
     while next_event(mut s, mut p)? is .Some(ev) {
         if ev.data == "[DONE]" { break }
+        let before = c.thinking.len()
         say(ask, c.feed(ev.data)?)?
+        think(ask, c.thinking[before..c.thinking.len()])?
     }
     c.finish_reply()?
 }
@@ -515,7 +594,7 @@ pub fn step(raw: Context, ask: Ask) -> Reply needs { World } fails { Fault, std.
     let key = find_key(at) catch { _ => fail Fault { message: "the stored API keys can't be read" } }
     if key.is_empty() && at.kind != "chat" { fail Fault { message: "there is no API key for ${at.name}: enter one in the settings", fallback: true } }
     loop (attempt: u64 = 0) {
-        if ask.live { set_task(ask.chat, sql"live = ''")? }
+        if ask.live { set_task(ask.chat, sql"live = '', live_thinking = ''")? }
         let result = try {
             match at.kind {
                 "openai" => openai_step(ctx, ask, at, key)?,
@@ -573,4 +652,18 @@ test "chat completions: cut off, broken or missing ends don't run anything" {
     let early: Option<Reply> = try chat_reply([r#"{"choices":[{"delta":{"content":"x"}}]}"#])
     let failed: Option<Reply> = try chat_reply([r#"{"error":{"message":"busy","code":503}}"#])
     assert early.is_none() && failed.is_none()
+}
+
+test "chat completions: thoughts go back in the form they came in, also without a call" {
+    let deep = chat_reply([r#"{"choices":[{"delta":{"reasoning_content":"let me"}}]}"#, r#"{"choices":[{"delta":{"reasoning_content":" see"}}]}"#, r#"{"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#])?
+    assert deep.thinking == "let me see" && deep.raw.contains(r#""reasoning_content":"let me see""#)
+    let local = chat_reply([r#"{"choices":[{"delta":{"reasoning":"hm"}}]}"#, r#"{"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#])?
+    assert local.raw.contains(r#""reasoning":"hm""#) && !local.raw.contains("reasoning_content")
+    let router = chat_reply([
+        r#"{"choices":[{"delta":{"reasoning":"a","reasoning_details":[{"type":"reasoning.text","text":"a","signature":null,"id":"r1","index":0}]}}]}"#,
+        r#"{"choices":[{"delta":{"reasoning":"b","reasoning_details":[{"type":"reasoning.text","text":"b","signature":"SIG","index":0}]}}]}"#,
+        r#"{"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.encrypted","data":"XYZ","index":1}]}}]}"#,
+        r#"{"choices":[{"delta":{"content":"Hi"},"finish_reason":"stop"}]}"#,
+    ])?
+    assert router.thinking == "ab" && router.raw.contains(r#""text":"ab""#) && router.raw.contains(r#""signature":"SIG""#) && router.raw.contains("XYZ") && !router.raw.contains(r#""reasoning":"#)
 }
