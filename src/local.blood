@@ -24,6 +24,8 @@ enum LocalCli {
     Serve,
     @cli.Command(help: "Do one call; `serve` starts this")
     Call { @cli.Command(positional: true, help: "Its id") id: str },
+    @cli.Command(help: "Send a job's output for as long as somebody watches; `serve` starts this")
+    Watch { @cli.Command(positional: true, help: "The job's id") id: str },
 }
 
 /// ~/.config/pleico-local/config.json
@@ -83,8 +85,12 @@ fn beyond_limits(c: LocalConfig, chat: str, project: Project, workspace: str, ca
 
 // --- Talking to the server ---
 
-fn tell_server(c: LocalConfig, path: str, message: str) -> str needs { World } fails { Fault } {
-    let s = stream_open(with_secret(http.ClientRequest.post("${c.server}$path"), "Authorization", "Bearer ${c.token}")?.with_json_body(message))?
+fn tell_server(c: LocalConfig, path: str, message: str) -> str needs { World } fails { Fault } { tell_server_bytes(c, path, std.bytes.of_str(message))? }
+
+/// ponytail: a new connection each time, so over TLS a letter takes some round trips to come back; keep
+/// one open once `http` can.
+fn tell_server_bytes(c: LocalConfig, path: str, move message: Vec<u8>) -> str needs { World } fails { Fault } {
+    let s = stream_open(with_secret(http.ClientRequest.post("${c.server}$path"), "Authorization", "Bearer ${c.token}")?.with_bytes_body(message))?
     defer http.HttpStream.close(move s)
     if s.status() == 401 { fail Fault { message: "the server doesn't know this machine's token any more; `pleico local login` takes a new one", limit: true } }
     expect_ok(mut s)?
@@ -137,8 +143,11 @@ fn accept_call(s: SentCall) needs { World } fails { Fault, std.sys.IoError } {
     if change(sql"INSERT INTO machine_calls (id, machine, task, op, input, state, at) VALUES (${s.id}, '', ${s.task}, ${s.op}, ${s.input}, 'taken', ${now_ms()}) ON CONFLICT (id) DO NOTHING")? > 0 { start_call(s.id)? }
 }
 
-fn start_call(id: str) needs { World } fails { std.sys.IoError } {
-    let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; \"$$@\" &", "bash", run_file(id, "pid"), std.sys.Process.self_path()?, "local", "call", id.clone()]
+fn start_call(id: str) needs { World } fails { std.sys.IoError } { start_local("call", id, run_file(id, "pid"))? }
+
+/// Starts `pleico local VERB ID` in a session of its own, and notes its process group in `pid`.
+fn start_local(verb: str, id: str, pid: str) needs { World } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; \"$$@\" &", "bash", pid.clone(), std.sys.Process.self_path()?, "local", verb.clone(), id.clone()]
     let log: std.sys.Stream = .File { path: run_file("local", "log"), append: true }
     let bash = std.sys.spawn_io(command("bash", args), std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true })?
     let _ = bash.wait()?
@@ -197,6 +206,16 @@ fn do_call(c: WaitingCall) -> (bool, str) needs { World } fails { Fault, std.sys
             let profile = config.profiles[0].clone()
             run_tool(c.task, t.workspace, Ask { config, profile, project, chat: c.task.clone(), system: "" }, t.call)
         }
+        "jobs" => (true, std.json.encode(jobs_here(c.task)?)),
+        "terminal" => {
+            let t = std.json.decode<TerminalThere>(c.input) catch { _ => fail unread }
+            let far = beyond_limits(limits, c.task, project, t.workspace, Call { id: "", name: "", input: "{}" })
+            if !far.is_empty() { fail Fault { message: "Refused by the machine: $far." } }
+            // Asked for again, it is there already.
+            if !is_id(t.job) || row<Job>(sql"SELECT * FROM jobs WHERE id = ${t.job}")?.is_some() { return (true, "") }
+            let _ = start_job(Job { id: t.job.clone(), chat: c.task.clone(), name: "bash", script: "exec bash -i", cwd: t.workspace.clone(), project: project.id.clone(), terminal: true, personal: true }, true)?
+            (true, "")
+        }
         _ => fail unread,
     }
 }
@@ -220,7 +239,7 @@ fn call_main(id: str) -> u8 needs { World } fails { Fault, std.sys.IoError } {
 }
 
 fn asks_of(c: LocalConfig, wait: bool) -> MachineAsks needs { World } fails { std.sys.IoError } {
-    MachineAsks { version: VERSION.clone(), system: system_name(), have: rows<IdRow>(sql"SELECT id FROM machine_calls ORDER BY at")?.map({ r => r.id.clone() }), folders: c.folders.clone(), wait }
+    MachineAsks { version: VERSION.clone(), system: system_name(), have: rows<IdRow>(sql"SELECT id FROM machine_calls ORDER BY at")?.map({ r => r.id.clone() }), folders: c.folders.clone(), wait, typed: .Some(std.num.parse_u64(get_setting("typed")?) ?? 0) }
 }
 
 const VERSION: str = "0.1.0"
@@ -235,6 +254,7 @@ fn serve_local() -> u8 needs { World } fails { Fault, std.sys.IoError } {
     let lock = std.sys.Fs.open(run_file("serve", "lock"), .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move lock)
     if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) { fail Fault { message: "`pleico local serve` runs already" } }
+    prune_jobs()?
     let said = ""
     let pause: i64 = 500
     while true {
@@ -244,13 +264,16 @@ fn serve_local() -> u8 needs { World } fails { Fault, std.sys.IoError } {
             revive_calls()?
             lost_jobs()?
             report_home()?
-            let g = ask_server(c, true)?
+            // The first question isn't held, so that it is known at once whether the connection works.
+            let g = ask_server(c, said == "connected")?
             if said != "connected" {
                 std.sys.Stdio.eprintln("Connected to ${c.server} as ${g.name}.")
                 said = "connected"
             }
             pause = 500
             for id in g.drop { drop_call(id)? }
+            for i in g.inputs { take_input(i)? }
+            for id in g.watch { if is_id(id) { watch_here(id)? } }
             for x in g.calls { accept_call(x) catch { Fault { message, .. } => refuse_call(x, message)?, _ => ? } }
         } catch {
             Fault { message, limit, .. } => {
@@ -299,7 +322,7 @@ pub fn enter_local(args: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys
 /// `pleico local …`, in its own state folder.
 pub fn local_main(args: Vec<str>) -> u8 needs { World, std.sys.Tty } fails { Fault, std.sys.IoError } {
     let c = cli.parse_versioned<LocalCli>("pleico local", VERSION, args) catch { u => return cli.report(u) }
-    let internal = c is .Call { .. }
+    let internal = c is .Call { .. } | .Watch { .. }
     if !internal && !env_or("PLEICO_TASK", "").is_empty() { fail Fault { message: "this is a task's shell; pleico's command line is for the user" } }
     if !internal { migrate()? }
     match c {
@@ -310,6 +333,8 @@ pub fn local_main(args: Vec<str>) -> u8 needs { World, std.sys.Tty } fails { Fau
             let now = LocalConfig { server, token: hidden_input("The machine's token: ", 1000)?.trim().clone(), ..old }
             let g = ask_server(now, false)?
             save_local(now)?
+            // Another server counts anew.
+            set_setting("typed", "")?
             tell("Connected as ${g.name}. `pleico local add FOLDER --project ID` lets tasks work here, and `pleico local serve` takes their calls.")
         }
         .Logout => save_local(LocalConfig { server: "", token: "", ..read_local()? })?,
@@ -349,6 +374,10 @@ pub fn local_main(args: Vec<str>) -> u8 needs { World, std.sys.Tty } fails { Fau
         .Call { id } => {
             if !is_id(id) { fail Fault { message: "call needs an id" } }
             return call_main(id)?
+        }
+        .Watch { id } => {
+            if !is_id(id) { fail Fault { message: "watch needs an id" } }
+            return send_output(id)?
         }
     }
     0

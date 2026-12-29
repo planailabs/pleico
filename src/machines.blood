@@ -118,7 +118,7 @@ pub fn parts_there(chat: str, workspace: str, touched: Vec<str>) -> Vec<Part> ne
 pub fn stop_there(chat: str, all: bool) needs { World } fails { Fault, std.sys.IoError } {
     let machine = machine_of_task(chat)?
     if machine.is_empty() { return }
-    for id in rows<IdRow>(sql"SELECT id FROM machine_calls WHERE task = $chat AND state IN ('waiting', 'taken') AND op <> 'stop'")? { let _ = advance_call(id.id, .Drop)? }
+    for id in rows<IdRow>(sql"SELECT id FROM machine_calls WHERE task = $chat AND state IN ('waiting', 'taken') AND op NOT IN ('stop', 'terminal')")? { let _ = advance_call(id.id, .Drop)? }
     let _ = change(sql"INSERT INTO machine_calls (id, machine, task, op, input, at) VALUES (${new_id("x")?}, $machine, $chat, 'stop', ${if all { "all" } else { "" }}, ${now_ms()})")?
 }
 
@@ -147,12 +147,14 @@ pub fn renew_computer(name: str) -> str needs { sql.Db, std.sys.Random } fails {
     token
 }
 
-pub fn remove_computer(name: str) needs { sql.Db } fails { std.sys.IoError, Fault } {
+pub fn remove_computer(name: str) needs { World } fails { std.sys.IoError, Fault } {
     let busy = text_of(sql"SELECT title AS value FROM tasks WHERE machine = $name AND ${unfinished()} LIMIT 1")? ?? ""
     if !busy.is_empty() { fail Fault { message: "the task \"$busy\" still works on $name; stop or cancel it first" } }
     if change(sql"DELETE FROM machines WHERE name = $name")? == 0 { fail Fault { message: "there is no machine called $name" } }
     // Whoever still waits hears that nobody will answer.
     let _ = change(sql"DELETE FROM machine_calls WHERE machine = $name")?
+    let copies = std.path.join(data_dir(), "far/$name")
+    if exists(copies) { std.sys.Fs.remove_tree(copies)? }
 }
 
 pub fn checkouts_of(project: str) -> Vec<FolderOn> needs { sql.Db } fails { std.sys.IoError } { rows<FolderOn>(sql"SELECT * FROM checkouts WHERE project = $project ORDER BY machine")? }
@@ -177,10 +179,14 @@ pub fn machines_text() -> str needs { sql.Db, std.sys.Clock } fails { std.sys.Io
 // --- What a machine asks and answers ---
 
 @derive(std.Json) struct OfferedFolder { project: str, folder: str }
-@derive(std.Json) struct MachineAsks { version: str = "", system: str = "", have: Vec<str> = [], folders: Vec<OfferedFolder> = [], wait: bool = true }
+/// `typed`: the last of the inputs that it has got.
+@derive(std.Json) struct MachineAsks { version: str = "", system: str = "", have: Vec<str> = [], folders: Vec<OfferedFolder> = [], wait: bool = true, typed: Option<u64> = .None }
 @derive(std.Json) struct SentSecret { name: str, value: str }
 @derive(std.Json) struct SentCall { id: str, task: str, title: str = "", op: str, input: str, project: Project = Project { id: "" }, secrets: Vec<SentSecret> = [] }
-@derive(std.Json) struct MachineGets { name: str = "", calls: Vec<SentCall> = [], drop: Vec<str> = [], unknown: Vec<str> = [] }
+@derive(std.Json) struct MachineGets { name: str = "", calls: Vec<SentCall> = [], drop: Vec<str> = [], unknown: Vec<str> = [], inputs: Vec<TypedThere> = [], watch: Vec<str> = [] }
+
+fn MachineGets.is_nothing(g: MachineGets) -> bool { g.calls.is_empty() && g.drop.is_empty() && g.unknown.is_empty() && g.inputs.is_empty() && g.watch.is_empty() }
+
 @derive(std.Json) struct MachineAnswer { id: str, ok: bool, text: str }
 /// What happened there without being asked, such as the end of a background job.
 @derive(std.Json) struct MachineNews { id: str, task: str, text: str, from: str }
@@ -207,6 +213,7 @@ fn machine_gets(machine: str, a: MachineAsks) -> MachineGets needs { World } fai
     for id in a.have {
         if !is_id(id) || number_of(sql"SELECT count(*) AS value FROM machine_calls WHERE id = $id AND machine = $machine AND state IN ('waiting', 'taken')")? == 0 { out.drop.push(id.clone()) }
     }
+    far_wishes(machine, a, mut out)?
     out
 }
 
@@ -234,7 +241,7 @@ fn machine_next(req: http.Request) -> http.Response needs { World } fails { Faul
     let unknown = note_folders(machine, a)?
     let gets = machine_gets(machine, a)?
     gets.unknown = unknown
-    let now = !a.wait || !gets.calls.is_empty() || !gets.drop.is_empty() || !gets.unknown.is_empty()
+    let now = !a.wait || !gets.is_nothing()
     let answer = json_response(200, if now { std.json.encode(gets) } else { "" })
     if now { answer } else { answer.with_header(MACHINE_HOLD, machine) }
 }
@@ -244,7 +251,8 @@ fn machine_answer(req: http.Request) -> http.Response needs { World } fails { Fa
     let t = body<MachineTells>(req)?
     for a in t.answers {
         // Only its own calls, whatever id it names. One that is over already is no mistake: it may be told twice.
-        if number_of(sql"SELECT count(*) AS value FROM machine_calls WHERE id = ${a.id} AND machine = $machine")? > 0 { let _ = advance_call(a.id, .Done { ok: a.ok, answer: a.text.clone() })? }
+        let c = row<WaitingCall>(sql"SELECT id, task, op, input FROM machine_calls WHERE id = ${a.id} AND machine = $machine")? ?? continue
+        if advance_call(a.id, .Done { ok: a.ok, answer: a.text.clone() })? && one_of(c.op, ["jobs", "terminal"]) { page_answer(machine, c, a.ok, a.text)? }
     }
     for n in t.news {
         // Only about tasks that work there, and never in the user's name.
@@ -273,12 +281,12 @@ fn machine_look(mut h: HeldMachine) -> Option<str> needs { World } {
     }
     let last = now >= h.until || (env_or("PLEICO_SUPERVISED", "") == "1" && !(get_setting("restart") ?? "").is_empty())
     let gets = machine_gets(h.machine, h.asks) catch { _ => return .None }
-    if last || !gets.calls.is_empty() || !gets.drop.is_empty() { .Some(std.json.encode(gets)) } else { .Some("") }
+    if last || !gets.is_nothing() { .Some(std.json.encode(gets)) } else { .Some("") }
 }
 
-/// Whether a machine has been given a call in the last seconds: then the next one shouldn't wait for the
+/// Whether a machine has been given a call in the last seconds, or somebody watches a job there: then the next one shouldn't wait for the
 /// server's own rhythm.
-fn machines_busy() -> bool needs { sql.Db, std.sys.Clock } { (number_of(sql"SELECT count(*) AS value FROM machine_calls WHERE at > ${now_ms() - 10000}") ?? 0) > 0 }
+fn machines_busy() -> bool needs { sql.Db, std.sys.Clock } { far_watched() || (number_of(sql"SELECT count(*) AS value FROM machine_calls WHERE at > ${now_ms() - 10000}") ?? 0) > 0 }
 
 // --- The page and the command line ---
 
@@ -288,6 +296,7 @@ fn machines_busy() -> bool needs { sql.Db, std.sys.Clock } { (number_of(sql"SELE
 pub fn machines_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/machine/next", MACHINE_NEXT)?
     b.add(.Post, "/machine/answer", MACHINE_ANSWER)?
+    b.add(.Post, "/machine/output", MACHINE_OUTPUT)?
     b.add(.Get, "/api/machines", 252)?
     b.add(.Post, "/api/machines", 253)?
     b.add(.Post, "/api/machines/renew", 254)?
@@ -299,6 +308,7 @@ pub fn machines_route(req: http.Request) -> http.Response needs { World } fails 
     match req.route_id() {
         250 => return machine_next(req)?,
         251 => return machine_answer(req)?,
+        MACHINE_OUTPUT => return machine_output(req)?,
         252 => return json_response(200, machines_text()?),
         253 => return json_response(201, "{\"token\":${js(add_computer(body<ComputerForm>(req)?.name)?)}}"),
         254 => return json_response(200, "{\"token\":${js(renew_computer(body<ComputerForm>(req)?.name)?)}}"),

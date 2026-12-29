@@ -247,6 +247,7 @@ fn proposed(v: std.json.Value, m: Meta, config: Config, known: Vec<str>) -> Desi
                 t.workspace = m.workspace.clone()
                 // The page's form doesn't show these, so nobody would know of them.
                 t.worktree = ""
+                t.machine = ""
                 t.template = ""
                 t.values = .Null
                 t.locks = []

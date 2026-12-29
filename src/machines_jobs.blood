@@ -1,0 +1,258 @@
+/// Jobs and terminals of tasks on other machines, as the page shows them. The machine has them and
+/// their output. Here is what it last said about them, and a copy of a part of the output, which it
+/// brings only while somebody watches: `machine_look` tells it that somebody does, a process of its own
+/// there (`pleico local watch ID`) sends piece after piece, and each answer says whether to go on.
+///
+/// So whoever shows a job reads a file here, as for any other job, and the server never waits. What is
+/// typed goes the other way in one row of `machine_inputs` each, in order, with the answer to the
+/// machine's held question.
+namespace pleico
+
+const MACHINE_OUTPUT: u32 = 260
+
+/// Somebody watches if he has looked in this time.
+const WATCHED_MS: u64 = 6000
+/// A machine that sends a job's output says something at least every 4 seconds. After this long it is
+/// told again that somebody watches.
+const SILENT_MS: u64 = 12000
+/// Nothing in a log is further than this. What a machine says must not make a sum overflow.
+const FARTHEST: u64 = 1000000000000
+const SENT: u64 = 200000
+
+/// How the copy of a job's output stands.
+@derive(sql.Row, Copy)
+struct FarCopy {
+    /// Where in the log it begins.
+    base: u64,
+    /// From where on somebody wants it.
+    wanted: u64,
+    watched: u64, heard: u64,
+    /// It had all there was when the machine last said something.
+    level: bool,
+    /// The job has ended, and this is all of its output.
+    complete: bool,
+}
+
+fn far_log(machine: str, id: str) -> str needs { std.sys.Env } { std.path.join(data_dir(), "far/$machine/$id.log") }
+
+/// Where a job's output is, or the copy of it.
+fn log_of(j: Job) -> str needs { std.sys.Env } { if j.machine.is_empty() { job_log(j.id) } else { far_log(j.machine, j.id) } }
+
+fn far_columns() -> sql.Query { sql"id, task, name, script, cwd, (SELECT project FROM tasks WHERE tasks.id = task) AS project, 1 AS devshell, terminal, lines, cols, created, personal, background, 0 AS seen, 0 AS pid, ended, '' AS call, NULL AS stdin, machine" }
+
+fn far_job(id: str) -> Option<Job> needs { sql.Db } fails { std.sys.IoError } { row<Job>(sql"SELECT ${far_columns()} FROM machine_jobs WHERE id = $id")? }
+
+fn far_jobs(chat: str) -> Vec<Job> needs { sql.Db } fails { std.sys.IoError } { rows<Job>(sql"SELECT ${far_columns()} FROM machine_jobs WHERE task = $chat ORDER BY created, id")? }
+
+fn far_copy(id: str) -> FarCopy needs { sql.Db } fails { std.sys.IoError, Fault } { row<FarCopy>(sql"SELECT base, wanted, watched, heard, level, complete FROM machine_jobs WHERE id = $id")? ?? fail Fault { message: "there is no job $id any more" } }
+
+/// The first place in the copy that may be shown: a secret that begins before the copy isn't found.
+fn far_floor(c: FarCopy, project: str) -> u64 needs { std.sys.Fs, std.sys.Env, sql.Db } fails { Fault, std.sys.IoError } {
+    let hidden = hidden_texts(project)?
+    if c.base == 0 || hidden.is_empty() { c.base } else { c.base + hidden[0].len() }
+}
+
+fn floor_of(j: Job) -> u64 needs { std.sys.Fs, std.sys.Env, sql.Db } fails { Fault, std.sys.IoError } { if j.machine.is_empty() { 0 } else { far_floor(far_copy(j.id)?, j.project)? } }
+
+pub fn is_away(machine: str) -> bool needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } { !machine.is_empty() && now_ms() >= last_seen(machine)? + AWAY_MS }
+
+/// Remembers that somebody looks at a job, so that the machine brings its output.
+fn watch_there(j: Job) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
+    let now = now_ms()
+    if !j.machine.is_empty() { let _ = change(sql"UPDATE machine_jobs SET watched = $now WHERE id = ${j.id} AND watched < ${now - 1000}")? }
+}
+
+/// Whether a copy goes back far enough to show what comes before `at`. If not, the machine is asked for it.
+fn reaches_back(j: Job, at: u64) -> bool needs { World } fails { Fault, std.sys.IoError } {
+    if j.machine.is_empty() { return true }
+    let c = far_copy(j.id)?
+    let need = std.num.min(at, FARTHEST)
+    need -= std.num.min(need, LINES_BYTES)
+    if far_floor(c, j.project)? <= need { return true }
+    if is_away(j.machine)? { fail Fault { message: "${j.machine} is away, and earlier output is only there" } }
+    // Some more, so that a secret across the edge is found.
+    let from = need - std.num.min(need, SENT)
+    // As if it wasn't sending, so that it is told right away.
+    if from < c.wanted { let _ = change(sql"UPDATE machine_jobs SET wanted = $from, heard = 0 WHERE id = ${j.id}")? }
+    watch_there(j)?
+    false
+}
+
+/// Sends a machine something for a job of its own: text, close, resize, kill or background.
+fn type_there(j: Job, kind: str, text: str) needs { World } fails { Fault, std.sys.IoError } {
+    if !j.ended.is_empty() { fail Fault { message: "job ${j.id} has ended" } }
+    if is_away(j.machine)? { fail Fault { message: "${j.machine} is away; try again when it is back" } }
+    let _ = change(sql"INSERT INTO machine_inputs (machine, job, kind, text) VALUES (${j.machine}, ${j.id}, $kind, $text)")?
+}
+
+@derive(std.Json) struct TerminalThere { job: str, workspace: str }
+
+/// Opens a terminal of the user's own where a task works. The answer doesn't wait for it to be there.
+fn open_there(chat: str, m: Meta) -> str needs { World } fails { Fault, std.sys.IoError } {
+    if is_away(m.machine)? { fail Fault { message: "${m.machine} is away; try again when it is back" } }
+    let id = new_id("j")?
+    put_far(m.machine, chat, JobThere { id: id.clone(), name: "bash", script: "exec bash -i", cwd: m.workspace.clone(), terminal: true, personal: true, background: true, created: now_ms() })?
+    let _ = change(sql"INSERT INTO machine_calls (id, machine, task, op, input, at) VALUES (${"x$id"}, ${m.machine}, $chat, 'terminal', ${std.json.encode(TerminalThere { job: id.clone(), workspace: m.workspace.clone() })}, ${now_ms()})")?
+    id
+}
+
+// --- The list ---
+
+@derive(std.Json)
+struct JobThere {
+    id: str, name: str = "", script: str = "", cwd: str = "", terminal: bool = false, rows: u64 = 30, cols: u64 = 110, created: u64 = 0,
+    personal: bool = false, background: bool = false, ended: str = "",
+}
+
+/// Has the machine say which jobs a task has. What it answers is there the next time somebody asks.
+fn ask_jobs(chat: str) needs { World } fails { Fault, std.sys.IoError } {
+    let machine = machine_of_task(chat)?
+    if machine.is_empty() || number_of(sql"SELECT count(*) AS value FROM machine_calls WHERE task = $chat AND op = 'jobs' AND state IN ('waiting', 'taken')")? > 0 { return }
+    let _ = change(sql"INSERT INTO machine_calls (id, machine, task, op, input, at) VALUES (${new_id("x")?}, $machine, $chat, 'jobs', '', ${now_ms()})")?
+}
+
+/// Writes down a job of a machine as that describes it. Never over one of another task or machine.
+fn put_far(machine: str, chat: str, j: JobThere) needs { World } fails { Fault, std.sys.IoError } {
+    if !is_id(j.id) || number_of(sql"SELECT count(*) AS value FROM jobs WHERE id = ${j.id}")? > 0 { return }
+    let project = meta_of(chat)?.project
+    let _ = change(sql"INSERT INTO machine_jobs (id, machine, task, name, script, cwd, terminal, lines, cols, created, personal, background, ended) VALUES (${j.id}, $machine, $chat, ${mask(project, one_line(j.name, 200))?}, ${clip(j.script, 20000)}, ${clip(j.cwd, 4000)}, ${j.terminal}, ${std.num.clamp(j.rows, 5, 200)}, ${std.num.clamp(j.cols, 20, 400)}, ${std.num.min(j.created, now_ms())}, ${j.personal}, ${j.background}, ${one_line(j.ended, 200)}) ON CONFLICT (id) DO UPDATE SET background = excluded.background, ended = excluded.ended WHERE machine = excluded.machine AND task = excluded.task AND ended = ''")?
+    let log = far_log(machine, j.id)
+    if exists(log) { return }
+    std.sys.Fs.make_dir_all(std.path.join(data_dir(), "far/$machine"))?
+    std.sys.write_text(log, "")?
+}
+
+fn forget_far(machine: str, id: str) needs { World } fails { std.sys.IoError } {
+    let _ = change(sql"DELETE FROM machine_jobs WHERE id = $id AND machine = $machine")?
+    forget(far_log(machine, id))?
+}
+
+/// What came of a call that was made for the page.
+fn page_answer(machine: str, c: WaitingCall, ok: bool, text: str) needs { World } fails { Fault, std.sys.IoError } {
+    let _ = change(sql"DELETE FROM machine_calls WHERE id = ${c.id}")?
+    if !task_exists(c.task)? || !ok && c.op == "jobs" { return }
+    if c.op == "terminal" {
+        if ok { return }
+        let id = c.id[1..c.id.len()].clone()
+        std.sys.write_text(far_log(machine, id), text)?
+        let _ = change(sql"UPDATE machine_jobs SET ended = 'not started', complete = 1 WHERE id = $id AND machine = $machine")?
+        return
+    }
+    let all = std.json.decode<Vec<JobThere>>(text) catch { _ => return }
+    for j in all { put_far(machine, c.task, j)? }
+    // One that was opened a moment ago may not be in the list yet.
+    for old in rows<IdRow>(sql"SELECT id FROM machine_jobs WHERE task = ${c.task} AND machine = $machine AND created < ${now_ms() - 60000}")? {
+        if all.find_index({ j => j.id == old.id }).is_none() { forget_far(machine, old.id)? }
+    }
+}
+
+/// Forgets jobs that ended two weeks ago, and copies whose job is gone.
+fn prune_far() needs { World } fails { std.sys.IoError } {
+    let _ = change(sql"DELETE FROM machine_jobs WHERE created < ${now_ms().to_i64() - 1209600000} AND ended <> ''")?
+    let top = std.path.join(data_dir(), "far")
+    if !exists(top) { return }
+    for m in std.sys.Fs.list(top)? {
+        let dir = std.path.join(top, m.name)
+        for f in std.sys.Fs.list(dir)? {
+            let id = f.name.replace(".log", "")
+            if number_of(sql"SELECT count(*) AS value FROM machine_jobs WHERE id = $id AND machine = ${m.name}")? == 0 { forget(std.path.join(dir, f.name))? }
+        }
+    }
+}
+
+// --- What the machine is told ---
+
+@derive(sql.Row, std.Json) struct TypedThere { id: u64, job: str, kind: str, text: str }
+
+/// Adds what was typed, and which jobs are watched now without the machine sending them.
+fn far_wishes(machine: str, a: MachineAsks, mut out: MachineGets) needs { World } fails { std.sys.IoError } {
+    // One from before there was this has nothing of it.
+    let .Some(typed) = a.typed else { return }
+    if !a.wait { return }
+    if typed > 0 { let _ = change(sql"DELETE FROM machine_inputs WHERE machine = $machine AND id <= $typed")? }
+    out.inputs = rows<TypedThere>(sql"SELECT id, job, kind, text FROM machine_inputs WHERE machine = $machine AND id > $typed ORDER BY id LIMIT 100")?
+    let now = now_ms()
+    for j in rows<IdRow>(sql"SELECT id FROM machine_jobs WHERE machine = $machine AND watched > ${now - WATCHED_MS} AND heard < ${now - SILENT_MS} AND (complete = 0 OR wanted < base) AND NOT EXISTS (SELECT 1 FROM machine_calls c WHERE c.id = 'x' || machine_jobs.id AND c.state IN ('waiting', 'taken'))")? {
+        let _ = change(sql"UPDATE machine_jobs SET heard = $now, level = 0 WHERE id = ${j.id}")?
+        out.watch.push(j.id.clone())
+    }
+}
+
+/// Whether somebody watches a job of any machine.
+fn far_watched() -> bool needs { sql.Db, std.sys.Clock } { (number_of(sql"SELECT count(*) AS value FROM machine_jobs WHERE watched > ${now_ms() - WATCHED_MS}") ?? 0) > 0 }
+
+// --- Output ---
+
+/// The first line of what a machine sends; the output follows it as it is, from the place `from`.
+@derive(std.Json)
+struct OutputHead {
+    job: str, from: u64 = 0, size: u64 = 0, rows: u64 = 30, cols: u64 = 110, ended: str = "", background: bool = true,
+    /// The machine has no such job any more.
+    gone: bool = false,
+}
+
+/// What it hears: whether to go on, where the copy ends and begins, and from where on it is wanted.
+@derive(std.Json) struct OutputWish { on: bool = false, at: u64 = 0, base: u64 = 0, wanted: u64 = 0 }
+
+fn write_range(fd: std.os.Fd, from: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < bytes.len() { done += std.sys.Fs.write_at(fd, from + done, bytes[done..bytes.len()])? }
+}
+
+/// Where the copy begins once `[from, from + bytes)` is in it. What fits nowhere was there already.
+fn take_piece(fd: std.os.Fd, base: u64, from: u64, bytes: [u8]) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let end = std.sys.Fs.size(fd)?
+    if bytes.len() == 0 { return base }
+    if from == end || (from > end || from + bytes.len() == base) {
+        write_range(fd, from, bytes)?
+        return if from == end { base } else { from }
+    }
+    base
+}
+
+fn machine_output(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError } {
+    let machine = computer_of(req)? ?? return error_response(401, "This machine's token isn't valid.")
+    let body = req.body_bytes()
+    let cut = std.bytes.find(body, 0, body.len(), std.bytes.of_str("\n").view_of())
+    if cut >= body.len() { fail Fault { message: "the output has no first line" } }
+    let h = std.json.decode_bytes<OutputHead>(body[0..cut]) catch { b => fail Fault { message: "the first line can't be read: ${b.format()}" } }
+    if h.from > FARTHEST || h.size > FARTHEST { fail Fault { message: "no log is that long" } }
+    let j = far_job(h.job)? ?? return json_response(200, std.json.encode(OutputWish {}))
+    if j.machine != machine { return json_response(200, std.json.encode(OutputWish {})) }
+    if h.gone {
+        let _ = change(sql"UPDATE machine_jobs SET ended = CASE ended WHEN '' THEN 'gone' ELSE ended END, complete = 1, wanted = base, heard = 0 WHERE id = ${j.id}")?
+        return json_response(200, std.json.encode(OutputWish {}))
+    }
+    let c = far_copy(j.id)?
+    let fd = std.sys.Fs.open(far_log(machine, j.id), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let base = c.base
+    if h.size < std.sys.Fs.size(fd)? {
+        // Not the log this is a copy of.
+        std.sys.Fs.truncate(fd, 0)?
+        base = 0
+    }
+    base = take_piece(fd, base, h.from, body[cut + 1..body.len()])?
+    let at = std.sys.Fs.size(fd)?
+    let level = at >= h.size
+    let complete = level && !h.ended.is_empty()
+    let now = now_ms()
+    let on = c.watched > now - WATCHED_MS && (!complete || c.wanted < base)
+    let _ = change(sql"UPDATE machine_jobs SET base = $base, lines = ${std.num.clamp(h.rows, 5, 200)}, cols = ${std.num.clamp(h.cols, 20, 400)}, background = ${h.background}, ended = ${one_line(h.ended, 200)}, level = ${level && on}, complete = $complete, heard = ${if on { now } else { 0 }}, wanted = ${if on { c.wanted } else { FARTHEST }} WHERE id = ${j.id}")?
+    json_response(200, std.json.encode(OutputWish { on, at, base, wanted: c.wanted }))
+}
+
+test "a copy grows at both ends, and begins anew after a gap" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/log", "")?
+        let fd = std.sys.Fs.open("/log", .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let put = [(100u64, "cd", 100u64), (102, "ef", 100), (102, "ef", 100), (98, "ab", 98), (50, "zz", 98), (110, "xy", 110), (0, "", 110)]
+        let base: u64 = 0
+        for p in put {
+            base = take_piece(fd, base, p.0, std.bytes.of_str(p.1).view_of())?
+            assert base == p.2
+        }
+        assert read_range(fd, 98, 104)?.to_str()? == "abcdef" && std.sys.Fs.size(fd)? == 112
+    }
+}

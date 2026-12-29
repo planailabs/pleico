@@ -290,7 +290,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
     if id >= 130 && id < 160 { return services_route(req)? }
     if id >= 160 && id < 190 { return library_route(req)? }
     if id >= 240 && id < 250 { return states_route(req)? }
-    if id >= 250 && id < 260 { return machines_route(req)? }
+    if id >= 250 && id < 270 { return machines_route(req)? }
     if id >= 190 && id < 220 { return outreach_route(req)? }
     if id >= 220 && id < 250 { return access_route(req)? }
     match id {
@@ -439,12 +439,13 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
             json_response(200, "{}")
         }
         48 => {
+            ask_jobs(chat)?
             let all = list_jobs(chat)?.map({ j => "{\"id\":${js(j.id)},\"name\":${js(j.name)},\"terminal\":${j.terminal},\"background\":${j.background},\"state\":${js(job_state(j))},\"created\":${j.created}}" })
             json_response(200, "[${std.text.join(all, ",")}]")
         }
         49 => {
             let m = meta_of(chat)?
-            let id = start_job(Job { chat: chat.clone(), name: "bash", script: "exec bash -i", cwd: m.workspace.clone(), project: m.project.clone(), terminal: true, personal: true }, true)?
+            let id = if !m.machine.is_empty() { open_there(chat, m)? } else { start_job(Job { chat: chat.clone(), name: "bash", script: "exec bash -i", cwd: m.workspace.clone(), project: m.project.clone(), terminal: true, personal: true }, true)? }
             json_response(201, "{\"id\":${js(id)}}")
         }
         50 => {
@@ -499,11 +500,12 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         60 => {
             let id = req.param(0) ?? ""
             let j = read_job(id)?
+            watch_there(j)?
             if j.terminal {
                 let s = screen_of(id, j, 500)?
                 json_response(200, "{\"state\":${js(job_state(j))},\"name\":${js(j.name)},\"terminal\":true,\"rows\":${j.rows},\"cols\":${j.cols},\"text\":${js(s.text)},\"row\":${s.row},\"col\":${s.col}}")
             } else {
-                json_response(200, "{\"state\":${js(job_state(j))},\"name\":${js(j.name)},\"terminal\":false,\"script\":${js(mask(j.project, j.script)?)},\"text\":${js(job_output(id, j.project, 200000)?)}}")
+                json_response(200, "{\"state\":${js(job_state(j))},\"name\":${js(j.name)},\"terminal\":false,\"script\":${js(mask(j.project, j.script)?)},\"text\":${js(output_in(log_of(j), floor_of(j)?, j.project, 200000)?)}}")
             }
         }
         61 => {
@@ -516,9 +518,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
             json_response(200, "{}")
         }
         63 => {
-            let id = req.param(0) ?? ""
-            let _ = read_job(id)?
-            if !advance_job(id, .Detach)? { fail Fault { message: "this job has ended" } }
+            background_job(req.param(0) ?? "")?
             json_response(200, "{}")
         }
         64 => {

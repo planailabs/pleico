@@ -15,8 +15,8 @@ struct PageTool {
 fn input_of<T: std.JsonSchema>() -> std.json.Value { T.json_schema() }
 
 /// Routes without a tool here, and why.
-const NOT_TOOLS: [(u32, str); 29] = [
-    (MACHINE_NEXT, "for the user's other machines, with a token of their own"), (MACHINE_ANSWER, "the same"),
+const NOT_TOOLS: [(u32, str); 30] = [
+    (MACHINE_NEXT, "for the user's other machines, with a token of their own"), (MACHINE_ANSWER, "the same"), (MACHINE_OUTPUT, "the same"),
     (0, "the page"), (1, "health"), (18, "the page's files"), (190, "the page's service worker"), (195, "for a browser that subscribes"),
     (15, "where a sign-in comes back to"), (HOOK_ROUTE, "for webhooks, with a secret of its own"), (LOGIN, "a token is the login"), (221, "a token has no session"), (PRESS, "for the buttons of notifications, with tokens of their own"), (MCP, "this API"),
     (134, "inbox has it"),

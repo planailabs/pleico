@@ -1,0 +1,110 @@
+/// The machine's side of machines_jobs.blood: which jobs a task has here, what was typed for them, and
+/// their output while somebody watches.
+namespace pleico
+
+/// A task's jobs for the page. One whose end was the result of a call is of no more interest.
+fn jobs_here(chat: str) -> Vec<JobThere> needs { World } fails { std.sys.IoError } {
+    let out: Vec<JobThere> = []
+    for j in list_jobs(chat)? {
+        let state = job_state(j)
+        let ended = if state == "running" { "" } else { state }
+        if ended.is_empty() || j.background { out.push(JobThere { id: j.id.clone(), name: j.name.clone(), script: clip(j.script, 20000), cwd: j.cwd.clone(), terminal: j.terminal, rows: j.rows, cols: j.cols, created: j.created, personal: j.personal, background: j.background, ended }) }
+    }
+    out
+}
+
+fn take_input(i: TypedThere) needs { World } fails { std.sys.IoError } {
+    // First, so that nothing is typed twice, whatever happens.
+    set_setting("typed", "${i.id}")?
+    if !is_id(i.job) { return }
+    try {
+        match i.kind {
+            "text" => job_input(i.job, i.text, false)?,
+            "close" => job_input(i.job, "", true)?,
+            "kill" => kill_job(i.job)?,
+            "background" => background_job(i.job)?,
+            "resize" => {
+                let p = i.text.split(" ")
+                if p.len() == 2 { resize_terminal(i.job, std.num.parse_u64(p[0]) ?? 30, std.num.parse_u64(p[1]) ?? 110)? }
+            }
+            _ => {}
+        }
+    } catch {
+        // It has ended meanwhile, and the page shows that.
+        Fault { message, .. } => std.sys.Stdio.eprintln("${i.job}: $message"),
+        _ => ?,
+    }
+}
+
+/// Has a job's output sent. If a process does so already, it asks at once what is wanted.
+fn watch_here(id: str) needs { World } fails { std.sys.IoError } {
+    set_setting("watch $id", "1")?
+    start_local("watch", id, "/dev/null")?
+}
+
+/// Sends a piece and hears how to go on. A short break of the line ends nothing.
+fn send_piece(h: OutputHead, bytes: [u8]) -> OutputWish needs { World } fails { Fault, std.sys.IoError } {
+    let c = logged_in()?
+    let tries: u64 = 0
+    while true {
+        let data = std.bytes.of_str("${std.json.encode(h)}\n")
+        for b in bytes { data.push(b) }
+        let answer = tell_server_bytes(c, "/machine/output", move data) catch { Fault { message, limit, .. } => {
+            tries += 1
+            if limit || tries > 5 { fail Fault { message } }
+            ""
+        } }
+        if !answer.is_empty() { return std.json.decode<OutputWish>(answer) catch { _ => OutputWish {} } }
+        std.sys.Clock.sleep(std.time.millis(200 * tries.to_i64()))
+    }
+    OutputWish {}
+}
+
+/// `pleico local watch ID`: sends a job's output until nobody watches any more, or that was all.
+fn send_output(id: str) -> u8 needs { World } fails { Fault, std.sys.IoError } {
+    let lock = std.sys.Fs.open(run_file(id, "watch"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) { return 0 }
+    defer forget(run_file(id, "watch")) ?? ()
+    let told = ""
+    let last: u64 = 0
+    let flowing = false
+    let w = OutputWish { on: true }
+    while w.on {
+        let .Some(j) = row<Job>(sql"SELECT * FROM jobs WHERE id = $id")? else {
+            let _ = send_piece(OutputHead { job: id.clone(), gone: true }, [])?
+            return 0
+        }
+        // The state is read before the size, so that at the end nothing is left out.
+        let state = job_state(j)
+        let fd = std.sys.Fs.open(job_log(id), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let size = std.sys.Fs.size(fd)?
+        let from = w.at
+        let to = w.at
+        // What the copy has is known from the first answer on.
+        if last > 0 {
+            if w.wanted < w.base {
+                from = std.num.max(w.wanted, w.base - std.num.min(w.base, SENT))
+                to = w.base
+            } else if size > w.at {
+                // Far behind, it skips ahead: nobody can read a flood.
+                if size - w.at > BEHIND { from = size - (if flowing { SENT } else if j.terminal { REPLAYED } else { LINES_BYTES }) }
+                to = std.num.min(from + SENT, size)
+            }
+        }
+        let h = OutputHead { job: id.clone(), from, size, rows: j.rows, cols: j.cols, ended: if state == "running" { "" } else { state }, background: j.background }
+        let now = "${h.ended} ${h.rows} ${h.cols} ${h.background}"
+        let asked = !get_setting("watch $id")?.is_empty()
+        if from < to || now != told || asked || now_ms() > last + 4000 {
+            if asked { set_setting("watch $id", "")? }
+            let bytes = read_range(fd, from, to)?
+            w = send_piece(h, bytes.view_of())?
+            flowing = flowing || from < to && size == to
+            told = now
+            last = now_ms()
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    0
+}
