@@ -8,7 +8,7 @@ namespace pleico
 pub const TERMINAL: u32 = 226
 
 /// `look` and `task_more` are for the terminal only; the others are tools of the MCP API.
-const TERMINAL_TOOLS: [str; 10] = ["look", "task_start", "task_message", "task_answer", "task_decide", "task_stop", "task_pause", "task_resume", "task_more", "task_cancel"]
+const TERMINAL_TOOLS: [str; 11] = ["look", "task_start", "task_message", "task_answer", "task_request", "task_decide", "task_stop", "task_pause", "task_resume", "task_more", "task_cancel"]
 
 @derive(std.Json) struct LookArgs { task: str = "", after: i64 = 0, list: bool = false }
 
@@ -85,7 +85,7 @@ fn task_for_terminal(chat: str, after: i64) -> TaskNow needs { World } fails { F
     if running {
         t.live = mask_texts(hidden, text_of(sql"SELECT live AS value FROM tasks WHERE id = $chat")? ?? "")
         t.thinking = mask_texts(hidden, text_of(sql"SELECT live_thinking AS value FROM tasks WHERE id = $chat")? ?? "")
-        t.requests = open_requests(chat)?.map({ r => OpenRequest { text: mask_texts(hidden, r.text), input: mask_texts(hidden, r.input), ..r.clone() } })
+        t.requests = open_requests(chat)?.map({ r => begun(without_secrets_in(hidden, r)) })
     }
     t
 }
@@ -153,7 +153,7 @@ test "a terminal can do what is on its list, and nothing else" {
             let why = try { terminal_tool(from, t.name, "{}")? } catch { Fault { message, .. } => message, _ => ? }
             assert why == "the terminal interface can't do ${t.name}"
         }
-        // The ten it has, but for its own two, are the API's.
+        // Those it has, but for its own two, are the API's.
         assert left + TERMINAL_TOOLS.len() - 2 == mcp_tools().len()
         // Each kind of token opens its own door only, and they share their names.
         let token = add_token("laptop", true)?

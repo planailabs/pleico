@@ -281,6 +281,29 @@ test("an outside agent starts a task, decides what it asks, and reads how it wen
   await call("task_cancel", { task });
 });
 
+test("a request too long for task_get is allowed only by who has read it to its end", async () => {
+  const script = `echo yes > allowed\n${"# filler\n".repeat(7000)}touch MIDDLE\n${"# filler\n".repeat(3000)}`;
+  const p = await fakeProvider((body) => (isReview(body) ? verdict("ask") : body.messages.at(-1).content.at(-1).type === "tool_result" ? anthropic({ text: "ok" }) : anthropic({ tool: { name: "shell", input: { script } } })));
+  const s = await start({ ANTHROPIC_BASE_URL: p.url });
+  const { call, state } = await connect(s, "laptop");
+  const { task } = await call("task_start", { prompt: "go", workspace: s.workspace });
+  const { requests: [r] } = await call("task_wait", { task, timeout_s: 20 });
+  assert.ok(r.input.length <= 60000 && r.more > 0 && !r.input.includes("MIDDLE"));
+  for (const seen of [undefined, "x"]) await assert.rejects(call("task_decide", { task, request: r.id, decision: "allow", seen }), /longer than what task_get shows/);
+  let from = 0, all = "", last;
+  do {
+    last = await call("task_request", { task, request: r.id, from });
+    assert.equal(last.seen !== "", last.next === last.size);
+    all += last.text; from = last.next;
+  } while (last.next < last.size);
+  assert.equal(JSON.parse(all).script, script);
+  // The command line prints it whole.
+  assert.match((await pleico(state, ["task", "show", task])).out, /touch MIDDLE/);
+  await call("task_decide", { task, request: r.id, decision: "allow", seen: last.seen });
+  assert.equal((await call("task_wait", { task, timeout_s: 20 })).state, "done");
+  assert.ok(existsSync(path.join(s.workspace, "MIDDLE")));
+});
+
 test("waiting doesn't hold up the server, ends in time, and before a restart", async () => {
   // Always at it again: a task that ends before the restart would be a proper answer.
   const p = await fakeProvider((body, n) => anthropic({ tool: { id: `sleep${n}`, name: "sleep", input: { seconds: 60 } } }));

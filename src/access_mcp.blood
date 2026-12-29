@@ -30,7 +30,8 @@ fn mcp_tools() -> Vec<McpTool> {
         McpTool { name: "task_wait", description: "Wait until a task has ended or it or a subtask needs a decision, and return it like task_get. If time runs out first, timed_out is true; just call it again.", reads: true, schema: r#"{"type":"object","properties":{"task":{"type":"string"},"timeout_s":{"type":"integer","minimum":1,"maximum":3600,"description":"Default 50. Many clients give up on a call after 60 seconds."}},"required":["task"]}"# },
         McpTool { name: "task_message", description: "Send a task a message. It reads it at its next step, or starts again if it has ended or is paused.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"text":{"type":"string"}},"required":["task","text"]}"# },
         McpTool { name: "task_answer", description: "Answer a question of a task.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"request":{"type":"string","description":"The id of the question in requests"},"text":{"type":"string"}},"required":["task","request","text"]}"# },
-        McpTool { name: "task_decide", description: "Allow or deny a call or a merge that a task asks for; always adds a rule to the project that allows this call from now on. Look at the request's input first: allowing it runs it with the user's permissions.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"request":{"type":"string","description":"Its id in requests"},"decision":{"type":"string","enum":["allow","deny","always"]},"reason":{"type":"string","description":"Told to the task"}},"required":["task","request","decision"]}"# },
+        McpTool { name: "task_decide", description: "Allow or deny a call or a merge that a task asks for; always adds a rule to the project that allows this call from now on. Look at the request's input first: allowing it runs it with the user's permissions.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"request":{"type":"string","description":"Its id in requests"},"decision":{"type":"string","enum":["allow","deny","always"]},"reason":{"type":"string","description":"Told to the task"},"seen":{"type":"string","description":"For a request with more: from the last piece of task_request"}},"required":["task","request","decision"]}"# },
+        McpTool { name: "task_request", description: "Read a request of a task whole, in pieces, if task_get says that there is more of it: from is next of the last piece. The last piece, where next is size, has the seen that task_decide needs to allow it.", reads: true, schema: r#"{"type":"object","properties":{"task":{"type":"string"},"request":{"type":"string","description":"Its id in requests"},"from":{"type":"integer","minimum":0}},"required":["task","request"]}"# },
         McpTool { name: "task_stop", description: "Stop a task at once. A message or task_resume gets it going again.", schema: task.clone() },
         McpTool { name: "task_resume", description: "Go on with a stopped, paused or failed task, or start a queued one now.", schema: task.clone() },
         McpTool { name: "task_cancel", description: "End a task and its subtasks for good.", schema: task },
@@ -46,7 +47,8 @@ fn mcp_tools() -> Vec<McpTool> {
 
 // --- What a task looks like from outside ---
 
-@derive(std.Json) struct OpenRequest { id: str, kind: str, name: str, text: str, input: str }
+/// `more`: so many bytes of `input` are missing at its end; `task_request` has them.
+@derive(std.Json) struct OpenRequest { id: str, kind: str, name: str, text: str, input: str, more: u64 = 0 }
 @derive(std.Json) struct TaskLine { id: str, title: str, state: str, project: str, parent: str, origin: str, created: u64 }
 @derive(std.Json)
 struct TaskView {
@@ -61,12 +63,34 @@ struct TaskView {
 /// requests behind that nobody waits for any more, so only those after its end count.
 fn undecided() -> sql.Query { sql"q.kind IN ('approval_request', 'merge_request', 'question') AND q.ref NOT IN (SELECT id FROM decisions WHERE task = q.task) AND q.id > (SELECT coalesce(max(id), 0) FROM events WHERE task = q.task AND (kind IN ('user', 'error') OR (kind = 'notice' AND (text IN ('Stopped.', 'Cancelled.') OR (name = 'revived' AND q.kind <> 'question')))))" }
 
-/// What a task waits for the user to decide.
+/// What a task waits for the user to decide, whole.
 pub fn open_requests(id: str) -> Vec<OpenRequest> needs { sql.Db } fails { std.sys.IoError, Fault } {
     let m = meta_of(id)?
     if !m.active || m.waiting.is_empty() { return [] }
     let found = rows<RequestRow>(sql"SELECT ref, kind, name, text, input FROM events q WHERE q.task = $id AND ${undecided()} ORDER BY q.id")?
-    found.map({ r => OpenRequest { id: r.ref.clone(), kind: if r.kind == "question" { "question" } else if r.kind == "merge_request" { "merge" } else { "approval" }, name: r.name.clone(), text: r.text.clone(), input: clip(r.input, 60000) } })
+    found.map({ r => OpenRequest { id: r.ref.clone(), kind: if r.kind == "question" { "question" } else if r.kind == "merge_request" { "merge" } else { "approval" }, name: r.name.clone(), text: r.text.clone(), input: r.input.clone() } })
+}
+
+/// So much of a request goes along with a task. Longer ones are read with `task_request`.
+const REQUEST_PIECE: u64 = 60000
+
+/// The beginning of a request that is too long to go along whole. Hide secrets first, or half of one is left at the cut.
+fn begun(r: OpenRequest) -> OpenRequest {
+    if r.input.len() <= REQUEST_PIECE { return r.clone() }
+    let end = r.input.floor_char_boundary(REQUEST_PIECE)
+    OpenRequest { input: r.input[0..end].clone(), more: r.input.len() - end, ..r.clone() }
+}
+
+fn without_secrets_in(hidden: Vec<str>, r: OpenRequest) -> OpenRequest { OpenRequest { text: mask_texts(hidden, r.text), input: mask_texts(hidden, r.input), ..r.clone() } }
+
+/// What shows that a long request was read to its end: only its last piece comes with it.
+fn end_mark(r: OpenRequest) -> str { hash_of("${r.id} ${r.input}")[0..16].clone() }
+
+/// Why a request can't be allowed by whoever sees it through `task_get` or a terminal; empty if it can.
+fn unseen(r: OpenRequest, seen: str) -> str {
+    if r.kind == "merge" && is_clipped(r.input) { return "the change is so long that a part of it was left out; look at it on the page, or deny it" }
+    if r.input.len() > REQUEST_PIECE && seen != end_mark(r) { return "the request is longer than what task_get shows of it; read all of it with task_request, and pass on the seen that its last piece has, or decide on the page" }
+    ""
 }
 
 fn task_line(id: str, m: Meta) -> TaskLine needs { sql.Db } { TaskLine { id: id.clone(), title: m.title.clone(), state: state_of(m), project: m.project.clone(), parent: m.parent.clone(), origin: m.origin.clone(), created: m.created } }
@@ -79,15 +103,16 @@ fn subtasks_of(id: str) -> Vec<TaskLine> needs { sql.Db } fails { std.sys.IoErro
 pub fn view_task(id: str) -> TaskView needs { World } fails { std.sys.IoError, Fault } {
     let m = meta_of(id)?
     let hidden = hidden_texts(m.project)?
-    let requests = open_requests(id)?
-    for r in mut requests {
-        r.text = mask_texts(hidden, r.text)
-        r.input = mask_texts(hidden, r.input)
-    }
+    let requests = open_requests(id)?.map({ r => without_secrets_in(hidden, r) })
     TaskView {
         id: id.clone(), title: m.title.clone(), state: state_of(m), project: m.project.clone(), workspace: m.workspace.clone(), profile: m.profile.clone(), kind: m.kind.clone(), origin: m.origin.clone(), parent: m.parent.clone(),
         why: m.queued.clone(), requests, subtasks: subtasks_of(id)?, budget: m.budget, used: spent(read_events(id)?, m.started, now_ms()), report: mask_texts(hidden, m.report),
     }
+}
+
+fn outside_view(id: str) -> TaskView needs { World } fails { std.sys.IoError, Fault } {
+    let t = view_task(id)?
+    TaskView { requests: t.requests.map({ r => begun(r) }), ..t }
 }
 
 /// Whether there is nothing to wait for: the task has ended, or somebody has to decide something.
@@ -108,7 +133,8 @@ pub fn is_settled(id: str) -> bool needs { World } fails { std.sys.IoError, Faul
 @derive(std.Json) struct McpWaitArgs { task: str, timeout_s: u64 = WAIT_DEFAULT_S }
 @derive(std.Json) struct McpMessageArgs { task: str, text: str }
 @derive(std.Json) struct McpAnswerArgs { task: str, request: str, text: str }
-@derive(std.Json) struct McpDecideArgs { task: str, request: str, decision: str, reason: str = "" }
+@derive(std.Json) struct McpDecideArgs { task: str, request: str, decision: str, reason: str = "", seen: str = "" }
+@derive(std.Json) struct McpRequestArgs { task: str, request: str, from: u64 = 0 }
 @derive(std.Json) struct McpBudgetArgs { task: str, tokens: Option<u64> = .None, cost: Option<f64> = .None, minutes: Option<u64> = .None }
 @derive(std.Json) struct McpProfileArgs { task: str, profile: str }
 @derive(std.Json) struct McpMemoryArgs { project: str = "", file: str = "" }
@@ -123,11 +149,17 @@ pub fn known_task(id: str) -> str needs { sql.Db } fails { std.sys.IoError, Faul
     id.clone()
 }
 
-fn check_request(task: str, request: str, question: bool) needs { sql.Db } fails { std.sys.IoError, Fault } {
-    let all = open_requests(task)?
-    let r = all.find({ r => r.id == request }) ?? fail Fault { message: "the task doesn't wait for a decision on $request; look at its requests" }
+/// A request of a task that waits, with its secrets hidden.
+fn request_of(task: str, request: str) -> OpenRequest needs { World } fails { std.sys.IoError, Fault } {
+    let r = open_requests(task)?.find({ r => r.id == request }) ?? fail Fault { message: "the task doesn't wait for a decision on $request; look at its requests" }
+    without_secrets_in(hidden_texts(meta_of(task)?.project)?, r)
+}
+
+fn check_request(task: str, request: str, question: bool) -> OpenRequest needs { World } fails { std.sys.IoError, Fault } {
+    let r = request_of(task, request)?
     if question && r.kind != "question" { fail Fault { message: "$request is not a question; use task_decide" } }
     if !question && r.kind == "question" { fail Fault { message: "$request is a question; use task_answer" } }
+    r
 }
 
 /// The answer of a tool, or for how many seconds to wait for it.
@@ -151,13 +183,13 @@ fn run_mcp_tool(from: http.Request, token: str, name: str, input: str, may_wait:
             }
             std.json.encode(out)
         }
-        "task_get" => std.json.encode(view_task(known_task(mcp_args<McpTaskArgs>(input)?.task)?)?),
+        "task_get" => std.json.encode(outside_view(known_task(mcp_args<McpTaskArgs>(input)?.task)?)?),
         "task_wait" => {
             let a = mcp_args<McpWaitArgs>(input)?
             let id = known_task(a.task)?
             let settled = is_settled(id)?
             if !settled && may_wait { return .Later(std.num.clamp(a.timeout_s, 1, WAIT_MAX_S)) }
-            let seen = std.json.encode(view_task(id)?)
+            let seen = std.json.encode(outside_view(id)?)
             "{\"timed_out\":${!settled},${seen[1..seen.len()]}"
         }
         "task_transcript" => {
@@ -186,17 +218,26 @@ fn run_mcp_tool(from: http.Request, token: str, name: str, input: str, may_wait:
         "task_answer" => {
             let a = mcp_args<McpAnswerArgs>(input)?
             if a.text.trim().is_empty() { fail Fault { message: "the answer is empty" } }
-            check_request(known_task(a.task)?, a.request, true)?
+            let _ = check_request(known_task(a.task)?, a.request, true)?
             decide_for_user(a.task, a.request, a.text.trim())?
             "{\"answered\":true}"
         }
         "task_decide" => {
             let a = mcp_args<McpDecideArgs>(input)?
             if !one_of(a.decision, ["allow", "deny", "always"]) { fail Fault { message: "the decision is allow, deny or always" } }
-            check_request(known_task(a.task)?, a.request, false)?
+            let r = check_request(known_task(a.task)?, a.request, false)?
+            let why = if a.decision == "deny" { "" } else { unseen(r, a.seen) }
+            if !why.is_empty() { fail Fault { message: why } }
             if a.decision == "always" { always_allow(a.task, a.request) catch { std.json.Bad { .. } => fail Fault { message: "the request is damaged" }, _ => ? } }
             decide_for_user(a.task, a.request, "${if a.decision == "deny" { "deny" } else { "allow" }}\n${a.reason.trim()}")?
             "{\"decided\":${js(a.decision)}}"
+        }
+        "task_request" => {
+            let a = mcp_args<McpRequestArgs>(input)?
+            let r = request_of(known_task(a.task)?, a.request)?
+            let from = r.input.floor_char_boundary(std.num.min(a.from, r.input.len()))
+            let next = r.input.floor_char_boundary(std.num.min(from + REQUEST_PIECE, r.input.len()))
+            "{\"from\":$from,\"next\":$next,\"size\":${r.input.len()},\"text\":${js(r.input[from..next])},\"seen\":${js(if next == r.input.len() { end_mark(r) } else { "" })}}"
         }
         "task_stop" => {
             stop_task(known_task(mcp_args<McpTaskArgs>(input)?.task)?)?

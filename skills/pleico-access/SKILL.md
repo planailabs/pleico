@@ -13,6 +13,8 @@ Behind a reverse proxy with TLS, set `PLEICO_HOST` to the host name people use, 
 
 `pleico token add NAME`, or the settings page, makes a token for another agent of the user's. It is shown once. The agent connects to `/mcp` (Streamable HTTP) with it as a bearer token, and can do everything the page can: start, follow, answer and stop tasks, and change projects, rules, scripts, secrets and settings.
 
+A long request (`more` in `task_get`) has to be read with `task_request` to its end before `task_decide` allows it.
+
 - **What it writes counts as the user's own words**, and it may allow calls. Give a token only to an agent that may do all of that.
 - `--terminal` makes one that is only good for the terminal interface (`pleico-terminal`).
 - Secrets show as `***` in what tasks said and printed; `secret_show` gives a value.

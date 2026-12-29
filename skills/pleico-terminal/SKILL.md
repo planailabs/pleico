@@ -30,8 +30,8 @@ Started in a folder of a project, a new task is for that project. On a machine i
 What is typed for a task that waits is the answer:
 
 - **A call:** `y` this once, `a` from now on, `n` and why. It can only be allowed once all of it has been on the screen, from its beginning to its end.
-- **A question:** the number of an option, or words.
-- **A merge:** `y`, or `n` and what to change.
+- **A question:** the number of an option, once all of the question was on the screen, or words.
+- **A merge:** `y`, once all of the change was on the screen, or `n` and what to change. A change of more than 200 kB can only be merged on the page.
 
 Drafts stay with their task. Without a connection nothing is lost, and it goes on by itself.
 

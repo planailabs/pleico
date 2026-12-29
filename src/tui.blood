@@ -112,10 +112,15 @@ fn run_tui(place: Origin, feed: Vec<str>) -> str needs { World, FullScreen } fai
     let next_list: u64 = 0
     let revision: u64 = 0
     let out = ""
+    // Whether something may look different now. A long request takes a moment to lay out.
+    let stale = true
     while true {
-        let picture = draw(u, Room { cols: screen.cols.to_u64(), rows: screen.rows.to_u64(), method: screen.grid.width_method })
-        u.noticed(picture)
-        paint(mut screen, picture)
+        if stale {
+            let picture = draw(u, Room { cols: screen.cols.to_u64(), rows: screen.rows.to_u64(), method: screen.grid.width_method })
+            u.noticed(picture)
+            paint(mut screen, picture)
+            stale = false
+        }
         revision += 1
         let bytes = screen.present(revision)
         if !host.show(mut screen, bytes) { break }
@@ -125,7 +130,7 @@ fn run_tui(place: Origin, feed: Vec<str>) -> str needs { World, FullScreen } fai
             if queue.is_empty() && now >= next_look {
                 let whole = now >= next_list
                 if whole { next_list = now + LIST_MS }
-                queue.push(Asked { tool: "look", input: u.looks(whole), typed: "", of: "" })
+                queue.push(u.asks(whole))
             }
             if !queue.is_empty() {
                 let a = queue.remove(0) catch { _ => continue }
@@ -145,6 +150,7 @@ fn run_tui(place: Origin, feed: Vec<str>) -> str needs { World, FullScreen } fai
         while true {
             let e = screen.read_event(keys[0..got.to_u64()])
             if e is .None { break }
+            stale = true
             let wanted: Want = match e {
                 .Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { .None } else { u.key(code, mods) },
                 .Paste { span } => {
@@ -178,6 +184,7 @@ fn run_tui(place: Origin, feed: Vec<str>) -> str needs { World, FullScreen } fai
             if waiting is .Some(a) { let _ = u.heard(a.tool, a.typed, a.of, .Away, "") }
             waiting = .None
             next_look = now_ms() + 1000
+            stale = true
             continue
         }
         // One answer at a time as well.
@@ -187,6 +194,7 @@ fn run_tui(place: Origin, feed: Vec<str>) -> str needs { World, FullScreen } fai
         heard.clear()
         let a = (waiting ?? continue).clone()
         waiting = .None
+        stale = true
         let how: How = match says.how { "ok" => .Ok, "no" => .No, "away" => .Away, _ => .Out }
         let after = u.heard(a.tool, a.typed, a.of, how, says.text)
         if after is .Quit { break }

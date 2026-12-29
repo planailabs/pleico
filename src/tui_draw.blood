@@ -158,6 +158,7 @@ fn Room.event(r: Room, mut out: Vec<Vec<Bit>>, e: Said, open: str, unfold: bool)
 
 /// The open request, whole.
 fn Room.asks(r: Room, mut out: Vec<Vec<Bit>>, q: OpenRequest, project: str) {
+    if q.more > 0 { return r.wrap(mut out, "? ", "It asks for something long. Loading…", .Ask) }
     if q.kind == "question" {
         r.wrap(mut out, "? ", q.text, .Ask)
         let options = std.json.decode<Vec<str>>(q.input) ?? []
@@ -338,8 +339,11 @@ fn draw_task(u: Ui, r: Room) -> Picture {
         all.push([])
         start = all.len()
         r.asks(mut all, q, n.project)
-        f.asked = "${q.id} ${r.cols}"
-        f.ask_lines = all.len() - start
+        // While a part is on its way nothing of it counts as seen, and what comes is shown from its beginning.
+        if q.more == 0 {
+            f.asked = "${q.id} ${r.cols}"
+            f.ask_lines = all.len() - start
+        }
     }
     let room = r.main_rows(t)
     f.page = room

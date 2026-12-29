@@ -2,7 +2,7 @@
 // a real pty with an emulator behind it, so this needs no other program.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
@@ -110,6 +110,37 @@ test("a long call is read to its end before it can be allowed; questions, unfold
   assert.equal((await s.get(`/api/chats/${id}/events/0`)).task.state, "done");
   await t.type(ctrl("c"));
   await t.sees("LEFT 0");
+});
+
+test("a merge longer than what comes along with its task is read to its end before it can be allowed", async () => {
+  const work = "for i in $(seq 1 1000); do echo \"line $i $(printf %080d 0)\"; [ $i != 500 ] || echo HIDDEN; done > long.txt; git add -A; git -c user.name=t -c user.email=t@localhost commit -qm work";
+  const calls = [["worktree_start"], ["shell", { script: work }], ["worktree_merge", { message: "All of it" }]];
+  const s = await served((all) => { const n = all.split('"tool_result"').length - 1; return n < calls.length ? { tool: { id: `t${n}`, name: calls[n][0], input: calls[n][1] ?? {} } } : "Merged."; }, { judge: () => "allow" });
+  execFileSync("bash", ["-c", "git init -qb main && git -c user.name=t -c user.email=t@localhost commit -q --allow-empty -m first"], { cwd: s.folder });
+  const [shop] = await s.get("/api/projects");
+  assert.equal((await s.post("/api/projects", { ...shop, merge: "approve" })).status, 200);
+  const { id } = await s.post("/api/chats", { project: "shop", prompt: "go", title: "Long" });
+  const t = await shell(s, { env: here(s), rows: 200 });
+  await t.run("tui");
+  await t.sees(/^\? Long.*waiting for you/m);
+  await t.type(ENTER);
+  await t.sees((x) => /\? Merge .* into main\?/.test(x) && x.includes("line 100 ") && x.includes("more lines below"));
+  await t.type(`y${ENTER}`);
+  await t.sees("You haven't seen all of it yet");
+  const seen = [];
+  for (let i = 0; i < 10; i++) {
+    seen.push((await t.look()).text);
+    if (seen.at(-1).includes("y: merge")) break;
+    const last = seen.at(-1);
+    await t.type("\x1b[6~");
+    await t.sees((x) => x !== last);
+  }
+  assert.ok(seen.some((x) => x.includes("HIDDEN")), "the middle of the change was never shown");
+  await t.sees("y: merge");
+  await t.type(ENTER);
+  await t.sees("Merged.");
+  assert.match(execFileSync("git", ["show", "main:long.txt"], { cwd: s.folder, encoding: "utf8" }), /HIDDEN/);
+  assert.equal((await s.get(`/api/chats/${id}/events/0`)).task.state, "done");
 });
 
 test("pause, stop, resume and cancel", async () => {
