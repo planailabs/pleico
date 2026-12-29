@@ -82,7 +82,15 @@ pub fn turn_main(chat: str, compact_only: bool) -> u8 needs { World } {
     try {
         let lock = std.sys.Fs.open(chat_file(chat, "lock"), .ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move lock)
-        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) {
+        // The server takes this lock for an instant whenever it checks for a running turn, so one
+        // refusal means nothing.
+        let locked = loop (tries: u64 = 0) {
+            if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Ok(_) { break true }
+            if tries == 100 { break false }
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue(tries + 1)
+        }
+        if !locked {
             std.sys.Stdio.eprintln("a turn is already running in $chat")
             return 3
         }

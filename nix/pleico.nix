@@ -69,7 +69,8 @@ stdenv.mkDerivation {
     runHook preCheck
     ln -s ${claudeService} claude-service
     blood --frozen test
-    PLEICO_BIN=$PWD/pleico node --test test/*.mjs
+    # The browser tests skip themselves here; they run in the `browser` flake check.
+    PLEICO_BIN=$PWD/pleico node --test test/*.test.mjs
     runHook postCheck
   '';
 

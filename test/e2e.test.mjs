@@ -1,107 +1,12 @@
 // Drives the real binary against fake providers. Needs no network and no keys:
-//   blood build pleico.main -o /tmp/pleico && PLEICO_BIN=/tmp/pleico node --test test/*.mjs
-import { test, after } from "node:test";
+//   blood build pleico.main -o /tmp/pleico && PLEICO_BIN=/tmp/pleico node --test test/*.test.mjs
+import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { spawn } from "node:child_process";
-import { symlinkSync, mkdtempSync, rmSync, readFileSync, existsSync, writeFileSync, mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { symlinkSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createService } from "../claude-service/server.mjs";
-
-const bin = process.env.PLEICO_BIN ?? assert.fail("set PLEICO_BIN to a built pleico");
-const share = path.resolve(import.meta.dirname, "..");
-const cleanups = [];
-after(() => { for (const f of cleanups.reverse()) f(); });
-
-const listen = (server) => new Promise((r) => server.listen(0, "127.0.0.1", () => r(server.address().port)));
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const REVIEWER = "You are the safety reviewer";
-
-async function freePort() {
-  const s = http.createServer();
-  const p = await listen(s);
-  await new Promise((r) => s.close(r));
-  return p;
-}
-
-/** A provider that answers each request with what `script(body, n)` returns. */
-async function fakeProvider(script) {
-  const requests = [];
-  const server = http.createServer(async (req, res) => {
-    let raw = "";
-    for await (const c of req) raw += c;
-    const body = JSON.parse(raw);
-    requests.push({ url: req.url, headers: req.headers, body });
-    const answer = script(body, requests.length);
-    if (answer.status) return res.writeHead(answer.status).end(JSON.stringify(answer.error ?? {}));
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    for (const e of answer) res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
-    res.end();
-  });
-  const port = await listen(server);
-  cleanups.push(() => { server.closeAllConnections(); server.close(); });
-  return { url: `http://127.0.0.1:${port}`, requests };
-}
-
-function anthropic({ thinking, text, tool, tokens = 100, stop }) {
-  const out = [{ type: "message_start", message: { usage: { input_tokens: tokens, cache_read_input_tokens: 0 } } }];
-  let index = 0;
-  const block = (start, ...deltas) => {
-    out.push({ type: "content_block_start", index, content_block: start });
-    for (const delta of deltas) out.push({ type: "content_block_delta", index, delta });
-    out.push({ type: "content_block_stop", index: index++ });
-  };
-  if (thinking) block({ type: "thinking", thinking: "", signature: "" }, { type: "thinking_delta", thinking }, { type: "signature_delta", signature: "SIG" });
-  if (text) block({ type: "text", text: "" }, ...[...text].map((t) => ({ type: "text_delta", text: t })));
-  if (tool) {
-    const json = typeof tool.input === "string" ? tool.input : JSON.stringify(tool.input);
-    block({ type: "tool_use", id: tool.id ?? "toolu_1", name: tool.name, input: {} }, { type: "input_json_delta", partial_json: json.slice(0, 5) }, { type: "input_json_delta", partial_json: json.slice(5) });
-  }
-  out.push({ type: "message_delta", delta: { stop_reason: stop ?? (tool ? "tool_use" : "end_turn") }, usage: { output_tokens: 5 } }, { type: "message_stop" });
-  return out;
-}
-
-const verdict = (decision) => anthropic({ text: JSON.stringify({ decision, reason: "because" }) });
-const isReview = (body) => (body.system?.[0]?.text ?? body.instructions ?? "").startsWith(REVIEWER);
-
-/** Starts `pleico serve` with its own state and workspace. */
-async function start(env, settings = {}) {
-  const root = mkdtempSync(path.join(tmpdir(), "pleico-e2e-"));
-  const workspace = path.join(root, "work");
-  mkdirSync(workspace);
-  const port = await freePort();
-  const child = spawn(bin, ["serve"], {
-    env: { PATH: process.env.PATH, HOME: root, PLEICO_DATA: path.join(root, "state"), PLEICO_SHARE: share, PLEICO_PORT: String(port), ANTHROPIC_API_KEY: "secret-a", OPENAI_API_KEY: "secret-o", ...env },
-    stdio: ["ignore", "ignore", process.env.DEBUG ? "inherit" : "ignore"],
-  });
-  cleanups.push(() => { child.kill("SIGKILL"); rmSync(root, { recursive: true, force: true }); });
-  const base = `http://127.0.0.1:${port}`;
-  for (let i = 0; ; i++) {
-    try { if ((await fetch(`${base}/healthz`)).ok) break; } catch {}
-    if (i > 100) assert.fail("the server did not start");
-    await sleep(50);
-  }
-  const get = async (p) => (await fetch(base + p)).json();
-  const post = async (p, body = {}) => {
-    const r = await fetch(base + p, { method: "POST", headers: { "x-pleico": "1" }, body: JSON.stringify(body) });
-    return { status: r.status, ...(await r.json()) };
-  };
-  if (Object.keys(settings).length) assert.equal((await post("/api/settings", { ...(await get("/api/settings")), ...settings })).status, 200);
-  const { id } = await post("/api/chats", { workspace });
-  const events = async () => (await get(`/api/chats/${id}/events/0`)).events;
-  const until = async (what, ok) => {
-    for (let i = 0; i < 250; i++) {
-      const r = await get(`/api/chats/${id}/events/0`);
-      if (ok(r)) return r.events;
-      await sleep(60);
-    }
-    assert.fail(`timed out waiting for ${what}: ${JSON.stringify(await events(), null, 1)}`);
-  };
-  const idle = () => until("the turn to end", (r) => !r.running && r.events.length > 1 && r.events.at(-1).kind !== "user");
-  const say = async (text) => { assert.equal((await post(`/api/chats/${id}/messages`, { text })).status, 202); };
-  return { base, get, post, id, events, until, idle, say, workspace, root, child };
-}
+import { cleanups, listen, sleep, REVIEWER, fakeProvider, anthropic, verdict, isReview, start } from "./helpers.mjs";
 
 test("Anthropic and the page", { concurrency: true }, async (t) => {
   await Promise.all([

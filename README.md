@@ -7,6 +7,8 @@ export ANTHROPIC_API_KEY=...   # and/or OPENAI_API_KEY
 nix run . -- up                # then open http://localhost:7717
 ```
 
+A binary from `blood build` works too when started in this checkout, once you have run `npm ci --omit=optional` in `claude-service`.
+
 Run from this checkout, the agent works on its own source by default. For the Claude subscription, install Claude Code 2.1.327 or newer and log in with `claude`, or set `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`. It is meant for your own use only: Anthropic doesn't allow offering a claude.ai login to others without approval.
 
 A reviewer model approves safe tool calls and asks you about the rest. It is a convenience, not a sandbox: approved commands run with your full permissions. Turn it off in Settings to approve every call yourself.

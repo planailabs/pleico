@@ -13,7 +13,11 @@
         pleico = pkgs.callPackage ./nix/pleico.nix { inherit blood; };
         default = pleico;
       });
-      checks = each (pkgs: { inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) pleico; });
+      checks = each (pkgs:
+        let inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) pleico;
+        in { inherit pleico; } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          browser = pkgs.callPackage ./nix/browser-check.nix { inherit pleico; };
+        });
       devShells = each (pkgs: {
         default = pkgs.mkShell {
           packages = [

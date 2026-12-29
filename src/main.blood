@@ -5,12 +5,16 @@ const USAGE: str = r#"usage: pleico COMMAND
 
   up              run the server and the Claude service, restart them on deploys and crashes
   serve           run only the web server
+  claude-service  run only the Claude service
   turn CHAT       run one turn of a chat in the foreground (--compact: only compact it)
   smoke           check that this build can serve its page
 "#
 
 /// Exit status by which the server asks `up` to start the current release.
 const RESTART: u8 = 75
+
+/// Exit status of a Claude service that can't run here, so that `up` doesn't keep trying.
+const UNAVAILABLE: u8 = 78
 
 const HEALTHY_WITHIN_MS: u64 = 15000
 
@@ -76,12 +80,25 @@ fn spawn_self(exe: str, move args: Vec<str>, extra_env: Vec<str>) -> std.sys.IoC
     for kv in std.sys.Env.vars() {
         let replaced = false
         for e in extra_env { if e.starts_with("${kv.0}=") { replaced = true } }
-        // Each release's wrapper sets its own share folder.
-        if !replaced && kv.0 != "PLEICO_SHARE" { env.push("${kv.0}=${kv.1}") }
+        if !replaced { env.push("${kv.0}=${kv.1}") }
     }
     for e in extra_env { env.push(e.clone()) }
     cmd.env = .Some(env)
     std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+}
+
+/// Runs the Node service from the checkout. An installed pleico never gets here: its wrapper
+/// script starts the packaged service itself.
+fn claude_service() -> u8 needs { World } fails { std.sys.IoError } {
+    let dir = std.path.join(env_or("PLEICO_SHARE", "."), "claude-service")
+    if !std.sys.Fs.exists(std.path.join(dir, "node_modules"))? {
+        std.sys.Stdio.eprintln("pleico: no Claude service in $dir, so the Claude subscription is unavailable. Start pleico from its checkout after `npm ci --omit=optional` in claude-service, or use `nix run . -- up`.")
+        return UNAVAILABLE
+    }
+    // Same process group, so a signal from `up` reaches Node directly.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+    let node = std.sys.spawn_io(command("node", [std.path.join(dir, "server.mjs")]), options)?
+    if node.wait()? is .Code(c) { c } else { 1 }
 }
 
 /// Starts this build's server on a spare port with an empty state folder and fetches its page.
@@ -144,6 +161,7 @@ fn run_release(signals: std.sys.SignalWatcher, p: u16, after_deploy: bool) -> bo
     let service_env: Vec<str> = ["PLEICO_CLAUDE_PORT=$claude_port", "PLEICO_CLAUDE_TOKEN=$token"]
     let service = spawn_self(exe, ["claude-service"], service_env)?
     let service_started = now_ms()
+    let service_off = false
     let server = spawn_self(exe, ["serve"], ["PLEICO_CLAUDE_URL=http://127.0.0.1:$claude_port", "PLEICO_CLAUDE_TOKEN=$token", "PLEICO_SUPERVISED=1"]) catch { e => {
         service.abort()
         fail e
@@ -159,7 +177,8 @@ fn run_release(signals: std.sys.SignalWatcher, p: u16, after_deploy: bool) -> bo
             break
         }
         let service_gone = service.wait_within(0) catch { _ => .None }
-        if service_gone.is_some() && now_ms() - service_started > 3000 {
+        if service_gone is .Some(e) && e is .Code(c) && c == UNAVAILABLE { service_off = true }
+        if !service_off && service_gone.is_some() && now_ms() - service_started > 3000 {
             std.sys.Stdio.eprintln("pleico: the Claude service stopped; starting it again")
             let _ = service.close_exit() ?? std.sys.Exit.Unknown
             service = spawn_self(exe, ["claude-service"], service_env) catch { e => {
@@ -223,6 +242,7 @@ pub fn main() -> u8 {
             match verb {
                 "up" => up()?,
                 "serve" => serve(port()?, env_or("PLEICO_SUPERVISED", "") == "1")?,
+                "claude-service" => claude_service()?,
                 "smoke" => smoke()?,
                 "turn" => {
                     if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "turn needs a chat id" } }
