@@ -1,6 +1,7 @@
 // Projects, and what the agent knows in them: skills, rules and memory.
 import { $, api, button, el } from "./core.js";
 import { config, editItem } from "./settings.js";
+import { openWorktrees } from "./worktrees.js";
 
 export let projects = [];
 const listeners = [];
@@ -22,6 +23,8 @@ const fields = (isNew) => [
   { key: "devshell", label: "Nix dev shell", type: "select", options: [["auto", "If there is a flake.nix"], ["on", "Always"], ["off", "Never"]] },
   { key: "devshell_attr", label: "Name of the dev shell", hint: "Empty: the default one" },
   { key: "memory", label: "Memory", type: "select", options: [["central", "Kept by pleico"], ["repo", "In .pleico/memory, to commit"]] },
+  { key: "merge", label: "Merging a task's branch", type: "select", options: [["review", "A reviewer decides, and asks me if unsure"], ["approve", "Ask me"], ["auto", "Without asking"]] },
+  { key: "worktrees", label: "Worktrees", type: "select", options: [["central", "Kept by pleico"], ["repo", "In .worktrees, hidden from git status"]] },
   { key: "daily_cost", label: "Cost per day in $", type: "price", hint: "0: no limit. Once reached, no more turns start until midnight UTC" },
   { key: "max_tasks", label: "Tasks at once", type: "number", hint: "0: no limit" },
   { key: "budget.tokens", label: "Budget of a task: tokens", type: "number", hint: "0: no limit" },
@@ -32,7 +35,7 @@ const fields = (isNew) => [
 ];
 
 async function edit(project) {
-  const item = project ?? { id: "", name: "", folder: "", profile: "", default_action: "auto", rules: await api("/starter-rules"), env: [], devshell: "auto", devshell_attr: "", memory: "central", budget: { tokens: 0, cost: 0, minutes: 0 }, daily_cost: 0, max_tasks: 0 };
+  const item = project ?? { id: "", name: "", folder: "", profile: "", default_action: "auto", rules: await api("/starter-rules"), env: [], devshell: "auto", devshell_attr: "", memory: "central", merge: "review", worktrees: "central", budget: { tokens: 0, cost: 0, minutes: 0 }, daily_cost: 0, max_tasks: 0 };
   editItem(project ? `Edit project ${project.name}` : "New project", fields(!project), item, async (out) => {
     if (!project && projects.some((p) => p.id === out.id)) throw new Error(`There already is a project called ${out.id}.`);
     await api("/projects", out);
@@ -49,7 +52,7 @@ function draw() {
     const row = el("div", "item"), text = el("div");
     text.append(el("strong", "", p.name), el("div", "note", [p.folder, p.profile && `on ${p.profile}`, `${p.rules.length} rules`].filter(Boolean).join(" · ")));
     const act = (label, f) => { const b = button(label, f); b.setAttribute("aria-label", `${label} project ${p.name}`); return b; };
-    row.append(text, act("Knowledge", () => attempt(() => know(p.id, p.name))), act("Edit", () => attempt(() => edit(p))), act("Remove", () => attempt(async () => { await api("/projects/remove", { id: p.id }); await loadProjects(); draw(); })));
+    row.append(text, act("Knowledge", () => attempt(() => know(p.id, p.name))), act("Worktrees", () => attempt(() => openWorktrees(p))), act("Edit", () => attempt(() => edit(p))), act("Remove", () => attempt(async () => { await api("/projects/remove", { id: p.id }); await loadProjects(); draw(); })));
     return row;
   }));
   if (!projects.length) $("projects-body").append(el("p", "note", "None yet. A project is a folder with its own rules, memory, environment and model profile."));

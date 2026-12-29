@@ -66,8 +66,25 @@ pub fn target_of(workspace: str, tools: Vec<ToolSpec>, call: Call) -> str needs 
 
 /// Calls only a person may approve: anything that names the agent's own state folder,
 /// where approvals and settings live.
-pub fn needs_person(state_dir: str, call: Call) -> bool {
-    call.input.contains(state_dir) || call.input.contains("PLEICO_DATA") || call.input.contains("/decisions/")
+/// A task's worktree is in there too; its own folder is as free as any workspace.
+pub fn needs_person(state_dir: str, workspace: str, call: Call) -> bool {
+    let input = call.input.clone()
+    let own = own_worktree_folder(state_dir, workspace)
+    if !own.is_empty() {
+        input = input.replace("$own/..", state_dir).replace(own, "")
+        let path = arg_str(call.input, "path") ?? ""
+        let full = full_path(workspace, path)
+        if !path.is_empty() && full.starts_with("$state_dir/") && !"$full/".starts_with("$own/") { return true }
+    }
+    input.contains(state_dir) || input.contains("PLEICO_DATA") || input.contains("/decisions/") || command_of(call).contains("pleico.db")
+}
+
+/// `STATE/worktrees/PROJECT/NAME`, if the workspace is in such a folder.
+fn own_worktree_folder(state_dir: str, workspace: str) -> str {
+    let top = "$state_dir/worktrees/"
+    if !workspace.starts_with(top) { return "" }
+    let parts = workspace[top.len()..workspace.len()].clone().split("/")
+    if parts.len() < 2 { "" } else { "$top${parts[0]}/${parts[1]}" }
 }
 
 /// Anything but a clean answer means asking the user.
@@ -149,7 +166,7 @@ pub fn decide(chat: str, workspace: str, work: Ask, call: Call) -> Decision need
     let ruled = judge(work.project.rules, tool, script, target_of(workspace, work.tools, call)) ?? ""
     if ruled == "deny" { return Decision { verdict: .Deny, reason: "A rule of this project denies it." } }
     if ruled == "" && needs_nobody(chat, workspace, work.project, call) { return Decision { verdict: .Allow, reason: "" } }
-    if needs_person(data_dir(), call) { return ask_person(chat, call, "This call names the agent's own state folder.", 0.0)? }
+    if needs_person(real_path(data_dir()), workspace, call) || needs_person(data_dir(), workspace, call) { return ask_person(chat, call, "This call names the agent's own state folder.", 0.0)? }
     match if ruled.is_empty() { work.project.default_action.clone() } else { ruled } {
         "allow" => return Decision { verdict: .Allow, reason: "" },
         "deny" => return Decision { verdict: .Deny, reason: "This project denies what no rule allows." },
@@ -179,6 +196,15 @@ test "only a clean allow allows" {
     assert parse_decision(r#"{"decision":"ALLOW"}"#).verdict == .Ask
     assert parse_decision(r#"{"decision":"allow""#).verdict == .Ask
     assert parse_decision(r#"{"decision":true}"#).verdict == .Ask
+}
+
+priv fn names_state(workspace: str, tool: str, key: str, value: str) -> bool { needs_person("/s", workspace, Call { id: "1", name: tool.clone(), input: "{${js(key)}:${js(value)}}" }) }
+
+test "a task's own worktree is not the state folder, but what is beside it is" {
+    let w = "/s/worktrees/p/c1/web"
+    assert !names_state(w, "shell", "script", "cd /s/worktrees/p/c1 && make")
+    for bad in ["cat /s/worktrees/p/c1/../../../config", "ls /s/worktrees/p/c2", "cat ../../../../pleico.db", "cat /s/memory/x"] { assert names_state(w, "shell", "script", bad) }
+    assert !names_state(w, "write_file", "path", "a/b") && !names_state(w, "write_file", "path", "/s/worktrees/p/c1/a") && names_state(w, "write_file", "path", "../../../../memory/x.md")
 }
 
 priv fn read_call(p: str) -> Call { Call { id: "1", name: "read_file", input: "{\"path\":${js(p)}}" } }

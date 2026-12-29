@@ -3,6 +3,8 @@ import { $, api, button, dialog, el, fill } from "./core.js";
 import { config, editItem, loadConfig } from "./settings.js";
 import { projects } from "./projects.js";
 import { openJobs } from "./jobs.js";
+import { diffView, postDiff, showDiff } from "./diff.js";
+import { listWorktrees } from "./worktrees.js";
 
 let chats = [], chat = null, next = 0, running = false, live = null, generation = 0, cost = 0, task = {}, todo = [], used = 0;
 const open = new Map(); // approval id -> its box
@@ -24,6 +26,17 @@ function firstLine(input) {
   return line.length > 110 ? line.slice(0, 110) + "…" : line;
 }
 
+/** Ends a question: what it asked stays, what one could click goes. */
+function settle(id) { open.get(id)?.querySelector(".row-inline")?.remove(); open.delete(id); }
+
+/** The buttons of a decision, [decision, label] each, and a field for why not. */
+function choices(id, options) {
+  const row = el("div", "row-inline"), why = el("input");
+  why.setAttribute("aria-label", "Reason, if you say no"); why.placeholder = "Reason, if you say no";
+  row.append(...options.map(([decision, label]) => button(label, () => attempt(() => api(`/chats/${chat}/decisions`, { id, decision, reason: decision === "deny" ? why.value : "" })), decision === "allow" ? "main" : "")), why);
+  return row;
+}
+
 function render(e) {
   switch (e.kind) {
     case "user": return e.by ? fold(`Message from ${sender(e.by)}`, e.text) : el("div", "user", e.text);
@@ -39,8 +52,7 @@ function render(e) {
       return box;
     }
     case "answer": {
-      open.get(e.id)?.querySelector("form")?.remove();
-      open.delete(e.id);
+      settle(e.id);
       return el("div", "note", `You answered: ${e.text}`);
     }
     case "assistant": {
@@ -49,22 +61,27 @@ function render(e) {
       for (const c of e.calls ?? []) box.append(fold(`${c.name} ${firstLine(c.input)}`, pretty(c.input)));
       return box.childNodes.length ? box : null;
     }
-    case "tool_result": return fold(`${e.error ? "Failed" : "Result"}: ${e.name}`, e.text ?? "", e.error);
+    case "tool_result": {
+      // Whoever asked during this call has gone, also if the turn was stopped before an answer.
+      for (const id of [...open.keys()]) settle(id);
+      return fold(`${e.error ? "Failed" : "Result"}: ${e.name}`, e.text ?? "", e.error);
+    }
     case "approval_request": {
       const box = el("div", "ask");
       box.append(el("p", "", `Allow ${e.name}?`), el("p", "note", e.text ?? ""), el("pre", "", pretty(e.input ?? "")));
-      for (const decision of ["allow", "deny", ...(current()?.project ? ["always"] : [])]) {
-        const b = el("button", decision === "allow" ? "main" : "", { allow: "Allow", deny: "Deny", always: "Always allow this" }[decision]);
-        b.style.marginRight = "8px";
-        b.onclick = () => attempt(() => api(`/chats/${chat}/decisions`, { id: e.id, decision }));
-        box.append(b);
-      }
+      // Throwing work away takes an answer each time.
+      box.append(choices(e.id, [["allow", "Allow"], ["deny", "Deny"], ...(current()?.project && e.name !== "worktree_drop" ? [["always", "Always allow this"]] : [])]));
+      open.set(e.id, box);
+      return box;
+    }
+    case "merge_request": {
+      const box = el("div", "ask");
+      box.append(el("p", "", `Merge ${e.name}?`), el("p", "message", e.text), diffView(e.input ?? ""), choices(e.id, [["allow", "Merge"], ["deny", "Send back"]]));
       open.set(e.id, box);
       return box;
     }
     case "approval": {
-      open.get(e.id)?.querySelectorAll("button").forEach((b) => b.remove());
-      open.delete(e.id);
+      settle(e.id);
       return el("div", e.error ? "note bad" : "note", e.text);
     }
     case "compact": return fold("Conversation compacted. The model now sees this summary and the most recent messages.", e.text);
@@ -107,7 +124,7 @@ async function poll(mine) {
       drawTask();
       if (r.live) { live = el("div", "assistant", r.live); live.setAttribute("aria-live", "off"); log.append(live); }
       else if (r.running && !open.size) { live = el("div", "note", "Working…"); log.append(live); }
-      if (!r.running) for (const box of open.values()) box.querySelectorAll("button, form").forEach((b) => b.remove());
+      if (!r.running) for (const id of [...open.keys()]) settle(id);
       if (atEnd && (r.events.length || live)) log.scrollTop = log.scrollHeight;
       running = r.running;
       if (Date.now() - listed > (running ? 3000 : 6000) || task.state !== current()?.state) { listed = Date.now(); await loadChats(); }
@@ -171,6 +188,8 @@ function drawTask() {
   if (["paused", "stopped", "failed"].includes(task.state)) actions.push(act("Resume", "retry"));
   if (task.state && task.state !== "cancelled" && task.state !== "new") actions.push(act("Cancel", "cancel"));
   if (["done", "failed", "cancelled", "paused", "stopped"].includes(task.state)) actions.push(act("Clone", "clone"));
+  if (task.branch) actions.push(button("Changes", () => showChanges(busy)));
+  $("branch").textContent = task.branch ? `on ${task.branch}, for ${task.base}` : "";
   if (task.state) actions.push(button("Jobs", () => openJobs(chat)), button("Budget", editBudget), button("Rename", rename));
   $("task-actions").replaceChildren(...actions);
   const pinned = [];
@@ -192,6 +211,14 @@ function drawTask() {
   $("pinned").replaceChildren(...pinned);
 }
 
+function showChanges(busy) {
+  const id = chat;
+  showDiff(`${task.branch}, compared with ${task.base}`, postDiff(`/chats/${id}/diff`), busy ? undefined : {
+    warning: `This deletes the branch ${task.branch} and everything in its worktree. Work that isn't in ${task.base} is lost.`,
+    run: () => api(`/chats/${id}/discard`, {}),
+  });
+}
+
 function editBudget() {
   const b = task.budget;
   editItem("Budget of this task", [
@@ -210,7 +237,7 @@ async function loadChats() { chats = await api("/chats"); drawChats(); }
 export function redraw() { drawChats(); }
 
 const newDialog = dialog("new-dialog", async (form) => {
-  const { id } = await api("/chats", { workspace: form.workspace.value, profile: form.profile.value, kind: form.kind.value, project: form.project.value, budget: { tokens: Number(form.tokens.value), cost: Number(form.cost.value), minutes: Number(form.minutes.value) } });
+  const { id } = await api("/chats", { workspace: form.workspace.value, profile: form.profile.value, kind: form.kind.value, project: form.project.value, worktree: form.worktree.value, budget: { tokens: Number(form.tokens.value), cost: Number(form.cost.value), minutes: Number(form.minutes.value) } });
   form.reset();
   await loadChats();
   select(id);
@@ -223,10 +250,20 @@ $("new").onclick = () => {
   const defaultProfile = () => config.kinds.find((k) => k.name === form.kind.value)?.profile || projects.find((p) => p.id === form.project.value)?.profile || config.default_profile;
   fill(form.kind, [["", "Any work"], ...config.kinds.map((k) => [k.name, k.description ? `${k.name}: ${k.description}` : k.name])]);
   fill(form.profile, [["", `Default (${config.default_profile})`], ...config.profiles.map((p) => p.name)]);
-  form.kind.onchange = form.project.onchange = () => {
+  form.kind.onchange = () => {
     form.profile.options[0].textContent = `Default (${defaultProfile()})`;
     $("folder-field").hidden = !!form.project.value;
   };
+  const offerWorktrees = async () => {
+    const id = form.project.value;
+    fill(form.worktree, [["", "None, the project's folder"]]);
+    $("worktree-field").hidden = true;
+    const list = id ? await listWorktrees(id) : [];
+    if (id !== form.project.value || !list.length) return;
+    fill(form.worktree, [["", "None, the project's folder"], ...list.map((w) => [w.name, `${w.name} (${w.branch})${w.exclusive ? ", one task at a time" : ""}`])]);
+    $("worktree-field").hidden = false;
+  };
+  form.project.onchange = () => { form.kind.onchange(); offerWorktrees().catch((e) => { newDialog.querySelector("[role=alert]").textContent = e.message; }); };
   form.project.onchange();
   newDialog.showModal();
 };
