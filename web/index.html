@@ -14,6 +14,7 @@
 <main>
   <header>
     <span class="where" id="where">No chat selected</span>
+    <span class="note" id="branch"></span>
     <span class="note" id="cost" title="What this chat has cost, by the profiles' prices"></span>
     <span class="note" id="context"></span>
     <select id="profile" aria-label="Model profile" hidden></select>
@@ -38,6 +39,7 @@
     <label id="folder-field">Folder to work in
       <input name="workspace" placeholder="Leave empty for pleico's own source">
     </label>
+    <label id="worktree-field" hidden>Worktree <select name="worktree"></select></label>
     <label>Kind of work <select name="kind"></select></label>
     <label>Model profile <select name="profile"></select></label>
     <details><summary>Budget</summary>
@@ -90,6 +92,13 @@
   <div id="projects-body"></div>
   <p class="bad" role="alert"></p>
   <div class="row"><button type="button" id="projects-global">Global knowledge</button><button type="button" id="projects-new" class="main">New project</button><button type="button" id="projects-close">Close</button></div>
+</dialog>
+<dialog id="worktrees-dialog" class="wide" aria-labelledby="worktrees-title">
+  <h2 id="worktrees-title"></h2>
+  <div id="worktrees-body"></div>
+  <p class="note" role="status" id="worktrees-said"></p>
+  <p class="bad" role="alert"></p>
+  <div class="row"><button type="button" id="worktrees-adopt">Adopt one</button><button type="button" id="worktrees-new" class="main">New worktree</button><button type="button" id="worktrees-close">Close</button></div>
 </dialog>
 <dialog id="jobs-dialog" class="wide" aria-labelledby="jobs-title">
   <h2 id="jobs-title">Jobs and terminals</h2>

@@ -54,7 +54,7 @@ stdenv.mkDerivation {
   version = "0.1.0";
   src = fs.toSource { inherit root; fileset = fs.unions [ ../package.blood ../package.lock ../workspace.blood ../vendor ../native ../src ../web ../test ]; };
   nativeBuildInputs = [ blood ];
-  nativeCheckInputs = [ nodejs_22 ripgrep ];
+  nativeCheckInputs = [ nodejs_22 ripgrep git ];
   env.LIBRARY_PATH = "${sqliteStatic}/lib";
 
   buildPhase = ''
