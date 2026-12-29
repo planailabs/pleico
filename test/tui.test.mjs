@@ -6,7 +6,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
-import { anthropic, bin, cleanups, fakeProvider, isReview, pleico, sleep, start, verdict } from "./helpers.mjs";
+import { anthropic, bin, cleanups, endAll, fakeProvider, isReview, pleico, sleep, start, verdict } from "./helpers.mjs";
 
 const DOWN = "\x1b[B", LEFT = "\x1b[D", TAB = "\t", ESC = "\x1b", ENTER = "\r", PGUP = "\x1b[5~";
 const ctrl = (c) => String.fromCharCode(c.charCodeAt(0) - 96);
@@ -224,7 +224,9 @@ test("other sizes, no colours, and nothing in it that commands the terminal", as
 
 test("on another machine: a token that is only good for this, its own folder, and a server that goes away", async () => {
   const s = await served(() => "Hello from the model.");
-  const home = path.join(s.root, "far"), folder = path.join(home, "code/shop"), env = { HOME: home, XDG_CONFIG_HOME: "", XDG_STATE_HOME: "", PLEICO_DATA: "", TMPDIR: path.join(home, "tmp") };
+  const home = path.join(s.root, "far");
+  cleanups.push(() => endAll(path.join(home, ".local/state/pleico-local")));
+  const folder = path.join(home, "code/shop"), env = { HOME: home, XDG_CONFIG_HOME: "", XDG_STATE_HOME: "", PLEICO_DATA: "", TMPDIR: path.join(home, "tmp") };
   for (const d of [path.join(folder, "src"), path.join(home, "tmp")]) mkdirSync(d, { recursive: true });
   const local = (args, input = "") => pleico(s.state, ["local", ...args], { input, env });
   const made = async (...args) => { const r = await pleico(s.state, args); assert.equal(r.code, 0, r.err); return r.out.trim(); };
@@ -275,4 +277,60 @@ test("on another machine: a token that is only good for this, its own folder, an
   // Taken back, it is over.
   await made("token", "revoke", "laptop");
   await t.sees((x) => x.includes("token isn't valid any more") && x.includes("LEFT 1"));
+});
+
+test("in a folder that no project has yet: it is offered, made a project, and the machine begins to take calls", async () => {
+  const s = await served((all) => (all.includes("tool_result") ? "Done there." : { tool: { name: "shell", input: { script: "pwd > made" } } }), { judge: () => "allow" });
+  const home = path.join(s.root, "far"), far = path.join(home, ".local/state/pleico-local"), env = { HOME: home, XDG_CONFIG_HOME: "", XDG_STATE_HOME: "", PLEICO_DATA: "", TMPDIR: path.join(home, "tmp") };
+  const folder = path.join(home, "code/My Site"), other = path.join(home, "code/shop");
+  for (const d of [path.join(folder, ".git"), path.join(folder, "src"), other, path.join(home, "tmp")]) mkdirSync(d, { recursive: true });
+  const local = (args, input = "") => pleico(s.state, ["local", ...args], { input, env }), made = async (...args) => { const r = await pleico(s.state, args); assert.equal(r.code, 0, r.err); return r.out.trim(); };
+  cleanups.push(() => endAll(far));
+  assert.equal((await local(["login", s.base], await made("machine", "add", "laptop"))).code, 0);
+  assert.equal((await local(["login", "--interactive"], await made("token", "add", "laptop", "--terminal"))).code, 0);
+  const t = await shell(s, { env }), config = () => JSON.parse(readFileSync(path.join(home, ".config/pleico-local/config.json"), "utf8")), serving = () => readFileSync(path.join(far, "run/serve.pid"), "utf8");
+
+  // Only Enter offers nothing, and the interface comes all the same.
+  await t.type(`cd ${quoted(path.join(folder, "src"))}${ENTER}`);
+  await t.run("local tui");
+  await t.sees((x) => x.includes("My Site isn't offered to pleico yet") && /1\. The shop \(shop\)/.test(x) && x.includes("such as my-site"));
+  await t.type(ENTER);
+  await t.sees("n new task");
+  await t.type("q");
+  await t.sees((x) => /This machine now takes calls[^]*LEFT 0/.test(x));
+  assert.deepEqual(config().folders, []);
+  // What it started goes on without it, and there is one.
+  assert.equal((await local(["status"])).code, 0);
+  const pid = serving();
+
+  await t.type(`clear${ENTER}`);
+  await t.run("local tui");
+  await t.sees("such as my-site");
+  await t.type(`my-site${ENTER}`);
+  await t.sees("n new task");
+  assert.deepEqual(config().folders, [{ project: "my-site", folder, also: false }]);
+  assert.equal((await s.get("/api/projects")).find((p) => p.id === "my-site").folder, path.join(s.root, "pleico/my-site"));
+  await t.type("n");
+  await t.sees((x) => /Project\s+my-site/.test(x) && x.includes("laptop, this one"));
+  await t.type(`write it down${ENTER}`);
+  await t.sees("Done there.");
+  assert.equal(readFileSync(path.join(folder, "made"), "utf8"), `${folder}\n`);
+  // It is told that it is watched, not in the user's name.
+  assert.match(JSON.stringify(s.asked[0].messages), /<message from=[^>]*pleico[^>]*>[^<]*work in the checkout as it is/);
+  await t.type(ctrl("c"));
+  await t.sees((x) => x.includes("LEFT 0"));
+  assert.equal(serving(), pid);
+
+  // Another folder for a project that has one here already: that one stays open to its tasks.
+  await t.type(`cd ${quoted(other)}; clear${ENTER}`);
+  await t.run("local tui");
+  await t.sees(/\d\. my-site, which has .*My Site here/);
+  await t.type(`my-site${ENTER}`);
+  await t.sees("n new task");
+  assert.deepEqual(config().folders.map((f) => [f.folder, f.also]), [[folder, true], [other, false]]);
+  await t.type("q");
+  await t.sees("LEFT 0");
+  assert.equal(serving(), pid);
+  assert.equal((await local(["stop"])).code, 0);
+  assert.equal((await local(["status"])).code, 3);
 });

@@ -89,6 +89,10 @@ struct Ui {
     place: Origin = Origin {},
     list: Listed = Listed {},
     at: At = At.List,
+    /// Only tasks of this project are listed, if it isn't empty: at first those of the folder's.
+    only: str = "",
+    /// Whether the tasks stand beside the conversation, where there is room.
+    aside: bool = true,
     /// The task that is marked in the list.
     chosen: str = "",
     /// The task that is shown, what is known of it, and all of its events so far.
@@ -143,9 +147,14 @@ fn Ui.request_id(u: Ui) -> str { if u.request() is .Some(r) { r.id.clone() } els
 /// The tasks as they are listed: those that wait for the user first.
 fn Ui.rows(u: Ui) -> Vec<ListLine> {
     let out: Vec<ListLine> = []
-    for first in [true, false] { for t in u.list.tasks { if (t.state == "waiting") == first { out.push(t.clone()) } } }
+    for first in [true, false] { for t in u.list.tasks { if (t.state == "waiting") == first && (u.only.is_empty() || t.project == u.only) { out.push(t.clone()) } } }
     out
 }
+
+/// The project of the folder that the interface was started in.
+fn Ui.own_project(u: Ui) -> str { if u.place.project.is_empty() && u.place.server.is_empty() { project_in(u.list.projects, u.place.folder) } else { u.place.project.clone() } }
+
+fn Ui.name_of(u: Ui, project: str) -> str { if u.list.projects.find({ p => p.id == project }) is .Some(p) && !p.name.is_empty() { p.name.clone() } else { project.clone() } }
 
 fn Ui.show(mut u: Ui, id: str) -> Want {
     u.at = .Task
@@ -227,8 +236,7 @@ fn Ui.choose(mut u: Ui, by: i64) {
 fn Ui.start_new(mut u: Ui) -> Want {
     // From a task, its project is what is meant.
     let near = if u.at is .Task { u.now.project.clone() } else { "" }
-    let own = if u.place.project.is_empty() { if u.place.server.is_empty() { project_in(u.list.projects, u.place.folder) } else { "" } } else { u.place.project.clone() }
-    u.project = if near.is_empty() { own } else { near }
+    u.project = if near.is_empty() { u.own_project() } else { near }
     u.kind = ""
     u.machine = u.usual_machine(u.project)
     u.field = 3
@@ -270,6 +278,13 @@ fn Ui.list_key(mut u: Ui, code: u32, ctrl: bool) -> Want {
     }
     if code == 'q' { return .Quit }
     if code == 'n' { return u.start_new() }
+    if code == 'a' {
+        let own = u.own_project()
+        if own.is_empty() { u.note = "The folder you are in belongs to no project, so these are all tasks." }
+        u.only = if u.only.is_empty() { own } else { "" }
+        u.chosen = u.next(u.chosen, 0)
+        return .None
+    }
     if code == terminal.KEY_ENTER || code == terminal.KEY_RIGHT {
         let id = u.next(u.chosen, 0)
         if !id.is_empty() { return u.show(id) }
@@ -304,7 +319,9 @@ fn Ui.new_key(mut u: Ui, code: u32, mods: u8) -> Want {
     }
     u.set_typed(Typed {})
     let workspace = if u.project.is_empty() { u.place.folder.clone() } else { "" }
-    .Do(Asked { tool: "task_start", input: "{\"prompt\":${js(t.text.trim())},\"project\":${js(u.project)},\"kind\":${js(u.kind)},\"machine\":${js(u.machine)},\"workspace\":${js(workspace)}}", typed: t.text.clone(), of: "" })
+    // It works in the folder that the user is in, and they see it change.
+    let here = u.project == u.own_project() && u.machine == u.place.machine
+    .Do(Asked { tool: "task_start", input: "{\"prompt\":${js(t.text.trim())},\"project\":${js(u.project)},\"kind\":${js(u.kind)},\"machine\":${js(u.machine)},\"workspace\":${js(workspace)}${if here { ",\"in_place\":true" } else { "" }}}", typed: t.text.clone(), of: "" })
 }
 
 fn Ui.may_send(mut u: Ui) -> bool {
@@ -329,6 +346,7 @@ fn Ui.task_key(mut u: Ui, code: u32, mods: u8, ending: bool) -> Want {
     if code == terminal.KEY_DOWN { u.up = if u.up > 0 { u.up - 1 } else { 0 }; return .None }
     if mods & terminal.MOD_CTRL != 0 {
         if code == 'o' { u.unfold = !u.unfold; return .None }
+        if code == 'b' { u.aside = !u.aside; return .None }
         if code == 'p' || code == 'x' {
             if !one_of(state, ["running", "waiting", "queued"]) { u.note = "It isn't at work."; return .None }
             return u.about(if code == 'p' { "task_pause" } else { "task_stop" })
@@ -468,8 +486,9 @@ fn Ui.heard(mut u: Ui, tool: str, typed: str, of: str, how: How, answer: str) ->
         u.list = list.clone()
         // A new task that was begun before anything was known has nothing in its fields yet.
         if !u.loaded && u.at is .New { let _ = u.start_new() }
+        if !u.loaded { u.only = u.own_project() }
         u.loaded = true
-        if u.list.tasks.find_index({ t => t.id == u.chosen }).is_none() { u.chosen = u.next("", 0) }
+        if u.rows().find_index({ t => t.id == u.chosen }).is_none() { u.chosen = u.next("", 0) }
     }
     if l.task is .Some(t) {
         // Asked for before another was opened, or before what is there already came.
@@ -646,6 +665,17 @@ test "going through the list, and what a task can be told" {
     assert u.chosen == "b" && told(u.key(terminal.KEY_ENTER, 0)) == "look" && u.shown == "b" && u.now.title == "Task b"
     let _ = u.key(terminal.KEY_ESCAPE, 0)
     assert told(u.key('q', 0)) == "quit" && told(u.key('c', terminal.MOD_CTRL)) == "quit"
+    // In a project's folder its tasks are listed, and all once they are asked for.
+    let own = Ui { place: Origin { folder: "/w/q/src" } }
+    let two = Listed { tasks: [a_line("a", "running"), ListLine { project: "q", ..a_line("b", "done") }], projects: [NamedFolder { id: "q", folder: "/w/q" }] }
+    let _ = own.heard("look", "", "", .Ok, std.json.encode(Looked { list: .Some(two.clone()) }))
+    assert own.rows().map({ t => t.id.clone() }) == ["b"] && own.chosen == "b"
+    let _ = own.key('a', 0)
+    assert own.rows().len() == 2 && own.chosen == "b"
+    let _ = own.heard("look", "", "", .Ok, std.json.encode(Looked { list: .Some(two) }))
+    assert own.rows().len() == 2
+    let _ = own.key('a', 0)
+    assert own.rows().len() == 1
     let empty = Ui {}
     assert told(empty.key(terminal.KEY_ENTER, 0)) == "" && told(empty.key(terminal.KEY_DOWN, 0)) == ""
 }
@@ -658,7 +688,7 @@ test "a new task begins with what is meant" {
     assert u.at is .New && u.project == "q" && u.machine == "" && project_in(list.projects, "/w/pp") == ""
     let v = Ui { place: Origin { folder: "/tmp/x" }, list: list.clone() }
     let _ = v.key('n', 0)
-    assert told(type_in(mut v, "hi\n")).contains(r#""project":"","kind":"","machine":"","workspace":"/tmp/x""#)
+    assert told(type_in(mut v, "hi\n")).contains(r#""project":"","kind":"","machine":"","workspace":"/tmp/x","in_place":true"#)
     // On a machine: its own folder, for its project.
     let w = Ui { place: Origin { server: "https://x", machine: "laptop", project: "p", folder: "/l/src" }, list: list.clone() }
     let _ = w.key('n', 0)
@@ -678,7 +708,11 @@ test "a new task begins with what is meant" {
     assert w.project == "p" && w.machine == "laptop" && w.kind == NO_KIND
     let _ = w.key(terminal.KEY_TAB, 0)
     let _ = w.key(terminal.KEY_TAB, 0)
-    assert told(type_in(mut w, "go\n")).contains(r#""prompt":"go","project":"p","kind":"-","machine":"laptop","workspace":"""#)
+    assert told(type_in(mut w, "go\n")).contains(r#""prompt":"go","project":"p","kind":"-","machine":"laptop","workspace":"","in_place":true"#)
+    let y = Ui { place: w.place.clone(), list: list.clone() }
+    let _ = y.start_new()
+    y.machine = "desk"
+    assert !told(type_in(mut y, "go\n")).contains("in_place")
     // A folder of no project: one has to be chosen.
     let x = Ui { place: Origin { server: "https://x", machine: "laptop", folder: "/y" }, list }
     let _ = x.key('n', 0)

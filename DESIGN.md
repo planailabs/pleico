@@ -169,6 +169,8 @@ A graph for each project (`catalog*.blood`): entries in a hierarchy, edges, and 
 - **The user makes the token** and types it in on the machine, as with the machine's own. So there is no route that hands one out, and it works without a password.
 - **Text goes through `shown`** before it is measured: on top of `visible` it spells out what nobody could see.
 - **A yes is for what was on the screen.** A request begins at its beginning, and `y` counts only once each of its lines was in a picture (`read`). The same goes for an answer that a question offers, such as the "Start" of a plan. An answer that was begun before the request came up has to be sent again. A request of more than 60 kB doesn't come along with its task: the rest is fetched with `task_request`, and none of it counts as seen before all is there.
+- **What it starts on a machine:** before the picture it asks in plain text which project an unknown folder is of (`offer_this`), and starts `serve` if none runs (`begin_serving`), by the service if there is one. The lock of `serve` sees to it that there is one at most. It has a session of its own, so it outlives the terminal, and the user is told before and after.
+- **Beside the conversation** the list only takes columns away: what was asked, laid out and seen is the conversation's own (`beside`).
 - **What may have arrived isn't sent twice:** without an answer from the server, the text comes back with a warning.
 
 ## State machines of the user's

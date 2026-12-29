@@ -34,7 +34,12 @@ pub struct NewTask {
     review_profile: str = "",
     /// When one of them is busy: wait, skip (it isn't started) or fail (it ends at once). Empty: as the project says.
     on_busy: str = "",
+    /// The user started it from a terminal in its folder, and watches the files there.
+    in_place: bool = false,
 }
+
+/// What a task is told that was started so.
+const IN_PLACE: str = "The user started this from a terminal in this folder and sees it change: work in the checkout as it is. Start a worktree of your own only if they ask for one."
 
 pub struct Message { text: str, from: str = "" }
 
@@ -103,6 +108,7 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
             // They are on the machine, which nobody may wait for here.
             queue_message(id, skills_there(ask.skills), "pleico")?
         }
+        if ask.in_place { queue_message(id, IN_PLACE, "pleico")? }
         let from = if parent.is_empty() { "" } else { "task:$parent" }
         if refused.is_empty() { post_message(id, ask.prompt, from)? } else {
             queue_message(id, ask.prompt, from)?

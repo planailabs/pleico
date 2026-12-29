@@ -101,7 +101,7 @@ export async function startService(query, speechOptions) {
 export function endAll(state) {
   let names = [];
   try { names = readdirSync(path.join(state, "run")); } catch {}
-  for (const n of names) if (n.endsWith(".pid")) try { process.kill(-Number(readFileSync(path.join(state, "run", n), "utf8")), "SIGKILL"); } catch {}
+  for (const n of names) if (n.endsWith(".pid")) try { process.kill((n === "serve.pid" ? 1 : -1) * Number(readFileSync(path.join(state, "run", n), "utf8")), "SIGKILL"); } catch {}
 }
 
 /** Starts `pleico serve` with its own state and workspace. `change` edits its configuration first. */

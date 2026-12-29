@@ -7,8 +7,8 @@ namespace pleico
 
 pub const TERMINAL: u32 = 226
 
-/// `look` and `task_more` are for the terminal only; the others are tools of the MCP API.
-const TERMINAL_TOOLS: [str; 11] = ["look", "task_start", "task_message", "task_answer", "task_request", "task_decide", "task_stop", "task_pause", "task_resume", "task_more", "task_cancel"]
+/// `look`, `task_more` and `project_new` are for the terminal only; the others are tools of the MCP API.
+const TERMINAL_TOOLS: [str; 12] = ["look", "project_new", "task_start", "task_message", "task_answer", "task_request", "task_decide", "task_stop", "task_pause", "task_resume", "task_more", "task_cancel"]
 
 @derive(std.Json) struct LookArgs { task: str = "", after: i64 = 0, list: bool = false }
 
@@ -99,6 +99,18 @@ fn raised(b: Budget, used: Budget) -> Budget {
     }
 }
 
+/// A project for a folder on another machine, with the usual settings. A project has a folder on the server
+/// as well, so it gets an empty one, which the settings can change.
+fn new_project(id: str) -> Project needs { World } fails { Fault, std.sys.IoError } {
+    let p = Project { id: id.clone(), name: id.clone(), folder: std.path.join(home(), "pleico/$id"), rules: starter_rules() }
+    p.validate(read_config()?)?
+    if number_of(sql"SELECT count(*) AS value FROM projects WHERE id = $id")? > 0 { fail Fault { message: "there already is a project $id" } }
+    if exists(p.folder) && !std.sys.Fs.list(p.folder)?.is_empty() { fail Fault { message: "${p.folder} on the server isn't empty; add the project on the page instead" } }
+    std.sys.Fs.make_dir_all(p.folder)?
+    save_project(p.clone())?
+    p
+}
+
 /// Does one thing for a terminal: the one door for those here and those elsewhere.
 fn terminal_tool(from: http.Request, name: str, input: str) -> str needs { World, Caller } fails { Fault, std.sys.IoError, std.Malformed } {
     if !TERMINAL_TOOLS.to_vec().contains(name) { fail Fault { message: "the terminal interface can't do $name" } }
@@ -114,6 +126,10 @@ fn terminal_tool(from: http.Request, name: str, input: str) -> str needs { World
             if ask.prompt.trim().is_empty() { fail Fault { message: "say what to do" } }
             if ask.project.is_empty() && !ask.workspace.starts_with("/") { fail Fault { message: "choose a project" } }
             "{\"task\":${js(create_task(ask, "cli", "")?)}}"
+        }
+        "project_new" => {
+            let p = new_project(mcp_args<ProjectName>(input)?.id)?
+            "{\"id\":${js(p.id)},\"folder\":${js(p.folder)}}"
         }
         "task_more" => {
             let id = known_task(mcp_args<McpTaskArgs>(input)?.task)?
@@ -153,8 +169,8 @@ test "a terminal can do what is on its list, and nothing else" {
             let why = try { terminal_tool(from, t.name, "{}")? } catch { Fault { message, .. } => message, _ => ? }
             assert why == "the terminal interface can't do ${t.name}"
         }
-        // Those it has, but for its own two, are the API's.
-        assert left + TERMINAL_TOOLS.len() - 2 == mcp_tools().len()
+        // Those it has, but for its own three, are the API's.
+        assert left + TERMINAL_TOOLS.len() - 3 == mcp_tools().len()
         // Each kind of token opens its own door only, and they share their names.
         let token = add_token("laptop", true)?
         let api = add_token("agent")?

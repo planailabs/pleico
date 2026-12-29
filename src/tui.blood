@@ -223,8 +223,103 @@ fn tui_here() -> u8 needs { World, FullScreen } fails { Fault, std.sys.IoError }
 fn tui_far() -> u8 needs { World, FullScreen } fails { Fault, std.sys.IoError } {
     let c = read_local()?
     if c.server.is_empty() || c.terminal.is_empty() { fail Fault { message: "this terminal isn't signed in. `pleico token add NAME --terminal` on the server, or its settings page, makes a token, and `pleico local login URL --interactive` here takes it" } }
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail Fault { message: "this needs a terminal" } }
     let folder = std.sys.Fs.resolve(".") catch { _ => "/" }
-    let project = c.project_of(folder)
     let machine = if c.token.is_empty() { "" } else { ask_server(c, false)?.name }
-    leave(run_tui(Origin { server: c.server.clone(), machine, project, folder }, ["local", "feed"])?)
+    if !machine.is_empty() && c.project_of(folder).is_empty() {
+        // Whatever goes wrong here, the tasks can still be looked at.
+        offer_this(c, folder) catch { Fault { message, .. } => { tell("$message."); wait_for_enter()? }, _ => ? }
+    }
+    let project = read_local()?.project_of(folder)
+    let began = if machine.is_empty() { "" } else { begin_serving() catch { Fault { message, .. } => { tell("$message. Tasks wait until it runs."); wait_for_enter()?; "" }, _ => ? } }
+    if !began.is_empty() { tell(began) }
+    let why = run_tui(Origin { server: c.server.clone(), machine, project, folder }, ["local", "feed"])?
+    if !began.is_empty() { tell(began) }
+    leave(why)
+}
+
+/// What somebody types into a plain terminal.
+fn typed_line(question: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes(visible(question))?
+    let line = std.bytes.Bytes.new()
+    let _ = std.sys.Stdio.read_in_max(mut line, 1000)?
+    std.text.from_utf8_lossy(line.view_of()).trim().clone()
+}
+
+/// The picture would cover what was just said.
+fn wait_for_enter() needs { std.sys.Stdio } fails { std.sys.IoError } { let _ = typed_line("Enter goes on: ")? }
+
+/// The git repository around a folder, else the folder itself.
+fn repository_of(folder: str) -> str needs { std.sys.Fs } {
+    let dir = folder.clone()
+    while true {
+        if exists(std.path.join(dir, ".git")) { return dir }
+        let up = std.path.parent(dir) catch { _ => return folder.clone() }
+        if up == dir { return folder.clone() }
+        dir = up.clone()
+    }
+    folder.clone()
+}
+
+/// The interface was started in a folder that no project has: the user may say which one it is of.
+fn offer_this(c: LocalConfig, folder: str) needs { World } fails { Fault, std.sys.IoError } {
+    let top = repository_of(folder)
+    // A home folder that is a repository isn't meant.
+    if is_inside(top, local_dir()) { top = folder.clone() }
+    if is_inside(top, local_dir()) || !closed_by(c, top).is_empty() { return }
+    let (how, answer) = ask_far("look", "{\"list\":true}")
+    if how != "ok" { fail Fault { message: answer } }
+    let all = ((std.json.decode<Looked>(answer) catch { _ => fail Fault { message: "the server's answer can't be read; is it a pleico of this version?" } }).list ?? Listed {}).projects
+    let own = if top == "/" { "" } else { slug(std.path.file_name(top) ?? "") }
+    tell("$top isn't offered to pleico yet. If it is, tasks may read and change what is in it, and run commands there. Which project is it?")
+    for i in 0..all.len() {
+        let has = c.checkouts().find({ o => o.project == all[i].id })
+        tell("  ${i + 1}. ${if all[i].name.is_empty() || all[i].name == all[i].id { all[i].id.clone() } else { "${all[i].name} (${all[i].id})" }}${if has is .Some(h) { ", which has ${h.folder} here; its tasks would begin in this one" } else { "" }}")
+    }
+    let said = typed_line("A number, or the id of a new project${if own.is_empty() || all.find_index({ p => p.id == own }).is_some() { "" } else { ", such as $own" }}. Only Enter leaves the folder alone: ")?
+    if said.is_empty() { return }
+    let n = std.num.parse_u64(said) ?? 0
+    let id = if n > 0 && n <= all.len() { all[n - 1].id.clone() } else { said }
+    if all.find_index({ p => p.id == id }).is_none() {
+        if !is_id(id) || (std.num.parse_u64(id) ?? std.u64.MAX) != std.u64.MAX { fail Fault { message: "$id is no number of a project, and an id may have lowercase letters, digits and dashes" } }
+        let (how, answer) = ask_far("project_new", "{\"id\":${js(id)}}")
+        if how != "ok" { fail Fault { message: answer } }
+        tell("The project $id is new. On the server it has the empty folder ${arg_str(answer, "folder") ?? ""}, which its settings on the page can change.")
+    }
+    let now = c.clone()
+    // Where its tasks worked so far stays open to them.
+    for f in mut now.folders { if f.project == id { f.also = true } }
+    offer_folder(now, LocalFolder { project: id.clone(), folder: top.clone() })?
+    tell("Tasks of $id may now work in $top. `pleico local remove` there takes that back.")
+}
+
+/// Sees to it that this machine takes its calls, and says what goes on running after the interface has ended;
+/// empty if it ran already. Only one can hold the lock, so there are never two.
+fn begin_serving() -> str needs { World } fails { Fault, std.sys.IoError } {
+    if is_serving() { return "" }
+    let mac = is_mac()
+    if exists(service_file(mac)) {
+        if mac { stop_service(mac)? }
+        start_service(mac)?
+        return "pleico's service on this machine was stopped and runs again, so that tasks can work here. It goes on after this interface; `pleico local stop` stops it."
+    }
+    // Away from this folder and this terminal, whose end must not take it along.
+    let log: std.sys.Stream = .File { path: run_file("local", "log"), append: true }
+    let cmd = command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "local", "serve"])
+    cmd.cwd = "/"
+    let bash = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true })?
+    let _ = bash.wait()?
+    for _ in 0..200 {
+        if is_serving() { return "This machine now takes calls of tasks (`pleico local serve`), and goes on after this interface. `pleico local stop` ends that; `pleico local install` has it run always." }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    fail Fault { message: "`pleico local serve` didn't start; ${run_file("local", "log")} may say why" }
+}
+
+test "a folder counts as the repository that it is in" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/a/.git")?
+        std.sys.Fs.make_dir_all("/w/a/b/c")?
+        assert repository_of("/w/a/b/c") == "/w/a" && repository_of("/w") == "/w"
+    }
 }
