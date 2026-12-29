@@ -208,7 +208,7 @@ test("LLM profiles", { concurrency: true }, async (t) => {
       const [first, , second] = p.requests;
       assert.equal(first.url, "/v1/chat/completions");
       assert.equal(first.headers.authorization, "Bearer sk-stored");
-      assert.deepEqual(first.body.tools.map((x) => x.function.name).filter((n) => /file|shell|deploy|spawn|memory_w/.test(n)), ["list_files", "read_file", "shell"]);
+      assert.deepEqual(first.body.tools.map((x) => x.function.name).filter((n) => /file|shell|deploy|spawn|memory_w/.test(n)), ["find_files", "list_files", "read_file", "shell"]);
       assert.match(first.body.messages[0].content, /You explore\./);
       assert.equal(first.body.reasoning_effort, undefined);
       assert.deepEqual(second.body.messages.slice(0, 2), first.body.messages);

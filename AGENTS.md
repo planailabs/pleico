@@ -34,6 +34,7 @@ What is easiest to break:
 - A committed migration never changes, and leaves the release before it working.
 - Nothing slow in the server's tick or a route.
 - Live output leaves the server only through `piece_of` in `src/live.blood`, or a secret split between two pieces gets out.
+- Read a call's arguments with the function its tool uses (`path_of`, `history_scope`), so that what is judged is what runs.
 - Text on the page is `textContent`, or goes through `markdown()`. Nothing else makes HTML of it.
 - A new field in a trigger's definition is left out while empty (`omit_empty`), or every allowed trigger waits for approval again.
 - A new command goes into `CLI_VERBS`, so that a task can't run it unasked.

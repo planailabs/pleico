@@ -1,0 +1,263 @@
+/// Changing and finding files: what edit_file, memory_edit, search and find_files do.
+namespace pleico
+
+// --- Changing a text ---
+
+const EDIT_HELP: str = "op says how: replace (the usual) puts new_text in place of old_text, which must occur exactly once unless all is true. insert puts text before the line with the number line, or right before or right after a passage. append puts text at the end. delete takes out the lines from line to to, or the passage old_text."
+
+/// The arguments that say what to change, for the schemas of the tools.
+const EDIT_SCHEMA: str = r#""op":{"type":"string","enum":["replace","insert","append","delete"]},"old_text":{"type":"string"},"new_text":{"type":"string"},"all":{"type":"boolean","description":"Every occurrence of old_text"},"text":{"type":"string","description":"What insert and append add"},"line":{"type":"integer","description":"insert: the line it goes before, one past the last for the end. delete: the first line"},"to":{"type":"integer","description":"delete: the last line, if not the same"},"before":{"type":"string","description":"insert: the exact passage it goes before"},"after":{"type":"string","description":"insert: the exact passage it goes after"}"#
+
+/// `text` with the change that the arguments of a call describe. `path` is only for messages.
+pub fn change_text(text: str, input: str, path: str) -> str fails { Fault } {
+    let op = opt_arg(input, "op")? ?? "replace"
+    let line = opt_number(input, "line")?
+    match op {
+        "replace" => replace_passage(text, arg_str(input, "old_text")?, arg_str(input, "new_text")?, arg_bool(input, "all", false)?, path)?,
+        "append" => {
+            let more = arg_str(input, "text")?
+            if more.is_empty() { fail Fault { message: "text is empty" } }
+            "$text${line_end(text)}$more${line_end(more)}"
+        }
+        "insert" => {
+            let more = arg_str(input, "text")?
+            if more.is_empty() { fail Fault { message: "text is empty" } }
+            let before = opt_arg(input, "before")?
+            let after = opt_arg(input, "after")?
+            let places: u64 = 0
+            for given in [line.is_some(), before.is_some(), after.is_some()] { if given { places += 1 } }
+            if places != 1 { fail Fault { message: "insert needs one place: line, before or after" } }
+            if line is .Some(n) {
+                let last = count_lines(text)
+                if n < 1 || n > last + 1 { fail Fault { message: "there is no line $n to insert before: $path has $last lines" } }
+                let at = line_start(text, n)
+                let head = text[0..at].clone()
+                return "$head${line_end(head)}$more${line_end(more)}${text[at..text.len()]}"
+            }
+            let passage = before ?? after ?? ""
+            let at = find_once(text, passage, if before.is_some() { "before" } else { "after" }, path)? + (if before.is_some() { 0 } else { passage.len() })
+            "${text[0..at]}$more${text[at..text.len()]}"
+        }
+        "delete" => {
+            let passage = opt_arg(input, "old_text")?
+            if passage.is_some() == line.is_some() { fail Fault { message: "delete needs either line, with to for more than one, or old_text" } }
+            if passage is .Some(p) { return replace_passage(text, p, "", arg_bool(input, "all", false)?, path)? }
+            let first = line ?? 0
+            let to = opt_number(input, "to")? ?? first
+            let last = count_lines(text)
+            if first < 1 || to < first || to > last { fail Fault { message: "there are no lines $first to $to: $path has $last lines" } }
+            "${text[0..line_start(text, first)]}${text[line_start(text, to + 1)..text.len()]}"
+        }
+        _ => fail Fault { message: "op is replace, insert, append or delete" },
+    }
+}
+
+/// The line break that a text lacks at its end.
+fn line_end(text: str) -> str { if text.is_empty() || text.ends_with("\n") { "" } else { "\n" } }
+
+fn count_lines(text: str) -> u64 {
+    let n: u64 = if line_end(text).is_empty() { 0 } else { 1 }
+    for i in 0..text.len() { if text.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+/// Where a line begins; the end of the text for the one after the last.
+fn line_start(text: str, line: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..text.len() {
+        if n == line { return i }
+        if text.byte(i) == '\n' { n += 1 }
+    }
+    text.len()
+}
+
+fn find_once(text: str, passage: str, what: str, path: str) -> u64 fails { Fault } {
+    if passage.is_empty() { fail Fault { message: "$what is empty" } }
+    let at = text.find(passage) catch { _ => fail Fault { message: "$what does not occur in $path; it has to fit exactly, spaces included" } }
+    if (try text.find_from(passage, at + passage.len())) is .Ok(_) { fail Fault { message: "$what occurs more than once in $path; include more context" } }
+    at
+}
+
+fn replace_passage(text: str, old: str, new: str, all: bool, path: str) -> str fails { Fault } {
+    if all && !old.is_empty() && text.contains(old) { return text.replace(old, new) }
+    let at = find_once(text, old, "old_text", path) catch { f => fail Fault { message: if f.message.contains("more than once") { "${f.message}, or set all to change every one" } else { f.message.clone() } } }
+    "${text[0..at]}$new${text[at + old.len()..text.len()]}"
+}
+
+// --- Finding files, and lines in them ---
+
+const MOST_FILES: u64 = 500
+const PAGE_MATCHES: u64 = 100
+/// More of what ripgrep prints isn't read.
+const MOST_FOUND: u64 = 20000000
+
+/// The path a call is about, just as its tool takes it, so that nothing else is judged than what runs.
+pub fn path_of(call: Call) -> str fails { Fault } { if one_of(call.name, ["search", "find_files"]) { opt_arg(call.input, "path")? ?? "." } else { arg_str(call.input, "path")? } }
+
+/// Runs ripgrep in a folder. It leaves out what .gitignore names, and doesn't follow links.
+fn ripgrep(chat: str, dir: str, more: Vec<str>) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let args: Vec<str> = ["--no-config", "--no-messages", "--color=never", "--null", "--hidden"]
+    for a in more { args.push(a.clone()) }
+    let cmd = command("rg", args)
+    cmd.cwd = dir.clone()
+    cmd.env = .Some(tool_env())
+    let exit = run_to_file(chat, move cmd, 60)?
+    if exit is .Unknown { fail Fault { message: "this took longer than a minute; look in a smaller folder" } }
+    let fd = std.sys.Fs.open(run_file(chat, "out"), .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if size > MOST_FOUND { fail Fault { message: "far too much fits; narrow it down" } }
+    let into = std.bytes.Bytes.new()
+    while into.len() < size { if std.sys.Fs.read_at(fd, into.len(), size - into.len(), mut into)? == 0 { break } }
+    let out = std.text.from_utf8_lossy(into.view_of())
+    // It says so when it can't read the pattern, and then prints nothing else.
+    if exit is .Code(c) && c > 1 && out.starts_with("rg: ") { fail Fault { message: out.trim().clone() } }
+    out
+}
+
+/// The files that ripgrep would look at, or those of them that fit a pattern.
+fn files_below(chat: str, dir: str, glob_: str) -> std.Set<str> needs { World } fails { Fault, std.sys.IoError } {
+    let args: Vec<str> = ["--files"]
+    if !glob_.is_empty() { args.push("--glob=$glob_") }
+    args.push("--glob=!.git")
+    args.push("./")
+    let out: std.Set<str> = std.Set.new()
+    for f in ripgrep(chat, dir, args)?.split("\0") { if f.starts_with("./") { let _ = out.insert(f[2..f.len()].clone()) } }
+    out
+}
+
+/// For ripgrep a glob outweighs .gitignore, so what fits it is compared with what isn't ignored.
+fn fitting(chat: str, dir: str, glob_: str) -> std.Set<str> needs { World } fails { Fault, std.sys.IoError } { files_below(chat, dir, glob_)?.intersection(files_below(chat, dir, "")?) }
+
+/// What to put in front of a path below `dir`, so that the file tools understand it.
+fn shown_from(workspace: str, dir: str) -> str {
+    if dir == workspace { "" } else if dir.starts_with("$workspace/") { "${dir[workspace.len() + 1..dir.len()]}/" } else if dir.ends_with("/") { dir.clone() } else { "$dir/" }
+}
+
+/// How the state folder is called below `dir`, if it is there. Whoever may look through the home folder
+/// still has no business in it.
+fn state_below(dir: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let state = real_path(data_dir())
+    let top = real_path(dir)
+    if !top.ends_with("/") { top.push("/") }
+    if state.starts_with(top) { "${state[top.len()..state.len()]}/" } else { "" }
+}
+
+fn is_folder(path: str) -> bool needs { std.sys.Fs } fails { Fault } { (std.sys.Fs.stat(real_path(path)) catch { _ => fail Fault { message: "there is no $path" } }).kind is .Dir }
+
+pub fn find_files(chat: str, workspace: str, call: Call) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let dir = full_path(workspace, path_of(call)?)
+    if !is_folder(dir)? { fail Fault { message: "$dir is not a folder" } }
+    let pattern = arg_str(call.input, "pattern")?
+    if pattern.trim().is_empty() { fail Fault { message: "the pattern is empty" } }
+    let state = state_below(dir)
+    let from = shown_from(workspace, dir)
+    let found: Vec<str> = []
+    for f in fitting(chat, dir, if pattern.starts_with("./") { pattern[1..pattern.len()].clone() } else { pattern.clone() })?.items() { if state.is_empty() || !f.starts_with(state) { found.push("$from$f") } }
+    if found.is_empty() { return "No files fit." }
+    found.sort()
+    let all = found.len()
+    let shown = std.text.join(found.slice(0, std.num.min(all, MOST_FILES)), "\n")
+    keep_result(chat, "$shown\n[${if all > MOST_FILES { "$all files; these are the first $MOST_FILES, so narrow the pattern" } else { "$all files" }}]", MAX_OUTPUT)?
+}
+
+/// Matches that belong together: one line, or with context a run of lines.
+struct MatchBlock { text: str, matches: u64 }
+
+pub fn search_files(chat: str, workspace: str, call: Call) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let path = full_path(workspace, path_of(call)?)
+    let file = !is_folder(path)?
+    let dir = if file { std.path.parent(path) ?? "/" } else { path.clone() }
+    let wanted = opt_arg(call.input, "glob")? ?? ""
+    let context = std.num.min(arg_u64(call.input, "context", 0)?, 10)
+    let args: Vec<str> = ["--line-number", "--no-heading", "--with-filename", "--sort=path", "--smart-case", "--max-columns=300", "--context=$context"]
+    if !wanted.is_empty() { args.push("--glob=$wanted") }
+    for a in ["--glob=!.git", "-e", arg_str(call.input, "pattern")?, "--", if file { "./${std.path.file_name(path) ?? path}" } else { "./" }] { args.push(a.clone()) }
+    let out = ripgrep(chat, dir, args)?
+    // A file that is named is searched whatever its name, and whether it is ignored or not.
+    let only: Option<std.Set<str>> = if wanted.is_empty() || file { .None } else { .Some(fitting(chat, dir, wanted)?) }
+    let blocks = blocks_of(out, only, state_below(dir), shown_from(workspace, dir), context > 0)
+    keep_result(chat, page_of(blocks, std.num.max(arg_u64(call.input, "page", 1)?, 1), context > 0)?, MAX_OUTPUT)?
+}
+
+fn blocks_of(out: str, only: Option<std.Set<str>>, state: str, from: str, context: bool) -> Vec<MatchBlock> {
+    let blocks: Vec<MatchBlock> = []
+    let fresh = true
+    for line in out.split("\n") {
+        if line == "--" { fresh = true }
+        // A path ends with a zero byte; only what is said of binary files has none.
+        let end = line.find("\0") ?? line.find(": binary file matches") ?? continue
+        if !line.starts_with("./") { continue }
+        let name = line[2..end].clone()
+        if (only is .Some(o) && !o.contains(name)) || (!state.is_empty() && name.starts_with(state)) { continue }
+        let rest = line[end..line.len()].clone().replace("\0", "")
+        let digits: u64 = 0
+        while digits < rest.len() && rest.byte(digits) >= '0' && rest.byte(digits) <= '9' { digits += 1 }
+        let hit: u64 = if digits < rest.len() && rest.byte(digits) == '-' { 0 } else { 1 }
+        let text = "$from$name${if digits == 0 { "" } else if hit == 1 { ":" } else { "-" }}$rest\n"
+        if fresh || !context { blocks.push(MatchBlock { text, matches: hit }) } else {
+            let last = blocks.len() - 1
+            blocks[last].text.push(text)
+            blocks[last].matches += hit
+        }
+        fresh = false
+    }
+    blocks
+}
+
+fn page_of(blocks: Vec<MatchBlock>, page: u64, context: bool) -> str fails { Fault } {
+    let all: u64 = 0
+    let pages: u64 = 1
+    let on_page: u64 = 0
+    let shown: Vec<str> = []
+    for b in blocks {
+        if on_page >= PAGE_MATCHES {
+            pages += 1
+            on_page = 0
+        }
+        on_page += b.matches
+        all += b.matches
+        if pages == page { shown.push(b.text.clone()) }
+    }
+    if all == 0 { return "Nothing found." }
+    if page > pages { fail Fault { message: "there are only $pages pages" } }
+    "${std.text.join(shown, if context { "--\n" } else { "" })}[$all matches${if pages > 1 { ", page $page of $pages" } else { "" }}]"
+}
+
+priv fn edited(text: str, input: str) -> str { change_text(text, input, "f") catch { f => "! ${f.message}" } }
+
+test "a text is changed in every way there is" {
+    let t = "one\ntwo\nthree"
+    assert edited(t, r#"{"old_text":"two","new_text":"2"}"#) == "one\n2\nthree"
+    assert edited("a b a", r#"{"old_text":"a","new_text":"aa","all":true}"#) == "aa b aa"
+    assert edited(t, r#"{"op":"append","text":"four"}"#) == "one\ntwo\nthree\nfour\n" && edited("", r#"{"op":"append","text":"x\n"}"#) == "x\n"
+    assert edited(t, r#"{"op":"insert","text":"zero","line":1}"#) == "zero\none\ntwo\nthree" && edited(t, r#"{"op":"insert","text":"x\ny","line":3}"#) == "one\ntwo\nx\ny\nthree"
+    assert edited(t, r#"{"op":"insert","text":"four","line":4}"#) == "one\ntwo\nthree\nfour\n" && edited("", r#"{"op":"insert","text":"x","line":1}"#) == "x\n"
+    assert edited(t, r#"{"op":"insert","text":"!","after":"two"}"#) == "one\ntwo!\nthree" && edited(t, r#"{"op":"insert","text":"> ","before":"two"}"#) == "one\n> two\nthree"
+    assert edited(t, r#"{"op":"delete","line":2}"#) == "one\nthree" && edited(t, r#"{"op":"delete","line":2,"to":3}"#) == "one\n" && edited(t, r#"{"op":"delete","old_text":"\ntwo"}"#) == "one\nthree"
+    assert edited("ä\nö\n", r#"{"op":"delete","line":1}"#) == "ö\n" && edited("a-a", r#"{"op":"delete","old_text":"a","all":true}"#) == "-"
+}
+
+test "a change that isn't clear says why" {
+    for x in [
+        (r#"{"old_text":"a","new_text":"b"}"#, "more than once in f; include more context, or set all"), (r#"{"old_text":"z","new_text":"b"}"#, "does not occur in f"), (r#"{"old_text":"z","new_text":"b","all":true}"#, "does not occur"),
+        (r#"{"old_text":"","new_text":"b","all":true}"#, "is empty"), (r#"{"old_text":"a"}"#, "missing argument new_text"), (r#"{"op":"insert","text":"x"}"#, "one place"), (r#"{"op":"insert","text":"x","line":1,"after":"b"}"#, "one place"),
+        (r#"{"op":"insert","text":"x","after":"a"}"#, "after occurs more than once"), (r#"{"op":"insert","text":"x","before":""}"#, "before is empty"), (r#"{"op":"insert","text":"x","line":4}"#, "f has 2 lines"), (r#"{"op":"insert","text":"x","line":0}"#, "no line 0"),
+        (r#"{"op":"delete"}"#, "needs either"), (r#"{"op":"delete","line":1,"old_text":"b"}"#, "needs either"), (r#"{"op":"delete","line":2,"to":3}"#, "f has 2 lines"), (r#"{"op":"delete","line":2,"to":1}"#, "no lines 2 to 1"),
+        (r#"{"op":"append"}"#, "missing argument text"), (r#"{"op":"smash"}"#, "op is"), (r#"{"op":5}"#, "must be a string"), (r#"{"op":"delete","line":"2"}"#, "whole number"),
+    ] { assert edited("a b\na", x.0).starts_with("! ") && edited("a b\na", x.0).contains(x.1) }
+}
+
+test "matches come in pages, by the files that count" {
+    let out = "./a\01:x\n./.st/k\01:x\n./b\02-y\n./b\03:x\n--\n./c: binary file matches (found \"\\0\")\n"
+    let one = blocks_of(out, .None, ".st/", "web/", false).map({ b => "${b.text.trim()} ${b.matches}" })
+    assert std.text.join(one, "|") == "web/a:1:x 1|web/b-2-y 0|web/b:3:x 1|web/c: binary file matches (found \"\\0\") 1"
+    let only: std.Set<str> = std.Set.new()
+    let _ = only.insert("b")
+    let some = blocks_of(out, .Some(only), "", "", true)
+    assert some.len() == 1 && some[0].matches == 1 && some[0].text == "b-2-y\nb:3:x\n"
+    let many: Vec<MatchBlock> = []
+    for i in 0..150 { many.push(MatchBlock { text: "m$i\n", matches: 1 }) }
+    let second = page_of(many, 2, false)?
+    assert second.starts_with("m100\n") && second.ends_with("m149\n[150 matches, page 2 of 2]") && (try page_of(many, 3, false)).is_err()
+}

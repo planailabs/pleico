@@ -49,7 +49,7 @@ Every chat is a task (`task.blood`). Its log, `events`, is append-only, and ever
 - **If a turn dies,** the tick notices, because the task is `running` and nobody holds the lock. Another turn takes over at once (`Revive`), up to three times an hour; then the task fails. It begins with `recover_calls`, because a provider wants a result for every call:
   - A command outlives its turn. `jobs.call` says which call it belongs to, so the new turn waits for it, or takes the result if it has ended meanwhile.
   - A merge is asked for again, because it either has not begun or left nothing to merge.
-  - `running_call` is written before a call runs. A call that isn't that one never began, such as one that waited for approval, and runs now. What only reads runs again, and a question still stands.
+  - `running_call` is written before a call runs. A call that isn't that one never began, such as one that waited for approval, and runs now. What only reads runs again, and a question still stands. So does `sleep`: its seconds are counted anew, but `until` means the time it meant when the call was logged (`made_at`), or a turn that dies just before 15:30 would sleep until tomorrow.
   - For anything else the model hears "Command interrupted" and has to look itself. An interrupted `secret_set` is never run again, because the log doesn't have the value.
 - **If a job's runner dies,** as when the computer goes down, `lost_jobs` notices in the same way. A background job's task gets a message; a call that waits gets "Command interrupted".
 - **Why there is no daemon for commands:** each has a runner of its own (`pleico job`), which survives everything that a daemon would, and takes only its own command along when it dies.
@@ -97,11 +97,21 @@ With a subscription the Agent SDK runs the loop, but its tools call back into pl
 
 1. The project's rules (`policy.blood`): a denial stands.
 2. Starting work in another project goes to the user: it has other rules, secrets and MCP servers.
-3. What needs nobody: reading in the workspace, the task's own notes and subtasks.
+3. What needs nobody: reading in the workspace, the task's own notes and subtasks, and conversations of its own project.
 4. What only a person may allow (`only_a_person`): the state folder, `.git`, pleico's own routes and command line.
 5. What the rules say, then the approver, a model that sees the user's words, what another task handed on, and the call. It sees neither what the agent says nor what tools returned, because those can carry instructions. Anything unclear goes to the user. The user can add to its instructions and to those of merge reviews, for all projects and for one (`user_adds`).
 
 The matcher doesn't try to understand shell syntax: only a plain command line can be allowed by a pattern, and any fragment is enough to ask or deny. Keep it that way. **This is no sandbox.** An approved command has all of the user's rights, and in a project that allows everything the checks on commands only guard against accidents.
+
+**What is judged is what runs.**
+
+- `path_of` and `history_scope` read a call's arguments both for `decide` and for the tool, also what is meant when one is left out. A call that has a field twice is refused (`said_twice`): one reader takes the first and the page shows the last.
+- A command's `cwd` counts as `cd FOLDER` in front of its script, and its `stdin` as more lines after it (`command_of`). So a rule for `git status` doesn't allow it in a folder that brings its own git configuration, and one for `sh` doesn't allow any script. A command with `stdin` can't be allowed for good, because the rule would allow its input as commands.
+- A `cwd` in or around the state folder or in `.git` needs a person.
+- Links are followed before anything is compared, and the approver and the user are told where a path or folder outside the workspace really is (`leads_outside`).
+- `search` and `find_files` don't follow links they find, and leave the state folder out when they look through a folder around it.
+
+**Other projects' conversations** (`search_history` with `task` or `project`) go by the rules and the approver, like files outside the workspace. Starting work there needs the user, because it gives a task that project's rights. Reading gives none, but a task that reads what somebody else wrote, such as a repository's issues, must not get to all the user's other work by itself. Their target is `project:ID`, and `project:*` for all, which leaves out those that a rule denies or asks about by its target. Each conversation is masked with the secrets of its *own* project, before it is searched, so that not even a search for a value tells anything. What `secret_get` gave is in the log as it was, and stays out altogether.
 
 **Whose words** something is decides how it is judged, so text from elsewhere must never get an empty sender: webhooks, script output, skills from a repository, other tasks, also in a clone. `without_tags` keeps such text from posing as another part of a question.
 
@@ -121,12 +131,13 @@ A reviewer's "no" is kept (`reviews`, by commit and merge message), so the same 
 
 ## The parts around tasks
 
-- **Jobs** (`job.blood`): a shell call is a job somebody waits for; past its time limit it goes on as a background job. A terminal the user opened (`personal`) is not a task's to read.
+- **Jobs** (`job.blood`): a shell call is a job somebody waits for; past its time limit it goes on as a background job. Input that comes with the call is in the job's row; the command reads it from a file, because a pipe that nobody reads would hold up the runner. A terminal the user opened (`personal`) is not a task's to read.
 - **Watching a job** (`live.blood`, `web/live.js`): one response that stays open, with a line of JSON for each piece of output, and input over the ordinary route. It isn't a WebSocket, because this needs no second protocol: the request is guarded like any other, also by the `x-pleico` header, which a WebSocket can't send; it works through any proxy; and `http` would hand a WebSocket's connection over and leave frames, pings and slow readers to pleico. A browser keeps only six such connections to a server, so a page in the background gives its own up.
   - The page says how far into the log it has got, so nothing comes twice after a break or a restart, and the server remembers nothing. Whoever begins anew gets the last 1 MB of a terminal's log to replay, or a log's last 1000 lines. Answers of the terminal to questions in replayed output are thrown away, or the shell would find them typed.
   - `piece_of` hides secrets: it looks at more than it sends, so that one across the edge of a piece is found, and holds back what may be the beginning of one. Send output no other way.
   - `Site` asks each viewer in turn, from the server's own thread. A step is one small read. Who is behind gets a few pieces in a row, fewer the more viewers there are; who is far behind skips ahead; a connection that doesn't take what it got isn't asked. `Wakeful` lets the server wake up every 20 ms while somebody watches, and only then.
   - A session that ended ends its streams within half a second.
+- **Files** (`files.blood`): `change_text` is behind both `edit_file` and `memory_edit`. ripgrep finds files and lines. For it a glob outweighs `.gitignore`, so what fits a glob is compared with the files that aren't ignored.
 - **Worktrees** (`worktree.blood`): `home`, `branch` and `base` of a task say where its worktree goes back to. Merge only through `merge_branch`: it locks the repository, merges the commit that was decided on, and takes conflicts back. A review is a subtask with origin `review`.
 - **Automation** (`automation*.blood`): cron entries, triggers and git sync. Start tasks with `start_from`, which keeps each message's sender. The digest of an approved trigger is that of its JSON, so a new field has to be left out while it is empty (`omit_empty`), or every trigger would wait for the user again.
 - **Triggers that watch** (`automation_watch.blood`): the script is tied to its `pleico automation` process like a service to its own, so it outlives the server and never its keeper. That process looks twice a second whether the trigger is still the one that was allowed. These runs don't count among the few that may be at work at once.

@@ -136,8 +136,8 @@ fn always_allow(chat: str, request: str) needs { World } fails { Fault, std.sys.
     let e = events.find({ e => e.kind == "approval_request" && e.id == request }) ?? fail Fault { message: "there is no such question" }
     let call = Call { id: "", name: e.name.clone(), input: e.input.clone() }
     let script = command_of(call)
-    let rules = rules_for_always(if script.is_empty() { call.name.clone() } else { "shell" }, script, target_of(meta.workspace, all_tools(project.id)?, call))
-    if rules.is_empty() || call.name == "worktree_drop" || !only_a_person(meta.workspace, call).is_empty() || !other_project(project, call)?.is_empty() { fail Fault { message: "no rule can say exactly this; allow it once instead" } }
+    let rules = rules_for_always(if script.is_empty() { call.name.clone() } else { "shell" }, script, target_of(chat, meta.workspace, all_tools(project.id)?, call))
+    if rules.is_empty() || call.name == "worktree_drop" || (try arg_str(call.input, "stdin")) is .Ok(_) || !only_a_person(meta.workspace, call).is_empty() || !other_project(project, call)?.is_empty() { fail Fault { message: "no rule can say exactly this; allow it once instead" } }
     for r in project.rules { rules.push(r.clone()) }
     project.rules = rules
     save_project(move project)?

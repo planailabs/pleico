@@ -4,8 +4,8 @@ namespace pleico
 
 /// Tools that only look. Those of MCP servers are judged by their names, which is good enough here:
 /// a wrong guess only skips these checks, never the approval.
-const LOOKS: [str; 29] = [
-    "read_*", "list_files", "search", "search_history", "load_skill", "mcp_find",
+const LOOKS: [str; 30] = [
+    "read_*", "list_files", "find_files", "search", "search_history", "load_skill", "mcp_find",
     "*_list", "*_read", "*_search", "*_status", "*_logs", "*_get", "*_wait", "*_output", "*_diff", "*_screen",
     "*__get*", "*__list*", "*__read*", "*__search*", "*__find*", "*__fetch*", "*__query*", "*__view*", "*__show*",
     "*_get_*", "*_list_*", "*_search_*", "*_read_*",
@@ -15,7 +15,7 @@ const LOOKS: [str; 29] = [
 const ASIDE: [str; 7] = ["ask", "todo", "note_*", "sleep", "task_title", "job_input", "terminal_send"]
 
 /// Tools that do something else each time, because what they work on changes in between.
-const ANEW: [str; 8] = ["shell", "job_start", "terminal_open", "worktree_*", "deploy", "*_restart", "*_start", "*_run"]
+const ANEW: [str; 9] = ["shell", "job_start", "job_kill", "terminal_open", "worktree_*", "deploy", "*_restart", "*_start", "*_run"]
 
 const DISCARDS: [str; 15] = [
     "rm *", "rmdir *", "git reset --hard*", "git clean*", "git checkout -- *", "git checkout .*", "git restore *", "git branch -D*",
@@ -112,7 +112,7 @@ test "loops and duplicates are caught, ordinary repetition isn't" {
     assert last_of([t.clone(), t.clone(), t.clone(), t.clone()]).contains("loop")
     assert last_of(["edit_file", t.clone(), "edit_file"]).contains("just now") && last_of(["edit_file", t.clone(), t.clone(), "read_file", "edit_file"]) == ""
     assert last_of(["worktree_merge", t, "worktree_merge"]) == "" && last_of(["gh__create_issue", "gh__create_issue"]).contains("just now")
-    for look in ["read_file", "$$ ls", "$$ git status 2>&1 | head -5", "gh__get_run", "job_output", "todo"] { assert last_of([look.clone(), look.clone(), look.clone(), look.clone()]) == "" }
+    for look in ["read_file", "find_files", "$$ ls", "$$ git status 2>&1 | head -5", "gh__get_run", "job_output", "todo"] { assert last_of([look.clone(), look.clone(), look.clone(), look.clone()]) == "" }
 }
 
 test "what didn't run or failed is no duplicate, and the user may ask for a thing again" {

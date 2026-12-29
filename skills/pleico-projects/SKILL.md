@@ -19,9 +19,9 @@ The first rule that fits decides: `allow`, `auto` (the reviewer model), `ask` (t
 
 - `tool`: `shell`, `*_file`, `github__*`. Background jobs and terminals go by the shell's rules.
 - `command`: compared with each command in a command line.
-- `target`: a file's path (relative inside the workspace), or an MCP server's URL.
+- `target`: a file's path (relative inside the workspace), an MCP server's URL, or for `search_history` in another project `project:ID`.
 
-A command line is **allowed** only if it is plain (no substitution, grouping, escapes or redirection) and every command in it is allowed: `cargo test && curl x` is not covered by `cargo *`. To **ask** or **deny**, one fragment anywhere is enough. "Always allow this" on a question adds a rule for exactly that call.
+A command line is **allowed** only if it is plain (no substitution, grouping, escapes or redirection) and every command in it is allowed: `cargo test && curl x` is not covered by `cargo *`. To **ask** or **deny**, one fragment anywhere is enough. A folder to run in counts as `cd FOLDER` in front, and text for standard input as more lines. "Always allow this" on a question adds a rule for exactly that call.
 
 ## Checks
 

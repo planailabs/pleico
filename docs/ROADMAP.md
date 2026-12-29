@@ -45,7 +45,7 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 - [x] Buttons on push notifications; news of a sync that fails and of a secret that a task changes
 - [x] A live terminal with colours, and live job logs
 - [x] A review that is asked for again without a change isn't repeated, and the next one knows of it; repairs wait until a project is otherwise idle
-- [ ] Fuller tools: files by pattern, more ways to search and edit, histories of other tasks, sleeping until a time, a command's folder and input
+- [x] Fuller tools: files by pattern, more ways to search and edit, histories of other tasks, sleeping until a time, a command's folder and input
 - [x] Changing a message that isn't read yet, pausing after a turn, tasks without a project's limits, the usual kind of work, sharing a worktree or not
 - [x] The designer creates several things at once; the sweeper closes what is outdated by itself
 - [x] Other settings of a model; the reason for a call, for whoever approves it
