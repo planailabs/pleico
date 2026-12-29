@@ -175,6 +175,7 @@ fn act_on_daemon(a: DaemonAction) needs { World } fails { Fault, std.sys.IoError
         "stop" => stop_daemon(d)?,
         "remove" => remove_daemon(d)?,
         "approve" => approve_daemon(d, a.digest)?,
+        "deny" => deny_daemon(d, a.digest)?,
         "repo" | "db" => move_daemon(read_project(d.project)?, d.name, a.action)?,
         _ => fail Fault { message: "unknown action" },
     }

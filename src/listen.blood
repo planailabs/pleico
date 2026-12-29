@@ -1,0 +1,101 @@
+/// Where the server can be reached: the address it listens on, and the names it answers to.
+namespace pleico
+
+/// The address from PLEICO_LISTEN; without it all IPv4 ones or, as usual, only this machine.
+pub fn listen_ip() -> std.sys.IpAddr needs { std.sys.Env } fails { Fault } {
+    let given = env_or("PLEICO_LISTEN", "").trim().clone()
+    if given.is_empty() { given = if env_or("PLEICO_LISTEN_ALL", "") == "1" { "0.0.0.0" } else { "127.0.0.1" } }
+    if given.starts_with("[") && given.ends_with("]") { given = given[1..given.len() - 1].clone() }
+    std.sys.IpAddr.parse(given) catch { _ => fail Fault { message: "PLEICO_LISTEN has to be an IP address, such as 192.168.1.10, 0.0.0.0, or :: for IPv6 and IPv4. The port is in PLEICO_PORT" } }
+}
+
+fn is_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => a.bits() >> 24 == 127,
+        .V6(a) => a.hi == 0 && a.lo == 1,
+    }
+}
+
+/// Every address of the machine, not one of them.
+fn is_any(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => a.bits() == 0,
+        .V6(a) => a.hi == 0 && a.lo == 0,
+    }
+}
+
+/// The way it is written in a URL.
+fn in_url(ip: std.sys.IpAddr) -> str { if ip is .V6(_) { "[${ip.text()}]" } else { ip.text() } }
+
+/// Where this machine reaches the server.
+pub fn own_socket(p: u16) -> std.sys.SocketAddr needs { std.sys.Env } fails { Fault } {
+    let ip = listen_ip()?
+    if !is_any(ip) { std.sys.SocketAddr.from_ip(ip, p) } else if ip is .V6(_) { std.sys.SocketAddr.localhost_v6(p) } else { std.sys.SocketAddr.localhost(p) }
+}
+
+/// The same as a URL.
+pub fn own_address(p: u16) -> str needs { std.sys.Env } fails { Fault } { "http://${in_url(own_socket(p)?.ip())}:$p" }
+
+/// The http package only knows IPv4 addresses, but serves whatever socket it is given. `::` takes IPv4 as well.
+fn open_server(ip: std.sys.IpAddr, p: u16, move options: http.ServerConfig) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    match ip {
+        .V4(a) => {
+            options.addr = a.bits()
+            http.BoundServer.bind(options)?
+        }
+        .V6(_) => {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.from_ip(ip, p), std.sys.ListenOptions { v6_only: .Some(!is_any(ip)), backlog: 1024 })?
+            http.BoundServer.from_listener(listener, .Tcp { addr: http.ANY_ADDR, port: p }, options)
+        }
+    }
+}
+
+/// An address as text; an IPv4 one that came over an IPv6 socket is written like any other.
+fn plain_address(ip: std.sys.IpAddr) -> str {
+    if ip is .V6(a) && a.hi == 0 && a.lo >> 32 == 0xffff { return std.sys.Ipv4Addr.from_bits((a.lo & 0xffffffff).to_u32()).text() }
+    ip.text()
+}
+
+/// The names that the user allows besides this machine's own: those in PLEICO_HOST, with commas or spaces between.
+pub fn host_names() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for n in env_or("PLEICO_HOST", "").replace(",", " ").split(" ") {
+        if n.trim().is_empty() { continue }
+        out.push(if (try std.sys.Ipv6Addr.parse(n.trim())) is .Ok(a) { "[${a.text()}]" } else { std.text.lower(n.trim()) })
+    }
+    // What it listens on is no name that anybody could point somewhere else.
+    if (try listen_ip()) is .Ok(ip) && !is_any(ip) { out.push(in_url(ip)) }
+    out
+}
+
+/// The host of `HOST` or `HOST:PORT`, where an IPv6 address is in brackets. Empty for anything else, such as
+/// `127.0.0.1:80.evil.example`.
+fn without_port(host: str) -> str {
+    let end = if host.starts_with("[") { (host.find("]") catch { _ => return "" }) + 1 } else { host.find(":") ?? host.len() }
+    if end < host.len() && (host.byte(end) != ':' || (std.num.parse_u64(host[end + 1..host.len()]) catch { _ => 0 }) == 0) { return "" }
+    std.text.lower(host[0..end])
+}
+
+fn is_known_host(host: str, names: Vec<str>) -> bool {
+    let name = without_port(host)
+    one_of(name, ["localhost", "127.0.0.1", "[::1]"]) || names.contains(name)
+}
+
+test "a host has to be one of the names, whatever its port" {
+    let names: Vec<str> = ["box.lan", "pleico.example", "[fd00::5]"]
+    for ok in ["localhost:7717", "127.0.0.1", "[::1]:7717", "box.lan", "Pleico.Example:8443", "[fd00::5]:80"] { assert is_known_host(ok, names) }
+    for bad in ["", "evil.example:7717", "box.lan.evil.example", "xbox.lan", "[fd00::6]", "[", "[::1", "[::1]x", "localhost:80.evil.example", "localhost:", "*", "box.lan@evil.example"] { assert !is_known_host(bad, names) }
+}
+
+test "the addresses that can be listened on" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PLEICO_LISTEN", "[::]"), ("PLEICO_HOST", "a.lan, B.lan FD00::7")])?) } {
+        assert is_any(listen_ip()?) && own_address(80)? == "http://[::1]:80" && host_names() == ["a.lan", "b.lan", "[fd00::7]"].to_vec()
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PLEICO_LISTEN", "fd00::5")])?) } {
+        assert !is_loopback(listen_ip()?) && own_address(80)? == "http://[fd00::5]:80" && host_names() == ["[fd00::5]"].to_vec()
+    }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PLEICO_LISTEN", "127.0.0.2")])?) } { assert is_loopback(listen_ip()?) && own_address(1)? == "http://127.0.0.2:1" }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PLEICO_LISTEN_ALL", "1")])?) } { assert is_any(listen_ip()?) && own_address(1)? == "http://127.0.0.1:1" }
+    for bad in ["localhost", "[::]:80", "1.2.3", "*"] { provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PLEICO_LISTEN", bad.clone())])?) } { assert (try listen_ip()).is_err() } }
+    assert plain_address(std.sys.IpAddr.parse("::ffff:10.0.0.7")?) == "10.0.0.7" && plain_address(std.sys.IpAddr.parse("fd00::5")?) == "fd00::5"
+}

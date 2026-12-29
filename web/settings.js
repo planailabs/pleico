@@ -171,7 +171,7 @@ function rename(c, list, from, to) {
   if (list === "profiles") {
     c.profiles.forEach((p) => { swap(p, "fallback"); swap(p, "escalate"); });
     c.kinds.forEach((k) => swap(k, "profile"));
-    for (const k of ["default_profile", "approver_profile", "compaction_profile"]) swap(c, k);
+    for (const k of ["default_profile", "approver_profile", "compaction_profile", "design_profile"]) swap(c, k);
     c.critics = c.critics.map((p) => (p === from ? to : p));
   }
   if (list === "kinds") { swap(c, "default_kind"); for (const k of Object.keys(c.kinds_from)) swap(c.kinds_from, k); }
@@ -309,7 +309,7 @@ export const general = panel((body) => {
   // What was refused goes back to what is kept.
   const change = async (f) => { let failed; try { await save(f); } catch (e) { failed = e; } if (failed) { await general.refresh(); await general.attempt(() => { throw failed; }); } };
   const role = (key, label, options) => {
-    const l = field({ key, label, type: "select", options }, config[key]);
+    const l = field({ key, label, type: "select", options }, config[key] ?? "");
     l.querySelector("select").onchange = (ev) => change((c) => { c[key] = ev.target.value; });
     return l;
   };
@@ -320,7 +320,7 @@ export const general = panel((body) => {
   auto.append(box, " Let a model approve safe calls and ask me about the rest");
   const limit = field({ key: "max_tasks", label: "Tasks at once", type: "number", hint: "0: no limit. Subtasks don't count" }, config.max_tasks);
   limit.querySelector("input").onchange = (ev) => change((c) => { c.max_tasks = Number(ev.target.value); });
-  grid.append(role("default_profile", "Default profile", names("profiles")), role("approver_profile", "Approver", same), role("compaction_profile", "Compaction", same), limit, auto);
+  grid.append(role("default_profile", "Default profile", names("profiles")), role("approver_profile", "Approver", same), role("compaction_profile", "Compaction", same), role("design_profile", "Designer of prompts", [["", "The default"], ...names("profiles")]), limit, auto);
   s.append(grid);
   const critics = section("Critics");
   critics.append(el("p", "note", "Another model that looks for what is wrong with a task's work, when the task or you ask for it. The first one that isn't the author's own model is taken."), editForm([

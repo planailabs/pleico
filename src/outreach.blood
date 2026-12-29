@@ -40,7 +40,7 @@ pub fn outreach_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 
 pub fn outreach_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
     let id = req.route_id()
-    if id == 190 { return asset("sw.js")? }
+    if id == 190 { return asset("sw.js", req.header("if-none-match") ?? "")? }
     if id >= 191 && id <= PRESS { return notify_route(req)? }
     if id >= 200 && id <= 203 { return secret_route(req)? }
     error_response(404, "not found")

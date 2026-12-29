@@ -1,6 +1,7 @@
 // Secrets, notifications and project-only MCP servers, end to end. Nothing here leaves the machine:
 // the push service and the `apprise` program are fakes.
 import { test } from "node:test";
+import vm from "node:vm";
 import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -155,8 +156,9 @@ test("secrets", { concurrency: true }, async (t) => {
       assert.match((await s.post("/api/secrets", { name: "OTHER", value: VALUE })).error, /secret\.key can't be read/);
       renameSync(path.join(s.state, "elsewhere"), path.join(s.state, "secret.key"));
       assert.equal((await s.post("/api/secrets/show", { project: "site", name: "API_TOKEN" })).value, VALUE);
-      // A project's secrets go with it.
-      await s.post("/api/projects/remove", { id: "site" });
+      // A project's secrets go with it, once the turn that could not even say how it ended has got its key back.
+      await s.wait(id, "the end", (r) => ["done", "failed"].includes(r.task.state));
+      assert.equal((await s.post("/api/projects/remove", { id: "site" })).error, undefined);
       assert.deepEqual(await s.get("/api/secrets"), []);
     }),
   ]);
@@ -194,7 +196,7 @@ test("notifications", { concurrency: true }, async (t) => {
       const p = await fakeProvider((body) => {
         if (isReview(body)) return verdict("ask");
         const last = body.messages.at(-1).content.at(-1);
-        if (last.type === "tool_result") return anthropic({ text: "The report." });
+        if (last.type === "tool_result") return anthropic({ text: "The report.\n\n**Fixed** it on <host>, see `a < b`" });
         if (JSON.stringify(last).includes("break")) return { status: 400, error: { error: { message: "no credit" } } };
         return anthropic({ tool: shell("echo hi") });
       });
@@ -212,6 +214,10 @@ test("notifications", { concurrency: true }, async (t) => {
       await s.post(`/api/chats/${id}/decisions`, { id: asked.at(-1).id, decision: "allow" });
       const second = await eventually("the end", () => a.sent()[1]);
       assert.deepEqual([second.title, second.body.split("\n")[0]], ["Done: Work", "The report."]);
+      // A report is markdown; a script that waits for a yes is shown as it is.
+      const format = (m) => m.args[m.args.indexOf("-i") + 1];
+      assert.deepEqual([format(first), format(second)], ["text", "markdown"]);
+      assert.ok(second.body.includes("on <host>, see `a < b`"));
       await s.chat("break");
       const failed = await eventually("the failure", () => a.sent().length === 4 && a.sent().slice(2));
       assert.deepEqual(failed.map((m) => [m.url, m.title]), [["json://all/token123", "Failed: Work"], ["json://failures", "Failed: Work"]]);
@@ -292,6 +298,12 @@ test("notifications", { concurrency: true }, async (t) => {
       const id = await s.chat("work");
       const { message, headers } = await eventually("the push", () => browser.got[0]);
       assert.deepEqual([message.title, message.body, message.task], ["Done: Work", "ok", id]);
+      // What comes later about the same task takes its place, and is heard again.
+      const shown = [], on = {};
+      const self = { addEventListener: (k, f) => (on[k] = f), skipWaiting() {}, clients: {}, registration: { showNotification: (title, o) => shown.push({ title, ...o }) } };
+      vm.runInNewContext(readFileSync(new URL("../web/sw.js", import.meta.url), "utf8"), { self });
+      for (const n of [message, { ...message, id: message.id + 1, title: "Later" }, { id: 9, title: "Other", body: "", task: "" }]) on.push({ data: { json: () => n }, waitUntil() {} });
+      assert.deepEqual([shown[0].tag === shown[1].tag, shown[1].renotify, shown[2].tag], [true, true, "pleico-9"]);
       assert.match(headers.authorization, new RegExp(`^vapid t=.*k=${key}`));
       browser.status = 410;
       await s.chat("again");

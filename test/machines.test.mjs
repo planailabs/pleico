@@ -187,7 +187,7 @@ test("cron entries and triggers start tasks there, their scripts run here, and a
 
   // The script looks at the server's folder, and the task that it starts works in the machine's.
   await ok("/api/triggers", { project: "p", name: "t", def: { every: "1h", title: "Event", prompt: "EVENT", machine: "laptop", script: `pwd > script-ran; echo '{"key":"one"}'` } });
-  await ok("/api/triggers/action", { project: "p", name: "t", action: "run", hash: "" });
+  // Its first look is at once, so nobody has to ask for it.
   const [event] = await started("trigger:");
   await s.ends(event.id);
   assert.equal(there("event"), `${s.folder}\n`);

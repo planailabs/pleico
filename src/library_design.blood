@@ -27,7 +27,7 @@ pub fn design_kind() -> Kind {
 
 pub fn start_design(goal: str, project: str, workspace: str, profile: str, parent: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     if goal.trim().is_empty() { fail Fault { message: "say what you want done" } }
-    create_task(NewTask { title: "Design: ${one_line(goal, 60)}", prompt: goal.clone(), project: project.clone(), workspace: workspace.clone(), profile: profile.clone() }, "design", parent)?
+    create_task(NewTask { title: "Design: ${one_line(goal, 60)}", prompt: goal.clone(), project: project.clone(), workspace: workspace.clone(), profile: if profile.is_empty() { read_config()?.design_profile } else { profile.clone() } }, "design", parent)?
 }
 
 /// Whether something looks like a thing to make, also without its type.

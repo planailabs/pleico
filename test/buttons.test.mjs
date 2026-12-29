@@ -66,11 +66,11 @@ test("the service worker shows buttons, presses them, and says what came of it",
   const w = serviceWorker(async (to, options) => { calls.push({ to, ...options }); return answer(); });
   const asks = { id: 7, title: "Work waits", body: "shell\nls", task: "c1", buttons: [{ title: "Allow once", token: "aa" }, { title: "Deny", token: "bb" }] };
   const n = await w.push(asks);
-  assert.equal(JSON.stringify([n.title, n.body, n.tag, n.actions]), JSON.stringify(["Work waits", "shell\nls", "pleico-7", [{ action: "button-0", title: "Allow once" }, { action: "button-1", title: "Deny" }]]));
+  assert.equal(JSON.stringify([n.title, n.body, n.tag, n.actions]), JSON.stringify(["Work waits", "shell\nls", "pleico-task-c1", [{ action: "button-0", title: "Allow once" }, { action: "button-1", title: "Deny" }]]));
   const done = await w.click(n, "button-1");
   assert.deepEqual([calls[0].to, calls[0].method, calls[0].credentials, calls[0].headers["x-pleico"], JSON.parse(calls[0].body)], ["/api/notifications/press", "POST", "omit", "1", { token: "bb" }]);
   // What it shows takes the first one's place, and has no tokens.
-  assert.deepEqual([done.title, done.body, done.tag, JSON.stringify(done.data)], ["Allowed once.", "Work waits", "pleico-7", '{"task":"c1"}']);
+  assert.deepEqual([done.title, done.body, done.tag, JSON.stringify(done.data)], ["Allowed once.", "Work waits", "pleico-task-c1", '{"task":"c1"}']);
   for (const [reply, why] of [[() => Response.json({ error: "no longer works" }, { status: 410 }), /no longer works/], [() => new Response("<html>"), /no usable answer/], [() => { throw new TypeError("offline"); }, /can't be reached/]]) {
     answer = reply;
     const r = await w.click(n, "button-0");

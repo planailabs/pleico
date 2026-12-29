@@ -62,7 +62,7 @@ test("without a server", { concurrency: true }, async (t) => {
       const root = mkdtempSync(path.join(tmpdir(), "pleico-cli-"));
       cleanups.push(() => rmSync(root, { recursive: true, force: true }));
       const c = shell(path.join(root, "state"), { PLEICO_TASK: "c1" });
-      const all = ["passwd", "config", "status", "search x", "secret get X", "secret list", "mcp list", "cron list", "trigger allow x --project p --yes", "service allow x --project p --yes", "worktree list", "sync list", "lock list", "template list", "plugin add /x", "memory list", "notify list", "task allow c1 --yes", "task transcript c1", "project set p default_action=allow", "token add x"];
+      const all = ["passwd", "config", "status", "search x", "secret get X", "secret list", "mcp list", "cron list", "trigger allow x --project p --yes", "service allow x --project p --yes", "kill --all", "worktree list", "sync list", "lock list", "template list", "plugin add /x", "memory list", "notify list", "task allow c1 --yes", "task transcript c1", "project set p default_action=allow", "token add x"];
       await Promise.all(all.map((v) => c.no(v.split(" "), /command line is for the user/)));
     }),
 
@@ -212,6 +212,23 @@ test("without a server", { concurrency: true }, async (t) => {
       assert.match(await c.ok(["trigger", "list"]), /hook {2}webhook {2}Other {2}switched off {2}\[p\]/);
       await c.ok(["trigger", "remove", "hook", ...at]);
 
+      // The same by options, with texts from files, and with a file beside them.
+      put(c.root, "look.sh", "#!/usr/bin/env python3\nprint('hi')\n");
+      put(c.root, "prompt.md", "Fix {{key}}\n");
+      await c.ok(["trigger", "add", "look", "--every", "5m", "--script-file", "../look.sh", "--title", "CI {{key}}", "--prompt-file", "../prompt.md", "--timeout", "90", "--lock", "deploy", "--no-devshell", ...at]);
+      const ci = async () => (await c.json("trigger", "list", ...at)).find((t) => t.name === "look");
+      const made = await ci();
+      assert.deepEqual([made.def.mode, made.def.every, made.def.script, made.def.prompt, made.def.timeout, made.def.locks, made.def.devshell, made.waits], ["poll", "5m", "#!/usr/bin/env python3\nprint('hi')\n", "Fix {{key}}\n", 90, ["deploy"], false, false]);
+      put(c.root, "ci.json", JSON.stringify(made.def));
+      await c.ok(["trigger", "add", "look", "../ci.json", "--replace", "--cron", "0 7 * * *", "--tz", "UTC", ...at]);
+      const { def } = await ci();
+      assert.deepEqual([def.every, def.cron, def.timeout], ["", "0 7 * * *", 90]);
+      await c.no(["trigger", "add", "ci2", "--script", "x", "--script-file", "../look.sh", "--title", "T", "--prompt", "P", "--every", "5m", ...at], /not both/);
+      await c.ok(["service", "add", "--name", "side", "--script", "exec sleep 100", "--health", "true", "--interval", "5", ...at]);
+      const side = (await c.json("service", "list", ...at)).find((d) => d.name === "side");
+      assert.deepEqual([side.script, side.health, side.interval, side.ready_timeout], ["exec sleep 100", "true", 5, 60]);
+      await c.ok(["service", "remove", "side", ...at]);
+      await c.ok(["trigger", "remove", "look", ...at]);
       await c.ok(["service", "add", ...at], { name: "db", script: "exec sleep 100", notes: "The database" });
       await c.no(["service", "add", ...at], /--replace/, 1, { name: "db", script: "x" });
       assert.match(await c.ok(["service", "show", "db", ...at]), /Script:\nexec sleep 100\n\nNotes:\nThe database/);
@@ -238,6 +255,10 @@ test("without a server", { concurrency: true }, async (t) => {
       git(w.path, "commit", "-qm", "second");
       assert.match(await c.ok(["worktree", "diff", "long", ...at]), /\+two/);
       assert.match(await c.ok(["worktree", "list"]), /long {2}long-work {2}1 commits ahead of main, 0 behind, one task at a time .*\[p\]/);
+      const { task: worker } = await c.json("task", "start", "x", "--project", "p", "--worktree", "long", "--title", "In the tree");
+      assert.match(await c.ok(["worktree", "status", "long", ...at]), new RegExp(`^long {2}long-work {2}1 commits ahead of main[^\\n]*\\nIt goes back to main\\.[^\\n]*\\n {2}${worker} {2}\\w+ {2}In the tree$`));
+      assert.equal((await c.json("worktree", "status", "long", ...at)).tasks[0].id, worker);
+      await c.ok(["task", "cancel", worker]);
       await c.no(["worktree", "merge", "long", "--strategy", "magic", ...at], /merge, squash or rebase/);
       assert.equal(await c.ok(["worktree", "merge", "long", ...at]), git(c.work, "rev-parse", "--short", "HEAD"));
       assert.ok(existsSync(path.join(c.work, "b.txt")));
@@ -435,6 +456,22 @@ test("with a server", { concurrency: true }, async (t) => {
       await status("up");
       await s.ok(["service", "remove", "web", ...at]);
       assert.deepEqual(await s.json("service", "list"), []);
+    }),
+
+    t.test("commands and terminals of tasks can be ended, some or all", async () => {
+      const s = await served();
+      const jobs = [];
+      for (let i = 0; i < 3; i++) jobs.push((await s.post(`/api/chats/${s.id}/terminal`)).id);
+      const over = async (id) => !["running"].includes((await s.get(`/api/jobs/${id}`)).state);
+      await wait("the terminals", async () => (await Promise.all(jobs.map(over))).every((x) => !x));
+      await s.no(["kill"], /name the jobs, or give --all/, 2);
+      await s.no(["kill", "j1"], /j1/);
+      await s.ok(["kill", jobs[0]]);
+      await wait("the first to end", () => over(jobs[0]));
+      assert.equal(await over(jobs[1]), false);
+      const all = await s.run(["kill", "--all"]);
+      assert.match(all.err, /Ended 2 commands\./);
+      for (const id of jobs) await wait(`${id} to end`, () => over(id));
     }),
 
     t.test("a test notification goes through, or says why not", async () => {

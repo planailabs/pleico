@@ -496,7 +496,7 @@ test("git sync", { concurrency: true }, async (t) => {
       await sleep(1100);
       assert.equal((await x.tasks("git-sync:")).length, 1);
       const { history } = await x.s.get("/api/notifications");
-      assert.deepEqual(history.filter((n) => n.kind === "sync").map((n) => [n.title, n.task]), [["Sync is stuck: p", fixer]]);
+      assert.deepEqual(history.filter((n) => n.kind === "sync").map((n) => [n.title, n.task]), [["Sync is stuck: p", fixer], ["A sync needs work: p", fixer]]);
       const again = await x.round("fixing");
       assert.notEqual(again.fixer, fixer);
     }),

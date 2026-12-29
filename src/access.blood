@@ -78,7 +78,7 @@ fn is_same(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a).view_o
 /// Refuses to be reachable for others without a password.
 pub fn check_exposure() needs { sql.Db, std.sys.Env } fails { std.sys.IoError, Fault } {
     if has_password()? { return }
-    let why = if env_or("PLEICO_LISTEN_ALL", "") == "1" { "PLEICO_LISTEN_ALL" } else if !env_or("PLEICO_HOST", "").is_empty() { "PLEICO_HOST" } else { return }
+    let why = if !is_loopback(listen_ip()?) { if env_or("PLEICO_LISTEN", "").trim().is_empty() { "PLEICO_LISTEN_ALL" } else { "PLEICO_LISTEN" } } else if !env_or("PLEICO_HOST", "").is_empty() { "PLEICO_HOST" } else { return }
     fail Fault { message: "$why makes pleico reachable for others, so it needs a password first. Set one with `pleico passwd`." }
 }
 
@@ -86,7 +86,7 @@ pub fn check_exposure() needs { sql.Db, std.sys.Env } fails { std.sys.IoError, F
 
 /// The connection a request came in on.
 pub service Caller {
-    /// Its other end, as an IPv4 address.
+    /// The IP address of its other end.
     fn address() -> str
 }
 
@@ -111,14 +111,19 @@ pub layer LastNoted(last: std.sync.Shared<std.sync.Atomic<i32>>): Caller needs {
     fn address() -> str {
         let fd: std.os.Fd = std.os.from_raw(noted(last))
         defer { let _ = std.os.into_raw(move fd) }
-        let n = std.os.peer_addr(fd) catch { _ => return "unknown" }
-        "${n >> 24}.${(n >> 16) & 255}.${(n >> 8) & 255}.${n & 255}"
+        let peer = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+        let len = std.os.SockLen { len: 128 }
+        let _ = std.os.Libc.getpeername(fd.borrow().raw_fd(), mut peer, mut len) catch { _ => return "unknown" }
+        plain_address((std.os.sockaddr_decode(peer, len.len) catch { _ => return "unknown" }).ip())
     }
 }
 
 /// Whether the reverse proxy named in PLEICO_PROXY passed this request on. Only its headers count;
 /// anybody else could write into them what they like.
-fn from_proxy(address: str) -> bool needs { std.sys.Env } { address == env_or("PLEICO_PROXY", "-") }
+fn from_proxy(address: str) -> bool needs { std.sys.Env } {
+    let proxy = env_or("PLEICO_PROXY", "-")
+    address == (if (try std.sys.IpAddr.parse(proxy)) is .Ok(ip) { plain_address(ip) } else { proxy })
+}
 
 /// Who is trying to log in. A proxy adds the address it sees at the end of X-Forwarded-For.
 fn address_of(req: http.Request) -> str needs { Caller, std.sys.Env } {
@@ -136,11 +141,10 @@ fn host_in(origin: str) -> str {
 }
 
 /// The Host the browser used. A proxy may pass on another one, or lose the port, but the page knows
-/// its address, and it may be the one that PLEICO_HOST allows.
+/// its address, and it may be one that PLEICO_HOST allows.
 pub fn host_seen(origin: str, host: str) -> str needs { std.sys.Env } {
     let at = host_in(origin)
-    let own = env_or("PLEICO_HOST", "")
-    if !own.is_empty() && (at == own || at.starts_with("$own:")) && !has_any(at, "/?#@") { at } else { host.clone() }
+    if host_names().contains(without_port(at)) && !has_any(at, "/?#@") { at } else { host.clone() }
 }
 
 // --- Sessions ---
@@ -197,7 +201,7 @@ pub fn refuse(req: http.Request) -> Option<http.Response> needs { World } fails 
     let id = req.route_id()
     for r in OPEN { if r == id { return .None } }
     if !has_password()? || has_session(req)? { return .None }
-    if id == 0 { return .Some(page("login.html")?) }
+    if id == 0 { return .Some(page("login.html", req)?) }
     if id == 18 {
         let file = req.param(0) ?? ""
         for f in LOGIN_FILES { if file == f { return .None } }
