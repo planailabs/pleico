@@ -1,0 +1,377 @@
+/// Plugins: git repositories whose skills, rules and templates every task gets, after all others.
+///
+/// A plugin is a folder `plugins/ID` in the state folder and a record next to it, `plugins/ID.json`.
+/// These are files because whatever looks for skills only reads files. Cloning takes long, so it
+/// happens in a process of its own, `pleico plugin ID`; an update is a new clone that takes the
+/// place of the old one when it is complete.
+///
+/// A repository may be a marketplace, which lists more plugins in folders of its own: its parts.
+/// Nothing is read through a link that leads out of a plugin's folder.
+namespace pleico
+
+@derive(std.Json)
+pub struct Plugin {
+    id: str,
+    url: str,
+    /// The branch or tag it follows. Empty: the default branch.
+    ref: str = "",
+    commit: str = "",
+    subject: str = "",
+    /// Of the commit, in seconds.
+    date: u64 = 0,
+    rules_off: Vec<str> = [],
+    /// When the running clone was started; 0 when none runs.
+    since: u64 = 0,
+    problem: str = "",
+}
+
+/// A plugin's own content (without a name), or one of a marketplace's plugins.
+struct PluginPart { name: str, dir: str, description: str = "", version: str = "", problem: str = "", skill_places: Vec<str> = [] }
+
+fn plugins_dir() -> str needs { std.sys.Env } { std.path.join(data_dir(), "plugins") }
+
+fn plugin_dir(id: str) -> str needs { std.sys.Env } { std.path.join(plugins_dir(), id) }
+
+fn plugin_record(id: str) -> str needs { std.sys.Env } { std.path.join(plugins_dir(), "$id.json") }
+
+fn read_plugin(id: str) -> Plugin needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    if !is_id(id) || !exists(plugin_record(id)) { fail Fault { message: "there is no plugin called $id" } }
+    std.json.decode<Plugin>(read_or_empty(plugin_record(id))) catch { _ => fail Fault { message: "the record of the plugin $id is damaged; remove ${plugin_record(id)} and add it again" } }
+}
+
+fn write_plugin(p: Plugin) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(plugins_dir())?
+    write_atomic(plugin_record(p.id), std.json.encode(p))?
+}
+
+fn plugin_ids() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(plugins_dir()) catch { _ => return out } { if e.name.ends_with(".json") && is_id(e.name[0..e.name.len() - 5]) { out.push(e.name[0..e.name.len() - 5].clone()) } }
+    out.sort()
+    out
+}
+
+// --- What is in one ---
+
+fn json_in(root: str, path: str) -> std.json.Value needs { std.sys.Fs } {
+    if !exists(path) || !is_inside(root, path) { return .Null }
+    std.json.Value.parse(read_or_empty(path)) ?? .Null
+}
+
+fn word(v: std.json.Value, key: str) -> str { (v.get(key) catch { _ => return "" }).as_str() ?? "" }
+
+/// A text or a list of them.
+fn words(v: std.json.Value, key: str) -> Vec<str> {
+    let at = v.get(key) catch { _ => return [] }
+    if at.as_str() is .Some(s) { return [s.clone()] }
+    let out: Vec<str> = []
+    if at.is_array() { for i in 0..at.len() { if (at.at(i) catch { _ => continue }).as_str() is .Some(s) { out.push(s.clone()) } } }
+    out
+}
+
+/// A folder that a manifest names, which has to be inside the repository.
+fn named_folder(root: str, base: str, rel: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let path = full_path(base, rel)
+    if rel.starts_with("/") || rel.split("/").contains("..") { fail Fault { message: "$rel is outside of the repository" } }
+    if !exists(path) { fail Fault { message: "$rel isn't there" } }
+    if !is_inside(root, path) { fail Fault { message: "$rel is outside of the repository" } }
+    path
+}
+
+fn manifest_of(root: str, dir: str) -> std.json.Value needs { std.sys.Fs } {
+    for m in [".claude-plugin/plugin.json", ".codex-plugin/plugin.json"] {
+        let v = json_in(root, std.path.join(dir, m))
+        if v.is_object() { return v }
+    }
+    .Null
+}
+
+fn with_places(root: str, move part: PluginPart, more: Vec<str>) -> PluginPart needs { std.sys.Fs } {
+    for d in ["skills", "skill", ".agents/skills", ".agent/skills", ".claude/skills", ".codex/skills"] { part.skill_places.push(std.path.join(part.dir, d)) }
+    let named = words(manifest_of(root, part.dir), "skills")
+    for m in more { named.push(m.clone()) }
+    for n in named { part.skill_places.push(named_folder(root, part.dir, n) catch { _ => continue }) }
+    part
+}
+
+/// The folder of a marketplace's plugin, or why it isn't used.
+fn part_folder(root: str, base: str, source: std.json.Value) -> str needs { std.sys.Fs } fails { Fault } {
+    if source.as_str() is .Some(rel) { return named_folder(root, base, rel)? }
+    let kind = word(source, "source")
+    if kind == "local" { return named_folder(root, root, word(source, "path"))? }
+    let repo = word(source, "repo")
+    let url = if !word(source, "url").is_empty() { word(source, "url") } else if repo.is_empty() { "" } else { "https://github.com/$repo" }
+    fail Fault { message: if url.is_empty() { "it comes from elsewhere, and pleico doesn't fetch that" } else { "it comes from elsewhere: add $url as a plugin of its own" } }
+}
+
+/// The marketplace's plugins first and the repository's own content last, so that what is in a part
+/// counts as the part's. The first marketplace file wins on a name.
+fn plugin_parts(root: str) -> Vec<PluginPart> needs { std.sys.Fs } {
+    let out: Vec<PluginPart> = []
+    for file in [".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"] {
+        let market = json_in(root, std.path.join(root, file))
+        let base = root.clone()
+        let below = word(market.get("metadata") ?? .Null, "pluginRoot")
+        if !below.is_empty() { base = named_folder(root, root, below) ?? root.clone() }
+        let list = market.get("plugins") catch { _ => continue }
+        if !list.is_array() { continue }
+        for i in 0..list.len() {
+            let entry = list.at(i) catch { _ => continue }
+            let name = word(entry, "name")
+            if name.is_empty() || out.find_index({ p => p.name == name }).is_some() { continue }
+            let part = PluginPart { name, dir: "", description: word(entry, "description"), version: word(entry, "version") }
+            part.dir = part_folder(root, base, entry.get("source") ?? .Null) catch { Fault { message, .. } => {
+                part.problem = message
+                ""
+            } }
+            if part.dir.is_empty() {
+                out.push(part)
+                continue
+            }
+            let own = manifest_of(root, part.dir)
+            if part.description.is_empty() { part.description = word(own, "description") }
+            if part.version.is_empty() { part.version = word(own, "version") }
+            out.push(with_places(root, part, words(entry, "skills")))
+        }
+    }
+    out.push(with_places(root, PluginPart { name: "", dir: root.clone() }, []))
+    out
+}
+
+fn skills_of_part(root: str, part: PluginPart) -> Vec<Skill> needs { std.sys.Fs } {
+    let out: Vec<Skill> = []
+    for place in part.skill_places {
+        let found = skills_in(place)
+        if skill_at(place) is .Some(s) { found.push(s.clone()) }
+        for s in found { if is_inside(root, std.path.join(s.dir, "SKILL.md")) && is_inside(root, s.dir) { out.push(s.clone()) } }
+    }
+    out
+}
+
+fn rules_of_part(root: str, part: PluginPart) -> Vec<AgentRule> needs { std.sys.Fs } {
+    let out: Vec<AgentRule> = []
+    if part.dir.is_empty() { return out }
+    for d in ["rules", ".agents/rules", ".agent/rules"] { for r in rules_in(std.path.join(part.dir, d)) { if is_inside(root, r.path) { out.push(r.clone()) } } }
+    out
+}
+
+pub fn plugin_skills() -> Vec<Skill> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Skill> = []
+    for id in plugin_ids() { for part in plugin_parts(plugin_dir(id)) { for s in skills_of_part(plugin_dir(id), part) { out.push(s.clone()) } } }
+    out
+}
+
+/// Without those that were switched off.
+pub fn plugin_rules() -> Vec<AgentRule> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<AgentRule> = []
+    for id in plugin_ids() {
+        let p = read_plugin(id) catch { _ => continue }
+        for part in plugin_parts(plugin_dir(id)) { for r in rules_of_part(plugin_dir(id), part) { if !p.rules_off.contains(r.name) { out.push(r.clone()) } } }
+    }
+    out
+}
+
+pub fn plugin_templates() -> Vec<Template> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Template> = []
+    for id in plugin_ids() {
+        let root = plugin_dir(id)
+        for part in plugin_parts(root) {
+            if part.dir.is_empty() { continue }
+            for d in ["templates", ".agents/templates"] {
+                let dir = std.path.join(part.dir, d)
+                if !is_inside(root, dir) { continue }
+                for t in templates_in(dir, "plugin:$id${if part.name.is_empty() { "" } else { "/${part.name}" }}") { out.push(t.clone()) }
+            }
+        }
+    }
+    out
+}
+
+// --- The user's side: adding, updating, removing ---
+
+/// The id that a URL suggests: its last part.
+fn id_from(url: str) -> str {
+    let parts = std.text.lower(url).replace(":", "/").split("/")
+    parts.retain({ p => !p.is_empty() })
+    if parts.is_empty() { return "" }
+    let last = parts[parts.len() - 1].clone()
+    slug(if last.ends_with(".git") { last[0..last.len() - 4].clone() } else { last })
+}
+
+fn check_url(url: str, ref: str) fails { Fault } {
+    for i in 0..url.len() { if url.byte(i) <= ' ' { fail Fault { message: "a URL has no spaces" } } }
+    if url.starts_with("-") || !(url.starts_with("/") || url.contains(":")) || url.contains("::") { fail Fault { message: "a plugin needs the URL of a git repository, such as https://github.com/owner/name" } }
+    let from = (url.find("://") ?? url.len() - 3) + 3
+    let host = url[from..url.find_from("/", from) ?? url.len()].clone()
+    // It would be shown on the page and in git's messages.
+    if (host.find("@") catch { _ => 0 }) > (host.find(":") ?? host.len()) { fail Fault { message: "leave the password out of the URL; git takes it from its credential helper" } }
+    if ref.starts_with("-") || has_any(ref, " \n\t") { fail Fault { message: "this can't be a branch or a tag: $ref" } }
+}
+
+fn is_busy(p: Plugin) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    // The process needs a moment before it takes the lock.
+    p.since > 0 && (now_ms() < p.since + 3000 || is_locked(run_file("plugin-${p.id}", "lock")))
+}
+
+fn idle_plugin(id: str) -> Plugin needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { Fault } {
+    let p = read_plugin(id)?
+    if is_busy(p) { fail Fault { message: "$id is being fetched; wait until that is done" } }
+    p
+}
+
+fn start_fetch(move p: Plugin) needs { World } fails { std.sys.IoError } {
+    p.since = now_ms()
+    p.problem = ""
+    write_plugin(p)?
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: run_file("plugin-${p.id}", "log"), append: true }, stderr: .MergeStdout, own_group: false, reset_sigpipe: true, detached: true }
+    let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "plugin", p.id.clone()]), options)?
+    let _ = bash.wait()?
+}
+
+pub fn add_plugin(url: str, wanted: str, ref: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    check_url(url, ref)?
+    let id = if wanted.is_empty() { id_from(url) } else { wanted.clone() }
+    if !is_id(id) { fail Fault { message: "a plugin's id may have lowercase letters, digits and dashes" } }
+    if exists(plugin_record(id)) || exists(plugin_dir(id)) { fail Fault { message: "there already is a plugin called $id" } }
+    start_fetch(Plugin { id: id.clone(), url: url.clone(), ref: ref.clone() })?
+    id
+}
+
+/// Updates one plugin, or all of them without an id.
+pub fn update_plugins(id: str) needs { World } fails { Fault, std.sys.IoError } {
+    if !id.is_empty() { return start_fetch(idle_plugin(id)?)? }
+    for one in plugin_ids() { start_fetch(idle_plugin(one) catch { _ => continue })? }
+}
+
+pub fn remove_plugin(id: str) needs { World } fails { Fault, std.sys.IoError } {
+    let _ = idle_plugin(id)?
+    if exists(plugin_dir(id)) { std.sys.Fs.remove_tree(plugin_dir(id))? }
+    std.sys.Fs.remove(plugin_record(id))?
+}
+
+pub fn switch_rules(id: str, off: Vec<str>) needs { World } fails { Fault, std.sys.IoError } {
+    let p = idle_plugin(id)?
+    let known: Vec<str> = []
+    for part in plugin_parts(plugin_dir(id)) { for r in rules_of_part(plugin_dir(id), part) { known.push(r.name.clone()) } }
+    for o in off { if !known.contains(o) { fail Fault { message: "$id has no rule called $o" } } }
+    p.rules_off = off.clone()
+    write_plugin(p)?
+}
+
+/// Clones what the plugin follows and puts it in the place of what was there.
+fn fetch_plugin(mut p: Plugin) needs { World } fails { Fault, std.sys.IoError } {
+    let fresh = std.path.join(plugins_dir(), ".new-${p.id}")
+    let old = std.path.join(plugins_dir(), ".old-${p.id}")
+    for d in [fresh.clone(), old.clone()] { if exists(d) { std.sys.Fs.remove_tree(d)? } }
+    // Nobody is there to answer a prompt, and `ext::` URLs would run commands.
+    let args: Vec<str> = ["GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=false", "SSH_ASKPASS_REQUIRE=never", "GIT_ALLOW_PROTOCOL=https:http:ssh:git:file", "LC_ALL=C", "git", "clone", "--quiet", "--depth=1"]
+    if !p.ref.is_empty() { args.push("--branch=${p.ref}") }
+    for a in ["--", p.url.clone(), fresh.clone()] { args.push(a.clone()) }
+    let clone = command("env", args)
+    clone.cwd = plugins_dir()
+    clone.env = .Some(tool_env())
+    let r = run_logged("plugin-${p.id}", move clone, 600)?
+    forget(run_file("plugin-${p.id}", "out"))?
+    if !r.0 {
+        if exists(fresh) { std.sys.Fs.remove_tree(fresh)? }
+        fail Fault { message: "git could not fetch it: ${clip(r.1, 1500)}" }
+    }
+    let about = must(fresh, ["log", "-1", "--format=%h%n%ct%n%s"])?.split("\n")
+    p.commit = about[0].clone()
+    p.date = if about.len() > 1 { std.num.parse_u64(about[1]) ?? 0 } else { 0 }
+    p.subject = if about.len() > 2 { about[2].clone() } else { "" }
+    if exists(plugin_dir(p.id)) { std.sys.Fs.rename(plugin_dir(p.id), old)? }
+    std.sys.Fs.rename(fresh, plugin_dir(p.id))?
+    if exists(old) { std.sys.Fs.remove_tree(old)? }
+}
+
+/// `pleico plugin ID`
+pub fn plugin_main(id: str) -> u8 needs { World } fails { Fault, std.sys.IoError } {
+    let file = run_file("plugin-$id", "lock")
+    let lock = std.sys.Fs.open(file, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // The server takes it for an instant whenever it looks whether we are at work.
+    for _ in 0..100 {
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Ok(_) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let p = read_plugin(id)?
+    p.problem = try {
+        fetch_plugin(mut p)?
+        ""
+    } catch {
+        Fault { message, .. } => message,
+        std.sys.IoError { kind, path } => "${kind.message()}: $path",
+    }
+    p.since = 0
+    write_plugin(p)?
+    forget(run_file("plugin-$id", "log"))?
+    if p.problem.is_empty() { 0 } else { 1 }
+}
+
+/// For the page: every plugin with its parts and what they bring.
+pub fn plugins_json() -> str needs { World } {
+    let out: Vec<str> = []
+    for id in plugin_ids() {
+        let p = read_plugin(id) catch { Fault { message, .. } => Plugin { id: id.clone(), url: "", problem: message } }
+        let busy = is_busy(p)
+        if p.since > 0 && !busy { p.problem = "Fetching it was interrupted. Update it to try again." }
+        let parts: Vec<str> = []
+        let skills: Vec<str> = []
+        let rules: Vec<str> = []
+        for part in if exists(plugin_dir(id)) { plugin_parts(plugin_dir(id)) } else { [] } {
+            // A place may be read twice, for a part and for the repository around it.
+            let own_skills: Vec<str> = []
+            let own_rules: Vec<str> = []
+            for s in skills_of_part(plugin_dir(id), part) { if !skills.contains(s.dir) { 
+                skills.push(s.dir.clone())
+                own_skills.push(s.name.clone())
+            } }
+            for r in rules_of_part(plugin_dir(id), part) { if !rules.contains(r.path) {
+                rules.push(r.path.clone())
+                own_rules.push(r.name.clone())
+            } }
+            parts.push("{\"name\":${js(part.name)},\"description\":${js(part.description)},\"version\":${js(part.version)},\"problem\":${js(part.problem)},\"skills\":${std.json.encode(own_skills)},\"rules\":${std.json.encode(own_rules)}}")
+        }
+        out.push("{\"id\":${js(p.id)},\"url\":${js(p.url)},\"ref\":${js(p.ref)},\"commit\":${js(p.commit)},\"subject\":${js(p.subject)},\"date\":${p.date},\"rules_off\":${std.json.encode(p.rules_off)},\"busy\":$busy,\"problem\":${js(p.problem)},\"parts\":[${std.text.join(parts, ",")}]}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+test "ids come from URLs, and odd URLs are refused" {
+    assert id_from("https://github.com/Some/Skill_Pack.git") == "skill-pack" && id_from("git@github.com:me/tools.git") == "tools" && id_from("https://x/y/") == "y"
+    for good in ["https://github.com/a/b", "git@github.com:a/b.git", "ssh://git@host:22/a", "/srv/git/a", "file:///srv/a"] { check_url(good, "main")? }
+    for bad in ["", "--upload-pack=x:y", "ext::sh -c x", "ext::x", "relative/path", "https://me:secret@host/a", "https://h/a b"] {
+        let r: Option<()> = try check_url(bad, "")
+        assert r.is_none()
+    }
+    let r: Option<()> = try check_url("https://h/a", "--x")
+    assert r.is_none()
+}
+
+test "a marketplace's plugins are its parts, and nothing outside is read" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(in_test_home()?) } {
+        let root = "/d/plugins/tob"
+        put("/d/plugins/tob.json", r#"{"id":"tob","url":"/x","rules_off":["tone"]}"#)?
+        put("$root/.claude-plugin/marketplace.json", r#"{"name":"tob","plugins":[{"name":"static","description":"scans","source":"./plugins/static"},{"name":"remote","source":{"source":"github","repo":"o/r"}},{"name":"escape","source":"../elsewhere"},{"name":"gone","source":"./plugins/gone"}]}"#)?
+        put("$root/.agents/plugins/marketplace.json", r#"{"plugins":[{"name":"lint","source":{"source":"local","path":"./plugins/lint"}},{"name":"static","source":{"source":"local","path":"./plugins/lint"}}]}"#)?
+        put("$root/plugins/static/.claude-plugin/plugin.json", r#"{"version":"1.5","skills":["./extra","./single/one","../../../../../secret"]}"#)?
+        put("$root/plugins/static/skills/semgrep/SKILL.md", "---\nname: semgrep\ndescription: d\n---\nx")?
+        put("$root/plugins/static/extra/codeql/SKILL.md", "x")?
+        put("$root/plugins/static/single/one/SKILL.md", "x")?
+        put("/secret/leak/SKILL.md", "x")?
+        put("$root/plugins/static/rules/scan.md", "Scan first.")?
+        put("$root/plugins/lint/templates/fix.md", "Fix it.")?
+        put("$root/skills/own/SKILL.md", "x")?
+        put("$root/rules/tone.md", "Be brief.")?
+        put("/w/.agents/rules/scan.md", "nearer")?
+        let parts = plugin_parts(root)
+        assert std.text.join(parts.map({ p => p.name.clone() }), " ") == "static remote escape gone lint "
+        assert parts[0].version == "1.5" && parts[0].description == "scans" && parts[1].problem.contains("https://github.com/o/r") && parts[2].problem.contains("outside") && parts[3].problem.contains("isn't there")
+        let p = Project { id: "p", folder: "/w" }
+        assert std.text.join(find_skills("/w", p).map({ s => s.name.clone() }), " ") == "semgrep codeql one own"
+        let rules = find_agent_rules("/w", p)
+        assert rules.len() == 1 && rules[0].body == "nearer"
+        assert plugin_templates()[0].source == "plugin:tob/lint"
+    }
+}

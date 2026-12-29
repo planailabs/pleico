@@ -1,0 +1,144 @@
+/// Checks on tool calls that need no model: a call repeated in a circle, one that was just made, and
+/// throwing away work unseen. What a task did before is read from its log. Pure but for the reading.
+namespace pleico
+
+/// Tools that only look. Those of MCP servers are judged by their names, which is good enough here:
+/// a wrong guess only skips these checks, never the approval.
+const LOOKS: [str; 28] = [
+    "read_*", "list_files", "search", "search_history", "load_skill",
+    "*_list", "*_read", "*_search", "*_status", "*_logs", "*_get", "*_wait", "*_output", "*_diff", "*_screen",
+    "*__get*", "*__list*", "*__read*", "*__search*", "*__find*", "*__fetch*", "*__query*", "*__view*", "*__show*",
+    "*_get_*", "*_list_*", "*_search_*", "*_read_*",
+]
+
+/// Tools about the task itself or the conversation, where a repetition means nothing.
+const ASIDE: [str; 7] = ["ask", "todo", "note_*", "sleep", "task_title", "job_input", "terminal_send"]
+
+/// Tools that do something else each time, because what they work on changes in between.
+const ANEW: [str; 8] = ["shell", "job_start", "terminal_open", "worktree_*", "deploy", "*_restart", "*_start", "*_run"]
+
+const DISCARDS: [str; 15] = [
+    "rm *", "rmdir *", "git reset --hard*", "git clean*", "git checkout -- *", "git checkout .*", "git restore *", "git branch -D*",
+    "git push*--force*", "git push* -f*", "dd *", "mkfs*", "shred *", "truncate *", "docker system prune*",
+]
+
+const READ_COMMANDS: [str; 24] = [
+    "ls", "ls *", "cat *", "echo *", "printf *", "pwd", "cd *", "head *", "tail *", "wc *", "rg *", "grep *", "git status*", "git diff*", "git log*", "git show*",
+    "git branch", "find *", "which *", "stat *", "file *", "du *", "df*", "tree*",
+]
+
+fn fits(patterns: [str], name: str) -> bool {
+    for p in patterns { if glob(p, name) { return true } }
+    false
+}
+
+fn pieces_of(call: Call) -> Vec<str> { cut_at(without_harmless(command_of(call)), ";&|\n()`") }
+
+/// Whether a call changes nothing: a tool that looks, or a command line made only of commands that do.
+fn only_looks(call: Call) -> bool {
+    let pieces = pieces_of(call)
+    if pieces.is_empty() { return fits(LOOKS, call.name) }
+    for p in pieces { if p.contains(">") || p.contains(" -delete") || p.contains(" -exec") || p.contains(" -ok") || !fits(READ_COMMANDS, p) { return false } }
+    true
+}
+
+fn throws_away(call: Call) -> bool {
+    if glob("*_remove", call.name) { return true }
+    for p in pieces_of(call) { if fits(DISCARDS, if p.starts_with("sudo ") { p[5..p.len()].trim().clone() } else { p.clone() }) { return true } }
+    false
+}
+
+/// A call that ran, and whether it is the same as the one in question.
+@derive(Copy) struct Made { same: bool, ok: bool }
+
+/// Why a call looks like a mistake; empty if it doesn't.
+fn mistake(events: Vec<Event>, call: Call) -> str {
+    if fits(ASIDE, call.name) || only_looks(call) { return "" }
+    let open: Vec<Call> = []
+    let recent: Vec<Made> = []
+    let looked = false
+    for e in events {
+        // The user may want it again.
+        if e.kind == "user" && e.by.is_empty() { recent.clear() }
+        if e.kind == "assistant" { for c in e.calls { open.push(c.clone()) } }
+        if e.kind != "tool_result" { continue }
+        // Some providers number their calls anew in each reply, so the last one counts.
+        let at = loop (i: u64 = open.len()) {
+            if i == 0 || open[i - 1].id == e.id { break i }
+            continue(i - 1)
+        }
+        if at == 0 { continue }
+        let c = open.remove(at - 1) catch { _ => continue }
+        if one_of(e.by, ["declined", "refused", "interrupted"]) || fits(ASIDE, c.name) { continue }
+        if only_looks(c) { looked = true }
+        recent.push(Made { same: c.name == call.name && c.input == call.input, ok: !e.error })
+    }
+    let n = recent.len()
+    if n >= 3 && recent[n - 1].same && recent[n - 2].same && recent[n - 3].same {
+        return "You made this same call three times in a row already, which looks like a loop. Look at the results you got, and try another way."
+    }
+    if !fits(ANEW, call.name) {
+        for i in (if n > 3 { n - 3 } else { 0 })..n { if recent[i].ok && recent[i].same { return "You made this same call just now, and it worked. Check what came of it instead of making it again." } }
+    }
+    if !looked && throws_away(call) { return "This can't be undone, and you haven't read anything yet. Look at what is there first." }
+    ""
+}
+
+/// The one entrance, for `handle_call`. Empty if there is nothing to say, or the project doesn't want it.
+pub fn check_call(chat: str, project: Project, call: Call) -> str needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if project.checks == "off" { "" } else { mistake(read_events(chat)?, call) }
+}
+
+priv fn did(name: str, input: str) -> Vec<Event> { [Event { kind: "assistant", calls: [Call { id: "1", name: name.clone(), input: input.clone() }] }, Event { kind: "tool_result", id: "1", name: name.clone() }] }
+
+priv fn sh(script: str) -> str { "{\"script\":${js(script)}}" }
+
+/// What is said about the last of these calls: "tool", or "$ command" for the shell.
+priv fn last_of(calls: Vec<str>) -> str {
+    let events: Vec<Event> = []
+    let call = Call { id: "2", name: "", input: "" }
+    for i in 0..calls.len() {
+        let c = calls[i].clone()
+        let shell = c.starts_with("$$ ")
+        call = Call { id: "2", name: if shell { "shell" } else { c.clone() }, input: if shell { sh(c[2..c.len()]) } else { "{}" } }
+        if i + 1 < calls.len() { for e in did(call.name, call.input) { events.push(e.clone()) } }
+    }
+    mistake(events, call)
+}
+
+test "loops and duplicates are caught, ordinary repetition isn't" {
+    let t = "$$ cargo test"
+    assert last_of([t.clone(), "edit_file", t.clone(), "write_file", t.clone(), "edit_file", t.clone()]) == "" && last_of([t.clone(), t.clone(), t.clone()]) == ""
+    assert last_of([t.clone(), t.clone(), t.clone(), t.clone()]).contains("loop")
+    assert last_of(["edit_file", t.clone(), "edit_file"]).contains("just now") && last_of(["edit_file", t.clone(), t.clone(), "read_file", "edit_file"]) == ""
+    assert last_of(["worktree_merge", t, "worktree_merge"]) == "" && last_of(["gh__create_issue", "gh__create_issue"]).contains("just now")
+    for look in ["read_file", "$$ ls", "$$ git status 2>&1 | head -5", "gh__get_run", "job_output", "todo"] { assert last_of([look.clone(), look.clone(), look.clone(), look.clone()]) == "" }
+}
+
+test "what didn't run or failed is no duplicate, and the user may ask for a thing again" {
+    let write = Call { id: "2", name: "write_file", input: "{}" }
+    let events = did("write_file", "{}")
+    assert !mistake(events, write).is_empty()
+    for by in ["declined", "refused", "interrupted"] {
+        events[1].by = by.clone()
+        assert mistake(events, write) == ""
+    }
+    events[1].by = ""
+    events[1].error = true
+    assert mistake(events, write) == ""
+    events[1].error = false
+    events.push(Event { kind: "user", text: "report", by: "task:c1" })
+    assert !mistake(events, write).is_empty()
+    events.push(Event { kind: "user", text: "again" })
+    assert mistake(events, write) == ""
+}
+
+test "work is only thrown away after a look" {
+    for wipe in ["$$ git reset --hard", "$$ cd x && rm -rf build", "$$ sudo rm x", "$$ git push --force origin main", "memory_remove"] {
+        assert last_of([wipe.clone()]).contains("can't be undone") && last_of(["edit_file", wipe.clone()]).contains("can't be undone")
+        assert last_of(["$$ git status", wipe.clone()]) == "" && last_of(["list_files", wipe.clone()]) == ""
+    }
+    for fine in ["$$ git commit -m x && git push", "$$ cargo rm-something", "$$ npm run format"] { assert last_of([fine.clone()]) == "" }
+    // Looking and writing in one command is writing.
+    assert last_of(["$$ echo x > a", "$$ rm a"]).contains("can't be undone")
+}

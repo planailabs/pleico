@@ -17,6 +17,9 @@ pub struct NewTask {
     title: str = "", prompt: str = "", budget: Budget = Budget {}, skills: Vec<str> = [],
     /// A persistent worktree of the project to work in.
     worktree: str = "",
+    /// A prompt template that fills in what isn't said here, and what goes into its fields.
+    template: str = "",
+    values: std.json.Value = .Null,
 }
 
 pub struct Message { text: str, from: str = "" }
@@ -29,7 +32,8 @@ pub fn wake(chat: str) needs { sql.Db } fails { std.sys.IoError } { set_task(cha
 // --- Creating ---
 
 /// Makes a task. With a prompt it starts as soon as there is room; without, at its first message.
-pub fn create_task(ask: NewTask, origin: str, parent: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let ask = from_template(asked)?
     let config = read_config()?
     let project = read_project(ask.project)?
     // A subtask works where its parent does, also in the parent's worktree.
@@ -325,14 +329,19 @@ fn is_under(chat: str, top: str) -> bool needs { World } {
 
 fn describe(chat: str, m: Meta) -> str needs { World } { "$chat  ${state_of(chat, m)}  ${m.title}${if m.project.is_empty() { "" } else { "  [${m.project}]" }}" }
 
-pub fn task_spawn(chat: str, input: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+/// Fails if a task may not have another subtask now.
+pub fn room_below(chat: str) needs { World } fails { Fault, std.sys.IoError } {
     if depth_of(chat) + 1 >= DEEPEST { fail Fault { message: "subtasks can't go deeper than $DEEPEST levels; do this part yourself" } }
     let live: u64 = 0
     for c in tasks_where(sql"parent = $chat")? { if one_of(state_of(c.0, c.1), ["running", "waiting", "queued"]) { live += 1 } }
     if live >= 12 { fail Fault { message: "12 subtasks are at work already; wait for some of them" } }
+}
+
+pub fn task_spawn(chat: str, input: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    room_below(chat)?
     let me = meta_of(chat)?
     let t = std.json.decode<NewTask>(input) catch { b => fail Fault { message: "bad arguments: ${b.format()}" } }
-    if t.prompt.trim().is_empty() { fail Fault { message: "a subtask needs a prompt" } }
+    if t.prompt.trim().is_empty() && t.template.is_empty() { fail Fault { message: "a subtask needs a prompt or a template" } }
     if t.project.is_empty() { t.project = me.project.clone() }
     // Its workspace is not its own to choose: the project's folder, or this task's.
     t.workspace = me.workspace.clone()

@@ -249,6 +249,10 @@ fn with_database(verb: str, args: Vec<str>) -> u8 needs { std.sys.Host, http.Hos
             if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "job needs an id" } }
             job_main(args[1])?
         }
+        "plugin" => {
+            if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "plugin needs an id" } }
+            plugin_main(args[1])?
+        }
         _ => {
             if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "turn needs a chat id" } }
             turn_main(args[1], args.len() > 2 && args[2] == "--compact")
@@ -265,7 +269,7 @@ pub fn main() -> u8 {
                 // These two must leave the database alone: `smoke` tries out a build that isn't live yet.
                 "claude-service" => claude_service()?,
                 "smoke" => smoke()?,
-                "up" | "serve" | "turn" | "job" => {
+                "up" | "serve" | "turn" | "job" | "plugin" => {
                     open_data_dir()?
                     provide { Store(database_file()) } { with_database(verb, args)? }
                 }

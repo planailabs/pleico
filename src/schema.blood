@@ -96,10 +96,17 @@ CREATE TABLE worktrees (
 ) STRICT;
 "#
 
+const LIBRARY: str = r#"
+ALTER TABLE projects ADD COLUMN checks TEXT NOT NULL DEFAULT 'refuse';
+-- project: the only one it is for, or empty. Not a foreign key, as in tasks.
+CREATE TABLE templates (id INTEGER PRIMARY KEY, project TEXT NOT NULL DEFAULT '', name TEXT NOT NULL, text TEXT NOT NULL, UNIQUE (project, name)) STRICT;
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
         sql.Migration { version: 2, name: "worktrees", up: WORKTREES },
+        sql.Migration { version: 5, name: "library", up: LIBRARY },
     ]
     let _ = sql.migrate(all.view_of()) catch {
         sql.Error.MigrationMismatch { version } => fail std.sys.IoError { kind: .Invalid, path: "pleico.db: migration $version is not the one that was applied" },

@@ -22,22 +22,28 @@ pub struct Outcome { ok: bool, text: str, moved: bool = false }
 /// Judges and runs one call and logs the result.
 pub fn handle_call(chat: str, workspace: str, ask: Ask, call: Call) -> Outcome needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     let out = Outcome { ok: false, text: "The arguments were not a complete JSON object, so the call did not run. Send it again." }
-    let declined = false
+    let by = ""
     if find_tool(ask.tools, call.name) is .None {
         out.text = "There is no tool called ${call.name} here."
     } else if call.name == "escalate" && !call.input.is_empty() {
         out = Outcome { ok: true, text: "Moved to a stronger model.", moved: true }
     } else if !call.input.is_empty() {
-        let d = decide(chat, workspace, ask, call)?
-        if d.verdict == .Allow {
-            let r = run_tool(chat, workspace, ask, call)
-            out = Outcome { ok: r.0, text: r.1 }
+        let doubt = check_call(chat, ask.project, call)?
+        if !doubt.is_empty() && ask.project.checks != "warn" {
+            by = "refused"
+            out.text = "Not run. $doubt"
         } else {
-            declined = true
-            out.text = "Not run. ${d.reason}"
+            let d = decide(chat, workspace, ask, call)?
+            if d.verdict == .Allow {
+                let r = run_tool(chat, workspace, ask, call)
+                out = Outcome { ok: r.0, text: if doubt.is_empty() { r.1 } else { "${r.1}\n\n[Careful: $doubt]" } }
+            } else {
+                by = "declined"
+                out.text = "Not run. ${d.reason}"
+            }
         }
     }
-    append_event(chat, Event { kind: "tool_result", id: call.id.clone(), name: call.name.clone(), text: out.text.clone(), error: !out.ok, by: if declined { "declined" } else { "" } })?
+    append_event(chat, Event { kind: "tool_result", id: call.id.clone(), name: call.name.clone(), text: out.text.clone(), error: !out.ok, by })?
     let p = ask.profile
     let stuck = p.escalate_after > 0 && !p.escalate.is_empty() && failures_in_a_row(read_events(chat)?) >= p.escalate_after
     if out.moved || stuck {
@@ -69,7 +75,7 @@ pub fn move_profile(chat: str, to: str, why: str) needs { World } fails { std.sy
 /// user message is logged: providers want the results right after the calls.
 pub fn close_calls(chat: str) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError, Fault } {
     for c in dangling_calls(read_events(chat)?) {
-        append_event(chat, Event { kind: "tool_result", id: c.id.clone(), name: c.name.clone(), text: "Interrupted before it finished. It may have run in part.", error: true })?
+        append_event(chat, Event { kind: "tool_result", id: c.id.clone(), name: c.name.clone(), text: "Interrupted before it finished. It may have run in part.", error: true, by: "interrupted" })?
     }
 }
 
@@ -147,7 +153,7 @@ fn work(chat: str, compact_only: bool) needs { World } fails { std.sys.IoError, 
         let config = read_config()?
         let meta = meta_of(chat)?
         let workspace = meta.workspace.clone()
-        let kind = config.kind(meta.kind)
+        let kind = if meta.origin == "design" { design_kind() } else { config.kind(meta.kind) }
         let project = read_project(meta.project)?
         let profile = if stand_in.is_empty() { config.profile_for(meta, project)? } else { config.profile(stand_in)? }
         let go_on = try {

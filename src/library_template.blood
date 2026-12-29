@@ -1,0 +1,276 @@
+/// Prompt templates: markdown files whose body is a prompt with `{{field}}` placeholders. With fields
+/// a template is a form; without, its body is a prompt to start from.
+///
+/// Found in the project, kept in the database, in the global folders, and in plugins; the first one
+/// wins on a name. A broken one is listed with the reason, and never used.
+namespace pleico
+
+@derive(std.Json)
+pub struct TemplateField {
+    name: str,
+    label: str = "",
+    /// text, multiline, select or checkbox
+    kind: str = "text",
+    options: Vec<str> = [],
+    preset: str = "",
+    required: bool = false,
+}
+
+@derive(std.Json)
+pub struct Template {
+    /// Its path in the templates folder without `.md`.
+    name: str,
+    /// project, pleico (kept in the database), global or plugin:ID
+    source: str,
+    description: str = "",
+    title: str = "",
+    prompt: str = "",
+    fields: Vec<TemplateField> = [],
+    skills: Vec<str> = [],
+    budget: Budget = Budget {},
+    profile: str = "",
+    kind: str = "",
+    /// The only project it is for, if any.
+    project: str = "",
+    worktree: str = "",
+    /// Its number in the database, else 0.
+    id: i64 = 0,
+    /// The whole file.
+    text: str = "",
+    problem: str = "",
+}
+
+fn key_error(f: Front, id: yaml.NodeId, allowed: Vec<str>, what: str) -> str {
+    if !(f.doc.kind(id) is .Map) { return "$what has to be a list of keys and values" }
+    for i in 0..f.doc.pair_count(id) {
+        let key = f.doc.as_str(f.doc.at(id, 2 * i) ?? continue) ?? ""
+        if !allowed.contains(key) { return "$what has the unknown key \"$key\"; there are ${std.text.join(allowed, ", ")}" }
+    }
+    ""
+}
+
+/// A scalar under a key, or nothing.
+fn scalar(f: Front, map: yaml.NodeId, key: str) -> str fails { Fault } {
+    let id = f.doc.get(map, key) ?? return ""
+    f.doc.as_str(id) ?? fail Fault { message: "$key has to be plain text" }
+}
+
+fn whole(f: Front, map: yaml.NodeId, key: str) -> u64 fails { Fault } {
+    let t = scalar(f, map, key)?
+    if t.is_empty() { 0 } else { std.num.parse_u64(t) catch { _ => fail Fault { message: "$key has to be a whole number" } } }
+}
+
+fn is_yes(s: str) -> bool { one_of(std.text.lower(s), ["true", "yes"]) }
+
+fn read_field(f: Front, id: yaml.NodeId) -> TemplateField fails { Fault } {
+    let wrong = key_error(f, id, ["name", "label", "type", "options", "default", "required"], "a field")
+    if !wrong.is_empty() { fail Fault { message: wrong } }
+    let options: Vec<str> = []
+    if f.doc.get(id, "options") is .Some(list) {
+        for i in 0..f.doc.child_count(list) { options.push(f.doc.as_str(f.doc.at(list, i) ?? continue) ?? fail Fault { message: "options are plain texts" }) }
+    }
+    let kind = scalar(f, id, "type")?
+    let out = TemplateField { name: scalar(f, id, "name")?, label: scalar(f, id, "label")?, kind: if kind.is_empty() { "text" } else { kind }, options, preset: scalar(f, id, "default")?, required: is_yes(scalar(f, id, "required")?) }
+    if !is_field_name(out.name) { fail Fault { message: "a field's name has letters, digits, _ and -, not \"${out.name}\"" } }
+    if !one_of(out.kind, ["text", "multiline", "select", "checkbox"]) { fail Fault { message: "field ${out.name} has the unknown type ${out.kind}; there are text, multiline, select and checkbox" } }
+    if out.kind == "select" && out.options.is_empty() { fail Fault { message: "field ${out.name} is a select and needs options" } }
+    if out.kind == "select" && !out.preset.is_empty() && !out.options.contains(out.preset) { fail Fault { message: "the default of ${out.name} is none of its options" } }
+    out
+}
+
+fn is_field_name(s: str) -> bool { !s.is_empty() && is_id(std.text.lower(s).replace("_", "-")) }
+
+fn read_template(mut t: Template) fails { Fault } {
+    let f = read_front(t.text.replace("\r\n", "\n"))
+    let root = f.doc.root_id()
+    if t.text.starts_with("---") && root.is_none() { fail Fault { message: "its front matter is not valid YAML" } }
+    t.prompt = f.body.trim().clone()
+    if root is .Some(top) {
+        let wrong = key_error(f, top, ["description", "title", "skills", "budget", "profile", "kind", "project", "worktree", "fields"], "the front matter")
+        if !wrong.is_empty() { fail Fault { message: wrong } }
+        t.description = scalar(f, top, "description")?
+        t.title = scalar(f, top, "title")?
+        t.profile = scalar(f, top, "profile")?
+        t.kind = scalar(f, top, "kind")?
+        t.worktree = scalar(f, top, "worktree")?
+        if t.project.is_empty() { t.project = scalar(f, top, "project")? }
+        t.skills = f.list("skills")
+        if f.doc.get(top, "budget") is .Some(b) {
+            let odd = key_error(f, b, ["tokens", "cost", "minutes"], "the budget")
+            if !odd.is_empty() { fail Fault { message: odd } }
+            let cost = scalar(f, b, "cost")?
+            t.budget = Budget { tokens: whole(f, b, "tokens")?, minutes: whole(f, b, "minutes")?, cost: if cost.is_empty() { 0.0 } else { std.num.parse_f64(cost) catch { _ => fail Fault { message: "cost has to be a number" } } } }
+            if !(t.budget.cost >= 0.0) { fail Fault { message: "a budget can't be negative" } }
+        }
+        if f.doc.get(top, "fields") is .Some(list) {
+            if !(f.doc.kind(list) is .Seq) { fail Fault { message: "fields has to be a list" } }
+            for i in 0..f.doc.child_count(list) {
+                let one = read_field(f, f.doc.at(list, i) ?? continue)?
+                if t.fields.find_index({ x => x.name == one.name }).is_some() { fail Fault { message: "there are two fields called ${one.name}" } }
+                t.fields.push(one)
+            }
+        }
+    }
+    if t.description.is_empty() { t.description = one_line(t.prompt, 120) }
+    if t.prompt.is_empty() { fail Fault { message: "it has no prompt: nothing follows the front matter" } }
+}
+
+pub fn parse_template(name: str, source: str, text: str) -> Template {
+    let t = Template { name: name.clone(), source: source.clone(), text: text.clone() }
+    read_template(mut t) catch { Fault { message, .. } => { t.problem = message } }
+    t
+}
+
+@derive(sql.Row) struct KeptTemplate { id: i64, project: str, name: str, text: str }
+
+fn templates_in(dir: str, source: str) -> Vec<Template> needs { std.sys.Fs } {
+    let out: Vec<Template> = []
+    for file in markdown_under(dir, "", 0) { if file.ends_with(".md") { out.push(parse_template(file[0..file.len() - 3].clone(), source, read_or_empty(std.path.join(dir, file)))) } }
+    out
+}
+
+/// What a project's tasks can start from. Templates for only another project are listed as well:
+/// choosing one means that project.
+pub fn find_templates(project: Project) -> Vec<Template> needs { std.sys.Fs, std.sys.Env, sql.Db } fails { std.sys.IoError } {
+    let all: Vec<Template> = []
+    if !project.folder.is_empty() { for d in [".agents/templates", ".agent/templates"] { for t in templates_in(std.path.join(project.folder, d), "project") { all.push(t.clone()) } } }
+    for k in rows<KeptTemplate>(sql"SELECT id, project, name, text FROM templates ORDER BY CASE project WHEN ${project.id} THEN 0 WHEN '' THEN 1 ELSE 2 END, name, id")? {
+        let t = parse_template(k.name, "pleico", k.text)
+        t.id = k.id
+        if !k.project.is_empty() { t.project = k.project.clone() }
+        all.push(t)
+    }
+    for d in [std.path.join(home(), ".agents/templates"), std.path.join(data_dir(), "templates")] { for t in templates_in(d, "global") { all.push(t.clone()) } }
+    for t in plugin_templates() { all.push(t.clone()) }
+    let out: Vec<Template> = []
+    for t in all { if out.find_index({ o => o.name == t.name && o.project == t.project }).is_none() { out.push(t.clone()) } }
+    out
+}
+
+pub fn find_template(project: Project, name: str) -> Template needs { std.sys.Fs, std.sys.Env, sql.Db } fails { std.sys.IoError, Fault } {
+    let all = find_templates(project)?
+    let at = all.find_index({ t => t.name == name && (t.project.is_empty() || t.project == project.id) }) ?? all.find_index({ t => t.name == name }) ?? fail Fault { message: "there is no template called $name" }
+    let t = all[at].clone()
+    if !t.problem.is_empty() { fail Fault { message: "the template $name is broken: ${t.problem}" } }
+    if !project.id.is_empty() && !t.project.is_empty() && t.project != project.id { fail Fault { message: "the template $name is for the project ${t.project}" } }
+    t
+}
+
+/// The values a template is filled in with: what was given, checked, and the defaults.
+pub fn template_values(t: Template, given: std.json.Value) -> Map<str, str> fails { Fault } {
+    let got: Map<str, str> = Map.new()
+    match given {
+        .Null => {}
+        .Object { keys, values } => for i in 0..keys.len() {
+            if t.fields.find_index({ f => f.name == keys[i] }).is_none() { fail Fault { message: "the template ${t.name} has no field ${keys[i]}" } }
+            if !values[i].is_null() { got.insert(keys[i].clone(), values[i].as_str() ?? values[i].encode()) }
+        },
+        _ => fail Fault { message: "values is an object with the template's fields" },
+    }
+    let out: Map<str, str> = Map.new()
+    for f in t.fields {
+        let label = if f.label.is_empty() { f.name.clone() } else { f.label.clone() }
+        let v = got.get(f.name) ?? ""
+        if v.trim().is_empty() { v = f.preset.clone() }
+        if f.kind == "checkbox" { v = if is_yes(v) { "yes" } else { "no" } }
+        if v.trim().is_empty() && f.required { fail Fault { message: "the template ${t.name} needs a value for \"$label\" (${f.name})" } }
+        if f.kind == "select" && !v.is_empty() && !f.options.contains(v) { fail Fault { message: "$label is one of ${std.text.join(f.options, ", ")}" } }
+        out.insert(f.name.clone(), v)
+    }
+    out
+}
+
+/// Replaces placeholders in one pass, so that a value with braces in it stays as it is. Braces around
+/// anything but a field's name are the prompt's own.
+pub fn fill_in(text: str, values: Map<str, str>) -> str {
+    let out = ""
+    let at: u64 = 0
+    while true {
+        let from = text.find_from("{{", at) catch { _ => break }
+        let to = text.find_from("}}", from) catch { _ => break }
+        out.push(text[at..from])
+        if (try values.get(text[from + 2..to].trim())) is .Ok(v) {
+            out.push(v)
+            at = to + 2
+        } else {
+            out.push("{{")
+            at = from + 2
+        }
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+/// Fills in a new task from the template it names. What was asked for wins.
+pub fn from_template(asked: NewTask) -> NewTask needs { World } fails { Fault, std.sys.IoError } {
+    let n = asked.clone()
+    if n.template.is_empty() {
+        if !n.values.is_null() { fail Fault { message: "values belong to a template, and none is named" } }
+        return n
+    }
+    let t = find_template(read_project(n.project)?, n.template)?
+    let values = template_values(t, n.values)?
+    if n.prompt.trim().is_empty() { n.prompt = fill_in(t.prompt, values) }
+    if n.title.trim().is_empty() { n.title = fill_in(t.title, values) }
+    if n.project.is_empty() { n.project = t.project.clone() }
+    if n.skills.is_empty() { n.skills = t.skills.clone() }
+    if n.profile.is_empty() { n.profile = t.profile.clone() }
+    if n.kind.is_empty() { n.kind = t.kind.clone() }
+    if n.worktree.is_empty() { n.worktree = t.worktree.clone() }
+    if n.budget.tokens == 0 { n.budget.tokens = t.budget.tokens }
+    if n.budget.cost == 0.0 { n.budget.cost = t.budget.cost }
+    if n.budget.minutes == 0 { n.budget.minutes = t.budget.minutes }
+    n
+}
+
+/// Keeps a template in the database; `id` 0 makes a new one. A broken one is refused.
+pub fn save_template(id: i64, project: str, name: str, text: str) needs { sql.Db } fails { Fault, std.sys.IoError } {
+    for part in name.split("/") { if !is_field_name(part) { fail Fault { message: "a template's name has letters, digits, _ and -, and / between folders" } } }
+    if !project.is_empty() { let _ = read_project(project)? }
+    let t = parse_template(name, "pleico", text)
+    if !t.problem.is_empty() { fail Fault { message: "this can't be used: ${t.problem}" } }
+    if number_of(sql"SELECT count(*) AS value FROM templates WHERE project = $project AND name = $name AND id <> $id")? > 0 { fail Fault { message: "there already is a template called $name" } }
+    if id == 0 {
+        let _ = change(sql"INSERT INTO templates (project, name, text) VALUES ($project, $name, $text)")?
+    } else if change(sql"UPDATE templates SET project = $project, name = $name, text = $text WHERE id = $id")? == 0 { fail Fault { message: "this template is gone" } }
+}
+
+/// Templates as a task sees them: what to choose by and what to fill in.
+pub fn template_list_text(project: Project) -> str needs { std.sys.Fs, std.sys.Env, sql.Db } fails { std.sys.IoError } {
+    let out = ""
+    for t in find_templates(project)? {
+        out.push("${t.name}${if t.project.is_empty() { "" } else { " [${t.project}]" }}: ${t.description}\n")
+        if !t.problem.is_empty() {
+            out.push("  broken, can't be used: ${t.problem}\n")
+            continue
+        }
+        for f in t.fields { out.push("  ${f.name} (${f.kind}${if f.required { ", required" } else { "" }}${if f.preset.is_empty() { "" } else { ", default ${js(f.preset)}" }})${if f.options.is_empty() { "" } else { ": one of ${std.text.join(f.options, ", ")}" }}${if f.label.is_empty() { "" } else { " - ${f.label}" }}\n") }
+        if t.fields.is_empty() { out.push("  prompt: ${clip(t.prompt, 600)}\n") }
+    }
+    if out.is_empty() { "No templates." } else { out }
+}
+
+const CI: str = "---\ndescription: Fix a failing CI job\ntitle: \"Fix CI: {{job}}\"\nskills: [deploy]\nbudget: { cost: 2, minutes: 60 }\nfields:\n  - name: job\n    label: Job name\n    required: true\n  - name: branch\n    type: select\n    options: [trunk, staging]\n    default: trunk\n  - name: urgent\n    type: checkbox\n  - name: notes\n    type: multiline\n---\nThe job {{job}} fails on {{ branch }} (urgent: {{urgent}}), see {{ github.sha }}.\n{{notes}}"
+
+test "a form is read, its values checked, and the prompt filled in once" {
+    let t = parse_template("ci", "project", CI)
+    assert t.problem == "" && t.fields.len() == 4 && t.skills.len() == 1 && t.budget.cost == 2.0 && t.budget.minutes == 60
+    let none: Option<Map<str, str>> = try template_values(t, std.json.Value.parse("{}")?)
+    let odd: Option<Map<str, str>> = try template_values(t, std.json.Value.parse(r#"{"job":"x","branch":"main"}"#)?)
+    let more: Option<Map<str, str>> = try template_values(t, std.json.Value.parse(r#"{"job":"x","nope":1}"#)?)
+    assert none.is_none() && odd.is_none() && more.is_none()
+    let v = template_values(t, std.json.Value.parse(r#"{"job":"{{notes}} é","urgent":true,"notes":7}"#)?)?
+    assert fill_in(t.title, v) == "Fix CI: {{notes}} é"
+    assert fill_in(t.prompt, v) == "The job {{notes}} é fails on trunk (urgent: yes), see {{ github.sha }}.\n7"
+    assert fill_in("{{ open", v) == "{{ open" && fill_in("{{{{job}}", v) == "{{{{notes}} é"
+}
+
+test "plain templates, and broken ones with the reason" {
+    let plain = parse_template("p", "global", "Review the open PRs.")
+    assert plain.problem == "" && plain.description == "Review the open PRs." && plain.prompt == "Review the open PRs."
+    for bad in [
+        ("---\nfields: [{name: a, type: radio}]\n---\nx", "unknown type radio"), ("---\nfields: [{name: a, type: select}]\n---\nx", "needs options"),
+        ("---\nnope: 1\n---\nx", "unknown key \"nope\""), ("---\ntitle: t\n---\n", "no prompt"), ("---\n: [\n---\nx", "not valid YAML"), ("---\ntitle: open", "not valid YAML"),
+        ("---\nfields: [{name: a}, {name: a}]\n---\nx", "two fields"), ("---\nfields: [{name: a b}]\n---\nx", "a field's name"), ("---\nbudget: {cost: much}\n---\nx", "a number"), ("---\ntitle: [a]\n---\nx", "plain text"),
+    ] { assert parse_template("x", "global", bad.0).problem.contains(bad.1) }
+}

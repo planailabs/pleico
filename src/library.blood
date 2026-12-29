@@ -1,29 +1,181 @@
-/// Prompt templates, plugins, the designer, and pleico's own documentation and source.
+/// Prompt templates, plugins, the designer, and pleico's own documentation and source: the tools,
+/// the routes, and the last two of these.
 namespace pleico
 
 /// Tools this part adds. Their order and text are part of every request, so keep them stable.
-pub fn library_tools() -> Vec<ToolSpec> { [] }
+pub fn library_tools() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "prompt_design",
+            description: "Have a rough goal worked out before the work starts: a subtask reads the project, asks the user what isn't clear, and reports a prompt with settings, which you can pass to task_spawn.",
+            schema: r#"{"type":"object","properties":{"goal":{"type":"string","description":"The goal, with what you know about it"},"project":{"type":"string","description":"Another project than this one"}},"required":["goal"]}"#,
+        },
+        ToolSpec {
+            name: "source_list",
+            description: "List a folder of pleico's own source code, as the running version was built from it; all for everything below it. For questions about how pleico works. To change it, work in its checkout.",
+            schema: r#"{"type":"object","properties":{"path":{"type":"string","description":"Relative; empty for the top"},"all":{"type":"boolean"}}}"#,
+        },
+        ToolSpec {
+            name: "source_read",
+            description: "Read a file of pleico's own source code, with line numbers. offset is the first line (from 1), limit the number of lines (default 400).",
+            schema: r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}"#,
+        },
+        ToolSpec {
+            name: "template_list",
+            description: "The prompt templates there are for this project, or another one, with their fields. task_spawn starts a subtask from one.",
+            schema: r#"{"type":"object","properties":{"project":{"type":"string"}}}"#,
+        },
+    ]
+}
 
 /// Runs one of them; `None` if the call isn't for this part.
 pub fn library_run(chat: str, workspace: str, ask: Ask, call: Call) -> Option<(bool, str)> needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
-    let _ = (chat.len(), workspace.len(), ask.tools.len(), call.name.len())
-    .None
+    let project = arg_str(call.input, "project") ?? ""
+    match call.name {
+        "prompt_design" => {
+            room_below(chat)?
+            let id = start_design(arg_str(call.input, "goal")?, if project.is_empty() { ask.project.id.clone() } else { project }, workspace, "", chat)?
+            .Some((true, "Started the design task $id. Its proposal comes to you as a message; task_wait waits for it. The user may have to answer questions first."))
+        }
+        "source_list" => .Some((true, clip(source_list(arg_str(call.input, "path") ?? "", arg_bool(call.input, "all", false)?)?, MAX_OUTPUT))),
+        "source_read" => .Some((true, clip(read_file(source_path(arg_str(call.input, "path")?)?, arg_u64(call.input, "offset", 1)?, arg_u64(call.input, "limit", 400)?)?, MAX_OUTPUT * 2))),
+        "template_list" => .Some((true, clip(template_list_text(if project.is_empty() { ask.project.clone() } else { read_project(project)? })?, MAX_OUTPUT))),
+        _ => .None,
+    }
 }
 
 /// Whether a call needs no approval. `None`: no opinion.
 pub fn library_is_free(chat: str, workspace: str, project: Project, call: Call) -> Option<bool> needs { World } {
-    let _ = (chat.len(), workspace.len(), project.id.len(), call.name.len())
-    .None
+    let _ = (chat.len(), workspace.len(), project.id.len())
+    if one_of(call.name, ["prompt_design", "source_list", "source_read", "template_list"]) { .Some(true) } else { .None }
 }
+
+// --- Its own documentation and source ---
+
+/// Where the files that come with pleico are: the installed ones, or the checkout it was started in.
+fn share_dir() -> str needs { std.sys.Fs, std.sys.Env } {
+    let dir = env_or("PLEICO_SHARE", ".")
+    std.sys.Fs.resolve(dir) ?? dir
+}
+
+/// Skills about pleico itself, the overview first. Their names are taken before any other skill's.
+pub fn own_docs() -> Vec<Skill> needs { std.sys.Fs, std.sys.Env } {
+    let out = skills_in(std.path.join(share_dir(), "skills"))
+    for i in 0..out.len() { out[i].own = true }
+    out
+}
+
+/// What of the checkout is source; an installed pleico has just these.
+const SOURCE: [str; 16] = ["AGENTS.md", "README.md", "claude-service", "docs", "flake.lock", "flake.nix", "native", "nix", "package.blood", "package.lock", "skills", "src", "test", "vendor", "web", "workspace.blood"]
+
+fn source_root() -> str needs { std.sys.Fs, std.sys.Env } {
+    let installed = std.path.join(share_dir(), "source")
+    if exists(installed) { installed } else { share_dir() }
+}
+
+/// The real place of a path in the source. A checkout also has files that are nobody's business.
+fn source_path(path: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let root = source_root()
+    let rel = std.path.normalize("/$path")
+    if rel == "/" { return root }
+    let parts = rel[1..rel.len()].clone().split("/")
+    let full = "$root$rel"
+    let hidden = parts.find_index({ p => p.starts_with(".") || p == "node_modules" }).is_some()
+    let known = false
+    for s in SOURCE { if s == parts[0] { known = true } }
+    if hidden || !known || !exists(full) || !is_inside(root, full) { fail Fault { message: "pleico's source has no $path; source_list shows what there is" } }
+    full
+}
+
+fn source_list(path: str, all: bool) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault, std.sys.IoError } {
+    let dir = source_path(path)?
+    if !(std.sys.Fs.stat(dir)?.kind is .Dir) { fail Fault { message: "$path is a file; source_read reads it" } }
+    let out: Vec<str> = []
+    source_below(dir, "", all, mut out)?
+    if out.is_empty() { fail Fault { message: "the source of this build was not found in $dir" } }
+    std.text.join(out, "\n")
+}
+
+fn source_below(dir: str, inside: str, all: bool, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let here = std.path.join(dir, inside)
+    let top = here == source_root()
+    let names: Vec<(str, bool)> = []
+    for e in std.sys.Fs.list(here)? {
+        let known = !top
+        for s in SOURCE { if s == e.name { known = true } }
+        if known && !e.name.starts_with(".") && e.name != "node_modules" && (e.kind is .Dir || e.kind is .File) { names.push((e.name.clone(), e.kind is .Dir)) }
+    }
+    names.sort_by({ (a: (str, bool), b: (str, bool)) -> Ordering => a.0.cmp(b.0) })
+    for n in names {
+        let rel = if inside.is_empty() { n.0.clone() } else { "$inside/${n.0}" }
+        if n.1 && all { source_below(dir, rel, all, mut out)? } else if n.1 { out.push("$rel/") } else { out.push("$rel  ${std.sys.Fs.stat(std.path.join(dir, rel))?.len} bytes") }
+    }
+}
+
+// --- The page ---
+
+@derive(std.Json) struct TemplateForm { id: i64 = 0, project: str = "", name: str = "", text: str = "" }
+@derive(std.Json) struct PluginForm { id: str = "", url: str = "", ref: str = "", rules_off: Vec<str> = [] }
+@derive(std.Json) struct DesignForm { goal: str, project: str = "", workspace: str = "", profile: str = "" }
 
 /// Routes 160 to 189.
 pub fn library_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    let _ = b.len()
+    b.add(.Post, "/api/templates", 160)?
+    b.add(.Post, "/api/templates/save", 161)?
+    b.add(.Post, "/api/templates/remove", 162)?
+    b.add(.Get, "/api/plugins", 163)?
+    b.add(.Post, "/api/plugins/add", 164)?
+    b.add(.Post, "/api/plugins/update", 165)?
+    b.add(.Post, "/api/plugins/rules", 166)?
+    b.add(.Post, "/api/plugins/remove", 167)?
+    b.add(.Get, "/api/docs", 168)?
+    b.add(.Get, "/api/docs/{name}", 169)?
+    b.add(.Post, "/api/design", 170)?
+    b.add(.Get, "/api/design/{id}", 171)?
 }
 
 pub fn library_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let _ = req.route_id()
-    error_response(404, "not found")
+    match req.route_id() {
+        160 => return json_response(200, std.json.encode(find_templates(read_project(body<ProjectName>(req)?.id)?)?)),
+        161 => {
+            let t = body<TemplateForm>(req)?
+            save_template(t.id, t.project, t.name.trim(), t.text)?
+        }
+        162 => if change(sql"DELETE FROM templates WHERE id = ${body<TemplateForm>(req)?.id}")? == 0 { fail Fault { message: "this template is gone" } },
+        163 => return json_response(200, plugins_json()),
+        164 => {
+            let p = body<PluginForm>(req)?
+            return json_response(202, "{\"id\":${js(add_plugin(p.url.trim(), p.id.trim(), p.ref.trim())?)}}")
+        }
+        165 => {
+            update_plugins(body<PluginForm>(req)?.id)?
+            return json_response(202, "{}")
+        }
+        166 => {
+            let p = body<PluginForm>(req)?
+            switch_rules(p.id, p.rules_off)?
+        }
+        167 => remove_plugin(body<PluginForm>(req)?.id)?,
+        168 => return json_response(200, "[${std.text.join(own_docs().map({ d => "{\"name\":${js(d.name)},\"description\":${js(d.description)}}" }), ",")}]"),
+        169 => {
+            let name = req.param(0) ?? ""
+            let d = own_docs().find({ d => d.name == name }) ?? return error_response(404, "there is no documentation called $name")
+            return json_response(200, "{\"text\":${js(read_front(read_or_empty(std.path.join(d.dir, "SKILL.md"))).body)}}")
+        }
+        170 => {
+            let d = body<DesignForm>(req)?
+            let id = start_design(d.goal, d.project, d.workspace, d.profile, "")?
+            tend_now()
+            return json_response(201, "{\"id\":${js(id)}}")
+        }
+        171 => {
+            let id = req.param(0) ?? ""
+            if !is_id(id) || !task_exists(id)? { return error_response(404, "there is no such chat") }
+            return json_response(200, std.json.encode(proposal_of(id)?))
+        }
+        _ => return error_response(404, "not found"),
+    }
+    json_response(200, "{}")
 }
 
 /// Called by the server twice a second; it has to return quickly.
@@ -32,5 +184,25 @@ pub fn library_tick() needs { World } fails { Fault, std.sys.IoError, std.Malfor
 /// What this part adds to a task's context.
 pub fn library_context(chat: str, workspace: str, project: Project) -> Vec<Part> needs { World } fails { Fault, std.sys.IoError } {
     let _ = (chat.len(), workspace.len(), project.id.len())
-    []
+    let names = std.text.join(own_docs().map({ d => d.name.clone() }), ", ")
+    if names.is_empty() { [] } else { [Part { name: "About pleico", text: "How pleico itself works is in skills of its own, for load_skill when you need it: $names." }] }
+}
+
+test "the source of a checkout is shown, and nothing else in it" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("PLEICO_SHARE", "/s")])?) } {
+        put("/s/src/a.blood", "x")?
+        put("/s/src/deep/b.blood", "xy")?
+        put("/s/claude-service/node_modules/x/y.js", "x")?
+        put("/s/claude-service/server.mjs", "x")?
+        put("/s/.env", "SECRET")?
+        put("/s/notes.txt", "private")?
+        assert source_list("", false)? == "claude-service/\nsrc/" && source_list("/", true)? == "claude-service/server.mjs  1 bytes\nsrc/a.blood  1 bytes\nsrc/deep/b.blood  2 bytes"
+        assert source_path("./src/a.blood")? == "/s/src/a.blood"
+        for bad in [".env", "notes.txt", "../etc/passwd", "claude-service/node_modules/x/y.js", "src/none"] {
+            let r: Option<str> = try source_path(bad)
+            assert r.is_none()
+        }
+        put("/s/source/README.md", "installed")?
+        assert source_list("", false)? == "README.md  9 bytes"
+    }
 }

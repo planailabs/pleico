@@ -80,7 +80,11 @@ pub fn markdown_under(dir: str, inside: str, depth: u64) -> Vec<str> needs { std
 
 // --- Skills ---
 
-pub struct Skill { name: str, description: str, dir: str }
+pub struct Skill {
+    name: str, description: str, dir: str,
+    /// Documentation of pleico itself.
+    own: bool = false,
+}
 
 fn skill_places(workspace: str, project: Project) -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
@@ -93,20 +97,28 @@ fn skill_places(workspace: str, project: Project) -> Vec<str> needs { std.sys.En
     out
 }
 
-/// All skills a chat can load, the nearer one winning on a name.
-pub fn find_skills(workspace: str, project: Project) -> Vec<Skill> needs { std.sys.Fs, std.sys.Env } {
+/// The skill in a folder, if it is one.
+fn skill_at(dir: str) -> Option<Skill> needs { std.sys.Fs } {
+    let text = read_or_empty(std.path.join(dir, "SKILL.md"))
+    if text.is_empty() { return .None }
+    let front = read_front(text)
+    let name = if front.text("name").is_empty() { std.path.file_name(dir) ?? dir } else { front.text("name") }
+    .Some(Skill { name, description: front.text("description"), dir: dir.clone() })
+}
+
+fn skills_in(place: str) -> Vec<Skill> needs { std.sys.Fs } {
     let out: Vec<Skill> = []
-    for place in skill_places(workspace, project) {
-        for folder in folders_in(place) {
-            let dir = std.path.join(place, folder)
-            let text = read_or_empty(std.path.join(dir, "SKILL.md"))
-            if text.is_empty() { continue }
-            let front = read_front(text)
-            let name = if front.text("name").is_empty() { folder.clone() } else { front.text("name") }
-            if out.find_index({ s => s.name == name }).is_some() { continue }
-            out.push(Skill { name, description: front.text("description"), dir })
-        }
-    }
+    for folder in folders_in(place) { if skill_at(std.path.join(place, folder)) is .Some(s) { out.push(s.clone()) } }
+    out
+}
+
+/// All skills a chat can load, the nearer one winning on a name; but nothing hides pleico's own.
+pub fn find_skills(workspace: str, project: Project) -> Vec<Skill> needs { std.sys.Fs, std.sys.Env } {
+    let all = own_docs()
+    for place in skill_places(workspace, project) { for s in skills_in(place) { all.push(s.clone()) } }
+    for s in plugin_skills() { all.push(s.clone()) }
+    let out: Vec<Skill> = []
+    for s in all { if out.find_index({ o => o.name == s.name }).is_none() { out.push(s.clone()) } }
     out
 }
 
@@ -123,25 +135,31 @@ pub fn load_skill(workspace: str, project: Project, name: str) -> str needs { st
 
 pub struct AgentRule { name: str, path: str, description: str, globs: Vec<str>, always: bool, body: str }
 
+fn rules_in(place: str) -> Vec<AgentRule> needs { std.sys.Fs } {
+    let out: Vec<AgentRule> = []
+    for file in markdown_under(place, "", 0) {
+        let name = file[0..file.len() - (if file.ends_with(".mdc") { 4 } else { 3 })].clone()
+        let path = std.path.join(place, file)
+        let f = read_front(read_or_empty(path))
+        let globs = f.list("globs")
+        for g in f.list("paths") { globs.push(g.clone()) }
+        let description = f.text("description")
+        let always = f.text("alwaysApply") == "true" || (globs.is_empty() && description.is_empty())
+        out.push(AgentRule { name, path, description, globs, always, body: f.body.clone() })
+    }
+    out
+}
+
 pub fn find_agent_rules(workspace: str, project: Project) -> Vec<AgentRule> needs { std.sys.Fs, std.sys.Env } {
     let places: Vec<str> = [std.path.join(workspace, ".agents/rules"), std.path.join(workspace, ".agent/rules")]
     if !project.folder.is_empty() && project.folder != workspace { places.push(std.path.join(project.folder, ".agents/rules")) }
     places.push(std.path.join(home(), ".agents/rules"))
     places.push(std.path.join(data_dir(), "rules"))
+    let all: Vec<AgentRule> = []
+    for place in places { for r in rules_in(place) { all.push(r.clone()) } }
+    for r in plugin_rules() { all.push(r.clone()) }
     let out: Vec<AgentRule> = []
-    for place in places {
-        for file in markdown_under(place, "", 0) {
-            let name = file[0..file.len() - (if file.ends_with(".mdc") { 4 } else { 3 })].clone()
-            if out.find_index({ r => r.name == name }).is_some() { continue }
-            let path = std.path.join(place, file)
-            let f = read_front(read_or_empty(path))
-            let globs = f.list("globs")
-            for g in f.list("paths") { globs.push(g.clone()) }
-            let description = f.text("description")
-            let always = f.text("alwaysApply") == "true" || (globs.is_empty() && description.is_empty())
-            out.push(AgentRule { name, path, description, globs, always, body: f.body.clone() })
-        }
-    }
+    for r in all { if out.find_index({ o => o.name == r.name }).is_none() { out.push(r.clone()) } }
     out
 }
 
@@ -290,7 +308,7 @@ pub fn context_parts(events: Vec<Event>, workspace: str, project: Project, scrat
     }
     if !optional.is_empty() { out.push(Part { name: "More rules", text: "Read the ones that bear on your work:\n$optional" }) }
     let skills = ""
-    for s in find_skills(workspace, project) { skills.push("- ${s.name} — ${clip(s.description, 1000)}\n") }
+    for s in find_skills(workspace, project) { if !s.own { skills.push("- ${s.name} — ${clip(s.description, 1000)}\n") } }
     if !skills.is_empty() { out.push(Part { name: "Skills", text: "Load one with load_skill when its description fits the task:\n${clip(skills, PART_LIMIT)}" }) }
     let shared = read_or_empty(std.path.join(memory_dir(Project { id: "" }), "INDEX.md"))
     if !shared.is_empty() { out.push(Part { name: "Global memory", text: clip(shared, PART_LIMIT) }) }
