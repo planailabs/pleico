@@ -12,7 +12,13 @@ namespace pleico
 @derive(std.Json, std.JsonSchema) struct JobInput { text: str = "", close: bool = false }
 @derive(std.Json, std.JsonSchema) struct PauseAfterTurn { off: bool = false }
 @derive(std.Json, std.JsonSchema) struct EditedMessage { id: str, text: str }
-@derive(std.Json, std.JsonSchema) struct WorktreeAction { project: str, name: str = "", path: str = "", branch: str = "", base: str = "", exclusive: bool = false, strategy: str = "merge", force: bool = false, machine: str = "" }
+@derive(std.Json, std.JsonSchema) struct WorktreeAction {
+    project: str, name: str = "", path: str = "", branch: str = "", base: str = "", strategy: str = "merge", force: bool = false, machine: str = "",
+    /// Only one task at a time in it, or any number; left out: as the project says.
+    exclusive: Option<bool> = .None,
+    /// For the commit of a merge; empty: the usual words.
+    message: str = "",
+}
 @derive(std.Json, std.JsonSchema) struct Size { rows: u64, cols: u64 }
 
 fn json_response(status: u16, move body: str) -> http.Response {
@@ -488,11 +494,11 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         }
         71 => {
             let a = body<WorktreeAction>(req)?
-            soon_response("tree_add", add_worktree(read_project(a.project)?, Worktree { project: a.project.clone(), name: a.name.clone(), path: a.path.clone(), branch: a.branch.clone(), base: a.base.clone(), exclusive: a.exclusive, machine: a.machine.clone() })?)?
+            soon_response("tree_add", add_worktree(read_project(a.project)?, Worktree { project: a.project.clone(), name: a.name.clone(), path: a.path.clone(), branch: a.branch.clone(), base: a.base.clone(), exclusive: a.exclusive ?? false, follows: a.exclusive.is_none(), machine: a.machine.clone() })?)?
         }
         72 => {
             let a = body<WorktreeAction>(req)?
-            let (commit, waits) = ask_merge(read_project(a.project)?, a.name, a.strategy)?
+            let (commit, waits) = ask_merge(read_project(a.project)?, a.name, a.strategy, a.message)?
             json_response(200, "{\"commit\":${js(commit)},\"waits\":${js(waits)}}")
         }
         73 => {

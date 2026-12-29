@@ -242,7 +242,12 @@ test("without a server", { concurrency: true }, async (t) => {
       assert.match(await c.ok(["worktree", "diff", "long", ...at]), /\+two/);
       assert.match(await c.ok(["worktree", "list"]), /long {2}long-work {2}1 commits ahead of main, 0 behind, one task at a time .*\[p\]/);
       await c.no(["worktree", "merge", "long", "--strategy", "magic", ...at], /merge, squash or rebase/);
-      assert.equal(await c.ok(["worktree", "merge", "long", ...at]), git(c.work, "rev-parse", "--short", "HEAD"));
+      assert.equal(await c.ok(["worktree", "merge", "long", "--message", "Take the second\n\nWith its reasons", ...at]), git(c.work, "rev-parse", "--short", "HEAD"));
+      assert.equal(git(c.work, "log", "-1", "--format=%B").trim(), "Take the second\n\nWith its reasons");
+      await c.no(["worktree", "share", "long", "--exclusive", "--usual", ...at], /only one of the two/);
+      await c.ok(["worktree", "share", "long", "--usual", ...at]);
+      await c.ok(["project", "set", "p", "exclusive_worktrees=true"]);
+      assert.deepEqual((await c.json("worktree", "list", ...at)).map((x) => [x.exclusive, x.follows]), [[true, true]]);
       assert.ok(existsSync(path.join(c.work, "b.txt")));
       put(w.path, "c.txt", "three\n");
       await c.no(["worktree", "remove", "long", ...at], /c\.txt[^]*--force/);

@@ -1,5 +1,5 @@
 // Projects, and what the agent knows in them: skills, rules and memory.
-import { addPage, api, button, el, go, link, panel, section, tabs } from "./core.js";
+import { addPage, api, button, el, following, go, link, panel, section, tabs } from "./core.js";
 import { config, defaultProvider, editForm, editItem } from "./settings.js";
 import { isActive, loadTasks, treeRows } from "./tasks.js";
 import { newTask } from "./new.js";
@@ -28,6 +28,7 @@ const fields = () => [
   { key: "merge", label: "Merging a task's branch", type: "select", options: [["review", "A reviewer decides, and asks me if unsure"], ["approve", "Ask me"], ["auto", "Without asking"]] },
   { key: "reviewer_prompt", label: "Your instructions for whoever reviews a merge", type: "textarea", hint: "Such as: Changes to the API need the documentation updated. Added to those in the settings" },
   { key: "worktrees", label: "Worktrees", type: "select", options: [["central", "Kept by pleico"], ["repo", "In .worktrees, hidden from git status"]] },
+  { key: "exclusive_worktrees", label: "Tasks at once in a persistent worktree", type: "select", options: [["", "Any number"], ["1", "One; others wait in the queue"]], hint: "Each worktree may say otherwise" },
   { key: "checks", label: "Calls that repeat themselves, or throw away work unseen", type: "select", options: [["refuse", "Refuse"], ["warn", "Run them with a warning to the model"], ["off", "Don't check"]] },
   { key: "daily_cost", label: "Cost per day in $", type: "price", hint: "0: no limit. Once reached, no more turns start until midnight UTC" },
   { key: "max_tasks", label: "Tasks at once", type: "number", hint: "0: no limit" },
@@ -78,15 +79,18 @@ export async function change(id, out, keys) {
   await loadProjects();
 }
 
+let onlyActive = false;
+const taskList = following(async (p) => (await loadTasks()).filter((t) => t.project === p.id), (all) => {
+  const box = el("div"), label = el("label", "check"), only = Object.assign(el("input"), { type: "checkbox", name: "active", checked: onlyActive }), some = onlyActive ? all.filter(isActive) : all;
+  only.setAttribute("aria-label", "Only those going on");
+  only.onchange = () => { onlyActive = only.checked; taskList.refresh(); };
+  label.append(only, " Only those going on");
+  box.append(label, ...(some.length ? treeRows(some) : [el("p", "note", "No tasks.")]));
+  return box;
+}, 3000, 60000);
+
 const TABS = {
-  tasks: ["Tasks", async (box, p) => {
-    const all = (await loadTasks()).filter((t) => t.project === p.id), label = el("label", "check"), only = Object.assign(el("input"), { type: "checkbox", name: "active" }), list = el("div");
-    label.append(only, " Only those going on");
-    const draw = () => { const some = only.checked ? all.filter(isActive) : all; list.replaceChildren(...(some.length ? treeRows(some) : [el("p", "note", "No tasks.")])); };
-    only.onchange = draw;
-    box.append(label, list);
-    draw();
-  }],
+  tasks: ["Tasks", (box, p) => taskList.show(box, p)],
   new: ["New task", (box, p) => newTask(box, { fixed: p.id })],
   graph: ["Map", (box, p, key) => systemMap(box, p, key)],
   templates: ["Templates", (box, p) => templatePanel.show(box, p.id)],
@@ -110,7 +114,7 @@ const TABS = {
       alert.textContent = "";
       try { await choose(async (profile) => { await change(p.id, { profile }, ["profile"]); go(`project/${p.id}/settings`); }); } catch (e) { alert.textContent = e.message; }
     }));
-    box.append(editForm(all, p, async (out) => { await change(p.id, out, all.map((f) => f.key)); }));
+    box.append(editForm(all, { ...p, exclusive_worktrees: p.exclusive_worktrees ? "1" : "" }, async (out) => { out.exclusive_worktrees = !!out.exclusive_worktrees; await change(p.id, out, all.map((f) => f.key)); }));
     row.append(button("Remove this project", () => {
       const warning = el("div", "warning");
       warning.append(el("p", "", "pleico forgets its settings, secrets, services, triggers, cron entries and map. The folder, its tasks and its memory stay."),

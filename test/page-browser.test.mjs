@@ -42,6 +42,20 @@ test("the page", { concurrency: true, skip }, async (t) => {
       page.close();
     }),
 
+    t.test("a project's list of tasks follows what happens", async () => {
+      const s = await site((b, all) => anthropic({ text: "ok" })), { page } = s;
+      await page.visit("project/p/tasks");
+      await page.see("No tasks.");
+      await page.js(`document.querySelector("#page [name=active]").focus()`);
+      const id = await s.task("made elsewhere");
+      await page.until("the task", `document.querySelector("#page .task-row .title")?.textContent === "made elsewhere"`);
+      assert.equal(await page.js(`document.activeElement.name`), "active");
+      await s.reach(id, "done");
+      await page.js(`document.querySelector("#page [name=active]").click()`);
+      await page.see("No tasks.");
+      page.close();
+    }),
+
     t.test("a question that nobody answers goes away, and a double click is one press", async () => {
       const s = await site(), { page } = s;
       { const r = await s.post("/api/secrets", { name: "MY_KEY", value: "valuable" }); assert.equal(r.status, 200, r.error); }

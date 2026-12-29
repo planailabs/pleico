@@ -28,6 +28,8 @@ pub struct Project {
     merge: str = "review",
     /// Where worktrees go: central (in the state folder) or repo (in `.worktrees`).
     worktrees: str = "central",
+    /// Only one task at a time in a persistent worktree, unless that says otherwise itself.
+    exclusive_worktrees: bool = false,
     /// Calls that repeat themselves or throw away work unseen: refuse, warn, off.
     checks: str = "refuse",
     /// Added to the instructions of the approver, and of those who review merges, after what counts for every project.
@@ -46,7 +48,7 @@ pub struct Project {
 struct ProjectRow {
     id: str, name: str, folder: str, profile: str, default_action: str, rules: str, env: str, devshell: str, devshell_attr: str, memory: str,
     budget_tokens: u64, budget_cost: f64, budget_minutes: u64, daily_cost: f64, max_tasks: u64, merge: str, worktrees: str, checks: str, approver_prompt: str, reviewer_prompt: str,
-    locking: str, kind: str,
+    locking: str, kind: str, exclusive_worktrees: bool,
 }
 
 fn to_project(r: ProjectRow) -> Project fails { Fault } {
@@ -55,7 +57,7 @@ fn to_project(r: ProjectRow) -> Project fails { Fault } {
         rules: std.json.decode<Vec<Rule>>(r.rules) catch { _ => fail Fault { message: "the rules of project ${r.id} are damaged" } },
         env: std.json.decode<Vec<Variable>>(r.env) catch { _ => fail Fault { message: "the environment of project ${r.id} is damaged" } },
         devshell: r.devshell.clone(), devshell_attr: r.devshell_attr.clone(), memory: r.memory.clone(),
-        budget: Budget { tokens: r.budget_tokens, cost: r.budget_cost, minutes: r.budget_minutes }, daily_cost: r.daily_cost, max_tasks: r.max_tasks, merge: r.merge.clone(), worktrees: r.worktrees.clone(), checks: r.checks.clone(), approver_prompt: r.approver_prompt.clone(), reviewer_prompt: r.reviewer_prompt.clone(),
+        budget: Budget { tokens: r.budget_tokens, cost: r.budget_cost, minutes: r.budget_minutes }, daily_cost: r.daily_cost, max_tasks: r.max_tasks, merge: r.merge.clone(), worktrees: r.worktrees.clone(), exclusive_worktrees: r.exclusive_worktrees, checks: r.checks.clone(), approver_prompt: r.approver_prompt.clone(), reviewer_prompt: r.reviewer_prompt.clone(),
         locking: std.json.decode<Locking>(r.locking) catch { _ => fail Fault { message: "the locks of project ${r.id} are damaged" } },
     }
 }
@@ -102,7 +104,8 @@ pub fn save_project(move p: Project) needs { std.sys.Fs, sql.Db } fails { std.sy
     if p.name.trim().is_empty() { p.name = p.id.clone() }
     if text_of(sql"SELECT name AS value FROM projects WHERE folder = ${p.folder} AND id <> ${p.id}")? is .Some(other) { fail Fault { message: "${p.folder} already belongs to $other" } }
     let _ = change(sql"INSERT INTO projects (id, name, folder, profile, default_action, rules, env, devshell, devshell_attr, memory, budget_tokens, budget_cost, budget_minutes, daily_cost, max_tasks, merge, worktrees, checks, approver_prompt, reviewer_prompt) VALUES (${p.id}, ${p.name}, ${p.folder}, ${p.profile}, ${p.default_action}, ${std.json.encode(p.rules)}, ${std.json.encode(p.env)}, ${p.devshell}, ${p.devshell_attr}, ${p.memory}, ${p.budget.tokens}, ${p.budget.cost}, ${p.budget.minutes}, ${p.daily_cost}, ${p.max_tasks}, ${p.merge}, ${p.worktrees}, ${p.checks}, ${p.approver_prompt}, ${p.reviewer_prompt}) ON CONFLICT (id) DO UPDATE SET name = excluded.name, folder = excluded.folder, profile = excluded.profile, default_action = excluded.default_action, rules = excluded.rules, env = excluded.env, devshell = excluded.devshell, devshell_attr = excluded.devshell_attr, memory = excluded.memory, budget_tokens = excluded.budget_tokens, budget_cost = excluded.budget_cost, budget_minutes = excluded.budget_minutes, daily_cost = excluded.daily_cost, max_tasks = excluded.max_tasks, merge = excluded.merge, worktrees = excluded.worktrees, checks = excluded.checks, approver_prompt = excluded.approver_prompt, reviewer_prompt = excluded.reviewer_prompt")?
-    let _ = change(sql"UPDATE projects SET locking = ${std.json.encode(p.locking)}, kind = ${p.kind} WHERE id = ${p.id}")?
+    let _ = change(sql"UPDATE projects SET locking = ${std.json.encode(p.locking)}, kind = ${p.kind}, exclusive_worktrees = ${p.exclusive_worktrees} WHERE id = ${p.id}")?
+    let _ = change(sql"UPDATE worktrees SET exclusive = ${p.exclusive_worktrees} WHERE project = ${p.id} AND follows = 1")?
 }
 
 /// Forgets a project. Its folder, chats and memory stay.

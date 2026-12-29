@@ -8,7 +8,9 @@ said.setAttribute("role", "status");
 let project = null, adoptable = [], machines = [];
 const attempt = (f) => { said.textContent = ""; return worktrees.attempt(f); };
 const act = (what, more) => api(`/worktrees/${what}`, { project: project.id, ...more });
-const SHARING = [["", "Any number"], ["1", "One; others wait in the queue"]];
+// Without a choice of its own a worktree goes by its project.
+const sharing = () => ({ key: "exclusive", label: "Tasks at once", type: "select", options: [["", `As the project's settings say: ${project.exclusive_worktrees ? "one" : "any number"}`], ["any", "Any number"], ["1", "One; others wait in the queue"]] });
+const chosen = (word) => (word ? word === "1" : null);
 
 /** Where a worktree can be: only asked if there is a choice. */
 const placeField = () => (machines.length ? [{ key: "machine", label: "On", type: "select", options: [["", "The machine pleico runs on"], ...machines.map((m) => [m.name, m.here ? m.name : `${m.name} (away)`])] }] : []);
@@ -26,7 +28,7 @@ async function draw() {
     const row = el("div", "item"), text = el("div");
     const how = el("span", "", !w.machine ? w.standing : machines.some((m) => m.name === w.machine) ? "asking…" : `${w.machine} offers no folder for this project any more`), note = el("div", "note", `${w.branch}: `);
     if (w.machine) (standing[w.machine] ??= []).push(how);
-    note.append(how, ["", w.machine && `on ${w.machine}`, w.exclusive && "one task at a time", w.adopted && "adopted", w.merge, w.path].filter((x, i) => !i || x).join(" · "));
+    note.append(how, ["", w.machine && `on ${w.machine}`, `${w.exclusive ? "one task at a time" : "any number of tasks"}${w.follows ? ", as in every worktree of the project" : ""}`, w.adopted && "adopted", w.merge, w.path].filter((x, i) => !i || x).join(" · "));
     text.append(el("strong", "", w.name), note);
     const b = (label, f) => { const x = button(label, f); x.setAttribute("aria-label", `${label} worktree ${w.name}`); return x; };
     if (w.tasks.length) {
@@ -37,7 +39,7 @@ async function draw() {
     row.append(text,
       b("Changes", () => showDiff(`${w.branch}, compared with ${w.base}`, postDiff("/worktrees/diff", { project: project.id, name: w.name }))),
       b("Merge", () => merge(w)),
-      b(w.exclusive ? "Allow several tasks" : "One task at a time", () => attempt(async () => { await act("share", { name: w.name, exclusive: !w.exclusive }); await draw(); })),
+      b("Tasks at once…", () => editItem(`Tasks at once in ${w.name}`, [sharing()], { exclusive: w.follows ? "" : w.exclusive ? "1" : "any" }, async (out) => { await act("share", { name: w.name, exclusive: chosen(out.exclusive) }); await attempt(draw); })),
       sure(b("Remove"), () => attempt(() => remove(w, row, false))));
     return row;
   }));
@@ -60,8 +62,8 @@ async function draw() {
 }
 
 function merge(w) {
-  editItem(`Merge ${w.branch} into ${w.base}`, [{ key: "strategy", label: "How", type: "select", options: [["merge", "With a merge commit"], ["squash", "As one commit"], ["rebase", "Rebased, without a merge commit"]] }], { strategy: "merge" }, async ({ strategy }) => {
-    const { commit, waits } = await act("merge", { name: w.name, strategy });
+  editItem(`Merge ${w.branch} into ${w.base}`, [{ key: "strategy", label: "How", type: "select", options: [["merge", "With a merge commit"], ["squash", "As one commit"], ["rebase", "Rebased, without a merge commit"]] }, { key: "message", label: "Message of the commit", type: "textarea", rows: 3, hint: `Empty: Merge ${w.branch}. Rebased commits keep their own` }], { strategy: "merge", message: "" }, async ({ strategy, message }) => {
+    const { commit, waits } = await act("merge", { name: w.name, strategy, message });
     await attempt(draw);
     said.textContent = waits ? w.machine ? `${w.machine} merges it as soon as it can. What comes of it is shown here.` : `Not merged yet, because ${waits}. It is merged as soon as that is free, within an hour.` : `Merged ${w.branch} into ${w.base} as ${commit}.`;
   });
@@ -83,19 +85,19 @@ async function remove(w, row, force) {
 }
 
 const place = (a) => `${a.machine}:${a.path}`;
-const add = (out) => act("add", { ...out, exclusive: out.exclusive === "1" }).then(() => attempt(draw));
+const add = (out) => act("add", { ...out, exclusive: chosen(out.exclusive) }).then(() => attempt(draw));
 
 const newOne = () => editItem("New worktree", [
   { key: "name", label: "Name", required: true, hint: "Lowercase letters, digits and dashes" },
   { key: "branch", label: "Branch", hint: "Empty: as the name. Made if there is none" },
   ...placeField(),
   { key: "base", label: "Merged into", hint: "Empty: the branch the project's folder is on" },
-  { key: "exclusive", label: "Tasks at once", type: "select", options: SHARING },
+  sharing(),
 ], { name: "", branch: "", base: "", exclusive: "", machine: "" }, add);
 const adoptOne = () => editItem("Adopt a worktree", [
   { key: "path", label: "Worktree", type: "select", options: adoptable.map((a) => [place(a), `${a.branch}: ${a.path}${a.machine && ` on ${a.machine}`}`]) },
   { key: "name", label: "Name", required: true, hint: "Lowercase letters, digits and dashes" },
   { key: "base", label: "Merged into", hint: "Empty: the branch the project's folder is on" },
-  { key: "exclusive", label: "Tasks at once", type: "select", options: SHARING },
+  sharing(),
 ], { path: place(adoptable[0]), name: "", base: "", exclusive: "" }, (out) => { const a = adoptable.find((x) => place(x) === out.path); return add({ ...out, path: a.path, machine: a.machine }); });
 export const worktrees = panel((_, p) => { project = p; said.textContent = ""; return draw(); });
