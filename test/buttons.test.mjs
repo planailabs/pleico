@@ -70,7 +70,7 @@ test("the service worker shows buttons, presses them, and says what came of it",
   const done = await w.click(n, "button-1");
   assert.deepEqual([calls[0].to, calls[0].method, calls[0].credentials, calls[0].headers["x-pleico"], JSON.parse(calls[0].body)], ["/api/notifications/press", "POST", "omit", "1", { token: "bb" }]);
   // What it shows takes the first one's place, and has no tokens.
-  assert.deepEqual([done.title, done.body, done.tag, JSON.stringify(done.data)], ["Allowed once.", "Work waits", "pleico-7", '{"task":"c1"}']);
+  assert.deepEqual([done.title, done.body, done.tag, JSON.stringify(done.data)], ["Allowed once.", "Work waits", "pleico-task-c1", '{"task":"c1"}']);
   for (const [reply, why] of [[() => Response.json({ error: "no longer works" }, { status: 410 }), /no longer works/], [() => new Response("<html>"), /no usable answer/], [() => { throw new TypeError("offline"); }, /can't be reached/]]) {
     answer = reply;
     const r = await w.click(n, "button-0");
