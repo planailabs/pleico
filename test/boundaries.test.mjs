@@ -42,6 +42,55 @@ test("what a task must not do", { concurrency: true }, async (t) => {
       assert.deepEqual((await s.get("/api/access")).tokens, []);
     }),
 
+    t.test("write without asking what runs by itself or tells agents what to do", async () => {
+      const w = (p) => use("write_file", { path: p, content: "x" });
+      const guarded = ["AGENTS.md", "in/ci.yml", "sub/.Envrc", "bare/hooks/post-checkout", "to-agents", "deep/new", "out/new", "../beside"];
+      const s = await setup(plan(w("src/new/a.txt"), use("edit_file", { path: "src/new/a.txt", old_text: "x", new_text: "PLEICO_DATA" }), ...guarded.map(w), w("hook"), w("chain")));
+      for (const d of [".github", "bare/hooks", ".git/hooks"]) mkdirSync(s.file(d), { recursive: true });
+      writeFileSync(s.file("bare/HEAD"), "ref: refs/heads/main");
+      // Links to what is there, to what isn't yet, and to a folder that isn't.
+      for (const [to, at] of [[".github", "in"], ["sub/../CLAUDE.md", "to-agents"], [".claude", "deep"], ["../elsewhere", "out"], [".git/hooks/post-commit", "hook"], ["hook", "chain"]]) symlinkSync(to, s.file(at));
+      const id = await s.task("go");
+      for (const n of [1, 2]) { const e = await asked(s, id, n); assert.match(e.text, /how git works/); await deny(s, id, e); }
+      await s.ends(id);
+      assert.equal(s.read("src/new/a.txt"), "PLEICO_DATA");
+      assert.deepEqual(reviews(s).map((r) => /"path":"([^"]+)"/.exec(r)[1]), guarded);
+      assert.ok(!existsSync(s.file(".git/hooks/post-commit")));
+      // Where a link leads is said, also if nothing is there yet.
+      assert.match(reviews(s).at(-2), /<outside_the_workspace>"[^"]*\/elsewhere\/new"/);
+    }),
+
+    t.test("write freely where a project's rules or the user's choice say otherwise, or without a project's folder", async () => {
+      const w = use("write_file", { path: "src/a", content: "x" });
+      const s = await setup(plan(w), { rules: [{ action: "deny", tool: "write_file", target: "src/*" }] });
+      let id = await s.task("go");
+      await s.ends(id);
+      assert.match((await s.results(id))[0], /A rule of this project denies it/);
+      for (const more of [{ rules: [{ action: "ask", tool: "*_file" }] }, { default_action: "ask" }]) {
+        await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", rules: [], ...more });
+        id = await s.task("go");
+        await deny(s, id, await asked(s, id));
+        await s.ends(id);
+      }
+      await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", default_action: "deny" });
+      id = await s.task("go");
+      await s.ends(id);
+      assert.match((await s.results(id))[0], /denies what no rule allows/);
+      assert.equal(reviews(s).length, 0);
+      // The home folder is nobody's project.
+      id = (await s.post("/api/chats", { workspace: s.root, prompt: "go" })).id;
+      await s.ends(id);
+      assert.equal(reviews(s).length, 1);
+      assert.ok(!existsSync(s.file("src")));
+      // Who only reads or plans has no tool for it.
+      for (const kind of ["explore", "review", "planner", "map"]) {
+        id = await s.task("go", { kind });
+        const r = await wait("its result", async () => (await s.results(id))[0]);
+        assert.match(r, /There is no tool called write_file/);
+      }
+      assert.ok(!existsSync(s.file("src")));
+    }),
+
     t.test("read pleico's keys from a workspace around them", async () => {
       const s = await setup(plan(use("read_file", { path: "state/pleico.db" }), use("search", { path: ".", pattern: "." }), use("read_file", { path: "work/plain" })));
       writeFileSync(s.file("plain"), "nothing special");

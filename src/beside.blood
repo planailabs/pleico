@@ -187,14 +187,13 @@ fn forget_aside(chat: str, call: str) needs { World } fails { std.sys.IoError } 
     for f in ["pid", "child", "out", "log", "lock"] { forget(run_file(a.id, f))? }
 }
 
-/// Ends all that run for a task.
+/// Ends all that run for a task. Their rows stay until the calls have a result, and say that they had begun.
 fn kill_asides(chat: str) needs { World } fails { std.sys.IoError } {
     for a in rows<Aside>(sql"SELECT * FROM asides WHERE task = $chat")? {
         if a.answer.is_none() && a.lives() {
             kill_noted(run_file(a.id, "pid"))?
             kill_noted(run_file(a.id, "child"))?
         }
-        forget_aside(chat, a.call)?
     }
 }
 

@@ -15,12 +15,12 @@ test("Anthropic and the page", { concurrency: true }, async (t) => {
       const p = await fakeProvider((body) => {
         if (isReview(body)) return verdict("allow");
         const last = body.messages.at(-1).content.at(-1);
-        return last.type === "tool_result" ? anthropic({ text: "All done." }) : anthropic({ thinking: "hmm", text: "Writing ü.", tool: { name: "write_file", input: { path: "a/b.txt", content: "hello \"ü\"\n" } } });
+        return last.type === "tool_result" ? anthropic({ text: "All done." }) : anthropic({ thinking: "hmm", text: "Writing ü.", tool: { name: "write_file", input: { path: ".github/b.txt", content: "hello \"ü\"\n" } } });
       });
       const s = await start({ ANTHROPIC_BASE_URL: p.url });
       await s.say("write the file");
       const events = await s.idle();
-      assert.equal(readFileSync(path.join(s.workspace, "a/b.txt"), "utf8"), "hello \"ü\"\n");
+      assert.equal(readFileSync(path.join(s.workspace, ".github/b.txt"), "utf8"), "hello \"ü\"\n");
       assert.deepEqual(events.map((e) => e.kind), ["user", "assistant", "approval", "tool_result", "assistant"]);
       assert.equal(events[1].text, "Writing ü.");
       const [first, review, second] = p.requests;
@@ -29,7 +29,7 @@ test("Anthropic and the page", { concurrency: true }, async (t) => {
       assert.deepEqual(second.body.messages.slice(0, first.body.messages.length), first.body.messages);
       assert.deepEqual([second.body.system, second.body.tools], [first.body.system, first.body.tools]);
       assert.deepEqual(second.body.messages[1].content[0], { type: "thinking", thinking: "hmm", signature: "SIG" });
-      assert.deepEqual(second.body.messages[1].content[2].input, { path: "a/b.txt", content: "hello \"ü\"\n" });
+      assert.deepEqual(second.body.messages[1].content[2].input, { path: ".github/b.txt", content: "hello \"ü\"\n" });
       assert.equal(second.body.messages[2].content[0].tool_use_id, "toolu_1");
     }),
 

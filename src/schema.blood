@@ -687,6 +687,24 @@ test "kinds that may search may find files after an update, and nothing else cha
     }
 }
 
+test "kinds with the shell may follow a background job after an update, and nothing else changes" {
+    provide { std.sys.Host, Lite, Store(":memory:") } {
+        migrate()?
+        let c = default_config()
+        for k in mut c.kinds { k.tools.retain({ t => !t.starts_with("job_") || t == "job_wait" }) }
+        for undo in [sql"DROP TABLE asides", sql"ALTER TABLE mcp_tools DROP COLUMN reads", sql"ALTER TABLE tasks DROP COLUMN result_limit"] { let _ = change(undo)? }
+        save_config(c)?
+        sql.exec_script(ASIDES)?
+        let now = read_config()?
+        for k in now.kinds {
+            for t in ["job_list", "job_output", "job_wait", "job_input", "job_kill"] { assert k.tools.contains(t) == k.tools.contains("shell") }
+            assert k.tools.is_empty() || k.tools[0] == "read_file"
+        }
+        for k in mut now.kinds { k.tools.retain({ t => !t.starts_with("job_") || t == "job_wait" }) }
+        assert std.json.encode(now) == std.json.encode(c)
+    }
+}
+
 test "the schema applies, twice without harm, and guards what belongs together" {
     provide { std.sys.Host, Lite, Store(":memory:") } {
         migrate()?

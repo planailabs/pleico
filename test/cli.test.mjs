@@ -326,7 +326,8 @@ test("with a server", { concurrency: true }, async (t) => {
       const shown = await s.no(["task", "allow", id], /repeat the command with --yes/, 3);
       assert.match(shown.out, /touch allowed/);
       assert.ok(!existsSync(path.join(s.workspace, "allowed")));
-      await s.ok(["task", "allow", id, "--yes"]);
+      await s.ok(["task", "allow", id, "well then", "--yes"]);
+      await wait("the comment", async () => /The user allowed this and says: well then/.test(await s.ok(["task", "transcript", id])));
       await wait("the second call", async () => (await s.json("task", "show", id)).requests[0]?.input.includes("touch denied"));
       const { requests: [r] } = await s.json("task", "show", id);
       await s.ok(["task", "deny", id, "not today", "--request", r.id]);

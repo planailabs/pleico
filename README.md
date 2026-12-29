@@ -11,7 +11,7 @@ A binary from `blood build` works too when started in this checkout, once you ha
 
 Run from this checkout, the agent works on its own source by default. For the Claude subscription, install Claude Code 2.1.327 or newer and log in with `claude`, or set `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`. It is meant for your own use only: Anthropic doesn't allow offering a claude.ai login to others without approval.
 
-A reviewer model approves safe tool calls and asks you about the rest. It is a convenience, not a sandbox: approved commands run with your full permissions. Turn it off in Settings to approve every call yourself.
+Tasks change files in their own folder freely, but for a few that run by themselves or instruct agents, such as `.github` or `AGENTS.md`. For everything else a reviewer model approves safe tool calls and asks you about the rest. It is a convenience, not a sandbox: approved commands run with your full permissions. Turn it off in Settings to approve those calls yourself, or have a project ask about everything that no rule covers.
 
 To have it always running, make it a systemd user unit, `~/.config/systemd/user/pleico.service`:
 
@@ -65,6 +65,7 @@ pleico graph mermaid web --depth 2 > system.mmd
 
 Every chat is a task. You can write to it while it works, and it reads your message before its next step.
 
+- **Side by side:** calls that only look or wait (searches, waiting for subtasks, MCP tools marked read-only) run at the same time.
 - **Subtasks:** the agent can hand work to subtasks, which report back to it. The approver judges their calls by what *you* asked for.
 - **Planner:** for larger work. It splits what you want into goals with checks, you agree, and workers reach them in branches of their own. pleico runs the checks itself, before the work and after it, and only they make a goal proven. The report begins with what was not reached.
 - **Ideas:** say what you have in mind, typed or into the **recorder**, which has nothing but a microphone (or, with "Type instead", a text field), and an agent writes it down, finds what is like it, clears up contradictions, asks little, and makes components of it: pieces of work with priorities and dependencies, on which you start a task or a planner.
@@ -134,7 +135,8 @@ Under **Settings** you define providers (Anthropic, OpenAI, a Claude subscriptio
 - **Default:** "Set as default" at a provider or profile in the settings, or in a project's settings for that project alone.
 - **Thinking** is shown folded above each answer, as far as the provider gives it out, and goes back to the same model as it wants it.
 - **Fallback:** when a profile's provider fails or is out of credit, another profile takes over for the rest of the turn. A request the provider rejects as wrong is not sent elsewhere. When a limit on use is reached and there is no fallback, the task waits in the queue until the limit ends and goes on by itself; "Start now" tries at once.
-- **Escalation:** a chat moves to a stronger profile for good, when the model asks for it or after a number of failed tool calls in a row.
+- **Escalation:** a chat moves to a stronger profile for good, when the model asks for it, for a certain one if it likes, or after a number of failed tool calls in a row.
+- **Long results** are cut for the model, which reads the rest if it needs it. Each profile can say what is long.
 - **Roles:** the approver and compaction can have profiles of their own.
 - **Kinds of work** give a chat instructions, a profile and a limited set of tools. `explore`, `review`, `code` and `research` are there from the start. The limit is on tools: a kind that has the shell can still change files with it. Which one a task gets that names none is in the settings, by where the task comes from, and in its project.
 

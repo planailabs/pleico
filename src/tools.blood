@@ -428,27 +428,12 @@ pub fn full_path(workspace: str, path: str) -> str {
 /// Where a path really leads, following links, also those to something that isn't there yet: whoever
 /// writes to such a link makes it.
 pub fn real_path(path: str) -> str needs { std.sys.Fs } {
-    let links: u64 = 100
-    follow_path(path, mut links)
-}
-
-fn follow_path(path: str, mut links: u64) -> str needs { std.sys.Fs } {
     if (try std.sys.Fs.resolve(path)) is .Ok(p) { return p.clone() }
     let up = std.path.parent(path) catch { _ => return path.clone() }
     if up == path { return path.clone() }
     let name = path[up.len()..path.len()]
     let rest = if name.starts_with("/") { name[1..name.len()].clone() } else { name.clone() }
-    let real = follow_path(up, mut links)
-    let to = std.sys.Fs.read_link(path) catch { _ => return std.path.join(real, rest) }
-    if links == 0 { return std.path.join(real, rest) }
-    links -= 1
-    // Step by step, because after a link `..` is the folder above where that leads.
-    let at = if to.starts_with("/") { "/" } else { real }
-    for part in to.split("/") {
-        if part.is_empty() || part == "." { continue }
-        at = if part == ".." { std.path.parent(at) ?? "/" } else { follow_path(std.path.join(at, part), mut links) }
-    }
-    at
+    std.path.join(real_path(up), rest)
 }
 
 pub fn is_inside(dir: str, path: str) -> bool needs { std.sys.Fs } {
