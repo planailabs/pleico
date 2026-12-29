@@ -103,6 +103,21 @@ A task with `machine` works with the files and commands of another machine (`mac
 - **A machine's token** is good for `/machine/next` and `/machine/answer`, for its own calls and tasks. What it reports unasked is never in the user's name.
 - **Secrets** are sent only if the checkout says so, and are encrypted there as here. What comes back is masked on the server.
 
+## The map of a system
+
+A graph for each project (`catalog*.blood`): entries in a hierarchy, edges, and types that say what each may have. `skills/pleico-graph` has what it is for its user. Nothing marks an entry as outdated and nothing updates it by itself; the user decided so.
+
+- **Everybody writes the same map,** at the same time. So a write names what it changes and leaves the rest, is checked against the graph as it is inside one immediate transaction, and happens as a whole or not at all. `change_entries` is the only way, also for undoing and importing. It collects everything that is wrong, because an agent that writes a hundred entries should hear of all mistakes at once.
+- **What is checked** is the state after the write, not each step, so the order within it doesn't matter. Only what is written is checked against the types: a new version of pleico may bring stricter ones, and old entries must not stop anybody from writing others.
+- **Triggers keep what was there** (`graph_changes`), as part of the project's newest write, so nothing can change a row without that. An undo is a write like any other and can be undone. A whole write is only taken back if nothing in it has changed since.
+- **Types** come from `STARTER` in the code, and a project stores its differences as a JSON merge patch, in which null says that something was taken away. So new versions improve them for everybody.
+- **Contains is no edge** but the parent, or there would be two hierarchies.
+- **Approval:** a task's own project's map is free to read and write. Another's goes by the rules and the approver, like its conversations; `graph_scope` says which, for both the decision and the tool. What a task writes is masked first, because others read it.
+- **Whose words:** what is in a map was mostly written by agents. A mapping task's prompt (`start_map`) names a key, which can't say anything, and never a title.
+- **The kind `map`** is in the code (`map_kind`) and not in the configuration, so it gets better with pleico. It has no shell and can't write files; `task_spawn` gives its subtasks the same kind.
+- **Diagrams** (`catalog_mermaid.blood`): Mermaid has no safe way to quote, so in a label only letters, digits and a few signs are written as they are, and all else as numbers (`mermaid_text`). Ids are made from keys, with a prefix, because words like `end` mean something. A test has the real Mermaid read the worst names. What lies deeper than a diagram goes is drawn as what it is in, with its edges; that is what keeps one of a large map readable.
+- **Sizes:** answers have pages, diagrams a most of entries and then less depth, and a write 500 things. The whole map is read for each call, which takes milliseconds with the 5000 entries it can have at most.
+
 ## State machines of the user's
 
 A kind of work may name a **state machine** (`states.blood`, `claude-service/states.mjs`): a function in JavaScript that is called before every request and says how the task goes on. `skills/pleico-state-machines` has what it gets and returns. It is a function and not a table of states and events, because what matters is mostly in the conversation, and a function can just look.
@@ -212,8 +227,9 @@ The command line (`access_cli*.blood`) works on the database and calls what the 
 
 ## The page
 
-`web/` is plain ES modules without a build step. Text is set as `textContent`, or goes through `markdown()` in `markdown.js`, the only place that makes HTML of it: raw HTML stays text, links only lead to the web, and pictures aren't loaded, because their address could carry something out. `markdown-it.js` is that library, unchanged, and so are `xterm.js`, `xterm-fit.js` and `xterm.css`, which are only loaded for a terminal. xterm.js writes styles of its own, which the page's policy allows; scripts still come only from `web/`.
+`web/` is plain ES modules without a build step. Text is set as `textContent`, or goes through `markdown()` in `markdown.js`, the only place that makes HTML of it: raw HTML stays text, links only lead to the web, and pictures aren't loaded, because their address could carry something out. The pictures of a map are the one other thing that is made from text; see below. `markdown-it.js` is that library, unchanged, and so are `xterm.js`, `xterm-fit.js` and `xterm.css`, which are only loaded for a terminal. xterm.js writes styles of its own, which the page's policy allows; scripts still come only from `web/`.
 
+- **The picture of a map** (`graph.js`) is drawn by Mermaid, `mermaid.js`: only its flowcharts, bundled as its first lines say, 700 kB, and loaded only for this. It works under the page's policy, because it neither evaluates code nor loads anything. It is safe without `markdown()` because its SVG never becomes HTML: `drawing` reads it as XML and refuses it if anything but shapes and text is in it, or an attribute that could run, load or lead somewhere. That comes after the names are written as plain text, and after Mermaid's own `strict` level without HTML labels; clicks are the page's, by the ids the server gave. A ```mermaid block in markdown stays text.
 - `core.js` has the router: `addPage(name, draw)` draws `#/name/...` into `#page`, and `panel(draw)` makes a part that can be on any page. What a page leaves running stops when it is no longer shown (`keep`).
 - A task's page (`task.js`) asks for new events since the last; what waits for the user is pinned on top and moves into the conversation once it is settled. Going to another page and back keeps the page with its draft.
 - **Contexts on a task's page:** everything in the conversation knows its context, and choosing one only hides the rest, so what comes later or moves (a settled question) finds its place whatever is shown. What is in view, the state and its profile are kept for each context while the events come in (`follow` in `task.js`), by the same rules as `frame_until`; the facts on top are those of the context the task is in.

@@ -307,6 +307,9 @@ fn change_entries(project: str, by: str, v: std.json.Value, how: WriteHow) -> Gr
     let p = Problems {}
     if !v.is_object() { fail Fault { message: "a write is an object with nodes, edges and remove" } }
     strange(v, ["nodes", "edges", "remove"], "", mut p)
+    let size: u64 = 0
+    for part in members(v) { size += elements(part.1).len() }
+    if !how.large && size > MOST_AT_ONCE { fail Fault { message: "more than $MOST_AT_ONCE things in one write; split it, with parents and the ends of edges first" } }
     let types = types_of(project)?
     let old = draft_of(read_nodes(project)?, read_edges(project)?)
     let d = old.clone()
@@ -413,7 +416,6 @@ fn change_entries(project: str, by: str, v: std.json.Value, how: WriteHow) -> Gr
         edge_said.insert(name.clone(), at.clone())
         new_edges.push((name, at))
     }
-    if !how.large && given.len() + links.len() + away.len() > MOST_AT_ONCE { p.add("", "more than $MOST_AT_ONCE things in one write; split it") }
 
     // Now the whole of it: nothing may be left hanging.
     for k in gone.items() { let _ = d.node_at.remove(k) }
@@ -425,7 +427,7 @@ fn change_entries(project: str, by: str, v: std.json.Value, how: WriteHow) -> Gr
     for k in gone.items() {
         if with_all.contains(k) { continue }
         let left = (below.lookup(k) ?? []).filter({ c => !gone.contains(c) })
-        if !left.is_empty() { p.add("remove $k", "${left.len()} entries are in it (${some_of(left)}); remove or move them as well, or say {\"key\": ${js(k)}, \"all\": true} to remove all that is in it with every edge") }
+        if !left.is_empty() { p.add("remove $k", "${if left.len() == 1 { "1 entry is" } else { "${left.len()} entries are" }} in it (${some_of(left)}); remove or move them as well, or say {\"key\": ${js(k)}, \"all\": true} to remove all that is in it with every edge") }
     }
     let hanging: std.Map<str, Vec<str>> = std.Map.new()
     for name in d.edge_at.keys() {
@@ -451,7 +453,7 @@ fn change_entries(project: str, by: str, v: std.json.Value, how: WriteHow) -> Gr
     }
     for k in hanging.keys() {
         let list = hanging.lookup(k) ?? []
-        p.add("remove $k", "it has ${list.len()} edges (${some_of(list)}); remove them as well, or say {\"key\": ${js(k)}, \"all\": true}")
+        p.add("remove $k", "it has ${counted(list.len(), "edge", "edges")} (${some_of(list)}); remove that as well, or say {\"key\": ${js(k)}, \"all\": true}")
     }
     if d.node_at.len() > MOST_NODES { p.add("", "a map can have $MOST_NODES entries at most") }
     if d.edge_at.len() > MOST_EDGES { p.add("", "a map can have $MOST_EDGES edges at most") }
@@ -489,6 +491,9 @@ fn change_entries(project: str, by: str, v: std.json.Value, how: WriteHow) -> Gr
     }
     out
 }
+
+/// `1 entry`, `2 entries`
+fn counted(n: u64, one: str, many: str) -> str { "$n ${if n == 1 { one } else { many }}" }
 
 fn some_of(list: Vec<str>) -> str { "${std.text.join(list.slice(0, std.num.min(list.len(), 5)), "; ")}${if list.len() > 5 { "; ..." } else { "" }}" }
 
@@ -800,9 +805,9 @@ test "a write is checked as a whole, says all that is wrong, and changes nothing
         assert problem(r#"{"nodes":[{"key":"web","type":"table"}]}"#).contains("the edge web calls api: calls can't start at a table")
         // Removing says what is in it, and what leads there.
         let kept = problem(r#"{"remove":["api"]}"#)
-        assert kept.contains("1 entries are in it (api.auth)") && kept.contains("it has 1 edges (web calls api)")
+        assert kept.contains("1 entry is in it (api.auth)") && kept.contains("it has 1 edge (web calls api)")
         assert problem(r#"{"remove":[{"key":"api","all":true}],"nodes":[{"key":"api.auth","title":"A"}]}"#).contains("written and removed at once")
-        assert problem(r#"{"remove":["api"],"nodes":[{"key":"api.auth","parent":""}],"edges":[]}"#).contains("it has 1 edges")
+        assert problem(r#"{"remove":["api"],"nodes":[{"key":"api.auth","parent":""}],"edges":[]}"#).contains("it has 1 edge")
         assert problem(r#"{"remove":[{"key":"api","all":true}]}"#) == "Write 4: 3 removed."
         // Undone, it is all there again; and that can be undone as well.
         assert undo_graph("p", "", 4, 0)?.added == 3 && read_nodes("p")?.len() == 4 && read_edges("p")?[0].label == "JSON"
@@ -812,6 +817,20 @@ test "a write is checked as a whole, says all that is wrong, and changes nothing
         // A project goes with its map, and nothing of that is in the way.
         let _ = change(sql"DELETE FROM projects WHERE id = 'p'")?
         for t in ["graph_nodes", "graph_edges", "graph_writes", "graph_changes"] { assert number_of(sql"SELECT count(*) AS value FROM ${sql.ident(t)}")? == 0 }
+    }
+}
+
+test "kinds of work that may search may use the map after an update, and nothing else changes" {
+    provide { std.sys.Host, Lite, Store(":memory:") } {
+        migrate()?
+        let c = default_config()
+        for k in mut c.kinds { k.tools.retain({ t => t != "graph_*" }) }
+        save_config(c)?
+        sql.exec_script(GRAPH[GRAPH.find("UPDATE settings") ?? 0..GRAPH.len()].clone())?
+        let now = read_config()?
+        for k in now.kinds { assert k.tools.contains("graph_*") == k.tools.contains("search") }
+        for k in mut now.kinds { k.tools.retain({ t => t != "graph_*" }) }
+        assert std.json.encode(now) == std.json.encode(c)
     }
 }
 

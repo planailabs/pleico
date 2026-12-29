@@ -148,7 +148,7 @@ fn read_graph(project: str, input: str, own: std.json.Value) -> str needs { Worl
     if !words.trim().is_empty() || !type.is_empty() {
         let found = search_graph(v, words, type, node)?
         if found.is_empty() { return "Nothing fits. Try fewer words, or others." }
-        return "${found.len()} entries:\n${graph_page(found.map({ n => "${node_line(n)}${if n.parent.is_empty() { "" } else { " (in ${n.parent})" }}" }), page)}"
+        return "${counted(found.len(), "entry", "entries")}:\n${graph_page(found.map({ n => "${node_line(n)}${if n.parent.is_empty() { "" } else { " (in ${n.parent})" }}" }), page)}"
     }
     if node.is_empty() { tree_text(v, std.num.max(depth, 1), page) } else { node_text(v, node, depth, around, only, page)? }
 }

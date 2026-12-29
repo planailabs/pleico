@@ -85,7 +85,7 @@ fn tree_text(v: GraphView, depth: u64, page: u64) -> str {
     if v.nodes.is_empty() { return "This project has no map of its system yet. graph_write adds to it; a subtask of the kind map draws all of it." }
     let lines: Vec<str> = []
     tree_lines(v, "", depth, 0, mut lines)
-    "${v.nodes.len()} entries (${counts_of(v.nodes)}) and ${v.edges.len()} edges. To a depth of $depth:\n${graph_page(lines, page)}"
+    "${counted(v.nodes.len(), "entry", "entries")} (${counts_of(v.nodes)}) and ${counted(v.edges.len(), "edge", "edges")}. To a depth of $depth:\n${graph_page(lines, page)}"
 }
 
 fn edge_line(v: GraphView, e: GraphEdge, own: str) -> str {

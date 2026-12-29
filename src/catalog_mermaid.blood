@@ -110,7 +110,7 @@ fn draw_graph(v: GraphView, types: GraphTypes, ask: GraphAsk) -> GraphPicture fa
     // The part itself first, so that what is cut is what is around it.
     for near in [true, false] { for n in v.nodes { if part.shown.contains(n.key) && ((part.dist.lookup(n.key) ?? 1) == 0) == near { order.push(n.key.clone()) } } }
     if order.len() > ask.most {
-        notes.push("${order.len() - ask.most} more entries are left out")
+        notes.push("Left out: ${counted(order.len() - ask.most, "more entry", "more entries")}")
         order.truncate(ask.most)
     }
     let shown: std.Set<str> = std.Set.new()
@@ -157,7 +157,7 @@ fn draw_graph(v: GraphView, types: GraphTypes, ask: GraphAsk) -> GraphPicture fa
         arrows.insert(between, list)
     }
     for a in arrows.keys() { out.push("  ${a.replace("@", "\"${mermaid_text(std.text.join(arrows.lookup(a) ?? [], ", "))}\"")}\n") }
-    if hidden > 0 { notes.push("$hidden edges between an entry and what is in it, or inside one box, are not drawn") }
+    if hidden > 0 { notes.push("Not drawn: ${counted(hidden, "edge", "edges")} between an entry and what is in it, or inside one box") }
     if order.is_empty() { notes.push("There is nothing to draw yet") }
     GraphPicture { text: out, ids: named, note: if notes.is_empty() { "" } else { "${std.text.join(notes, ". ")}." } }
 }
@@ -217,7 +217,7 @@ test "the hierarchy is nested, and what is too deep is drawn as what it is in" {
     // With too much to show, it is less deep, and says so.
     let few = draw_graph(v, types, GraphAsk { depth: 3, most: 3 })?
     assert few.ids.len() == 3 && few.note.contains("depth of 1")
-    assert draw_graph(v, types, GraphAsk { most: 2 })?.note.contains("1 more entries are left out")
+    assert draw_graph(v, types, GraphAsk { most: 2 })?.note.contains("Left out: 1 more entry")
     let wrong: Option<GraphPicture> = try draw_graph(v, types, GraphAsk { root: "gone" })
     assert wrong.is_none()
 }

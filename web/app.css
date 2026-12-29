@@ -187,3 +187,40 @@ dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
 .goal.dropped { opacity: .75; }
 .criteria { padding-left: 20px; }
 .criteria li { margin-bottom: 8px; }
+/* The map of a system: a list beside a picture, or one of them on a narrow page. */
+.map-grid { display: grid; grid-template-columns: 300px 1fr; gap: 16px; margin-top: 10px; align-items: start; }
+.map-side, .map-picture { min-width: 0; }
+.map-side > input, .map-side > select { display: block; width: 100%; margin-bottom: 8px; }
+.map-tree { max-height: 620px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 6px; }
+.map-tree ul { list-style: none; margin: 0; padding: 0; }
+.map-tree ul ul { padding-left: 16px; }
+.map-row { display: flex; align-items: baseline; }
+.map-row button { border: 0; padding: 3px 5px; }
+.map-fold { flex: none; width: 24px; text-align: center; }
+.map-name { flex: 1; min-width: 0; text-align: left; overflow-wrap: anywhere; background: none; }
+.map-name:hover, .map-name[aria-current] { background: var(--panel); }
+.map-name[aria-current] { box-shadow: inset 3px 0 var(--accent); }
+.map-where { padding-left: 29px; margin-top: -4px; }
+.crumbs button, .map-links .link { border: 0; background: none; padding: 1px 4px; color: var(--accent); text-align: left; overflow-wrap: anywhere; }
+.crumbs button[aria-current] { color: var(--text); font-weight: 600; }
+.map-controls { margin: 6px 0 8px; }
+.map-canvas { overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 12px; resize: vertical;
+  --mermaid-mainBkg: var(--panel); --mermaid-nodeBorder: var(--dim); --mermaid-nodeTextColor: var(--text); --mermaid-lineColor: var(--dim); --mermaid-background: var(--bg); --mermaid-edgeLabelBackground: var(--bg);
+  --mermaid-clusterBkg: transparent; --mermaid-clusterBorder: var(--line); --mermaid-titleColor: var(--text); --mermaid-textColor: var(--text); }
+.map-canvas svg { display: block; }
+.map-canvas .clickable { cursor: pointer; }
+.map-canvas .chosen > :is(rect, path, polygon, circle), .map-canvas .chosen > g > :is(rect, path, polygon) { stroke: var(--accent) !important; stroke-width: 3px !important; }
+.map-links { margin: 0 0 12px; padding-left: 18px; overflow-wrap: anywhere; }
+.map-links .small { padding: 0 8px; font-size: 13.5px; }
+.map-entry h3 { margin: 12px 0 4px; }
+.map-entry table { width: auto; margin-bottom: 10px; }
+.map-change { white-space: pre-wrap; overflow-wrap: anywhere; }
+.map-change del { color: var(--bad); }
+.map-change ins { text-decoration: none; font-weight: 600; }
+.map-switch { display: none; }
+@media (max-width: 720px) {
+  .map-grid { grid-template-columns: minmax(0, 1fr); }
+  .map-switch { display: flex; margin-top: 10px; }
+  .map-grid[data-shows=tree] > .map-picture, .map-grid[data-shows=picture] > .map-side { display: none; }
+  .map-tree { max-height: 60dvh; }
+}
