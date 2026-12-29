@@ -206,7 +206,7 @@ fn ask_for(chat: str, stand_in: str, every_tool: bool) -> Ask needs { World } fa
     if meta.origin == COLLECTOR { for t in ideas_tools() { tools.push(t.clone()) } }
     if frame.offered is .Some(only) { if !every_tool { tools.retain({ t => fits_any(only, t.name) }) } }
     // For whoever cuts a long result, also on another machine.
-    set_task(chat, sql"result_limit = ${profile.result_limit}")?
+    let _ = change(sql"UPDATE tasks SET result_limit = ${profile.result_limit} WHERE id = $chat AND result_limit <> ${profile.result_limit}")?
     if frame.system is .Some(s) { kind.prompt = s.clone() }
     let system = if frame.base { system_prompt(source_dir(), kind) } else { kind.prompt.clone() }
     Ask { config, profile, project, chat: chat.clone(), system, tools, live: true, frame }
