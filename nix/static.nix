@@ -78,6 +78,9 @@ let
         mkdir -p $HOME
         cp -r ${bloodDeps} $BLOOD_PKG_CACHE
         chmod -R u+w,go= $BLOOD_PKG_CACHE
+        # Which version it is, see version.nix.
+        sed -i 's/^const STAMP: str = ""$/const STAMP: str = "${import ./version.nix { inherit lib; }}"/' src/version.blood
+        grep -q 'STAMP: str = "0' src/version.blood
         blood --frozen build pleico.main --target ${target.blood} -o pleico
         runHook postBuild
       '';
@@ -111,5 +114,6 @@ files // {
     ${lib.concatStrings (lib.mapAttrsToList (name: file: "cp ${file}/bin/pleico $out/${name}\n") files)}
     cd $out
     sha256sum pleico-* > SHA256SUMS
+    echo ${import ./version.nix { inherit lib; }} > VERSION
   '';
 }

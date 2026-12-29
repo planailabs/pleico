@@ -22,6 +22,16 @@ enum LocalCli {
     Status,
     @cli.Command(help: "Take calls until stopped")
     Serve,
+    @cli.Command(help: "Have the system start it, and keep it running, as a service of yours")
+    Install,
+    @cli.Command(help: "Remove the service. Folders, limits and the token stay")
+    Uninstall { @cli.Command(help: "Remove these settings as well") forget: bool },
+    @cli.Command(help: "Stop taking calls until it is started again, at the next login or with `install`. Running commands go on")
+    Stop,
+    @cli.Command(help: "Take the server's version of this program, unless this one is from Nix. If the new one doesn't work, the old one comes back")
+    Update,
+    @cli.Command(help: "Try whether this program works here; `update` starts this")
+    Smoke,
     @cli.Command(help: "Do one call; `serve` starts this")
     Call { @cli.Command(positional: true, help: "Its id") id: str },
     @cli.Command(help: "Send a job's output for as long as somebody watches; `serve` starts this")
@@ -238,14 +248,14 @@ fn call_main(id: str) -> u8 needs { World } fails { Fault, std.sys.IoError } {
     0
 }
 
-fn asks_of(c: LocalConfig, wait: bool) -> MachineAsks needs { World } fails { std.sys.IoError } {
-    MachineAsks { version: VERSION.clone(), system: system_name(), have: rows<IdRow>(sql"SELECT id FROM machine_calls ORDER BY at")?.map({ r => r.id.clone() }), folders: c.folders.clone(), wait, typed: .Some(std.num.parse_u64(get_setting("typed")?) ?? 0) }
+fn asks_of(c: LocalConfig, version: str, wait: bool) -> MachineAsks needs { World } fails { std.sys.IoError } {
+    MachineAsks { version: version.clone(), system: system_name(), have: rows<IdRow>(sql"SELECT id FROM machine_calls ORDER BY at")?.map({ r => r.id.clone() }), folders: c.folders.clone(), wait, typed: .Some(std.num.parse_u64(get_setting("typed")?) ?? 0) }
 }
 
-const VERSION: str = "0.1.0"
+fn ask_server(c: LocalConfig, wait: bool) -> MachineGets needs { World } fails { Fault, std.sys.IoError } { ask_as(c, own_version()?, wait)? }
 
-fn ask_server(c: LocalConfig, wait: bool) -> MachineGets needs { World } fails { Fault, std.sys.IoError } {
-    let text = tell_server(c, "/machine/next", std.json.encode(asks_of(c, wait)?))?
+fn ask_as(c: LocalConfig, version: str, wait: bool) -> MachineGets needs { World } fails { Fault, std.sys.IoError } {
+    let text = tell_server(c, "/machine/next", std.json.encode(asks_of(c, version, wait)?))?
     std.json.decode<MachineGets>(text) catch { _ => fail Fault { message: "the server's answer can't be read; is ${c.server} a pleico of this version?" } }
 }
 
@@ -254,7 +264,10 @@ fn serve_local() -> u8 needs { World } fails { Fault, std.sys.IoError } {
     let lock = std.sys.Fs.open(run_file("serve", "lock"), .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move lock)
     if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) { fail Fault { message: "`pleico local serve` runs already" } }
+    std.sys.write_text(run_file("serve", "pid"), "${std.sys.Process.pid()}")?
     prune_jobs()?
+    // Now, because an update puts another file in its place.
+    let version = own_version()?
     let said = ""
     let pause: i64 = 500
     while true {
@@ -265,7 +278,8 @@ fn serve_local() -> u8 needs { World } fails { Fault, std.sys.IoError } {
             lost_jobs()?
             report_home()?
             // The first question isn't held, so that it is known at once whether the connection works.
-            let g = ask_server(c, said == "connected")?
+            let g = ask_as(c, version, said == "connected")?
+            note_connected(version)?
             if said != "connected" {
                 std.sys.Stdio.eprintln("Connected to ${c.server} as ${g.name}.")
                 said = "connected"
@@ -321,7 +335,7 @@ pub fn enter_local(args: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys
 
 /// `pleico local …`, in its own state folder.
 pub fn local_main(args: Vec<str>) -> u8 needs { World, std.sys.Tty } fails { Fault, std.sys.IoError } {
-    let c = cli.parse_versioned<LocalCli>("pleico local", VERSION, args) catch { u => return cli.report(u) }
+    let c = cli.parse_versioned<LocalCli>("pleico local", if STAMP.is_empty() { "dev" } else { STAMP }, args) catch { u => return cli.report(u) }
     let internal = c is .Call { .. } | .Watch { .. }
     if !internal && !env_or("PLEICO_TASK", "").is_empty() { fail Fault { message: "this is a task's shell; pleico's command line is for the user" } }
     if !internal { migrate()? }
@@ -365,11 +379,19 @@ pub fn local_main(args: Vec<str>) -> u8 needs { World, std.sys.Tty } fails { Fau
         }
         .Status => {
             let now = logged_in()?
-            let name = (ask_server(now, false) catch { Fault { message, .. } => { tell(message); return 3 }, _ => ? }).name
+            let mine = own_version()?
+            let g = ask_as(now, mine, false) catch { Fault { message, .. } => { tell(message); return 3 }, _ => ? }
+            let name = g.name.clone()
             let serving = is_locked(run_file("serve", "lock"))
             put_line("Connected to ${now.server} as $name.${if serving { "" } else { " But `pleico local serve` doesn't run, so calls wait." }}")?
+            if !g.version.is_empty() && g.version != mine { put_line("The server has another version, ${g.version}; here it is $mine. ${if from_nix(std.sys.Process.self_path()?) { "Update it with Nix" } else { "`pleico local update` takes the server's" }}.")? }
             return if serving { 0 } else { 3 }
         }
+        .Install => install_local()?,
+        .Uninstall { forget } => uninstall_local(forget)?,
+        .Stop => stop_local()?,
+        .Update => update_local()?,
+        .Smoke => smoke_local()?,
         .Serve => return serve_local()?,
         .Call { id } => {
             if !is_id(id) { fail Fault { message: "call needs an id" } }

@@ -12,7 +12,8 @@ const LOGIN: u32 = 220
 pub const MCP: u32 = 230
 
 /// Routes that need no session, although there is a password. Everything else does.
-const OPEN: [u32; 8] = [
+const OPEN: [u32; 9] = [
+    DOWNLOAD, // a session or a machine's token, which it checks itself
     MACHINE_NEXT, MACHINE_ANSWER, MACHINE_OUTPUT, // each needs a machine's token
     1, // health, which then says nothing but ok
     15, // back from a sign-in at an MCP server: another site sends the browser here, so there is no cookie

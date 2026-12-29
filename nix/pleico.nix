@@ -73,6 +73,9 @@ stdenv.mkDerivation {
     # Blood only trusts a cache that belongs to the current user.
     cp -r ${bloodDeps} $BLOOD_PKG_CACHE
     chmod -R u+w,go= $BLOOD_PKG_CACHE
+    # Which version it is, see version.nix.
+    sed -i 's/^const STAMP: str = ""$/const STAMP: str = "${import ./version.nix { inherit lib; }}"/' src/version.blood
+    grep -q 'STAMP: str = "0' src/version.blood
     blood --frozen build pleico.main -o pleico
     runHook postBuild
   '';

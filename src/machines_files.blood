@@ -1,0 +1,90 @@
+/// The program for the user's other machines, as single files that need nothing of Nix. They take minutes
+/// to build, so a deploy doesn't: the user has them built once they are wanted, from the source that
+/// this pleico brought along, into `downloads` in the state folder. `VERSION` in there says for which
+/// version they are, because the next deploy leaves them as they are.
+namespace pleico
+
+const DOWNLOAD: u32 = 259
+
+@derive(std.Json) struct ProgramFile { name: str, system: str, sum: str }
+
+/// What the files are called, and for whom they are. `nix/static.nix` makes them.
+const PROGRAMS: [(str, str); 3] = [("pleico-x86_64-linux", "Linux on x86-64"), ("pleico-aarch64-linux", "Linux on ARM"), ("pleico-aarch64-macos", "macOS on ARM")]
+const SUMS: str = "SHA256SUMS"
+
+fn downloads_dir() -> str needs { std.sys.Env } { std.path.join(data_dir(), "downloads") }
+
+/// The sum of a file in a list as `sha256sum` writes it; empty if it isn't there.
+fn sum_in(list: str, name: str) -> str {
+    for line in list.split("\n") { if line.len() > 66 && line.ends_with("  $name") && line.len() == 66 + name.len() { return line[0..64].clone() } }
+    ""
+}
+
+/// This server's version. It works it out once, when it starts.
+fn server_version() -> str needs { sql.Db } { get_setting("version") ?? "" }
+
+fn is_building() -> bool needs { std.sys.Fs, std.sys.Env } { is_locked(run_file("downloads", "lock")) }
+
+fn files_text() -> str needs { World } fails { std.sys.IoError } {
+    let dir = downloads_dir()
+    let list = read_or_empty(std.path.join(dir, SUMS))
+    let files: Vec<ProgramFile> = []
+    for p in PROGRAMS {
+        let sum = sum_in(list, p.0)
+        if !sum.is_empty() && exists(std.path.join(dir, p.0)) { files.push(ProgramFile { name: p.0.clone(), system: p.1.clone(), sum }) }
+    }
+    "{\"version\":${js(server_version())},\"files\":${std.json.encode(files)},\"files_version\":${js(read_or_empty(std.path.join(dir, "VERSION")).trim())},\"building\":${is_building()},\"problem\":${js(get_setting("downloads_problem")?)}}"
+}
+
+/// `pleico machine build`, which the page starts as well.
+fn build_files() needs { World } fails { Fault, std.sys.IoError } {
+    let lock = std.sys.Fs.open(run_file("downloads", "lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) { fail Fault { message: "they are being built already" } }
+    set_setting("downloads_problem", "")?
+    let source = source_root()
+    // A checkout has more than its source, which `path:` would all copy.
+    let from = if exists(std.path.join(source, ".git")) { source.clone() } else { "path:$source" }
+    tell("Building. This takes some minutes the first time.")
+    let nix = command("nix", ["--extra-experimental-features", "nix-command flakes", "build", "$from#downloads", "--print-build-logs", "--out-link", downloads_dir()])
+    nix.timeout_ns = 0
+    let ended = std.sys.Process.run_status(nix) catch { _ => {
+        let why = "there is no `nix` here to build them with"
+        set_setting("downloads_problem", why)?
+        fail Fault { message: why }
+    } }
+    if ended.status is .Code(c) && c == 0 { return }
+    let why = "the build failed: ${last_lines(ended.stderr)}"
+    set_setting("downloads_problem", clip(why, 4000))?
+    fail Fault { message: why }
+}
+
+/// Starts the build in a process of its own, which outlives the server.
+fn start_build() needs { World } fails { Fault, std.sys.IoError } {
+    if is_building() { fail Fault { message: "they are being built already" } }
+    set_setting("downloads_problem", "")?
+    let log: std.sys.Stream = .File { path: run_file("downloads", "log"), append: false }
+    let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", self_exe()?, "machine", "build"]), std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true })?
+    let _ = bash.wait()?
+    // So that the page sees it at once.
+    for _ in 0..50 { if !is_building() && get_setting("downloads_problem")?.is_empty() { std.sys.Clock.sleep(std.time.millis(10)) } }
+}
+
+/// One of the files, or the list of their sums. They are no secret, but like everything else for those
+/// who may use pleico, and for its machines.
+fn download(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError } {
+    if has_password()? && !has_session(req)? && computer_of(req)?.is_none() { return error_response(401, "Log in first, or send a machine's token.") }
+    let name = req.param(0) ?? ""
+    let path = std.path.join(downloads_dir(), name)
+    if (name != SUMS && PROGRAMS.to_vec().find_index({ p => p.0 == name }).is_none()) || !exists(path) { return error_response(404, "This pleico has no such file for other machines. Its page, Settings, Machines, says how to make them.") }
+    let bytes = std.sys.Fs.read_regular_bounded(path, 100000000)?
+    http.Response.bytes(200, std.bytes.Bytes.into_vec(move bytes)).with_content_type("application/octet-stream").with_header("X-Content-Type-Options", "nosniff").with_header("Cache-Control", "no-cache")
+}
+
+test "a sum is found by the whole name" {
+    let a = "a".repeat(64)
+    let b = "b".repeat(64)
+    let list = "$a  pleico-aarch64-linux\n$b  pleico-x86_64-linux\n"
+    assert sum_in(list, "pleico-x86_64-linux") == b && sum_in(list, "pleico-aarch64-linux") == a
+    for none in ["linux", "", "x86_64-linux", "pleico-aarch64-macos"] { assert sum_in(list, none) == "" }
+}

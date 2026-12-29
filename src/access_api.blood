@@ -15,8 +15,8 @@ struct PageTool {
 fn input_of<T: std.JsonSchema>() -> std.json.Value { T.json_schema() }
 
 /// Routes without a tool here, and why.
-const NOT_TOOLS: [(u32, str); 30] = [
-    (MACHINE_NEXT, "for the user's other machines, with a token of their own"), (MACHINE_ANSWER, "the same"), (MACHINE_OUTPUT, "the same"),
+const NOT_TOOLS: [(u32, str); 31] = [
+    (MACHINE_NEXT, "for the user's other machines, with a token of their own"), (MACHINE_ANSWER, "the same"), (MACHINE_OUTPUT, "the same"), (DOWNLOAD, "a program, not text"),
     (0, "the page"), (1, "health"), (18, "the page's files"), (190, "the page's service worker"), (195, "for a browser that subscribes"),
     (15, "where a sign-in comes back to"), (HOOK_ROUTE, "for webhooks, with a secret of its own"), (LOGIN, "a token is the login"), (221, "a token has no session"), (PRESS, "for the buttons of notifications, with tokens of their own"), (MCP, "this API"),
     (134, "inbox has it"),
@@ -92,6 +92,8 @@ fn page_tools() -> Vec<PageTool> {
         PageTool { route: 253, name: "machine_add", about: "Add a machine; gives the token that `pleico local login` on it asks for, only this once.", input: input_of<ComputerForm>() },
         PageTool { route: 254, name: "machine_renew", about: "Give a machine a new token.", input: input_of<ComputerForm>() },
         PageTool { route: 255, name: "machine_remove", about: "Remove a machine.", input: input_of<ComputerForm>() },
+        PageTool { route: 257, name: "machine_files", about: "The program as files that other machines can fetch from /download/NAME, with their SHA-256; whether they are being built, and what went wrong.", reads: true },
+        PageTool { route: 258, name: "machine_build", about: "Build these files. It takes minutes; machine_files says when it is done." },
         PageTool { route: 256, name: "machine_secrets", about: "Say whether a project's secrets go to a machine for its commands.", input: input_of<SecretsThere>() },
         PageTool { route: 240, name: "state_machine_list", about: "The state machines: functions that decide how the tasks of a kind of work go on.", reads: true },
         PageTool { route: 241, name: "state_machine_save", about: "Add or replace a state machine. Its script is allowed by this.", input: input_of<MachineForm>() },
