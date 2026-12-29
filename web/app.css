@@ -62,3 +62,6 @@ nav .chat.sub { margin-left: 14px; }
 nav .chat .state { color: var(--accent); }
 .row-inline { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
 .row-inline input { flex: 1; min-width: 160px; }
+#job-screen { background: #101113; color: #e4e4e1; border-radius: 8px; padding: 10px 12px; height: 440px; max-height: 60dvh; overflow: auto; white-space: pre; }
+#job-screen .cursor { background: #e4e4e1; color: #101113; }
+#jobs-dialog { width: min(1000px, 96vw); }

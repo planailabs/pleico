@@ -7,7 +7,7 @@ let
   # lib.fakeHash, build, and copy the right one from the error.
   bloodDeps = stdenvNoCC.mkDerivation {
     name = "pleico-blood-deps";
-    src = fs.toSource { inherit root; fileset = fs.unions [ ../package.blood ../package.lock ]; };
+    src = fs.toSource { inherit root; fileset = fs.unions [ ../package.blood ../package.lock ../workspace.blood ../vendor ]; };
     nativeBuildInputs = [ blood git cacert ];
     buildPhase = ''
       export HOME=$TMPDIR BLOOD_PKG_CACHE=$out
@@ -18,7 +18,7 @@ let
     dontInstall = true;
     dontFixup = true;
     outputHashMode = "recursive";
-    outputHash = "sha256-55GED3vMPM8IdCWY1GdCiQDSgbb85I1vE+FI9Edc10Y=";
+    outputHash = "sha256-dQuQ062w0vvW0IF1Wy+I9PzebLyJVqRLogMC7YXvUtk=";
   };
 
   # Without the SDK's own copies of Claude Code (300 MB per platform); see findClaude in server.mjs.
@@ -50,7 +50,7 @@ in
 stdenv.mkDerivation {
   pname = "pleico";
   version = "0.1.0";
-  src = fs.toSource { inherit root; fileset = fs.unions [ ../package.blood ../package.lock ../src ../web ../test ]; };
+  src = fs.toSource { inherit root; fileset = fs.unions [ ../package.blood ../package.lock ../workspace.blood ../vendor ../src ../web ../test ]; };
   nativeBuildInputs = [ blood ];
   nativeCheckInputs = [ nodejs_22 ripgrep ];
 

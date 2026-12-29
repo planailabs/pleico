@@ -9,6 +9,8 @@ namespace pleico
 @derive(std.Json) struct PostedDecision { id: str, decision: str, reason: str = "" }
 @derive(std.Json) struct PostedAnswer { id: str, text: str }
 @derive(std.Json) struct MessageId { id: str }
+@derive(std.Json) struct JobInput { text: str = "", close: bool = false }
+@derive(std.Json) struct Size { rows: u64, cols: u64 }
 
 fn json_response(status: u16, move body: str) -> http.Response {
     http.Response.text(status, body).with_content_type("application/json")
@@ -100,8 +102,8 @@ fn always_allow(chat: str, request: str) needs { World } fails { Fault, std.sys.
     let events = read_events(chat)?
     let e = events.find({ e => e.kind == "approval_request" && e.id == request }) ?? fail Fault { message: "there is no such question" }
     let call = Call { id: "", name: e.name.clone(), input: e.input.clone() }
-    let script = if call.name == "shell" { arg_str(call.input, "script")? } else { "" }
-    let rules = rules_for_always(call.name, script, target_of(meta.workspace, all_tools()?, call))
+    let script = command_of(call)
+    let rules = rules_for_always(if script.is_empty() { call.name.clone() } else { "shell" }, script, target_of(meta.workspace, all_tools()?, call))
     if rules.is_empty() || needs_person(data_dir(), call) { fail Fault { message: "no rule can say exactly this; allow it once instead" } }
     for r in project.rules { rules.push(r.clone()) }
     project.rules = rules
@@ -170,6 +172,13 @@ pub layer Web: http.App needs { World } {
         b.add(.Post, "/api/chats/{id}/unsend", 45)?
         b.add(.Post, "/api/chats/{id}/title", 46)?
         b.add(.Get, "/api/chats/{id}/notes", 47)?
+        b.add(.Get, "/api/chats/{id}/jobs", 48)?
+        b.add(.Post, "/api/chats/{id}/terminal", 49)?
+        b.add(.Get, "/api/jobs/{id}", 60)?
+        b.add(.Post, "/api/jobs/{id}/input", 61)?
+        b.add(.Post, "/api/jobs/{id}/kill", 62)?
+        b.add(.Post, "/api/jobs/{id}/background", 63)?
+        b.add(.Post, "/api/jobs/{id}/resize", 64)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -327,6 +336,45 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
             json_response(200, "{}")
         }
         47 => json_response(200, notes_text(chat)?),
+        48 => {
+            let rows = list_jobs(chat).map({ x => "{\"id\":${js(x.0)},\"name\":${js(x.1.name)},\"terminal\":${x.1.terminal},\"background\":${exists(job_file(x.0, "background"))},\"state\":${js(job_state(x.0, x.1))},\"created\":${x.1.created}}" })
+            json_response(200, "[${std.text.join(rows, ",")}]")
+        }
+        49 => {
+            let m = meta_of(chat)?
+            let id = start_job(Job { chat: chat.clone(), name: "bash", script: "exec bash -i", cwd: m.workspace.clone(), project: m.project.clone(), terminal: true, personal: true }, true)?
+            json_response(201, "{\"id\":${js(id)}}")
+        }
+        60 => {
+            let id = req.param(0) ?? ""
+            let j = read_job(id)?
+            if j.terminal {
+                let s = screen_of(id, j, 500)?
+                json_response(200, "{\"state\":${js(job_state(id, j))},\"name\":${js(j.name)},\"terminal\":true,\"rows\":${j.rows},\"cols\":${j.cols},\"text\":${js(s.text)},\"row\":${s.row},\"col\":${s.col}}")
+            } else {
+                json_response(200, "{\"state\":${js(job_state(id, j))},\"name\":${js(j.name)},\"terminal\":false,\"script\":${js(j.script)},\"text\":${js(job_output(id, 200000)?)}}")
+            }
+        }
+        61 => {
+            let i = body<JobInput>(req)?
+            job_input(req.param(0) ?? "", i.text, i.close)?
+            json_response(200, "{}")
+        }
+        62 => {
+            kill_job(req.param(0) ?? "")?
+            json_response(200, "{}")
+        }
+        63 => {
+            let id = req.param(0) ?? ""
+            let _ = read_job(id)?
+            std.sys.write_text(job_file(id, "background"), "")?
+            json_response(200, "{}")
+        }
+        64 => {
+            let z = body<Size>(req)?
+            resize_terminal(req.param(0) ?? "", z.rows, z.cols)?
+            json_response(200, "{}")
+        }
         18 => asset(req.param(0) ?? "")?,
         _ => error_response(404, "not found"),
     }

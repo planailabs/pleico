@@ -3,7 +3,7 @@ import { after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, mkdirSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createService } from "../claude-service/server.mjs";
@@ -79,17 +79,26 @@ export async function startService(query) {
   return { PLEICO_CLAUDE_URL: `http://127.0.0.1:${port}`, PLEICO_CLAUDE_TOKEN: "tok", PLEICO_DATA: path.join(root, "state") };
 }
 
+/** Ends the turns and jobs of a state folder; they outlive their server by design. */
+function endAll(state) {
+  for (const kind of ["chats", "jobs"]) {
+    let names = [];
+    try { names = readdirSync(path.join(state, kind)); } catch {}
+    for (const n of names) try { process.kill(-Number(readFileSync(path.join(state, kind, n, "pid"), "utf8")), "SIGKILL"); } catch {}
+  }
+}
+
 /** Starts `pleico serve` with its own state and workspace. `change` edits its configuration first. */
 export async function start(env, change) {
   const root = mkdtempSync(path.join(tmpdir(), "pleico-e2e-"));
   const workspace = path.join(root, "work");
   mkdirSync(workspace);
-  const port = await freePort();
+  const port = await freePort(), state = env.PLEICO_DATA ?? path.join(root, "state");
   const child = spawn(bin, ["serve"], {
     env: { PATH: process.env.PATH, HOME: root, PLEICO_DATA: path.join(root, "state"), PLEICO_SHARE: share, PLEICO_PORT: String(port), ANTHROPIC_API_KEY: "secret-a", OPENAI_API_KEY: "secret-o", ...env },
     stdio: ["ignore", "ignore", process.env.DEBUG ? "inherit" : "ignore"],
   });
-  cleanups.push(() => { child.kill("SIGKILL"); rmSync(root, { recursive: true, force: true }); });
+  cleanups.push(() => { child.kill("SIGKILL"); endAll(state); rmSync(root, { recursive: true, force: true }); });
   const base = `http://127.0.0.1:${port}`;
   for (let i = 0; ; i++) {
     try { if ((await fetch(`${base}/healthz`)).ok) break; } catch {}

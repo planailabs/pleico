@@ -249,6 +249,21 @@ test("the page", { concurrency: true, skip }, async (t) => {
       page.close();
     }),
 
+    t.test("a terminal of one's own", async () => {
+      const s = await start({ PS1: "$ " });
+      const page = await open(`${s.base}/#${s.id}`);
+      await page.click("Jobs");
+      await page.see("Nothing runs or ran");
+      await page.click("New terminal");
+      await page.until("the prompt", `document.getElementById("job-screen").textContent.trim().length > 0 && document.activeElement.id === "job-screen"`);
+      for (const c of "echo $((6*7))x") await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: c, text: c });
+      await page.enter();
+      await page.until("the result", `document.getElementById("job-screen").textContent.includes("\\n42x")`);
+      await page.js(`document.querySelector('[aria-label="End bash"]').click()`);
+      await page.until("the end", `/bash: (killed|exit)/.test(document.getElementById("job-title").textContent)`);
+      page.close();
+    }),
+
     t.test("an error can be retried, and a chat compacted by hand", async () => {
       let broken = true;
       const p = await fakeProvider((body) => {

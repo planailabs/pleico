@@ -29,6 +29,8 @@ nix flake check    # the browser tests as well; run it before you deploy a chang
 - **The page** (`web/`) is plain ES modules without a build step. Model output is only ever set as `textContent`.
 - [docs/ROADMAP.md](docs/ROADMAP.md) lists what is still to come from reagent. Tick things off in the commit that builds them.
 - **Tasks** (`task.blood`): every chat is one. All messages go through `inbox/`, and `wake/ID` asks the server to start it if there is room (`tend`, every half second). `active/ID` marks a turn at work, so that one that died is noticed. Change `meta.json` only through `change_meta`; the server and the turn both do.
+- **Jobs** (`job.blood`): every shell command, background job and terminal runs under its own detached `pleico job ID`, so nothing depends on the server. A shell call is a job somebody waits for; past its time limit it stays as a background job.
+- **`vendor/pty`** is Blood's own `pty` package, unchanged but for its tests. Blood refuses C code of external packages when the system's headers are in the Nix store.
 - **Approval** (`approve.blood`): reads inside the workspace are free, the rest goes to a reviewer model that sees only the user's messages and the call. Anything unclear goes to the user.
 - **Deploy** (`deploy.blood`, `up` in `main.blood`): build a commit, smoke-test it, switch the `current` link, restart; `up` goes back to `previous` if the release doesn't get healthy.
 - **Everything in front of the history is part of its identity** (`Ask.key`): provider, model, system prompt, tools. Changing a prompt or a tool turns existing chats into text once; that is intended.

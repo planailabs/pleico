@@ -20,6 +20,7 @@ pub fn find_tool(tools: Vec<ToolSpec>, name: str) -> Option<ToolSpec> { tools.fi
 
 pub fn builtin_tools() -> Vec<ToolSpec> {
     let path = r#""path":{"type":"string","description":"Absolute, or relative to the workspace"}"#
+    let job = r#""job":{"type":"string","description":"The id of the job or terminal"}"#
     let task = r#""task":{"type":"string","description":"The task's id"}"#
     let scope = r#""scope":{"type":"string","enum":["global","project"]}"#
     let file = r#""file":{"type":"string","description":"Such as topics/build.md or folders/web.md"}"#
@@ -38,6 +39,36 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
             name: "edit_file",
             description: "Replace old_text, which must occur exactly once in the file, with new_text.",
             schema: "{\"type\":\"object\",\"properties\":{$path,\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}",
+        },
+        ToolSpec {
+            name: "job_input",
+            description: "Write text to a running job's standard input; close ends the input. Add the line break yourself.",
+            schema: "{\"type\":\"object\",\"properties\":{$job,\"text\":{\"type\":\"string\"},\"close\":{\"type\":\"boolean\"}},\"required\":[\"job\"]}",
+        },
+        ToolSpec {
+            name: "job_kill",
+            description: "End a job or terminal, with everything it started.",
+            schema: "{\"type\":\"object\",\"properties\":{$job},\"required\":[\"job\"]}",
+        },
+        ToolSpec {
+            name: "job_list",
+            description: "Your background jobs and terminals, with their states.",
+            schema: r#"{"type":"object","properties":{}}"#,
+        },
+        ToolSpec {
+            name: "job_output",
+            description: "The last lines of a job's output (tail, default 200), or only those that contain pattern.",
+            schema: "{\"type\":\"object\",\"properties\":{$job,\"pattern\":{\"type\":\"string\"},\"tail\":{\"type\":\"integer\"}},\"required\":[\"job\"]}",
+        },
+        ToolSpec {
+            name: "job_start",
+            description: "Run a bash script in the background: a server, a watcher, a long build. You get its id at once, and a message when it ends.",
+            schema: r#"{"type":"object","properties":{"script":{"type":"string"},"name":{"type":"string"},"devshell":{"type":"boolean"}},"required":["script"]}"#,
+        },
+        ToolSpec {
+            name: "job_wait",
+            description: "Wait until a job ends (timeout_s, default 600), and get the end of its output.",
+            schema: "{\"type\":\"object\",\"properties\":{$job,\"timeout_s\":{\"type\":\"integer\"}},\"required\":[\"job\"]}",
         },
         ToolSpec {
             name: "list_files",
@@ -106,8 +137,13 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "shell",
-            description: "Run a bash script in the workspace and return its output and exit status. timeout_s defaults to 120, at most 3600. Prefer the file tools for reading and editing: they need no approval inside the workspace.",
+            description: "Run a bash script in the workspace and return its output and exit status. After timeout_s (default 600) it goes on as a background job. Prefer the file tools for reading and editing: they need no approval inside the workspace.",
             schema: r#"{"type":"object","properties":{"script":{"type":"string"},"timeout_s":{"type":"integer"},"devshell":{"type":"boolean","description":"false: outside the project's nix dev shell"}},"required":["script"]}"#,
+        },
+        ToolSpec {
+            name: "sleep",
+            description: "Wait some seconds, at most a week, before looking at something outside again. A message to you ends it early.",
+            schema: r#"{"type":"object","properties":{"seconds":{"type":"integer"}},"required":["seconds"]}"#,
         },
         ToolSpec {
             name: "task_cancel",
@@ -143,6 +179,21 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
             name: "task_wait",
             description: "Wait until one of your subtasks is done, and get its report. timeout_s defaults to 600.",
             schema: "{\"type\":\"object\",\"properties\":{$task,\"timeout_s\":{\"type\":\"integer\"}},\"required\":[\"task\"]}",
+        },
+        ToolSpec {
+            name: "terminal_open",
+            description: "Open a terminal for programs that need one: prompts, REPLs, debuggers, full-screen tools. Without a script it is a shell. The user sees it and can type into it too.",
+            schema: r#"{"type":"object","properties":{"script":{"type":"string"},"rows":{"type":"integer"},"cols":{"type":"integer"}}}"#,
+        },
+        ToolSpec {
+            name: "terminal_screen",
+            description: "What a terminal shows, once it has been quiet for quiet_ms (default 300).",
+            schema: "{\"type\":\"object\",\"properties\":{$job,\"quiet_ms\":{\"type\":\"integer\"}},\"required\":[\"job\"]}",
+        },
+        ToolSpec {
+            name: "terminal_send",
+            description: "Type into a terminal and get its screen afterwards. Special keys: <enter> <tab> <esc> <bs> <del> <up> <down> <left> <right> <home> <end> <pgup> <pgdn> <C-c> and so on; <lt> is a plain <.",
+            schema: "{\"type\":\"object\",\"properties\":{$job,\"keys\":{\"type\":\"string\"},\"quiet_ms\":{\"type\":\"integer\"}},\"required\":[\"job\",\"keys\"]}",
         },
         ToolSpec {
             name: "todo",
@@ -329,7 +380,45 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 let r = run_logged(chat, move cmd, 60)?
                 (r.0 || r.1.ends_with("[exit status 1]"), r.1)
             }
-            "shell" => run_logged(chat, project_shell(ask.project, scratch_dir(chat), workspace, arg_str(call.input, "script")?, arg_bool(call.input, "devshell", true)?), std.num.clamp(arg_u64(call.input, "timeout_s", 120)?, 1, 3600))?,
+            "shell" => shell_tool(chat, workspace, ask.project, arg_str(call.input, "script")?, std.num.clamp(arg_u64(call.input, "timeout_s", 600)?, 1, 86400), arg_bool(call.input, "devshell", true)?)?,
+            "job_start" => {
+                let script = arg_str(call.input, "script")?
+                let name = arg_str(call.input, "name") ?? one_line(script, 60)
+                let id = start_job(Job { chat: chat.clone(), name, script, cwd: workspace.clone(), project: ask.project.id.clone(), devshell: arg_bool(call.input, "devshell", true)? }, true)?
+                (true, "Started job $id.")
+            }
+            "job_list" => (true, job_list_text(chat)),
+            "job_output" => (true, job_read(chat, arg_str(call.input, "job")?, arg_str(call.input, "pattern") ?? "", arg_u64(call.input, "tail", 200)?)?),
+            "job_wait" => (true, job_wait(chat, arg_str(call.input, "job")?, arg_u64(call.input, "timeout_s", 600)?)?),
+            "job_input" => {
+                let id = arg_str(call.input, "job")?
+                let _ = own_job(chat, id)?
+                job_input(id, arg_str(call.input, "text") ?? "", arg_bool(call.input, "close", false)?)?
+                (true, "sent")
+            }
+            "job_kill" => {
+                let id = arg_str(call.input, "job")?
+                let _ = own_job(chat, id)?
+                std.sys.write_text(job_file(id, "seen"), "")?
+                kill_job(id)?
+                (true, "ended")
+            }
+            "sleep" => (true, sleep_tool(chat, arg_u64(call.input, "seconds", 60)?)),
+            "terminal_open" => {
+                let id = terminal_open(chat, workspace, ask.project, arg_str(call.input, "script") ?? "", arg_u64(call.input, "rows", 30)?, arg_u64(call.input, "cols", 110)?)?
+                (true, "Opened terminal $id.\n${quiet_screen(id, 500)?}")
+            }
+            "terminal_send" => {
+                let id = arg_str(call.input, "job")?
+                let _ = own_job(chat, id)?
+                job_input(id, keys_to_bytes(arg_str(call.input, "keys")?), false)?
+                (true, quiet_screen(id, arg_u64(call.input, "quiet_ms", 300)?)?)
+            }
+            "terminal_screen" => {
+                let id = arg_str(call.input, "job")?
+                let _ = own_job(chat, id)?
+                (true, quiet_screen(id, arg_u64(call.input, "quiet_ms", 300)?)?)
+            }
             "deploy" => deploy(chat)?,
             "ask" => (true, ask_user(chat, call.input)?),
             "todo" => (true, set_todo(chat, call.input)?),

@@ -179,6 +179,7 @@ pub fn tend() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
         if is_running(c) || !std.sys.Fs.exists(marker("active", c))? { continue }
         forget(marker("active", c))?
         if !std.sys.Fs.exists(chat_file(c, "meta.json"))? { continue }
+        kill_jobs_of(c, false)?
         append_event(c, Event { kind: "error", text: "The turn ended unexpectedly.", error: true })?
         end_task(c, "failed", "The turn ended unexpectedly.")?
     }
@@ -281,6 +282,7 @@ pub fn stop_turn(chat: str, state: str) needs { World } fails { std.sys.IoError,
             if kill_noted(chat_file(chat, "child"))? { break }
             std.sys.Clock.sleep(std.time.millis(20))
         }
+        kill_jobs_of(chat, false)?
         std.sys.write_text(chat_file(chat, "live.txt"), "")?
         close_calls(chat)?
         append_event(chat, Event { kind: "notice", text: if state == "cancelled" { "Cancelled." } else { "Stopped." } })?
@@ -302,6 +304,7 @@ pub fn children_of(chat: str) -> Vec<str> needs { World } {
 pub fn cancel_task(chat: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     if meta_of(chat)?.state == "cancelled" { return }
     stop_turn(chat, "cancelled")?
+    kill_jobs_of(chat, true)?
     for c in children_of(chat) { cancel_task(c)? }
 }
 

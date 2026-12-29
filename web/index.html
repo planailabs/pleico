@@ -90,6 +90,14 @@
   <p class="bad" role="alert"></p>
   <div class="row"><button type="button" id="projects-global">Global knowledge</button><button type="button" id="projects-new" class="main">New project</button><button type="button" id="projects-close">Close</button></div>
 </dialog>
+<dialog id="jobs-dialog" class="wide" aria-labelledby="jobs-title">
+  <h2 id="jobs-title">Jobs and terminals</h2>
+  <div id="jobs-body"></div>
+  <h3 id="job-title" aria-live="polite"></h3>
+  <pre id="job-screen" tabindex="0" role="textbox" aria-multiline="true" hidden></pre>
+  <p class="bad" role="alert"></p>
+  <div class="row"><button type="button" id="jobs-terminal">New terminal</button><button type="button" id="jobs-refresh">Refresh</button><button type="button" id="jobs-close">Close</button></div>
+</dialog>
 <dialog id="knowledge-dialog" class="wide" aria-labelledby="knowledge-title">
   <h2 id="knowledge-title"></h2>
   <div id="knowledge-body"></div>

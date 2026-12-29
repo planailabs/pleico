@@ -2,6 +2,7 @@
 import { $, api, button, dialog, el, fill } from "./core.js";
 import { config, editItem, loadConfig } from "./settings.js";
 import { projects } from "./projects.js";
+import { openJobs } from "./jobs.js";
 
 let chats = [], chat = null, next = 0, running = false, live = null, generation = 0, cost = 0, task = {}, todo = [], used = 0;
 const open = new Map(); // approval id -> its box
@@ -170,7 +171,7 @@ function drawTask() {
   if (["paused", "stopped", "failed"].includes(task.state)) actions.push(act("Resume", "retry"));
   if (task.state && task.state !== "cancelled" && task.state !== "new") actions.push(act("Cancel", "cancel"));
   if (["done", "failed", "cancelled", "paused", "stopped"].includes(task.state)) actions.push(act("Clone", "clone"));
-  if (task.state) actions.push(button("Budget", editBudget), button("Rename", rename));
+  if (task.state) actions.push(button("Jobs", () => openJobs(chat)), button("Budget", editBudget), button("Rename", rename));
   $("task-actions").replaceChildren(...actions);
   const pinned = [];
   if (task.parent) { const c = chats.find((x) => x.id === task.parent); pinned.push(button(`Subtask of ${c?.title ?? task.parent}`, () => select(task.parent))); }

@@ -540,17 +540,62 @@ test("tasks", { concurrency: true }, async (t) => {
       assert.equal((await s.post(`/api/chats/${s.id}/messages`, { text: "x" })).status, 400);
     }),
 
+    t.test("jobs: a slow command moves on, input arrives, the end is a message", async () => {
+      const calls = [
+        ["shell", { script: "echo early; sleep 2; echo late", timeout_s: 1 }],
+        ["job_start", { name: "cat", script: "echo ready; read x; echo got:$x; sleep 0.7; exit 4" }],
+      ];
+      const p = await fakeProvider((body) => {
+        if (isReview(body)) return verdict("allow");
+        const n = body.messages.filter((m) => m.role === "assistant").length, all = texts(body).join("\n");
+        if (n < 2) return anthropic({ tool: { id: `t${n}`, name: calls[n][0], input: calls[n][1] } });
+        const cat = /Started job (\S+)\./.exec(all)[1];
+        if (n === 2) return anthropic({ tool: { id: "i", name: "job_input", input: { job: cat, text: "hey\n" } } });
+        if (n === 3) return anthropic({ tool: { id: "w", name: "job_wait", input: { job: cat } } });
+        return anthropic({ text: all.includes("late") ? "all seen" : "waiting" });
+      });
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      await s.say("go");
+      const events = await s.until("the job's end", (r) => !r.running && r.events.at(-1).text === "all seen");
+      const results = events.filter((e) => e.kind === "tool_result").map((e) => e.text);
+      assert.match(results[0], /still running after 1 seconds[^]*as job[^]*early/);
+      assert.match(results[3], /ready\ngot:hey\n[^]*\[exit status 4\]/);
+      const told = events.filter((e) => e.kind === "user" && e.by?.startsWith("job:"));
+      assert.equal(told.length, 1);
+      assert.match(told[0].text, /ended: exit status 0[^]*early\nlate/);
+    }),
+
+    t.test("terminals: typed into by the task, and by the user, across a restart of the server", async () => {
+      const p = await fakeProvider((body) => {
+        if (isReview(body)) return verdict("allow");
+        const n = body.messages.filter((m) => m.role === "assistant").length, id = /Opened terminal (\S+)\./.exec(texts(body).join("\n"))?.[1];
+        if (n === 0) return anthropic({ tool: { id: "o", name: "terminal_open", input: { script: "PS1='$ ' exec bash --norc -i" } } });
+        if (n === 1) return anthropic({ tool: { id: "s", name: "terminal_send", input: { job: id, keys: "tty -s && echo is-a-$((40+2))<enter>" } } });
+        return anthropic({ text: "end" });
+      });
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      await s.say("go");
+      const events = await s.idle();
+      assert.match(events.findLast((e) => e.kind === "tool_result").text, /\nis-a-42\n\$[^]*cursor at row 3/);
+      const [job] = await s.get(`/api/chats/${s.id}/jobs`);
+      assert.deepEqual([job.terminal, job.state], [true, "running"]);
+      await s.post(`/api/jobs/${job.id}/input`, { text: "exit 3\r" });
+      for (let i = 0; i < 60 && (await s.get(`/api/jobs/${job.id}`)).state === "running"; i++) await sleep(50);
+      assert.equal((await s.get(`/api/jobs/${job.id}`)).state, "exit status 3");
+    }),
+
     t.test("a turn that dies is noticed", async () => {
       const p = await fakeProvider((body) => (isReview(body) ? verdict("allow") : slow("sleep 30")));
       const s = await start({ ANTHROPIC_BASE_URL: p.url });
       await s.say("go");
       await s.until("the shell", (r) => r.events.at(-1).kind === "approval");
       const dir = path.join(s.root, "state/chats", s.id);
-      while (!existsSync(path.join(dir, "child"))) await sleep(20);
-      for (const f of ["pid", "child"]) process.kill(-Number(readFileSync(path.join(dir, f), "utf8")), "SIGKILL");
+      process.kill(-Number(readFileSync(path.join(dir, "pid"), "utf8")), "SIGKILL");
       const events = await s.until("the error", (r) => r.events.at(-1).kind === "error");
       assert.equal(events.at(-1).text, "The turn ended unexpectedly.");
       assert.equal(await state(s, s.id), "failed");
+      // What it was waiting for is ended with it.
+      for (const j of await s.get(`/api/chats/${s.id}/jobs`)) assert.notEqual(j.state, "running");
     }),
   ]);
 });
