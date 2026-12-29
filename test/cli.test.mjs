@@ -361,6 +361,24 @@ test("with a server", { concurrency: true }, async (t) => {
       await s.no(["task", "proposal", id, "--start", "--item", "1"], /already/);
       await s.ok(["task", "proposal", id, "--start", "--item", "2"]);
       assert.match(await s.ok(["cron", "list", "--project", "p"]), /Daily/);
+      assert.match(await s.ok(["task", "proposal", id]), /^1\. trigger: ci \(created: ci\)/);
+      await s.no(["task", "proposal", id, "--make", "all"], /nothing left to make/);
+    }),
+
+    t.test("several parts of a design are made, and one that fails is named", async () => {
+      const items = [{ title: "One", prompt: "Do one." }, { expr: "never", title: "Two", prompt: "Look." }, { name: "ci", every: "5m", title: "CI", prompt: "Fix.", script: "echo hi" }];
+      const s = await served(() => anthropic({ text: `\`\`\`json\n${JSON.stringify({ note: "Assumed much.", items })}\n\`\`\`` }));
+      const id = await s.ok(["task", "design", "Much", "--project", "p"]);
+      await s.ok(["task", "wait", id, "--timeout", "20"]);
+      assert.match(await s.ok(["task", "proposal", id]), /^Assumed much\.\n\n1\. task: One/);
+      await s.no(["task", "proposal", id, "--make", "1,4"], /"4" is not one of the 3 items/);
+      await s.no(["task", "proposal", id, "--make", "1", "--start"], /give --make, or/);
+      const r = await s.run(["task", "proposal", id, "--make", "all"]);
+      assert.equal(r.code, 1);
+      assert.match(r.out, /^task One: c\S+\ntrigger ci: ci\n$/);
+      assert.match(r.err, /cron Two: .*never/);
+      assert.equal((await s.json("trigger", "show", "ci", "--project", "p")).waits, true);
+      await s.no(["task", "proposal", id, "--make", "1,3"], /already[^]*already/);
     }),
 
     t.test("a design becomes a task", async () => {

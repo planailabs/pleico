@@ -26,8 +26,8 @@ const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 const withWords = (def, key) => ({ ...def, [key]: def[key] ? "yes" : "no" });
 const withoutWords = (def, key) => ({ ...def, [key]: def[key] === "yes" });
 
-/** `draft` is what a design proposes; `done` runs once it is saved. */
-export function editCron(project, c, draft, done = redraw) {
+/** `draft` is what a design proposes: `keep` gets what the user made of it, and nothing is saved. */
+export function editCron(project, c, draft, keep) {
   const def = c || draft ? { ...blankWork(), ...(c?.def ?? draft) } : { ...blankWork(), expr: "0 7 * * 1-5", tz: zone(), catch_up: true };
   editItem(c ? `Edit ${def.title}` : `New cron entry in ${project.name}`, [
     { key: "expr", label: "When", required: true, hint: "Minute, hour, day, month, weekday: 0 7 * * 1-5 is 7:00 from Monday to Friday" },
@@ -35,10 +35,15 @@ export function editCron(project, c, draft, done = redraw) {
     ...work(project),
     { key: "catch_up", label: "Make up for a run missed while pleico was down", type: "select", options: YES_NO },
     { key: "prompt", label: "Prompt", type: "textarea", rows: 8, hint: "It counts as your own words when calls of the task are judged" },
-  ], withWords(def, "catch_up"), async (out) => { await api("/crons", { project: project.id, id: c?.id ?? "", def: withoutWords(out, "catch_up") }); await done(); });
+  ], withWords(def, "catch_up"), async (out) => {
+    const def = withoutWords(out, "catch_up");
+    if (keep) return keep(def);
+    await api("/crons", { project: project.id, id: c?.id ?? "", def });
+    await redraw();
+  }, keep && { save: "Keep the changes" });
 }
 
-export function editTrigger(project, t, draft, done = redraw) {
+export function editTrigger(project, t, draft, keep) {
   const def = t || draft ? { ...blankWork(), ...(t?.def ?? draft.def) } : { ...blankWork(), description: "", mode: "poll", every: "5m", cron: "", tz: zone(), script: "", timeout: 60, devshell: true };
   editItem(t ? `Edit trigger ${t.name}` : `New trigger in ${project.name}`, [
     { key: "name", label: "Name", required: true, fixed: !!t, hint: "Lowercase letters, digits and dashes. It stays" },
@@ -54,9 +59,10 @@ export function editTrigger(project, t, draft, done = redraw) {
     { key: "prompt", label: "Prompt", type: "textarea", rows: 6, hint: "{{key}}, {{message}} and {{vars.url}} stand for what the event says. The prompt counts as your own words when calls of the task are judged, what the event says doesn't" },
   ], { ...withWords(def, "devshell"), name: t?.name ?? draft?.name ?? "" }, async (out) => {
     const { name, ...rest } = withoutWords(out, "devshell");
+    if (keep) return keep(name, rest);
     await api("/triggers", { project: project.id, name, new: !t, def: rest });
-    await done();
-  });
+    await redraw();
+  }, keep && { save: "Keep the changes" });
 }
 
 function editSync(project, s) {

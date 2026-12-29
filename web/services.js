@@ -20,6 +20,8 @@ export const knownLocks = (project) => {
 let shown = "", watched = null; // the last data drawn, and the service whose output is open
 // What a redraw must not lose: which scripts are unfolded, and messages being written.
 const unfolded = new Set(), drafts = new Map();
+// Which proposals of the sweeper are ticked, if the user has changed that, and why one couldn't be done.
+const ticks = new Map(), problems = new Map();
 
 /** A button named for what it acts on, so that it can be told from its neighbours, also after a redraw. */
 function act(label, about, f, cls) {
@@ -134,33 +136,55 @@ function lockRows(uses, project) {
   });
 }
 
+/** To go on with a task can be stopped again; what closes one or loses work has to be ticked. */
+const ticked = (i) => ticks.get(i.id) ?? i.action === "resume";
+const decideSwept = (i, accept) => api("/sweeper/decide", { id: i.id, accept, message: drafts.get(i.id) ?? i.message });
+
+/** One that fails doesn't keep the others from being done. */
+async function doTicked(items) {
+  for (const i of items) try { problems.delete(i.id); await decideSwept(i, true); } catch (e) { problems.set(i.id, e.message); }
+}
+
 const ACTIONS = { close: "Close", resume: "Resume", drop_worktree: "Throw away the worktree of" };
 
 function proposal(i) {
-  const box = el("div", "ask"), what = `${ACTIONS[i.action]} "${i.title}"`;
-  box.append(el("p", "", `${what}?`), el("p", "note", [i.project && nameOf(i.project), i.state, i.why].filter(Boolean).join(" · ")));
-  let message = null;
+  const box = el("div", "ask"), what = `${ACTIONS[i.action]} "${i.title}"`, head = el("label", "check"), tick = el("input");
+  tick.type = "checkbox"; tick.checked = ticked(i);
+  tick.setAttribute("aria-label", `Tick ${what}`);
+  tick.onchange = () => ticks.set(i.id, tick.checked);
+  head.append(tick, ` ${what}?`);
+  box.append(head, el("p", "note", [i.project && nameOf(i.project), i.state, i.action === "close" && "closed for good, with its subtasks", i.why].filter(Boolean).join(" · ")));
+  if (problems.has(i.id)) box.append(el("p", "bad", problems.get(i.id)));
   if (i.action === "resume") {
-    const label = el("label", "", "What to tell it");
-    message = el("textarea");
+    const label = el("label", "", "What to tell it"), message = el("textarea");
     message.value = drafts.get(i.id) ?? i.message;
     message.oninput = () => drafts.set(i.id, message.value);
     label.append(message);
     box.append(label);
   }
-  const decide = (accept) => change(() => api("/sweeper/decide", { id: i.id, accept, message: message?.value ?? "" }));
+  const decide = (accept) => change(() => decideSwept(i, accept));
   box.append(act("Do it", what, () => decide(true), "main"), " ", act("Reject", what, () => decide(false)), " ", act("Open the task", what, () => openTask(i.task)));
   return box;
+}
+
+/** What a sweep closed by itself, and the way back. */
+function closedRow(c) {
+  const row = el("div", "item"), text = el("div");
+  text.append(link(c.title, `task/${c.task}`), el("div", "note", [c.project && nameOf(c.project), c.state !== "stopped" && `now ${c.state}`, c.why].filter(Boolean).join(" · ")));
+  if (c.superseded_by) { const p = el("div", "note", "Superseded by "); p.append(link(c.superseded_title || c.superseded_by, `task/${c.superseded_by}`)); text.append(p); }
+  row.append(text, act("Bring back", `"${c.title}"`, () => change(() => api("/sweeper/reopen", { ids: [c.id] }))));
+  return row;
 }
 
 function editSweeper(s) {
   editItem("The sweeper", [
     { key: "enabled", label: "Sweep by itself", type: "select", options: [["yes", "Yes"], ["no", "No"]] },
     { key: "expr", label: "When", required: true, hint: "Minute, hour, day, month, weekday, in this machine's time zone. 0 9 * * 1 is Monday at 9" },
+    { key: "close", label: "What it does with tasks that are superseded or no longer useful", type: "select", options: [["yes", "Close them, up to 10 a sweep"], ["no", "Only propose to close them"]], hint: "Closed ones are listed here and can be brought back; their worktrees stay" },
     { key: "older_than_days", label: "Tasks untouched for this many days", type: "number" },
     { key: "profile", label: "Model profile", type: "select", options: [["", "The default"], ...config.profiles.map((p) => p.name)] },
     { key: "prompt", label: "More instructions", type: "textarea" },
-  ], { ...s, enabled: s.enabled ? "yes" : "no" }, async (out) => { await api("/sweeper", { ...out, enabled: out.enabled === "yes" }); await load(); });
+  ], { ...s, enabled: s.enabled ? "yes" : "no", close: s.close ? "yes" : "no" }, async (out) => { await api("/sweeper", { ...out, enabled: out.enabled === "yes", close: out.close === "yes" }); await load(); });
 }
 
 /** A panel that follows what happens. It draws again only what is new, and not while somebody writes in it. */
@@ -205,8 +229,12 @@ export const locks = following(async (project) => (await api("/locks")).filter((
 
 export const sweeper = following(() => api("/sweeper"), (sweeper) => {
   const s = section("The sweeper", button("Settings of the sweeper", () => editSweeper(sweeper.settings)), button("Sweep now", () => change(() => api("/sweeper/run", {})))), { last } = sweeper;
-  s.append(el("p", "note", `Looks through old tasks that never finished and proposes what to do with them. ${sweeper.next ? `Next: ${when(sweeper.next)}.` : "It is off."}`));
+  s.append(el("p", "note", `Looks through old tasks that never finished. ${sweeper.settings.close ? "It closes what is superseded or no longer useful, and proposes what to do with the rest." : "It proposes what to do with them."} ${sweeper.next ? `Next: ${when(sweeper.next)}.` : "It is off."}`));
   if (last.at) { const p = el("p", "note", `Last: ${when(last.at)}${last.problem ? `, ${last.problem}` : ""} `); if (last.sweep) p.append(link("Its task", `task/${last.sweep}`)); s.append(p); }
-  s.append(...sweeper.items.map(proposal));
+  if (sweeper.closed.length) {
+    s.append(el("h3", "", "Closed by the last sweep"), ...sweeper.closed.map(closedRow));
+    if (sweeper.closed.length > 1) s.append(button("Bring all of them back", () => change(() => api("/sweeper/reopen", { ids: sweeper.closed.map((c) => c.id) }))));
+  }
+  if (sweeper.items.length) s.append(el("h3", "", "Proposed"), ...sweeper.items.map(proposal), button("Do the ticked ones", () => change(() => doTicked(sweeper.items.filter(ticked))), "main"));
   return s;
 });

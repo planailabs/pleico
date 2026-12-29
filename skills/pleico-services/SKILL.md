@@ -33,4 +33,10 @@ Under Locks in the project the user lists the known ones, with what each guards;
 
 # Sweeper
 
-Off until the user switches it on. On a schedule, a task reads through old tasks that never finished and proposes for each to close it, to go on with it, or to give up its worktree. Nothing happens until the user accepts.
+Off until the user switches it on. On a schedule, a task reads through old tasks that never finished and decides what each still is.
+
+- **It closes by itself** what a newer task has taken over, or what is clearly no longer useful: ten in a sweep at most, and nothing that still has a subtask or a command at work. A closed task is stopped, and its report says why and what superseded it. Its worktree and conversation stay.
+- **Closed by mistake?** The page lists what the last sweep closed, with "Bring back". The task is paused then; a message or Resume lets it go on. A sweep doesn't close it again.
+- **Everything else it proposes:** to go on with a task, to close it (for good), or to give up its worktree. The user ticks what they want, changes what a task is told, and does it in one go. Only going on is ticked from the start.
+
+In its settings the user says when it runs, how old a task has to be, which model it uses, and whether it may close tasks itself or only propose it.

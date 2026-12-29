@@ -120,11 +120,12 @@ enum TaskCli {
         @cli.Command(help: "A model profile") profile: Option<str>,
         @cli.Command(help: "Print JSON") json: bool,
     },
-    @cli.Command(help: "Show what a design task proposes, or start it")
+    @cli.Command(help: "Show what a design task proposes, or make some of it. Exit status 1: some of it couldn't be made")
     Proposal {
         @cli.Command(positional: true, help: "Its id") task: str,
         @cli.Command(help: "Make it: start the task, or add the cron entry, trigger or skill. Prints its id or name") start: bool,
         @cli.Command(help: "Only this one, counted from 1") item: Option<u64>,
+        @cli.Command(help: "Make several: all, or numbers such as 1,3. Says what became of each") make: Option<str>,
         @cli.Command(help: "Print JSON") json: bool,
     },
     @cli.Command(help: "List the tasks, the newest first")
@@ -310,23 +311,31 @@ fn task_command(c: TaskCli) -> u8 needs { World } fails { std.sys.IoError, std.M
             if project.is_some() && folder.is_some() { fail Fault { message: "give a project or a folder, not both" } }
             started(start_design(text_or_stdin(goal)?, project.clone() ?? "", folder.clone() ?? ".", profile.clone() ?? "", "")?, json)?
         }
-        .Proposal { task, start, item, json } => {
-            let all = proposal_of(known_task(task)?)?
-            if json && !start {
+        .Proposal { task, start, item, make, json } => {
+            let d = proposal_of(known_task(task)?)?
+            if !d.found { fail Fault { message: "there is no proposal that can be read; ask the task to end with one" } }
+            let all = d.items
+            if json && !start && make.is_none() {
                 put_line(proposal_json(task)?)?
                 return FINE
             }
+            if make is .Some(which) {
+                if start || item.is_some() { fail Fault { message: "give --make, or --start with --item" } }
+                return make_several(task, all, which, json)?
+            }
             if item is .Some(n) && (n == 0 || n > all.len()) { fail Fault { message: "there are ${all.len()} items" } }
             if start && item.is_none() && all.len() > 1 { fail Fault { message: "it proposes ${all.len()} things; choose one with --item" } }
+            if !start && !d.note.is_empty() && item.is_none() { put_line(visible("${d.note}\n"))? }
             for n in 0..all.len() {
                 if item is .Some(only) && only != n + 1 { continue }
                 let i = all[n]
                 if start {
-                    let made = make_item(task, i)?
+                    let m = create_items(task, [DesignPick { key: i.key.clone() }], "cli")?[0].clone()
+                    if !m.error.is_empty() { fail Fault { message: "${m.name}: ${m.error}" } }
                     if i.type == "trigger" { tell("It waits for you: pleico trigger allow ${i.name} --project ${meta_of(task)?.project}") }
-                    put_line(if json { "{${js(i.type)}:${js(made)}}" } else { made })?
+                    put_line(if json { "{${js(i.type)}:${js(m.made)}}" } else { m.made })?
                     mention_server()?
-                } else { put_line(visible("${n + 1}. ${i.type}: ${i.name}${if i.problem.is_empty() { "" } else { " (${i.problem})" }}\n${indented(shown_def(i)?)}"))? }
+                } else { put_line(visible("${n + 1}. ${i.type}: ${i.name}${if i.problem.is_empty() { "" } else { " (${i.problem})" }}${if i.made.is_empty() { "" } else { " (created: ${i.made})" }}\n${if i.why.is_empty() { "" } else { "${indented(i.why)}\n" }}${indented(shown_def(i)?)}"))? }
             }
         }
         .List { project, limit, json } => {
@@ -363,6 +372,32 @@ fn task_command(c: TaskCli) -> u8 needs { World } fails { std.sys.IoError, std.M
         .Wait { task, timeout, json } => return wait_task(known_task(task)?, timeout, json)?,
     }
     FINE
+}
+
+/// Makes the items of a proposal that `which` names: all that aren't made yet, or numbers such as 1,3.
+fn make_several(task: str, all: Vec<DesignItem>, which: str, json: bool) -> u8 needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let picks: Vec<DesignPick> = []
+    if which == "all" { for i in all { if i.made.is_empty() { picks.push(DesignPick { key: i.key.clone() }) } } } else {
+        for part in which.split(",") {
+            let n = std.num.parse_u64(part.trim()) ?? 0
+            if n == 0 || n > all.len() { fail Fault { message: "\"${part.trim()}\" is not one of the ${all.len()} items; say all, or numbers such as 1,3" } }
+            picks.push(DesignPick { key: all[n - 1].key.clone() })
+        }
+    }
+    if picks.is_empty() { fail Fault { message: "there is nothing left to make" } }
+    let made = create_items(task, picks, "cli")?
+    let failed = false
+    for m in made {
+        if m.error.is_empty() && !json { put_line(visible("${m.type} ${m.name}: ${m.made}"))? }
+        if m.error.is_empty() && m.type == "trigger" { tell("It waits for you: pleico trigger allow ${m.made} --project ${meta_of(task)?.project}") }
+        if !m.error.is_empty() {
+            failed = true
+            tell("${m.type} ${m.name}: ${m.error}")
+        }
+    }
+    if json { put_line(std.json.encode(made))? }
+    mention_server()?
+    if failed { 1 } else { FINE }
 }
 
 fn started(id: str, json: bool) needs { World } fails { std.sys.IoError, Fault } {

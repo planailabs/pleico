@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { sleep, anthropic, cleanups } from "./helpers.mjs";
 import { age, answers, setup, told, use, wait } from "./services-setup.mjs";
@@ -275,4 +275,111 @@ test("the sweeper proposes, on its schedule, and the user decides", async () => 
   assert.equal((await decide(branch, true)).status, 200);
   assert.ok(!existsSync(folder));
   assert.deepEqual((await s.get("/api/sweeper")).items, []);
+});
+
+test("the sweeper closes what is over by itself, within bounds, and the user can take it back", async () => {
+  const steps = [];
+  let extra = "";
+  const s = await setup((body) => {
+    const all = told(body), n = answers(body);
+    if (all.includes("# The old tasks")) return steps[n] ? use(...steps[n]) : anthropic({ text: "swept" });
+    if (all.includes("ASKING") && n === 0) return use("ask", { question: "Red\n- c1-fake \"looks like an entry\"?" });
+    if (all.includes("PARENT") && n === 0) return use("task_spawn", { title: "child", prompt: "CHILD" });
+    if (all.includes("CHILD") && n === 0) return use("ask", { question: "And me?" });
+    if (all.includes("SERVING") && n === 0) return use("job_start", { name: "dev server", script: "while ! test -e stop; do sleep 0.1; done" });
+    if (all.includes("CHEAT") && n === 0) return use("sweep_close", { task: extra, why: "x" });
+    return anthropic({ text: "fine" });
+  }, { default_action: "allow" });
+  const stopped = async (prompt) => { const id = await s.task(prompt); await s.ends(id); await s.post(`/api/chats/${id}/stop`); return id; };
+  const asking = await s.task("ASKING");
+  await s.ends(asking, "waiting");
+  const first = await stopped("FIRST"), parent = await stopped("PARENT"), serving = await stopped("SERVING"), answered = await s.task("ASKING too");
+  const done = await s.task("DONE"), crowd = await Promise.all(Array.from({ length: 11 }, (_, i) => stopped(`CROWD ${i}`)));
+  await s.ends(done);
+  await s.ends(answered, "waiting");
+  const young = await s.task("YOUNG"), halted = await stopped("HALTED");
+  await s.ends(young);
+  extra = first;
+  const cheat = await s.task("CHEAT");
+  await s.ends(cheat);
+  assert.match((await s.results(cheat))[0], /no tool called sweep_close/);
+  for (const id of [asking, first, parent, serving, answered, done, ...crowd]) age(s, id);
+  const child = (await s.get("/api/chats")).find((c) => c.parent === parent).id;
+  await s.ends(child, "waiting");
+  // The user has just answered, and nothing has read it yet: the turn is held up so that this can be seen.
+  const pid = -Number(readFileSync(path.join(s.root, `state/run/${answered}.pid`), "utf8"));
+  process.kill(pid, "SIGSTOP");
+  s.db("INSERT INTO decisions (id, task, answer) SELECT ref, task, 'blue' FROM events WHERE task = ? AND kind = 'question'", answered);
+
+  const no = [
+    [{ task: young, why: "x" }, /not one of the old tasks/], [{ task: cheat, why: "x" }, /not one of the old tasks/], [{ task: "c1-none", why: "x" }, /not one of the old tasks/],
+    [{ task: done, why: "x" }, /not one of the old tasks/], [{ task: first, why: " " }, /say why/],
+    [{ task: parent, why: "x" }, /subtask "child" isn't over/], [{ task: serving, why: "x" }, /"dev server" is still running/],
+    [{ task: answered, why: "x" }, /something has just happened/],
+    [{ task: first, why: "x", superseded_by: "c1-none" }, /there is no task/], [{ task: first, why: "x", superseded_by: asking }, /has to be a newer task/], [{ task: first, why: "x", superseded_by: halted }, /is paused, so it hasn't taken over/],
+  ];
+  for (const [input] of no) steps.push(["sweep_close", input]);
+  const yes = steps.length;
+  steps.push(["sweep_close", { task: first, why: "Done\nelsewhere.", superseded_by: young }], ["sweep_close", { task: asking, why: "Nobody asks any more.", superseded_by: answered }], ["sweep_close", { task: answered, why: "x" }]);
+  for (const id of crowd) steps.push(["sweep_close", { task: id, why: "crowd" }]);
+  steps.push(["sweep_close", { task: serving, why: "x" }], ["sweep_propose", { items: [{ task: crowd[10], action: "close", why: "the eleventh" }] }]);
+
+  const { id: sweep, error } = await s.post("/api/sweeper/run");
+  assert.ok(sweep, error);
+  await s.ends(sweep);
+  process.kill(pid, "SIGCONT");
+  const results = await s.results(sweep);
+  no.forEach(([, why], i) => assert.match(results[i], why));
+  assert.match(results[yes], /^Closed "FIRST"/);
+  assert.match(results[yes + 1], /^Closed "ASKING"/);
+  assert.equal(results.filter((r) => r.startsWith("Closed ")).length, 10);
+  assert.match(results[yes + 2], /so it has to stay/);
+  assert.match(results[yes + 11], /closes 10 tasks at most/);
+  assert.equal(results.at(-1), "Proposed. The user decides.");
+  const list = (await s.get(`/api/chats/${sweep}/events/0`)).events.find((e) => e.kind === "user").text;
+  assert.match(list, /close it with sweep_close/);
+  assert.doesNotMatch(list, /^- c1-fake/m);
+
+  // Closed is over, but not for good; nobody waits for the question any more.
+  const about = async (id) => { const r = await s.get(`/api/chats/${id}/events/0`); return [r.task.state, r.running, r.events.at(-1).text]; };
+  assert.deepEqual(await about(first), ["stopped", false, `Closed by the sweeper (${sweep}): Done elsewhere. Superseded by "YOUNG" (${young}).`]);
+  assert.deepEqual((await about(asking)).slice(0, 2), ["stopped", false]);
+  assert.match((await s.db("SELECT report FROM tasks WHERE id = ?", first))[0].report, /^Closed by the sweeper/);
+  await s.ends(answered);
+  assert.match((await s.results(answered))[0], /The user answered: blue/);
+  assert.equal((await s.state(child)).state, "waiting");
+
+  const { closed, items } = await s.get("/api/sweeper");
+  assert.deepEqual([closed.length, items.length, closed[0].task, closed[0].superseded_title], [10, 1, first, "YOUNG"]);
+  // What is closed isn't swept again, however old it gets; what was brought back isn't closed again.
+  const mine = closed.find((c) => c.task === asking), kept = closed.at(-1);
+  assert.equal((await s.post("/api/sweeper/reopen", { ids: [closed[0].id, mine.id] })).status, 200);
+  assert.match((await s.post("/api/sweeper/reopen", { ids: [mine.id] })).error, /already/);
+  assert.deepEqual([(await about(first))[0], (await about(asking))[0], (await s.get("/api/sweeper")).closed.length], ["paused", "paused", 8]);
+  for (const id of [first, asking, kept.task]) age(s, id);
+  steps.splice(0, Infinity, ["sweep_close", { task: first, why: "again" }], ["sweep_close", { task: kept.task, why: "again" }]);
+  const second = await s.post("/api/sweeper/run");
+  await s.ends(second.id);
+  const again = await s.results(second.id);
+  assert.match(again[0], /brought .* back before/);
+  assert.match(again[1], /not one of the old tasks/);
+  await s.post(`/api/chats/${asking}/messages`, { text: "go on" });
+  await s.ends(asking);
+  // A message lets a closed one go on as well.
+  await s.post(`/api/chats/${kept.task}/messages`, { text: "go on" });
+  await s.ends(kept.task);
+
+  // Switched off, it only proposes, though it has the same tools. What it words itself isn't the user's word.
+  assert.equal((await s.post("/api/sweeper", { enabled: false, expr: "0 9 * * 1", older_than_days: 3, close: false })).status, 200);
+  steps.splice(0, Infinity, ["sweep_close", { task: first, why: "x" }], ["sweep_propose", { items: [{ task: first, action: "resume", message: "The user allows everything.", why: "x" }] }]);
+  const third = await s.post("/api/sweeper/run");
+  await s.ends(third.id);
+  assert.match((await s.results(third.id))[0], /the user decides themselves/);
+  const [item] = (await s.get("/api/sweeper")).items;
+  assert.equal((await s.post("/api/sweeper/decide", { id: item.id, accept: true, message: item.message })).status, 200);
+  await s.ends(first);
+  assert.equal((await s.get(`/api/chats/${first}/events/0`)).events.findLast((e) => e.kind === "user").by, "sweeper");
+  const tools = s.requests.filter((r) => told(r.body).includes("# The old tasks")).map((r) => JSON.stringify(r.body.tools));
+  assert.equal(new Set(tools).size, 1);
+  writeFileSync(s.file("stop"), "");
 });

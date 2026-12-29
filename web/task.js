@@ -4,13 +4,12 @@ import { config, editItem } from "./settings.js";
 import { showJobs } from "./jobs.js";
 import { diffView } from "./diff.js";
 import { markdown } from "./markdown.js";
-import { openProposal } from "./library.js";
 import { projects } from "./projects.js";
 import { ago, count, glyph, loadTasks, money, nameOf, tasks, treeRows, WORDS } from "./tasks.js";
 
 // The task that is shown, or was shown last: its page is kept, so that a draft and the place in it are
 // still there when one comes back.
-let view = null, id = "", next = 0, running = false, live = null, generation = 0, cost = 0, task = {}, todo = [], used = 0, context = "", drawn = "", listed = 0, reports = [], cut = false;
+let view = null, id = "", next = 0, running = false, live = null, generation = 0, cost = 0, task = {}, todo = [], used = 0, context = "", drawn = "", listed = 0, reports = [], cut = false, design = null, designAt = "";
 const open = new Map(); // request id -> {box, slot}: asked on top, with a place in the log
 
 function pretty(input) {
@@ -74,7 +73,8 @@ function render(e) {
       box.append(markdown(e.text));
       const answer = (text) => attempt(() => api(`/chats/${id}/answer`, { id: e.id, text }));
       input.setAttribute("aria-label", "Your answer"); input.placeholder = "Your answer";
-      form.append(...JSON.parse(e.input || "[]").map((o) => button(o, () => answer(o))), input, el("button", "main", "Answer"));
+      const more = current()?.origin === "design" ? [["You decide", "You decide."], ["Propose now", "Don't ask any more. Decide the rest yourself, and propose now."]] : [];
+      form.append(...[...JSON.parse(e.input || "[]").map((o) => [o, o]), ...more].map(([label, text]) => button(label, () => answer(text))), input, el("button", "main", "Answer"));
       form.onsubmit = (ev) => { ev.preventDefault(); if (input.value.trim()) answer(input.value); };
       box.append(form);
       return ask(e.id, box);
@@ -203,7 +203,14 @@ function draw() {
   if (["paused", "stopped", "failed"].includes(task.state)) actions.push(act("Resume", "retry"));
   if (task.state !== "cancelled" && task.state !== "new") actions.push(act("Cancel", "cancel"));
   if (["done", "failed", "cancelled", "paused", "stopped"].includes(task.state)) actions.push(act("Clone", "clone"));
-  if (t.origin === "design" && task.state === "done") actions.push(button("Proposal", () => attempt(() => openProposal(id)), "main"));
+  const designed = t.origin === "design" && task.state === "done" ? `${id} ${reports.length}` : "";
+  if (designed && designAt !== designed) {
+    // Whether its report has a proposal only the server can tell.
+    designAt = designed; design = null;
+    api(`/design/${id}`).then((r) => { if (designAt === designed) { design = r; drawn = ""; } }, () => { designAt = ""; });
+  }
+  if (designed && design?.found) actions.push(button("Proposal", () => go(`proposal/${id}`), "main"));
+  if (t.origin === "sweeper") actions.push(button("What it closed and proposes", () => go("settings/sweeper"), "main"));
   actions.push(button("Budget", editBudget, over && task.state === "paused" ? "main" : ""), button("Rename", rename));
   part("task-actions").replaceChildren(...actions);
   if (document.activeElement !== part("profile")) {
@@ -218,6 +225,11 @@ function draw() {
   for (const m of task.messages ?? []) {
     const box = el("div", "from", `${m.from ? `From ${sender(m.from)}` : "Not read yet"}: ${m.text}`);
     if (!m.from) box.append(" ", act("Take back", "unsend", { id: m.id }));
+    unread.push(box);
+  }
+  if (designed && design && (!design.found || design.old)) {
+    const box = el("div", "ask");
+    box.append(el("p", "", "Its last answer has no proposal that can be read."), act("Ask it to write it again", "messages", { text: "Your last answer has no proposal that can be read. Write the whole proposal again, as the last ```json block of your answer, in the form your instructions give." }));
     unread.push(box);
   }
   part("unread").replaceChildren(...unread);
@@ -305,7 +317,7 @@ async function drawNotes(box) {
 // --- The page ---
 
 function fresh(wanted) {
-  id = wanted; next = 0; running = false; live = null; cost = 0; todo = []; used = 0; task = {}; context = ""; drawn = ""; reports = []; cut = false; open.clear();
+  id = wanted; next = 0; running = false; live = null; cost = 0; todo = []; used = 0; task = {}; context = ""; drawn = ""; reports = []; cut = false; design = null; designAt = ""; open.clear();
   view = el("div");
   view.append($("task-view").content.cloneNode(true));
   part("send").onsubmit = async (ev) => {

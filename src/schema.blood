@@ -314,6 +314,21 @@ ALTER TABLE triggers ADD COLUMN phase TEXT GENERATED ALWAYS AS (CASE
     ELSE 'on' END) VIRTUAL;
 "#
 
+const DECIDED: str = r#"
+-- What was created of a design's proposal. item: the digest of the item as it was proposed, so that one
+-- that comes again unchanged is known. made: the id or name of what it became; empty while it is being made.
+CREATE TABLE design_made (
+    task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, item TEXT NOT NULL, type TEXT NOT NULL, made TEXT NOT NULL, at INTEGER NOT NULL,
+    PRIMARY KEY (task, item)
+) STRICT;
+-- The tasks a sweep was given when it began. It has no say about others.
+CREATE TABLE sweep_scope (
+    sweep TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, PRIMARY KEY (sweep, task)
+) STRICT;
+-- decided is closed for what a sweep closed by itself, and reopened once the user has brought that back.
+ALTER TABLE sweep_items ADD COLUMN superseded_by TEXT NOT NULL DEFAULT '';
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -331,6 +346,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 13, name: "phases", up: PHASES },
         sql.Migration { version: 14, name: "recovery", up: RECOVERY },
         sql.Migration { version: 15, name: "machines", up: MACHINES },
+        sql.Migration { version: 17, name: "decided", up: DECIDED },
     ]
     let _ = sql.migrate(all.view_of()) catch {
         sql.Error.MigrationMismatch { version } => fail std.sys.IoError { kind: .Invalid, path: "pleico.db: migration $version is not the one that was applied" },

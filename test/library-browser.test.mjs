@@ -73,31 +73,50 @@ test("the library", { concurrency: true, skip }, async (t) => {
       page.close();
     }),
 
-    t.test("a design of several parts is created one by one", async () => {
-      const items = [{ type: "trigger", name: "ci", title: "CI", every: "5m", prompt: "Fix.", script: "echo hi" }, { type: "skill", name: "look-well", description: "Look", text: "Well." }];
-      const p = await fakeProvider(() => anthropic({ text: "```json\n" + JSON.stringify({ items }) + "\n```" }));
+    t.test("the ticked parts of a design are created, as the user changed them", async () => {
+      const items = [{ type: "trigger", name: "ci", title: "CI", every: "5m", prompt: "Fix.", script: "echo hi" }, { type: "skill", name: "look-well", description: "Look", text: "Well." }, { type: "task", title: "Daily look", prompt: "Look.", why: "<b>daily</b>" }, { type: "task", title: "Not this", prompt: "No." }];
+      const p = await fakeProvider(() => anthropic({ text: "```json\n" + JSON.stringify({ note: "I assumed **much**.", items }) + "\n```" }));
       const s = await start({ ANTHROPIC_BASE_URL: p.url });
       await s.post("/api/projects", { id: "p", folder: s.workspace });
       const { id } = await s.post("/api/design", { goal: "watch", project: "p" });
       const page = await open(s.base);
       await page.visit(`task/${id}`);
       await page.click("Proposal");
-      await page.until("the part", `!!document.querySelector('[aria-label="Look at ci"]')`);
-      await page.js(`document.querySelector('[aria-label="Look at ci"]').click()`);
+      const press = async (label) => { const b = `document.querySelector(${JSON.stringify(`[aria-label="${label}"]`)})`; await page.until(label, `!!${b} && !${b}.disabled`); await page.js(`${b}.click()`); };
+      await page.see("I assumed much.");
+      await page.see("Why: <b>daily</b>");
+      await page.see("echo hi");
+      await press("Change ci");
       await page.type("#edit-dialog [name=script]", "echo changed");
-      await page.js(`document.querySelector("#edit-dialog button.main").click()`);
-      await page.see("Created");
-      const [t1] = (await s.get("/api/automation"))[0].triggers;
-      assert.deepEqual([t1.name, t1.def.script, t1.waits], ["ci", "echo changed", false]);
-      await page.until("the part", `!!document.querySelector('[aria-label="Look at look-well"]')`);
-      await page.js(`document.querySelector('[aria-label="Look at look-well"]').click()`);
-      await page.js(`document.querySelector("#edit-dialog button.main").click()`);
-      await page.until("both to be created", `document.querySelectorAll(".item .note:last-child").length >= 2 && !document.querySelector(".item button")`);
+      await page.click("Keep the changes");
+      await page.see("echo changed");
+      await press("Make it a cron entry Daily look");
+      await page.type("#edit-dialog [name=expr]", "never");
+      await page.click("Keep the changes");
+      await page.see("expr: never");
+      await press("Create Not this");
+      await page.click("Create the ticked ones");
+      await page.see("2 created, 1 not.");
+      const [{ triggers: [t1], crons }] = await s.get("/api/automation");
+      assert.deepEqual([t1.name, t1.def.script, t1.waits, crons.length], ["ci", "echo changed", false, 0]);
+      // And back to a task, which is a cron entry again after another change of mind.
+      await press("Make it a single task Daily look");
+      await press("Make it a cron entry Daily look");
+      await page.click("Keep the changes");
+      await page.see("expr: 0 7 * * 1-5");
+      await page.click("Create the ticked ones");
+      await page.see("1 created.");
+      assert.equal((await s.get("/api/automation"))[0].crons[0].def.prompt, "Look.");
+      // The server knows what was created.
+      await page.goto(`${s.base}/#/proposal/${id}`);
+      await page.js("location.reload()");
+      await page.see("Created: skill look-well");
+      await page.until("only the last to be left", `document.querySelectorAll("#page .card").length === 4 && document.querySelectorAll("#page .card input").length === 1`);
       page.close();
     }),
 
     t.test("a goal is designed, and the proposal started and kept", async () => {
-      const p = await fakeProvider((body) => (body.system[0].text.includes("You are the designer") ? anthropic({ text: "```json\n" + JSON.stringify({ title: "Fix: the \"footer\"", prompt: "Make it blue." }) + "\n```" }) : anthropic({ text: "Working on it." })));
+      const p = await fakeProvider((body) => (body.system[0].text.includes("You are the designer") ? [anthropic({ tool: { name: "ask", input: { question: "Which one?", options: ["The page's"] } } }), anthropic({ text: "Here: ```json\n{\"prompt\": \n```" })][body.messages.filter((m) => m.role === "assistant").length] ?? anthropic({ text: "```json\n" + JSON.stringify({ title: "Fix: the \"footer\"", prompt: "Make it blue." }) + "\n```" }) : anthropic({ text: "Working on it." })));
       const s = await start({ ANTHROPIC_BASE_URL: p.url });
       const page = await open(s.base);
       await page.click("Quick prompt");
@@ -105,12 +124,19 @@ test("the library", { concurrency: true, skip }, async (t) => {
       await page.click("Design a prompt");
       await page.type("#edit-dialog [name=goal]", "a better footer");
       await page.js(`document.querySelector("#edit-dialog button.main").click()`);
+      // It asks first, and its first answer has nothing in it that can be read.
+      await page.see("Which one?");
+      await page.click("Propose now");
+      await page.see("no proposal that can be read");
+      await page.click("Ask it to write it again");
       await page.click("Proposal");
+      await page.click("Change");
       await page.click("Keep as a template");
       await page.until("it to close", `!document.getElementById("edit-dialog").open`);
-      await page.click("Proposal");
+      await page.click("Change");
       await page.type("#edit-dialog [name=prompt]", "Make it green.");
-      await page.click("Start");
+      await page.click("Keep the changes");
+      await page.click("Create the ticked ones");
       await page.see("Make it green.");
       await page.see("Working on it.");
       const kept = await page.js(`fetch("/api/templates", { method: "POST", headers: { "x-pleico": "1" }, body: JSON.stringify({ id: "" }) }).then((r) => r.json())`);

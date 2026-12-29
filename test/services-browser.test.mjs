@@ -9,7 +9,10 @@ import { age, answers, setup, told, use, wait } from "./services-setup.mjs";
 test("the page for services, locks and the sweeper", { skip }, async () => {
   const s = await setup((body) => {
     const all = told(body), n = answers(body);
-    if (all.includes("# The old tasks")) return n ? anthropic({ text: "swept" }) : use("sweep_propose", { items: [{ task: /- (c\S+) /.exec(all.split("# The old tasks")[1])[1], action: "resume", message: "go on", why: "still of use" }] });
+    if (all.includes("# The old tasks")) {
+      const id = (title) => new RegExp(`- (c\\S+) "${title}"`).exec(all)[1];
+      return [use("sweep_close", { task: id("STALE"), why: "It is <b>over</b>." }), use("sweep_propose", { items: [{ task: id("OLD"), action: "resume", message: "go on", why: "still of use" }, { task: id("DUSTY"), action: "close", why: "maybe over" }] })][n] ?? anthropic({ text: "swept" });
+    }
     if (all.includes("HOLDER")) return n === 0 ? use("lock_acquire", { name: "deploy" }) : n === 1 ? use("shell", { script: "while ! test -e go; do sleep 0.05; done" }) : anthropic({ text: "end" });
     return anthropic({ text: "fine" });
   });
@@ -20,6 +23,7 @@ test("the page for services, locks and the sweeper", { skip }, async () => {
   await s.ends(old);
   await s.post(`/api/chats/${old}/stop`);
   age(s, old);
+  const [stale, dusty] = await Promise.all(["STALE", "DUSTY"].map(async (name) => { const id = await s.task(name); await s.ends(id); await s.post(`/api/chats/${id}/stop`); age(s, id); return id; }));
   await s.reach("repo", "approval");
   await s.task("HOLDER");
   const page = await open(s.base);
@@ -80,12 +84,26 @@ test("the page for services, locks and the sweeper", { skip }, async () => {
   await page.click("Sweep now");
   await page.see(`Resume "OLD"?`);
   await page.type("#page .ask textarea", "go on, but gently");
-  await press(`Do it Resume "OLD"`);
+  await page.see("It is <b>over</b>.");
+  const ticks = `JSON.stringify([...document.querySelectorAll("#page .ask input[type=checkbox]")].map((t) => t.checked))`;
+  assert.equal(await page.js(ticks), "[true,false]");
+  await page.js(`document.activeElement.blur()`);
+  await page.click("Do the ticked ones");
   await wait("the message", async () => (await s.get(`/api/chats/${old}/events/0`)).events.some((e) => e.kind === "user" && e.text === "go on, but gently" && !e.by));
+  await page.until("only the other to be left", `${ticks} === "[false]"`);
+  assert.equal((await s.state(dusty)).state, "paused");
+  await press(`Reject Close "DUSTY"`);
+  assert.equal((await s.state(stale)).state, "stopped");
+  await press(`Bring back "STALE"`);
+  await wait("it to come back", async () => (await s.state(stale)).state === "paused");
+  await page.until("it to leave the list", `!document.body.innerText.includes("Closed by the last sweep")`);
   await page.click("Settings of the sweeper");
+  await page.js(`document.querySelector("#edit-fields [name=close]").value = "no"`);
   await page.js(`document.querySelector("#edit-fields [name=enabled]").value = "yes"`);
   await page.click("Save");
   await page.see("Next: ");
+  await page.see("It proposes what to do with them.");
+  assert.equal((await s.get("/api/sweeper")).settings.close, false);
   await page.until("the count to go", `document.getElementById("waiting").hidden`);
   page.close();
 });

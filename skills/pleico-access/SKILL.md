@@ -21,7 +21,7 @@ Behind a reverse proxy with TLS, set `PLEICO_HOST` to the host name people use, 
 
 It is for the user: in a task's shell it refuses to work, so tell them the command instead. `--help` explains each.
 
-- `task start` (also with `--template NAME --value FIELD=TEXT`, `--skill`, `--lock`), `design`, `proposal`, `list`, `show`, `transcript`, `message`, `answer`, `allow`, `deny`, `stop`, `cancel`, `wait`; `search TEXT`
+- `task start` (also with `--template NAME --value FIELD=TEXT`, `--skill`, `--lock`), `design`, `proposal` (`--make all` or `1,3` creates it), `list`, `show`, `transcript`, `message`, `answer`, `allow`, `deny`, `stop`, `cancel`, `wait`; `search TEXT`
 - `project list|show|add|set|remove`; `set` takes `NAME=VALUE` as `show` prints them, such as `merge=approve` or `budget.cost=5`
 - `worktree list|add|adopt|diff|merge|remove`, `sync list|set|run`, `lock list|release`
 - `cron list|add|run|on|off|remove`, `trigger list|show|add|allow|run|on|off|secret|remove`, `service list|show|add|allow|start|stop|restart|logs|remove`
