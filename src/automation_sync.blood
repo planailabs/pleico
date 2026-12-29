@@ -14,6 +14,8 @@ struct Sync {
     notes: str = "",
     /// ok, skipped, fixing, stuck or error
     status: str = "", message: str = "", last_run: u64 = 0, last_ok: u64 = 0, fixer: str = "",
+    /// What a round holds, with commas, and what happens when that is busy: wait, skip (the usual) or fail.
+    locks: str = "", on_busy: str = "",
 }
 
 /// The remote and network can hang; nothing else in a round takes long.
@@ -21,9 +23,17 @@ const LONGEST_ROUND_MS: u64 = 900000
 
 const SYNC_WISH: str = "Keep this checkout in sync with its remote. Resolve what stops that, the conflicts or the uncommitted changes, and leave the checkout clean. Don't push."
 
+/// The names in a text with commas.
+fn listed(text: str) -> Vec<str> {
+    let out = text.split(",").map({ t => t.trim().clone() })
+    out.retain({ t => !t.is_empty() })
+    out
+}
+
 fn check_sync(s: Sync) fails { Fault } {
     if !one_of(s.strategy, ["rebase", "merge", "ff-only"]) { fail Fault { message: "the strategy is rebase, merge or ff-only" } }
     if parse_every(s.every)? < 60000 { fail Fault { message: "it can sync every minute at most" } }
+    check_locks(s.project, listed(s.locks), s.on_busy)?
     for name in [s.remote.clone(), s.branch.clone()] { if !name.is_empty() { check_ref(name)? } }
 }
 
@@ -32,7 +42,8 @@ fn save_sync(s: Sync) needs { World } fails { Fault, std.sys.IoError } {
     if project.id.is_empty() { fail Fault { message: "only a project can be synced" } }
     check_sync(s)?
     let _ = branch_of(sync_folder(project, s.place)?)?
-    let _ = change(sql"INSERT INTO syncs (project, place, enabled, every, strategy, remote, branch, notes) VALUES (${s.project}, ${s.place}, ${s.enabled}, ${s.every}, ${s.strategy}, ${s.remote}, ${s.branch}, ${s.notes}) ON CONFLICT (project, place) DO UPDATE SET enabled = excluded.enabled, every = excluded.every, strategy = excluded.strategy, remote = excluded.remote, branch = excluded.branch, notes = excluded.notes")?
+    let _ = change(sql"INSERT INTO syncs (project, place, enabled, every, strategy, remote, branch, notes, locks, on_busy) VALUES (${s.project}, ${s.place}, ${s.enabled}, ${s.every}, ${s.strategy}, ${s.remote}, ${s.branch}, ${s.notes}, ${s.locks}, ${s.on_busy}) ON CONFLICT (project, place) DO UPDATE SET enabled = excluded.enabled, every = excluded.every, strategy = excluded.strategy, remote = excluded.remote, branch = excluded.branch, notes = excluded.notes, locks = excluded.locks, on_busy = excluded.on_busy")?
+    if !s.enabled { drop_waiting("sync", s.project, s.place)? }
 }
 
 fn sync_folder(project: Project, place: str) -> str needs { sql.Db } fails { std.sys.IoError, Fault } { if place.is_empty() { project.folder.clone() } else { find_worktree(project.id, place)?.path } }
@@ -56,10 +67,12 @@ fn apply_sync_file(mut s: Sync, folder: str) -> FromRepo needs { std.sys.Fs } {
     try {
         let text = small_text(path)?
         let f = read_front(text)
-        if text.starts_with("---") { only_keys(f, ["every", "strategy"])? }
+        if text.starts_with("---") { only_keys(f, ["every", "strategy", "locks", "on_busy"])? }
         let changed = s.clone()
         changed.every = text_or(f, "every", s.every)
         changed.strategy = text_or(f, "strategy", s.strategy)
+        if f.has("locks") { changed.locks = std.text.join(f.list("locks"), ", ") }
+        changed.on_busy = text_or(f, "on_busy", s.on_busy)
         check_sync(changed)?
         s = changed
         FromRepo { notes: f.body.clone() }
@@ -188,7 +201,7 @@ fn sync_now(project: str, place: str) needs { World } fails { Fault, std.sys.IoE
     let s = find_sync(project, place)?
     if !s.fixer.is_empty() && !is_over(s.fixer)? { fail Fault { message: "task ${s.fixer} still works on it" } }
     if open_runs("sync", project, place)? > 0 { fail Fault { message: "it is syncing already" } }
-    let _ = add_run("sync", project, place, "")?
+    let _ = add_run("sync", project, place, "", false)?
 }
 
 fn sync_tick() needs { World } fails { Fault, std.sys.IoError } {
@@ -198,14 +211,16 @@ fn sync_tick() needs { World } fails { Fault, std.sys.IoError } {
             let _ = change(sql"DELETE FROM syncs WHERE project = ${s.project} AND place = ${s.place}")?
             continue
         }
-        if s.fixer.is_empty() {
+        if !s.fixer.is_empty() && !is_over(s.fixer)? { continue }
+        // Once its task is over a round comes at once, unless that has just been tried.
+        if s.fixer.is_empty() || one_of(s.status, ["skipped", "error"]) {
             // The time first: the file is only read when a round may be due.
             if now_ms() < s.last_run + 60000 { continue }
             let now = s.clone()
             let _ = apply_sync_file(mut now, sync_folder(read_project(s.project)?, s.place)?)
             if now_ms() < s.last_run + parse_every(now.every)? { continue }
-        } else if !is_over(s.fixer)? { continue }
-        if open_runs("sync", s.project, s.place)? == 0 { let _ = add_run("sync", s.project, s.place, "")? }
+        }
+        if open_runs("sync", s.project, s.place)? == 0 { let _ = add_run("sync", s.project, s.place, "", false)? }
     }
 }
 
@@ -223,11 +238,11 @@ fn sync_json(s: Sync, project: Project) -> str needs { World } fails { std.sys.I
 test "a file in the repository can say how, not whether or where to" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/w/.agents")?
-        std.sys.write_text("/w/.agents/sync.md", "---\nstrategy: merge\nevery: 5m\n---\nRun make after.")?
+        std.sys.write_text("/w/.agents/sync.md", "---\nstrategy: merge\nevery: 5m\nlocks: [deploy, global:x]\non_busy: wait\n---\nRun make after.")?
         let s = Sync { project: "p" }
         let f = apply_sync_file(mut s, "/w")
-        assert s.strategy == "merge" && s.every == "5m" && f.notes == "Run make after." && f.problem.is_empty()
-        for bad in ["---\nenabled: true\n---\n", "---\nremote: evil\n---\n", "---\nstrategy: force\n---\n", "---\nevery: 1s\n---\n"] {
+        assert s.strategy == "merge" && s.every == "5m" && s.locks == "deploy, global:x" && s.on_busy == "wait" && f.notes == "Run make after." && f.problem.is_empty()
+        for bad in ["---\nenabled: true\n---\n", "---\nremote: evil\n---\n", "---\nstrategy: force\n---\n", "---\nevery: 1s\n---\n", "---\non_busy: no\n---\n", "---\nlocks: [a b]\n---\n"] {
             std.sys.write_text("/w/.agents/sync.md", bad)?
             let t = Sync { project: "p" }
             let g = apply_sync_file(mut t, "/w")

@@ -1,12 +1,13 @@
 // Cron entries, triggers with webhooks, and git sync: a tab of the project for each.
 import { api, button, el, link, panel, section } from "./core.js";
 import { config, editItem } from "./settings.js";
+import { BUSY, knownLocks } from "./services.js";
 
 const YES_NO = [["yes", "Yes"], ["no", "No"]];
 const OVERLAP = [["skip", "Skip the new one"], ["queue", "Let the new one wait"], ["parallel", "Run both"]];
 
 /** Fields that say what a task does. A project's cron entries and triggers have them in common. */
-const work = () => [
+const work = (project) => [
   { key: "title", label: "Title of the task", required: true },
   { key: "profile", label: "Model profile", type: "select", options: [["", "The usual one"], ...config.profiles.map((p) => p.name)] },
   { key: "kind", label: "Kind of work", type: "select", options: [["", "Any"], ...config.kinds.map((k) => k.name)] },
@@ -15,8 +16,10 @@ const work = () => [
   { key: "budget.cost", label: "Budget: $", type: "price", hint: "0: the project's" },
   { key: "budget.minutes", label: "Budget: minutes", type: "number", hint: "0: the project's" },
   { key: "skills", label: "Skills, one per line", type: "lines" },
+  { key: "locks", label: "Locks its tasks need, one per line", type: "lines", hint: knownLocks(project.id) },
+  { key: "on_busy", label: "When one of them is busy", type: "select", options: BUSY },
 ];
-const blankWork = () => ({ title: "", prompt: "", profile: "", kind: "", overlap: "skip", budget: { tokens: 0, cost: 0, minutes: 0 }, skills: [] });
+const blankWork = () => ({ title: "", prompt: "", profile: "", kind: "", overlap: "skip", budget: { tokens: 0, cost: 0, minutes: 0 }, skills: [], locks: [], on_busy: "" });
 const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 // The form knows no checkboxes, so yes and no are a choice.
@@ -24,28 +27,28 @@ const withWords = (def, key) => ({ ...def, [key]: def[key] ? "yes" : "no" });
 const withoutWords = (def, key) => ({ ...def, [key]: def[key] === "yes" });
 
 function editCron(project, c) {
-  const def = c?.def ?? { ...blankWork(), expr: "0 7 * * 1-5", tz: zone(), catch_up: true };
+  const def = c ? { ...blankWork(), ...c.def } : { ...blankWork(), expr: "0 7 * * 1-5", tz: zone(), catch_up: true };
   editItem(c ? `Edit ${def.title}` : `New cron entry in ${project.name}`, [
     { key: "expr", label: "When", required: true, hint: "Minute, hour, day, month, weekday: 0 7 * * 1-5 is 7:00 from Monday to Friday" },
     { key: "tz", label: "Time zone", required: true },
-    ...work(),
+    ...work(project),
     { key: "catch_up", label: "Make up for a run missed while pleico was down", type: "select", options: YES_NO },
     { key: "prompt", label: "Prompt", type: "textarea", rows: 8, hint: "It counts as your own words when calls of the task are judged" },
   ], withWords(def, "catch_up"), async (out) => { await api("/crons", { project: project.id, id: c?.id ?? "", def: withoutWords(out, "catch_up") }); await redraw(); });
 }
 
 function editTrigger(project, t) {
-  const def = t?.def ?? { ...blankWork(), description: "", mode: "poll", every: "5m", cron: "", tz: zone(), script: "", timeout: 60, devshell: true };
+  const def = t ? { ...blankWork(), ...t.def } : { ...blankWork(), description: "", mode: "poll", every: "5m", cron: "", tz: zone(), script: "", timeout: 60, devshell: true };
   editItem(t ? `Edit trigger ${t.name}` : `New trigger in ${project.name}`, [
     { key: "name", label: "Name", required: true, fixed: !!t, hint: "Lowercase letters, digits and dashes. It stays" },
     { key: "description", label: "What it is for" },
-    { key: "mode", label: "Runs", type: "select", options: [["poll", "By itself"], ["webhook", "When its webhook is called"]] },
-    { key: "every", label: "Every", hint: "By itself: 90s, 5m, 2h or 1d" },
+    { key: "mode", label: "Runs", type: "select", options: [["poll", "By itself, now and then"], ["watch", "All the time"], ["webhook", "When its webhook is called"]], hint: "All the time: an event counts as soon as its line is printed, and a script that ends is started again. It doesn't hold the locks, only its tasks do" },
+    { key: "every", label: "Every", hint: "Now and then: 90s, 5m, 2h or 1d. All the time: the first pause before it is started again; empty is 5s" },
     { key: "cron", label: "Or at these times", hint: "Five cron fields; leave Every empty then" },
     { key: "tz", label: "Time zone", required: true },
     { key: "timeout", label: "Longest run, seconds", type: "number" },
     { key: "devshell", label: "In the project's dev shell", type: "select", options: YES_NO },
-    ...work(),
+    ...work(project),
     { key: "script", label: "Script", type: "textarea", rows: 10, hint: 'Bash, or anything with a #! line. For each event it prints a line such as {"key":"812","vars":{"url":"…"}}; a key is taken once. A webhook\'s script gets {headers, body} on its standard input; without a script the body is the event' },
     { key: "prompt", label: "Prompt", type: "textarea", rows: 6, hint: "{{key}}, {{message}} and {{vars.url}} stand for what the event says. The prompt counts as your own words when calls of the task are judged, what the event says doesn't" },
   ], { ...withWords(def, "devshell"), name: t?.name ?? "" }, async (out) => {
@@ -62,6 +65,8 @@ function editSync(project, s) {
     { key: "strategy", label: "When both sides moved on", type: "select", options: [["rebase", "Rebase onto the remote"], ["merge", "Merge the remote"], ["ff-only", "Stop and say so"]] },
     { key: "remote", label: "Remote", hint: "Empty: the one the branch follows, else origin" },
     { key: "branch", label: "Branch there", hint: "Empty: the one the branch follows, else the same name" },
+    { key: "locks", label: "Locks a round needs", hint: `With commas. ${knownLocks(project.id)}` },
+    { key: "on_busy", label: "When one of them is busy", type: "select", options: [["", "Skip the round"], ["wait", "Wait for it"], ["fail", "Count the round as failed"]] },
     { key: "notes", label: "Notes for the task that sorts things out", type: "textarea", hint: "These count as your own words" },
   ], withWords(s, "enabled"), async (out) => { await api("/syncs", withoutWords(out, "enabled")); await redraw(); });
 }
@@ -91,7 +96,7 @@ async function showRuns(at, project, kind, name) {
   const box = el("div", "runs");
   for (const r of runs) {
     const d = el("details");
-    d.append(el("summary", r.error ? "bad" : "", `${r.started ? when(r.started) : "Waiting"}: ${r.error || (r.ended ? "ok" : "running")}`), el("pre", "", r.output || "(nothing printed)"));
+    d.append(el("summary", r.error ? "bad" : "", `${r.started ? when(r.started) : "Waiting"}: ${r.error || (r.ended ? "ok" : r.started ? "running" : r.waits ? `for the lock ${r.waits}` : "for a place")}`), el("pre", "", r.output || "(nothing printed)"));
     box.append(d);
   }
   if (!runs.length) box.append(el("p", "note", "It hasn't run yet."));
@@ -124,11 +129,11 @@ export function askTrigger(project, t, change) {
 function drawTrigger(project, t) {
   const d = t.def, send = (action, more) => api("/triggers/action", { project: project.id, name: t.name, action, ...more });
   const act = (action, more) => async () => { await send(action, more); await redraw(); };
-  const hook = d.mode === "webhook", repo = t.source === "repo";
-  const box = row(t.name, [d.description, hook ? "webhook" : d.every ? `every ${d.every}` : `${d.cron} (${d.tz})`, !t.enabled && "switched off", !hook && t.enabled && !t.waits && `next ${when(t.next)}`, t.last && `last ${when(t.last)}`, by(t.by)],
+  const hook = d.mode === "webhook", watch = d.mode === "watch", repo = t.source === "repo";
+  const box = row(t.name, [d.description, hook ? "webhook" : watch ? "watches all the time" : d.every ? `every ${d.every}` : `${d.cron} (${d.tz})`, !t.enabled && "switched off", !hook && t.enabled && !t.waits && (watch && t.next <= Date.now() ? "on" : `${watch ? "starts again" : "next"} ${when(t.next)}`), t.last && `last ${watch ? "ended " : ""}${when(t.last)}`, by(t.by)],
     t.problem && `${t.failures > 1 ? `${t.failures} times in a row: ` : ""}${t.problem}`,
-    !repo && ["Edit", () => editTrigger(project, t)], !hook && !t.waits && ["Run now", act("run")], ["Runs", () => showRuns(box, project.id, "trigger", t.name)],
-    hook && ["Address and secret", async () => showSecret(box, project, t, await send("secret"), send)], t.enabled ? ["Switch off", act("off")] : ["Switch on", act("on")], !repo && ["Remove", act("remove")]);
+    !repo && ["Edit", () => editTrigger(project, t)], !hook && !t.waits && !(watch && t.next <= Date.now()) && ["Run now", act("run")], ["Runs", () => showRuns(box, project.id, "trigger", t.name)],
+    hook && ["Address and secret", async () => showSecret(box, project, t, await send("secret"), send)], t.enabled ? ["Switch off", act("off")] : ["Switch on", act("on")], repo ? ["Move to pleico", act("db")] : ["Move to the repository", act("repo")], !repo && ["Remove", act("remove")]);
   if (/^c\d/.test(t.repair)) box.querySelector(".note").append(" · ", taskLink(t.repair, "a task looks at it"));
   if (t.waits) box.querySelector("div").append(askTrigger(project.id, t, (f) => shown().attempt(async () => { await f(); await redraw(); })));
   return box;
@@ -143,7 +148,7 @@ function showSecret(box, project, t, { secret }, send) {
   box.querySelector("div").append(s);
 }
 
-const STATUS = { ok: "in sync", skipped: "skipped", fixing: "a task is at it", stuck: "stuck", error: "failed" };
+const STATUS = { ok: "in sync", waiting: "waits", skipped: "skipped", fixing: "a task is at it", stuck: "stuck", error: "failed" };
 
 function drawSync(project, { settings: s, branch, problem, running }) {
   const name = s.place ? `Worktree ${s.place}` : "Folder", bad = s.status === "error" || s.status === "stuck";

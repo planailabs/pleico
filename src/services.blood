@@ -38,6 +38,11 @@ pub fn services_tools() -> Vec<ToolSpec> {
             schema: "{\"type\":\"object\",\"properties\":{$name,\"lines\":{\"type\":\"integer\"}},\"required\":[\"name\"]}",
         },
         ToolSpec {
+            name: "service_move",
+            description: "Move a service of this project. repo writes it to .agents/services/NAME in the project's folder, to be committed; db has pleico keep it and removes these files. It keeps running, and what the user has approved stays so.",
+            schema: "{\"type\":\"object\",\"properties\":{$name,\"to\":{\"type\":\"string\",\"enum\":[\"repo\",\"db\"]}},\"required\":[\"name\",\"to\"]}",
+        },
+        ToolSpec {
             name: "service_remove",
             description: "Stop a service and forget it.",
             schema: "{\"type\":\"object\",\"properties\":{$name},\"required\":[\"name\"]}",
@@ -103,6 +108,12 @@ pub fn services_run(chat: str, workspace: str, ask: Ask, call: Call) -> Option<(
     let said = match call.name {
         "service_list" => daemon_about(d),
         "service_logs" => clip(daemon_logs(d, std.num.clamp(arg_u64(call.input, "lines", 100)?, 1, 2000))?, 30000),
+        "service_move" => {
+            let to = arg_str(call.input, "to")?
+            move_daemon(ask.project, name, to)?
+            if to == "db" { set_daemon(d, sql"made_by = ${"task:$chat"}")? }
+            moved_words("services", name, to)
+        }
         "service_remove" => {
             remove_daemon(d)?
             "Removed."
@@ -162,6 +173,7 @@ fn act_on_daemon(a: DaemonAction) needs { World } fails { Fault, std.sys.IoError
         "stop" => stop_daemon(d)?,
         "remove" => remove_daemon(d)?,
         "approve" => approve_daemon(d, a.digest)?,
+        "repo" | "db" => move_daemon(read_project(d.project)?, d.name, a.action)?,
         _ => fail Fault { message: "unknown action" },
     }
 }
@@ -209,6 +221,6 @@ pub fn services_tick() needs { World } fails { Fault, std.sys.IoError, std.Malfo
 
 /// What this part adds to a task's context.
 pub fn services_context(chat: str, workspace: str, project: Project) -> Vec<Part> needs { World } fails { Fault, std.sys.IoError } {
-    let _ = (chat.len(), workspace.len(), project.id.len())
-    []
+    let _ = (chat.len(), workspace.len())
+    locking_context(project)
 }

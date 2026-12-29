@@ -3,6 +3,7 @@ import { addPage, api, button, el, fill, go } from "./core.js";
 import { config } from "./settings.js";
 import { projects } from "./projects.js";
 import { listWorktrees } from "./worktrees.js";
+import { BUSY } from "./services.js";
 import { designForm, templateForm } from "./library.js";
 
 const LIMITS = [
@@ -57,14 +58,16 @@ export async function newTask(box, { fixed, project: first, template }) {
   const form = el("form"), grid = el("div", "grid"), alert = el("p", "bad"), fields = el("div");
   const project = select("project"), folder = input("workspace", { placeholder: "Leave empty for pleico's own source" }), worktree = select("worktree"), title = input("title", { placeholder: "Empty: named after the prompt" }), from = select("template");
   const prompt = Object.assign(el("textarea"), { name: "prompt", rows: 7, required: true, placeholder: "What should be done?" });
-  const kind = select("kind"), profile = select("profile"), locks = input("locks", { placeholder: "None, or such as deploy, db:shared" });
+  const kind = select("kind"), profile = select("profile"), locks = input("locks", { placeholder: "None, or such as deploy, db:shared" }), busy = select("on_busy"), known = el("div", "chips");
   alert.setAttribute("role", "alert");
   fill(project, [["", "None, just a folder"], ...projects.map((p) => [p.id, p.name])], fixed ?? first ?? (projects.some((p) => p.id === kept.project) ? kept.project : projects[0]?.id ?? ""));
   fill(kind, [["", "Any work"], ...config.kinds.map((k) => [k.name, k.description ? `${k.name}: ${k.description}` : k.name])]);
+  fill(busy, BUSY);
+  const named = () => locks.value.split(",").map((l) => l.trim()).filter(Boolean);
   fill(profile, [["", ""], ...config.profiles.map((p) => p.name)]);
 
   const own = () => projects.find((p) => p.id === project.value), budget = limits(fixed ? {} : kept.budget, (key) => own()?.budget[key]), skills = skillPicker();
-  const rows = { project: labeled("Project", project), folder: labeled("Folder to work in", folder), worktree: labeled("Works in", worktree), prompt: labeled("What to do", prompt) };
+  const rows = { project: labeled("Project", project), folder: labeled("Folder to work in", folder), worktree: labeled("Works in", worktree), prompt: labeled("What to do", prompt), busy: labeled("When one of them is busy", busy) };
   let templates = [], filled = () => ({});
   const name = () => { profile.options[0].textContent = `The default (${config.kinds.find((k) => k.name === kind.value)?.profile || own()?.profile || config.default_profile})`; };
   const choose = async () => {
@@ -79,6 +82,13 @@ export async function newTask(box, { fixed, project: first, template }) {
     alert.textContent = "";
     rows.folder.hidden = !!id; rows.worktree.hidden = true;
     worktree.replaceChildren();
+    // The locks the project knows are a click away.
+    known.replaceChildren(...(own()?.locking.known ?? []).map((k) => {
+      const b = button(k.name, () => { const all = named(); locks.value = (all.includes(k.name) ? all.filter((l) => l !== k.name) : [...all, k.name]).join(", "); locks.oninput(); });
+      b.title = k.about;
+      return b;
+    }));
+    locks.oninput();
     name(); budget.draw();
     try {
       const [found, places, know] = await Promise.all([api("/templates", { id }), id ? listWorktrees(id).catch(() => []) : [], api("/knowledge", { id })]);
@@ -92,20 +102,21 @@ export async function newTask(box, { fixed, project: first, template }) {
       await choose();
     } catch (e) { alert.textContent = e.message; }
   }
+  locks.oninput = () => { for (const b of known.children) b.setAttribute("aria-pressed", named().includes(b.textContent)); rows.busy.hidden = !locks.value.trim(); };
   from.onchange = choose; kind.onchange = name; project.onchange = () => load();
 
   grid.append(...(fixed ? [] : [rows.project]), rows.folder, rows.worktree, labeled("Start from a template", from), labeled("Title", title));
   const more = el("div", "grid"), row = el("div", "row-inline");
-  more.append(labeled("Kind of work", kind), labeled("Model profile", profile), labeled("Locks it needs before it starts", locks));
+  more.append(labeled("Kind of work", kind), labeled("Model profile", profile), labeled("Locks it needs before it starts", locks), rows.busy);
   row.append(el("button", "main", "Start"), button("Design a prompt", () => designForm({ project: project.value, workspace: folder.value })));
-  form.append(grid, fields, rows.prompt, more, budget.box, skills.box, alert, row);
+  form.append(grid, fields, rows.prompt, more, known, budget.box, skills.box, alert, row);
   form.onsubmit = async (ev) => {
     ev.preventDefault();
     alert.textContent = "";
     try {
       const { id } = await api("/chats", {
         prompt: prompt.value, ...filled(), title: title.value, project: project.value, workspace: folder.value, worktree: worktree.value, kind: kind.value, profile: profile.value,
-        locks: locks.value.split(",").map((l) => l.trim()).filter(Boolean), skills: skills.get(), budget: budget.out,
+        locks: named(), on_busy: busy.value, skills: skills.get(), budget: budget.out,
       });
       if (!fixed) try { localStorage.setItem(KEPT, JSON.stringify({ project: project.value, budget: budget.out })); } catch { /* only a convenience */ }
       go(`task/${id}`);

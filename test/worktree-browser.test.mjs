@@ -135,5 +135,26 @@ test("worktrees on the page", { concurrency: true, skip }, async (t) => {
       assert.ok(existsSync(mine));
       page.close();
     }),
+
+    t.test("a merge whose lock is busy says so, and comes later", async () => {
+      const s = await setup([["lock_acquire", { name: "deploy" }], ["shell", { script: "while ! test -e go; do sleep 0.05; done" }]], { locking: { merge_locks: ["deploy"] } });
+      const dir = path.join(s.root, "side");
+      git(s.workspace, "worktree", "add", "-q", "-b", "side", dir);
+      writeFileSync(path.join(dir, "a.txt"), "from side\n");
+      git(dir, "commit", "-qam", "side");
+      await s.post("/api/worktrees/add", { project: "p", name: "side", path: dir });
+      await s.post("/api/chats", { project: "p", prompt: "HOLDER" });
+      const page = await open(s.base);
+      await page.until("the lock", `fetch("/api/locks").then((r) => r.json()).then((l) => l.length === 1)`);
+      await page.visit("project/p/worktrees");
+      await s.label(page, "Merge worktree side");
+      await page.click("Save");
+      await page.see("Not merged yet, because it needs a lock: deploy, held by \"HOLDER\"");
+      await page.see("is merged once the lock is free: deploy");
+      writeFileSync(path.join(s.workspace, "go"), "");
+      await page.until("the merge", `fetch("/api/worktrees", { method: "POST", headers: { "x-pleico": "1" }, body: '{"project":"p"}' }).then((r) => r.json()).then((r) => r.worktrees[0].standing.startsWith("0 commits ahead") && !r.worktrees[0].merge)`);
+      assert.equal(git(s.workspace, "show", "main:a.txt"), "from side");
+      page.close();
+    }),
   ]);
 });

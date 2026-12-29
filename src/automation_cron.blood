@@ -10,6 +10,8 @@ pub struct CronDef {
     overlap: str = "skip",
     /// Whether a run that was missed while pleico was down is made up for, once.
     catch_up: bool = true,
+    /// What its tasks hold, and what happens when that is busy: wait, skip or fail; empty: as the project says.
+    @std.Json(omit_empty) locks: Vec<str> = [], @std.Json(omit_empty) on_busy: str = "",
 }
 
 @derive(sql.Row)
@@ -58,6 +60,7 @@ fn check_work(project: Project, title: str, prompt: str, profile: str, kind: str
 fn save_cron(project: Project, id: str, def: CronDef, by: str) -> str needs { World } fails { Fault, std.sys.IoError } {
     if project.id.is_empty() { fail Fault { message: "only a project can have cron entries" } }
     check_work(project, def.title, def.prompt, def.profile, def.kind, def.skills, def.budget, def.overlap)?
+    check_locks(project.id, def.locks, def.on_busy)?
     let next = next_time(def.expr, def.tz, now_ms())?
     if id.is_empty() {
         let new = new_id("r")?
@@ -82,27 +85,28 @@ fn still_going(origin: str) -> Vec<str> needs { sql.Db } fails { std.sys.IoError
 fn start_from(move ask: NewTask, origin: str, messages: Vec<Message>) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     ask.prompt = ""
     let id = create_task(ask, origin, "")?
+    let refused = locks_or_not(id, busy_rule(read_project(ask.project)?.locking, ask.on_busy, origin, false))?
     let m = meta_of(id)?
     let all: Vec<Message> = []
     for s in ask.skills { all.push(Message { text: load_skill(m.workspace, read_project(m.project)?, s)?, from: "pleico" }) }
     for x in messages { all.push(Message { text: x.text.clone(), from: x.from.clone() }) }
     for x in all { queue_message(id, x.text, x.from)? }
-    wake(id)?
+    if refused.is_empty() { wake(id)? } else { refuse_task(id, refused)? }
     id
 }
 
 fn start_cron(c: CronRow, def: CronDef) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
-    start_from(NewTask { project: c.project.clone(), title: def.title.clone(), profile: def.profile.clone(), kind: def.kind.clone(), budget: def.budget, skills: def.skills.clone() }, "cron:${c.id}", [Message { text: def.prompt.clone(), from: if c.made_by.is_empty() { "" } else { "cron:${c.id}" } }])?
+    start_from(NewTask { project: c.project.clone(), title: def.title.clone(), profile: def.profile.clone(), kind: def.kind.clone(), budget: def.budget, skills: def.skills.clone(), locks: def.locks.clone(), on_busy: def.on_busy.clone() }, "cron:${c.id}", [Message { text: def.prompt.clone(), from: if c.made_by.is_empty() { "" } else { "cron:${c.id}" } }])?
 }
 
-/// Starts a run, and notes on the entry how that went.
+/// Starts a run, and notes on the entry how that went. One that is skipped is no news.
 fn run_cron(c: CronRow) needs { World } fails { std.sys.IoError, std.Malformed } {
     let problem = try {
         let _ = start_cron(c, cron_def(c)?)?
         ""
-    } catch { Fault { message, .. } => "It didn't start: $message", _ => ? }
+    } catch { Fault { message, .. } => if message.starts_with(SKIPPED) { "The last run was skipped, because ${message[SKIPPED.len()..message.len()].trim()}" } else { "It didn't start: $message" }, _ => ? }
     let _ = change(sql"UPDATE crons SET last_run = ${now_ms()}, queued = 0, problem = $problem WHERE id = ${c.id}")?
-    if !problem.is_empty() { notify("cron", "A cron entry didn't run", "${c.id} in ${c.project}: $problem", "")? }
+    if !problem.is_empty() && !problem.starts_with("The last run was skipped") { notify("cron", "A cron entry didn't run", "${c.id} in ${c.project}: $problem", "")? }
 }
 
 fn cron_tick() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {

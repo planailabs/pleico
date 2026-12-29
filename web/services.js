@@ -1,12 +1,21 @@
 // Services and locks, which are tabs of a project, and the sweeper, which is in the settings.
 import { api, button, el, go, keep, link, panel, section } from "./core.js";
 import { config, editItem } from "./settings.js";
-import { projects } from "./projects.js";
+import { change as changeProject, projects } from "./projects.js";
 
 const STATES = { "": "about to start", approval: "waits for you to approve its script", starting: "starting", up: "up", stopping: "stopping", backoff: "failed", stopped: "stopped" };
 const ago = (at) => { const s = Math.max(0, Math.round((Date.now() - at) / 1000)); return s < 90 ? `${s} s` : s < 5400 ? `${Math.round(s / 60)} min` : s < 129600 ? `${Math.round(s / 3600)} h` : `${Math.round(s / 86400)} days`; };
 const nameOf = (project) => projects.find((p) => p.id === project)?.name ?? project;
 const when = (at) => new Date(at).toLocaleString();
+
+/** What can happen when a lock is busy. */
+export const BUSY = [["", "As the project says"], ["wait", "Wait for it"], ["skip", "Don't start this time"], ["fail", "Count it as failed"]];
+const lockingOf = (project) => projects.find((p) => p.id === project)?.locking ?? { known: [], on_busy: {}, merge_locks: [], merge_on_busy: "" };
+/** The locks a project knows, with what each guards, as a hint. */
+export const knownLocks = (project) => {
+  const { known } = lockingOf(project);
+  return known.length ? `Known here: ${known.map((k) => (k.about ? `${k.name} (${k.about})` : k.name)).join(", ")}` : "Such as deploy, db:shared if others may share it, or global:staging for all projects";
+};
 
 let shown = "", watched = null; // the last data drawn, and the service whose output is open
 // What a redraw must not lose: which scripts are unfolded, and messages being written.
@@ -51,6 +60,7 @@ function serviceRow({ service: s, digest }) {
   row.append(act("Output", about, () => { watched = watched?.project === s.project && watched.name === s.name ? null : { project: s.project, name: s.name }; return change(() => {}); }));
   if (s.repair) row.append(act("Repair task", about, () => openTask(s.repair)));
   if (s.source !== "repo") row.append(act("Edit", about, () => edit(s)));
+  row.append(s.source === "repo" ? act1("Move to pleico", "db") : act1("Move to the repository", "repo"));
   box.append(row);
   if (s.status === "approval") {
     box.append(askService({ service: s, digest }, change));
@@ -89,12 +99,35 @@ function edit(s, project) {
   }, s && { label: "Remove", run: async () => { await api("/services/action", { project: s.project, name: s.name, action: "remove" }); await load(); } });
 }
 
-function lockRows(uses) {
-  const locks = Map.groupBy(uses, (u) => JSON.stringify([u.project, u.name]));
-  return [...locks.values()].map((all) => {
-    const { project, name } = all[0], label = project ? `${name} in ${nameOf(project)}` : `${name}, for all projects`;
+const FROM = [["person", "you"], ["agent", "an agent with an API token"], ["task", "another task"], ["cron", "a cron entry"], ["trigger", "a trigger, or its script"]];
+
+function editLocking(project) {
+  const l = lockingOf(project.id);
+  editItem(`Locks of ${project.name}`, [
+    { key: "known", label: "Known locks, one per line, with what each guards", type: "textarea", rows: 5, hint: "Such as deploy: the live site. Every task is told of them" },
+    ...FROM.map(([key, who]) => ({ key: `on_busy.${key}`, label: `A lock is busy for a task started by ${who}`, type: "select", options: [["", key === "cron" || key === "trigger" ? "Don't start this time (usual)" : "Wait for it (usual)"], ...BUSY.slice(1)] })),
+    { key: "merge_locks", label: "Held while a branch is merged into its base, one per line", type: "lines" },
+    { key: "merge_on_busy", label: "When one of those is busy", type: "select", options: [["", "Wait for it, up to an hour (usual)"], ["fail", "Don't merge"]] },
+  ], { on_busy: { person: "", agent: "", task: "", cron: "", trigger: "", ...l.on_busy }, merge_locks: l.merge_locks, merge_on_busy: l.merge_on_busy === "wait" ? "" : l.merge_on_busy, known: l.known.map((k) => (k.about ? `${k.name}: ${k.about}` : k.name)).join("\n") }, async (out) => {
+    // A colon with a space after it, because names may have colons: global:staging
+    const known = out.known.split("\n").map((line) => line.trim()).filter(Boolean).map((line) => { const [name, ...about] = line.split(/:\s+/); return { name: name.trim(), about: about.join(": ") }; });
+    await changeProject(project.id, { locking: { ...out, known } }, ["locking"]);
+    await load();
+  });
+}
+
+/** Everybody who holds or waits for a lock, and the known ones that are free. */
+function lockRows(uses, project) {
+  const locks = Map.groupBy(uses, (u) => JSON.stringify([u.project, u.name])), about = new Map();
+  for (const k of lockingOf(project.id).known) {
+    const key = JSON.stringify(k.name.startsWith("global:") ? ["", k.name.slice(7)] : [project.id, k.name]);
+    about.set(key, k.about);
+    if (!locks.has(key)) locks.set(key, []);
+  }
+  return [...locks].map(([key, all]) => {
+    const [project, name] = JSON.parse(key), label = project ? `${name} in ${nameOf(project)}` : `${name}, for all projects`;
     const row = el("div", "item"), text = el("div");
-    text.append(el("strong", "", label), ...all.map((u) => el("div", "note", `${u.waits ? "Waiting:" : u.shared ? "Shared by" : "Held by"} ${u.title}, since ${ago(u.since)}`)));
+    text.append(el("strong", "", label), ...(about.get(key) ? [el("div", "note", about.get(key))] : []), ...(all.length ? [] : [el("div", "note", "Free")]), ...all.map((u) => el("div", "note", `${u.waits ? "Waiting:" : u.shared ? "Shared by" : "Held by"} ${u.title}, since ${ago(u.since)}`)));
     row.append(text);
     if (all.some((u) => !u.waits)) row.append(act("Release", `the lock ${label}`, () => change(() => api("/locks/release", { project, name }))));
     return row;
@@ -164,9 +197,9 @@ export const services = following(async (project) => {
   return s;
 });
 
-export const locks = following(async (project) => (await api("/locks")).filter((u) => !u.project || u.project === project.id), (uses) => {
-  const s = section("Locks");
-  s.append(...(uses.length ? lockRows(uses) : [el("p", "note", "Nobody holds one. Tasks take named locks for what may not happen twice at a time, such as a deploy.")]));
+export const locks = following(async (project) => (await api("/locks")).filter((u) => !u.project || u.project === project.id), (uses, project) => {
+  const s = section("Locks", button("Settings of the locks", () => editLocking(project))), rows = lockRows(uses, project);
+  s.append(...(rows.length ? rows : [el("p", "note", "Nobody holds one. Tasks take named locks for what may not happen twice at a time, such as a deploy.")]));
   return s;
 });
 

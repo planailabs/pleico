@@ -1,0 +1,189 @@
+/// Moving a trigger or a service between pleico and the repository. In the repository it is a folder
+/// with a markdown file and the script beside it. Written there, it has to read back as exactly what it
+/// was: then the user's approval, which is for the exact text, and a webhook's secret stay with it.
+namespace pleico
+
+/// The folder in which a project's repository defines something, if it does.
+fn defined_in(project: Project, what: str, name: str, file: str) -> Option<str> needs { std.sys.Fs } {
+    for top in [".agents", ".agent"] {
+        let dir = std.path.join(project.folder, "$top/$what/$name")
+        if exists(std.path.join(dir, file)) { return .Some(dir) }
+    }
+    .None
+}
+
+/// Whether there is anything at a path, a link that leads nowhere included.
+fn is_taken(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)) is .Ok(_) }
+
+/// Fails if a folder is reached by a link: what is written or removed there would be somewhere else.
+fn no_links(project: Project, dir: str) needs { std.sys.Fs } fails { Fault } {
+    let real = "${real_path(project.folder)}${dir[project.folder.len()..dir.len()]}"
+    if real_path(dir) != real { fail Fault { message: "$dir is a link, or in one; pleico only writes and removes files in the project's own folder" } }
+}
+
+/// Removes files, and the folder if nothing else is in it.
+fn drop_files(dir: str, files: Vec<str>) needs { World } fails { std.sys.IoError } {
+    for f in files { std.sys.Fs.remove(std.path.join(dir, f))? }
+    // rmdir and nothing stronger: it leaves a folder alone that isn't empty.
+    let _ = std.sys.Process.run_status(command("rmdir", [dir.clone()]))?
+}
+
+/// Writes new files into `.agents/WHAT/NAME`, all of them or none. Returns the folder.
+fn write_files(project: Project, what: str, name: str, files: Vec<(str, str)>) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let dir = std.path.join(project.folder, ".agents/$what/$name")
+    no_links(project, dir)?
+    let twin = std.path.join(project.folder, ".agent/$what/$name")
+    if is_taken(twin) { fail Fault { message: "there is $twin already" } }
+    for f in files { if is_taken(std.path.join(dir, f.0)) { fail Fault { message: "there is ${std.path.join(dir, f.0)} already, which is not overwritten" } } }
+    std.sys.Fs.make_dir_all(dir)?
+    let written: Vec<str> = []
+    try {
+        for f in files {
+            // Fails if somebody made it meanwhile.
+            let fd = std.sys.Fs.open(std.path.join(dir, f.0), .CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            written.push(f.0.clone())
+            std.sys.Fs.write_all(fd, std.bytes.of_str(f.1).view_of())?
+        }
+    } catch { std.sys.IoError { kind, path } => {
+        drop_files(dir, written)?
+        fail Fault { message: "${kind.message()}: $path" }
+    } }
+    dir
+}
+
+/// A line of front matter. JSON's strings are YAML's as well, so any text comes back as it was.
+fn front_line(key: str, value: str, usual: str) -> str { if value == usual { "" } else { "$key: ${js(value)}\n" } }
+
+fn front_list(key: str, values: Vec<str>) -> str { if values.is_empty() { "" } else { "$key: ${std.json.encode(values)}\n" } }
+
+/// A markdown file. The text below the front matter loses the space around it when it is read, so one
+/// that has any goes into the front matter.
+fn front_file(head: str, key: str, body: str) -> str {
+    let plain = "---\n$head---\n\n$body\n"
+    if read_front(plain).body == body { plain } else { "---\n$head$key: ${js(body)}\n---\n" }
+}
+
+fn trigger_files(d: TriggerDef) -> Vec<(str, str)> {
+    let b = d.budget
+    let budget: Vec<str> = []
+    if b.tokens > 0 { budget.push("tokens: ${b.tokens}") }
+    if b.cost > 0.0 { budget.push("cost: ${b.cost}") }
+    if b.minutes > 0 { budget.push("minutes: ${b.minutes}") }
+    let head = "${front_line("description", d.description, "")}${front_line("mode", d.mode, "poll")}${front_line("every", d.every, "")}${front_line("cron", d.cron, "")}${front_line("tz", d.tz, "UTC")}${if d.timeout == 60 { "" } else { "timeout: ${d.timeout}\n" }}${if d.devshell { "" } else { "devshell: false\n" }}${front_line("title", d.title, "")}${front_line("profile", d.profile, "")}${front_line("kind", d.kind, "")}${if budget.is_empty() { "" } else { "budget: { ${std.text.join(budget, ", ")} }\n" }}${front_list("skills", d.skills)}${front_line("overlap", d.overlap, "skip")}${front_list("locks", d.locks)}${front_line("on_busy", d.on_busy, "")}"
+    // The markdown file last: only with it the folder is a trigger.
+    let out: Vec<(str, str)> = []
+    if !d.script.is_empty() { out.push(("run", d.script.clone())) }
+    out.push(("TRIGGER.md", front_file(head, "prompt", d.prompt)))
+    out
+}
+
+fn daemon_files(d: Daemon) -> Vec<(str, str)> {
+    let times = "${if d.interval == 30 { "" } else { "interval: ${d.interval}\n" }}${if d.ready_timeout == 60 { "" } else { "ready_timeout: ${d.ready_timeout}\n" }}${if d.stop_timeout == 10 { "" } else { "stop_timeout: ${d.stop_timeout}\n" }}"
+    let head = "${front_line("description", d.description, "")}${front_line("health", d.health, "")}$times${front_line("worktree", d.worktree, "")}${if d.devshell { "" } else { "devshell: false\n" }}"
+    [("run", d.script.clone()), ("SERVICE.md", front_file(if head.is_empty() { "script: run\n" } else { head }, "notes", d.notes))]
+}
+
+/// The files that make up a definition: the markdown file and the script it names.
+fn own_files(dir: str, about: str) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let script = text_or(read_front(small_text(std.path.join(dir, about))?), "script", "run")
+    // The markdown file first, for then nothing is left that looks like a definition.
+    let out: Vec<str> = [about.clone()]
+    if is_taken(std.path.join(dir, script)) { out.push(script) }
+    out
+}
+
+fn check_target(name: str, source: str, to: str) fails { Fault } {
+    if !one_of(to, ["repo", "db"]) { fail Fault { message: "it moves to repo or to db, which is where pleico keeps it" } }
+    if source == to { fail Fault { message: if to == "repo" { "$name is in the repository already" } else { "pleico keeps $name already" } } }
+}
+
+const UNLIKE: str = "written to files it would not be the same any more, so it stays where it is"
+const MEANWHILE: str = "it was changed in this very moment; look at it and try again"
+
+/// Moves a trigger to `repo` or `db`.
+pub fn move_trigger(project: Project, name: str, to: str) needs { World } fails { Fault, std.sys.IoError } {
+    let t = read_trigger(project.id, name)?
+    check_target(name, t.source, to)?
+    if to == "repo" {
+        let files = trigger_files(trigger_def(t)?)
+        let dir = write_files(project, "triggers", name, files)?
+        let same = (try read_repo_trigger(dir)) is .Ok(back) && std.json.encode(back) == t.def
+        // The files first: a row that says repo and has none is taken for removed.
+        if same && change(sql"UPDATE triggers SET source = 'repo', made_by = 'repo' WHERE project = ${t.project} AND name = $name AND source = 'db' AND def = ${t.def}")? > 0 { return }
+        drop_files(dir, files.map({ f => f.0.clone() }))?
+        fail Fault { message: if same { MEANWHILE } else { UNLIKE } }
+    }
+    let dir = defined_in(project, "triggers", name, "TRIGGER.md") ?? fail Fault { message: MEANWHILE }
+    no_links(project, dir)?
+    if std.json.encode(read_repo_trigger(dir)?) != t.def { fail Fault { message: MEANWHILE } }
+    let files = own_files(dir, "TRIGGER.md")?
+    if change(sql"UPDATE triggers SET source = 'db', made_by = '' WHERE project = ${t.project} AND name = $name AND source = 'repo' AND def = ${t.def}")? == 0 { fail Fault { message: MEANWHILE } }
+    drop_files(dir, files)?
+}
+
+/// Moves a service to `repo` or `db`. One that runs goes on.
+pub fn move_daemon(project: Project, name: str, to: str) needs { World } fails { Fault, std.sys.IoError } {
+    let d = find_daemon(project.id, name)?
+    check_target(name, d.source, to)?
+    let unchanged = sql"project = ${d.project} AND name = $name AND source = ${d.source} AND script = ${d.script} AND health = ${d.health} AND worktree = ${d.worktree} AND notes = ${d.notes}"
+    if to == "repo" {
+        let files = daemon_files(d)
+        let dir = write_files(project, "services", name, files)?
+        let found: Option<Daemon> = try read_repo_daemon(project, dir, name)
+        let same = found is .Some(back) && same_text(back, d)
+        if same && change(sql"UPDATE services SET source = 'repo', made_by = 'repo' WHERE $unchanged")? > 0 { return }
+        drop_files(dir, files.map({ f => f.0.clone() }))?
+        fail Fault { message: if same { MEANWHILE } else { UNLIKE } }
+    }
+    let dir = defined_in(project, "services", name, "SERVICE.md") ?? fail Fault { message: MEANWHILE }
+    no_links(project, dir)?
+    if !same_text(read_repo_daemon(project, dir, name)?, d) { fail Fault { message: MEANWHILE } }
+    let files = own_files(dir, "SERVICE.md")?
+    if change(sql"UPDATE services SET source = 'db', made_by = '' WHERE $unchanged")? == 0 { fail Fault { message: MEANWHILE } }
+    drop_files(dir, files)?
+}
+
+/// Tells a task what it has done.
+fn moved_words(what: str, name: str, to: str) -> str { if to == "repo" { "It is in .agents/$what/$name of the project's folder now. The files aren't committed yet." } else { "pleico keeps it now, and its files are gone from the project's folder. That isn't committed yet." } }
+
+/// Text with everything in it that could go wrong.
+priv fn nasty() -> str {
+    let out = "--- \n---\n\"'\\ : # {} [] $${x} %YAML &a *b !c | > \t\r\n\u{85}\u{2028}\u{feff}ä\u{1f600} \\n\\u0041"
+    for i in 0..256 { out.push(std.text.from_utf8_lossy([(i % 128).to_u8()])) }
+    for i in 128..260 { out.push(std.text.from_utf8_lossy([(192 + i / 64).to_u8(), (128 + i % 64).to_u8()])) }
+    out
+}
+
+priv fn comes_back(d: TriggerDef) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/t")?
+    for f in trigger_files(d) { std.sys.write_text("/t/${f.0}", f.1)? }
+    (try read_repo_trigger("/t")) is .Ok(back) && std.json.encode(back) == std.json.encode(d)
+}
+
+test "a trigger comes back from its files as it was, whatever is in it" {
+    provide { std.sys.MemFs } {
+        let odd = nasty()
+        for text in [odd.clone(), "plain", " space around ", "a\n---\nb", "---\nx: y\n---\n", "\n", "a\r\nb", "yes", "null", "5", "~", ""] {
+            let d = TriggerDef { description: text.clone(), mode: "watch", every: "5s", tz: text.clone(), script: "$text.", timeout: 7, devshell: false, title: text.clone(), prompt: text.clone(), profile: text.clone(), kind: text.clone(), budget: Budget { tokens: 18446744073709551615, cost: 0.1, minutes: 3 }, skills: ["a, b", "c"], overlap: "queue", locks: ["global:x:shared"], on_busy: "fail" }
+            assert comes_back(d)?
+        }
+        assert comes_back(TriggerDef { every: "5m", script: "true", title: "T", prompt: "P" })? && comes_back(TriggerDef { every: "5m", script: "true", budget: Budget { cost: 0.0000001 } })?
+        std.sys.Fs.remove("/t/run")?
+        assert comes_back(TriggerDef { mode: "webhook", title: "T", prompt: odd })?
+    }
+}
+
+test "a service, too" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+        migrate()?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/s")?
+            for text in [nasty(), " x ", "", "yes"] {
+                let d = Daemon { project: "p", name: "web", description: text.clone(), notes: text.clone(), script: "$text.", health: text.trim().clone(), devshell: false, interval: 86400, ready_timeout: 1, stop_timeout: 600 }
+                for f in daemon_files(d) { std.sys.write_text("/s/${f.0}", f.1)? }
+                assert same_text(read_repo_daemon(Project { id: "p" }, "/s", "web")?, d)
+            }
+        }
+    }
+}

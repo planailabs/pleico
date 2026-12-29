@@ -44,11 +44,36 @@ test("the page for services, locks and the sweeper", { skip }, async () => {
   await page.click("Save");
   await press("Output mine in p");
   await page.see("hello-out");
+  await press("Move to the repository mine in p");
+  await press("Move to pleico mine in p");
+  await wait("it to come back", () => !existsSync(s.file(".agents/services/mine")));
 
   await page.visit("project/p/locks");
   await page.see("deploy in p");
   await press("Release the lock deploy in p");
   await page.see("Nobody holds one.");
+  await page.click("Settings of the locks");
+  await page.type("#edit-fields [name=known]", "deploy: the site: live\nglobal:staging");
+  await page.type("#edit-fields [name=merge_locks]", "two words");
+  await page.click("Save");
+  await page.see("is not a lock");
+  await page.type("#edit-fields [name=merge_locks]", "deploy");
+  await page.js(`document.querySelector('#edit-fields [name="on_busy.person"]').value = "fail"`);
+  await page.click("Save");
+  await page.see("the site: live");
+  await page.see("staging, for all projects");
+  const { locking } = (await s.get("/api/projects"))[0];
+  assert.deepEqual([locking.known, locking.merge_locks, locking.on_busy.person], [[{ name: "deploy", about: "the site: live" }, { name: "global:staging", about: "" }], ["deploy"], "fail"]);
+  // They are offered to a new task.
+  await page.visit("project/p/new");
+  await page.click("deploy");
+  await page.until("the lock to be asked for", `document.querySelector("#page [name=locks]").value === "deploy" && document.querySelector("#page [name=on_busy]").checkVisibility()`);
+  await page.click("global:staging");
+  await page.click("deploy");
+  await page.type("#page [name=prompt]", "WITH-LOCK");
+  await page.js(`document.querySelector("#page [name=on_busy]").value = "skip"`);
+  await page.click("Start");
+  await page.see("fine");
   writeFileSync(s.file("go"), "");
 
   await page.visit("settings/sweeper");

@@ -425,7 +425,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
                     Fault { message, .. } => message,
                     std.sys.IoError { path, .. } => "not readable: $path",
                 }
-                all.push("{\"name\":${js(w.name)},\"path\":${js(w.path)},\"branch\":${js(w.branch)},\"base\":${js(w.base)},\"exclusive\":${w.exclusive},\"adopted\":${w.adopted},\"standing\":${js(how)}}")
+                all.push("{\"name\":${js(w.name)},\"path\":${js(w.path)},\"branch\":${js(w.branch)},\"base\":${js(w.base)},\"exclusive\":${w.exclusive},\"adopted\":${w.adopted},\"standing\":${js(how)},\"merge\":${js(merge_note(project.id, w.name)?)}}")
             }
             // Such as a folder that isn't in a git repository.
             let problem = ""
@@ -445,7 +445,8 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         }
         72 => {
             let a = body<WorktreeAction>(req)?
-            json_response(200, "{\"commit\":${js(merge_worktree(read_project(a.project)?, a.name, a.strategy)?)}}")
+            let (commit, waits) = ask_merge(read_project(a.project)?, a.name, a.strategy)?
+            json_response(200, "{\"commit\":${js(commit)},\"waits\":${js(waits)}}")
         }
         73 => {
             let a = body<WorktreeAction>(req)?

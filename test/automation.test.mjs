@@ -233,7 +233,7 @@ test("triggers", { concurrency: true }, async (t) => {
 
     t.test("a script that fails backs off, and after five times a task looks at it", async () => {
       const x = await project();
-      for (const [bad, why] of [[{ script: "" }, /needs a script/], [{ every: "1s" }, /every 10 seconds at most/], [{ every: "" }, /either every or cron/], [{ cron: "0 3 * * *" }, /either every or cron/], [{ timeout: 0 }, /1 to 3600/], [{ mode: "watch" }, /poll or webhook/]]) assert.match((await x.save({ script: "true", ...bad })).error, why);
+      for (const [bad, why] of [[{ script: "" }, /needs a script/], [{ every: "1s" }, /every 10 seconds at most/], [{ every: "" }, /either every or cron/], [{ cron: "0 3 * * *" }, /either every or cron/], [{ timeout: 0 }, /1 to 3600/], [{ mode: "x" }, /poll, watch or webhook/], [{ mode: "watch", every: "", cron: "0 3 * * *" }, /no cron expression/], [{ on_busy: "x" }, /wait, skip or fail/], [{ locks: ["a b"] }, /is not a lock/]]) assert.match((await x.save({ script: "true", ...bad })).error, why);
       assert.match((await x.save({ script: "true" }, "../x")).error, /lowercase letters/);
       await x.save({ script: "(sleep 30; touch survived) & echo $! > pid; echo partial; exit 4", every: "10s" });
       const failed = await wait("the failure", async () => { const r = await x.trigger(); return r.failures && r; });
