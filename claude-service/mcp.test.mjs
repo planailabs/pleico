@@ -1,10 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createCipheriv, randomBytes } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createMcp, resultText, toolNames } from "./mcp.mjs";
-import { createDatabase, ECHO_SCHEMA, fakeMcp } from "./fakes.mjs";
+import { createDatabase, ECHO_SCHEMA, fakeMcp, fakePush } from "./fakes.mjs";
+import { createPush } from "./push.mjs";
 
 const REDIRECT = "http://localhost:7717/oauth/callback";
 
@@ -12,8 +14,9 @@ async function setup(t, kind) {
   const dir = mkdtempSync(path.join(tmpdir(), "pleico-mcp-"));
   const db = createDatabase(dir);
   const remote = await fakeMcp(kind);
-  t.after(() => { remote.close(); rmSync(dir, { recursive: true, force: true }); });
-  return { dir, db, remote, mcp: createMcp(dir) };
+  const mcp = createMcp(dir);
+  t.after(async () => { await mcp.close(); remote.close(); rmSync(dir, { recursive: true, force: true }); });
+  return { dir, db, remote, mcp };
 }
 
 const add = async (mcp, s) => { mcp.save(s); if (s.auth !== "oauth") await mcp.refresh(s.name); };
@@ -89,4 +92,110 @@ test("names stay unique and short, results become text", () => {
   assert.ok(names.every((n) => /^[a-zA-Z0-9_-]{1,50}$/.test(n)));
   assert.equal(resultText({ content: [{ type: "text", text: "a" }, { type: "image", data: "", mimeType: "x" }] }), "a\n[image left out]");
   assert.equal(resultText({ structuredContent: { n: 1 } }), '{"n":1}');
+});
+
+/** Keeps a secret the way src/outreach_secrets.blood does. */
+function keepSecret(dir, db, project, name, value) {
+  const file = path.join(dir, "secret.key");
+  let key;
+  try { key = Buffer.from(readFileSync(file, "utf8").trim(), "hex"); } catch { key = randomBytes(32); writeFileSync(file, `${key.toString("hex")}\n`); }
+  const nonce = randomBytes(12), c = createCipheriv("aes-256-gcm", key, nonce);
+  c.setAAD(Buffer.from(`secret\n${project ?? ""}\n${name}`));
+  const sealed = Buffer.concat([nonce, c.update(value), c.final(), c.getAuthTag()]).toString("hex");
+  db.prepare("DELETE FROM secrets WHERE project IS ? AND name = ?").run(project, name);
+  db.prepare("INSERT INTO secrets (project, name, value, updated) VALUES (?, ?, ?, 1)").run(project, name, sealed);
+}
+
+const addProject = (db, id, folder) => db.prepare("INSERT INTO projects (id, name, folder) VALUES (?, ?, ?)").run(id, id, folder);
+const fake = new URL("./fakes.mjs", import.meta.url).pathname;
+const local = (more) => ({ name: "local", auth: "command", command: process.execPath, args: [fake, "one arg"], env: [], ...more });
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const about = async (mcp) => JSON.parse((await mcp.call({ server: "local", tool: "about", input: {} })).text);
+
+test("a header takes its value from a secret, and an answer that repeats it doesn't give it away", async (t) => {
+  const { dir, db, remote, mcp } = await setup(t, "header");
+  const server = { name: "keyed", url: remote.url, auth: "header", header: "X-Api-Key", headerValue: "Token $API_KEY" };
+  assert.throws(() => mcp.save(server), /no secret called API_KEY/);
+  keepSecret(dir, db, null, "API_KEY", "wrong-key");
+  assert.throws(() => mcp.save({ ...server, headerValue: "Token abc" }), /from a secret/);
+  assert.throws(() => mcp.save({ ...server, header: "X: y" }), /header's name/);
+  await assert.rejects(add(mcp, server), (e) => /not Token \*\*\*/.test(e.message) && !e.message.includes("wrong-key"));
+  assert.ok(!JSON.stringify(mcp.list()).includes("wrong-key"));
+  // The next call takes the secret as it is then.
+  keepSecret(dir, db, null, "API_KEY", "sesame");
+  await mcp.refresh("keyed");
+  assert.deepEqual([mcp.list()[0].tools.length, mcp.list()[0].header], [2, "X-Api-Key: Token $API_KEY"]);
+});
+
+test("OAuth asks for the scopes the user named", async (t) => {
+  const { remote, mcp } = await setup(t, "oauth");
+  mcp.save({ name: "auth", url: remote.url, auth: "oauth", scopes: " read  write " });
+  await finish(mcp, await approve(await mcp.signIn("auth", REDIRECT)));
+  assert.deepEqual(remote.log.scopes, ["read write"]);
+  assert.equal(remote.log.registrations[0].scope, "read write");
+});
+
+test("a program gets its arguments, folder and secrets, but no keys of ours, and ends when it is not wanted", async (t) => {
+  const { dir, db, mcp } = await setup(t, "none");
+  process.env.ANTHROPIC_API_KEY = "ours";
+  t.after(() => { delete process.env.ANTHROPIC_API_KEY; });
+  addProject(db, "p", dir);
+  keepSecret(dir, db, null, "TOKEN", "everyones");
+  keepSecret(dir, db, "p", "TOKEN", "the-projects");
+  assert.throws(() => mcp.save(local({ project: "q" })), /no project called q/);
+  assert.throws(() => mcp.save(local({ command: " " })), /program to run/);
+  assert.throws(() => mcp.save(local({ env: [{ name: "A", value: "$NOBODY" }] })), /no secret called NOBODY/);
+  mcp.save(local({ project: "p", description: " Local\nthings ", env: [{ name: "MY_TOKEN", value: "x-${TOKEN}" }] }));
+  await mcp.refresh("local");
+  const it = await about(mcp);
+  assert.deepEqual([it.cwd, it.args, it.env.MY_TOKEN, it.env.ANTHROPIC_API_KEY, it.env.TOKEN], [dir, ["one arg"], "x-the-projects", undefined, undefined]);
+  const s = mcp.list()[0];
+  assert.deepEqual([s.project, s.description, s.env, s.tools], ["p", "Local things", ["MY_TOKEN"], ["about"]]);
+  // It refuses a call and lives on.
+  await assert.rejects(mcp.call({ server: "local", tool: "other", input: {} }), /no such tool/);
+  assert.equal((await about(mcp)).pid, it.pid);
+  // Another secret means another process.
+  keepSecret(dir, db, "p", "TOKEN", "a-new-one");
+  const later = await about(mcp);
+  assert.equal(later.env.MY_TOKEN, "x-a-new-one");
+  const ends = async (pid) => { for (let i = 0; i < 160 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50)); assert.ok(!alive(pid)); };
+  await ends(it.pid);
+  mcp.disable("local");
+  await ends(later.pid);
+  await assert.rejects(about(mcp), /switched off/);
+  assert.equal(mcp.list()[0].enabled, false);
+  mcp.start.enable("local");
+  while (mcp.list()[0].busy) await new Promise((r) => setTimeout(r, 20));
+  const again = await about(mcp);
+  // The project goes, with its server; nobody tells this service.
+  db.prepare("DELETE FROM projects").run();
+  assert.deepEqual(mcp.list(), []);
+  await ends(again.pid);
+});
+
+test("a program that doesn't start says why, without its secrets", async (t) => {
+  const { dir, db, mcp } = await setup(t, "none");
+  keepSecret(dir, db, null, "TOKEN", "very-secret");
+  mcp.save(local({ env: [{ name: "REFUSE", value: "$TOKEN" }] }));
+  await assert.rejects(mcp.refresh("local"), /did not start[^]*I refuse \*\*\*/);
+  mcp.save(local({ name: "missing", command: "/no/such/program" }));
+  await assert.rejects(mcp.refresh("missing"), /missing did not start: .*ENOENT/);
+});
+
+test("push: keys are made once, the browser can read the message, and a gone one is told apart", async (t) => {
+  const { dir } = await setup(t, "none");
+  const browser = await fakePush();
+  t.after(browser.close);
+  const push = createPush(dir), { key } = push.key();
+  assert.equal(createPush(dir).key().key, key);
+  assert.equal(Buffer.from(key, "base64url").length, 65);
+  const send = () => push.send({ subscription: browser.subscription, payload: JSON.stringify({ title: "Hällo" }), subject: "mailto:a@example.com", urgent: true });
+  assert.deepEqual(await send(), { gone: false });
+  assert.equal(browser.got[0].message.title, "Hällo");
+  assert.ok(browser.got[0].headers.authorization.includes(key) && browser.got[0].headers.urgency === "high");
+  browser.status = 410;
+  assert.deepEqual(await send(), { gone: true });
+  browser.status = 500;
+  await assert.rejects(send(), /answered 500: so be it/);
+  await assert.rejects(push.send({ subscription: { endpoint: "http://127.0.0.1/" } }), /https/);
 });

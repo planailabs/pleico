@@ -1,0 +1,156 @@
+// Notifications, secrets and the kinds of MCP servers in a real browser.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { fakePush } from "../claude-service/fakes.mjs";
+import { cleanups, sleep, fakeProvider, anthropic, start, startService } from "./helpers.mjs";
+import { open, endpoint, skip } from "./cdp.mjs";
+
+/** A DevTools connection to a page or service worker of `base`. `on` gets the events. */
+async function attach(type, base, on = () => {}) {
+  const { webSocketDebuggerUrl } = (await (await fetch(`http://${endpoint()}/json/list`)).json()).find((x) => x.type === type && x.url.startsWith(`${base}/`));
+  const ws = new WebSocket(webSocketDebuggerUrl), waiting = new Map();
+  await new Promise((resolve, reject) => { ws.onopen = resolve; ws.onerror = reject; });
+  ws.onmessage = (m) => { const d = JSON.parse(m.data); if (d.id) waiting.get(d.id)(d); else on(d); };
+  return {
+    close: () => ws.close(),
+    send: async (method, params = {}) => {
+      const d = await new Promise((r) => { waiting.set(waiting.size + 1, r); ws.send(JSON.stringify({ id: waiting.size, method, params })); });
+      assert.equal(d.error ?? d.result.exceptionDetails, undefined);
+      return d.result;
+    },
+  };
+}
+
+/** Hands the service worker a push message as the browser would, and returns what it shows. A headless
+ *  browser takes notifications down again at once, so they are caught on the way. */
+async function deliver(base, data) {
+  let found;
+  const registration = new Promise((r) => { found = r; });
+  const page = await attach("page", base, (d) => { const it = d.method === "ServiceWorker.workerRegistrationUpdated" && d.params.registrations.find((x) => x.scopeURL === `${base}/`); if (it) found(it.registrationId); });
+  const worker = await attach("service_worker", base);
+  await worker.send("Runtime.evaluate", { expression: "var shown = new Promise((r) => { ServiceWorkerRegistration.prototype.showNotification = async (title, o) => r({ title, ...o }); })" });
+  await page.send("ServiceWorker.enable");
+  await page.send("ServiceWorker.deliverPushMessage", { origin: base, registrationId: await registration, data: JSON.stringify(data) });
+  const { result } = await worker.send("Runtime.evaluate", { expression: "shown", awaitPromise: true, returnByValue: true });
+  page.close(); worker.close();
+  return result.value;
+}
+
+test("the page of the outreach part", { concurrency: true, skip }, async (t) => {
+  await Promise.all([
+    t.test("this browser subscribes, gets a notification and opens its task; the history shows it", async () => {
+      const push = await fakePush();
+      cleanups.push(push.close);
+      const p = await fakeProvider(() => anthropic({ text: "All <b>done</b>." }));
+      const s = await start({ ...(await startService()), ANTHROPIC_BASE_URL: p.url });
+      const page = await open(s.base);
+      await page.send("Browser.grantPermissions", { permissions: ["notifications"], origin: s.base });
+      // A headless browser has no push service to subscribe with; everything else is real.
+      await page.js(`{ let now = null; const sub = { ...${JSON.stringify(push.subscription)} };
+        PushManager.prototype.getSubscription = async () => now;
+        PushManager.prototype.subscribe = async (o) => { window.usedKey = o.applicationServerKey; return now = { endpoint: sub.endpoint, toJSON: () => sub, unsubscribe: async () => { now = null; return true; } }; }; }`);
+      await page.click("Notifications");
+      await page.see("Nothing yet.");
+      await page.click("Notify this browser");
+      await page.see("This browser gets notifications");
+      assert.equal(await page.js("usedKey"), (await s.get("/api/notifications/key")).key);
+      await page.click("Test");
+      for (let i = 0; i < 100 && !push.got.length; i++) await sleep(50);
+      assert.equal(push.got[0].message.title, "A test from pleico");
+      await page.click("Close");
+      await s.say("work");
+      await s.idle();
+      for (let i = 0; i < 100 && push.got.length < 2; i++) await sleep(50);
+      const shown = await deliver(s.base, push.got[1].message);
+      assert.deepEqual([shown.title, shown.body, shown.data.task], ["Done: work", "All <b>done</b>.", s.id]);
+      // What a click tells the open page. The click itself can't be made from here.
+      const other = (await s.post("/api/chats", { workspace: s.workspace, title: "Another" })).id;
+      await page.js(`navigator.serviceWorker.dispatchEvent(new MessageEvent("message", { data: { open: ${JSON.stringify(other)} } }))`);
+      await page.until("the task", `document.querySelector("[aria-current=true]")?.textContent.includes("Another")`);
+      await page.click("Notifications");
+      await page.until("the history", `[...document.querySelectorAll("dialog[open] details")].some((d) => d.textContent.includes("Done: work") && d.textContent.includes("Sent to Browser on"))`);
+      assert.equal(await page.js(`document.querySelectorAll("dialog[open] details b").length`), 0);
+      await page.js(`[...document.querySelectorAll("dialog[open] details")].forEach((d) => { d.open = true; })`);
+      await page.click("Open the task");
+      await page.until("the task", `location.hash === "#${s.id}" && !document.querySelector("dialog[open]")`);
+      await page.click("Notifications");
+      await page.click("Add an apprise channel");
+      await page.type("#edit-dialog [name=name]", "Phone");
+      await page.type("#edit-dialog [name=target]", "not a url");
+      await page.click("Save");
+      await page.see("that is not a URL for apprise");
+      await page.type("#edit-dialog [name=target]", "ntfy://my-topic");
+      await page.type("#edit-dialog [name=kinds]", "failed\nwaiting");
+      await page.click("Save");
+      await page.see("ntfy://*** · failed, waiting");
+      await page.js(`document.querySelector('[aria-label="Turn off Phone"]').click()`);
+      await page.see("failed, waiting · off");
+      page.close();
+    }),
+
+    t.test("a secret is entered, shown on request, replaced and removed", async () => {
+      const s = await start({});
+      const page = await open(s.base);
+      const press = async (label) => { const b = `document.querySelector('[aria-label="${label}"]')`; await page.until(label, `!!${b}`); await page.js(`${b}.click()`); };
+      await page.click("Secrets");
+      await page.click("New secret");
+      await page.type("#edit-dialog [name=name]", "MY-KEY");
+      await page.type("#edit-dialog [name=value]", "hidden-value");
+      await page.click("Save");
+      await page.see("name is that of an environment variable");
+      await page.type("#edit-dialog [name=name]", "MY_KEY");
+      await page.click("Save");
+      await page.see("Every project · changed");
+      assert.ok(!(await page.js("document.documentElement.outerHTML")).includes("hidden-value"));
+      await press("Show MY_KEY of Every project");
+      await page.see("hidden-value");
+      await press("Replace MY_KEY of Every project");
+      await page.type("#edit-dialog [name=value]", "second-value");
+      await page.click("Save");
+      await page.until("the old one to go", `!document.body.innerText.includes("hidden-value") && !document.getElementById("edit-dialog").open`);
+      assert.equal((await s.post("/api/secrets/show", { name: "MY_KEY" })).value, "second-value");
+      await press("Show MY_KEY of Every project");
+      await page.see("second-value");
+// Tabs in the background get no such events.
+      await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+      await page.click("Close");
+      await page.until("the value to go", `!document.documentElement.outerHTML.includes("second-value")`);
+      await page.click("Secrets");
+      await press("Remove MY_KEY of Every project");
+      await page.until("it to go", `!document.body.innerText.includes("MY_KEY")`);
+      assert.deepEqual(await s.get("/api/secrets"), []);
+      page.close();
+    }),
+
+    t.test("a program as the MCP server of one project", async () => {
+      const s = await start(await startService());
+      await s.post("/api/projects", { id: "site", name: "My site", folder: s.workspace });
+      await s.post("/api/secrets", { name: "API_KEY", value: "sesame-street" });
+      const page = await open(s.base);
+      await page.click("MCP servers");
+      const kind = (v) => page.js(`{ const e = document.querySelector("#mcp-dialog [name=auth]"); e.value = "${v}"; e.dispatchEvent(new Event("change")); }`);
+      const visible = () => page.js(`[...document.querySelectorAll("#mcp-dialog [name]")].filter((e) => e.checkVisibility()).map((e) => e.name)`);
+      await kind("header");
+      assert.deepEqual(await visible(), ["name", "project", "description", "auth", "url", "header", "header_value"]);
+      await kind("command");
+      assert.deepEqual(await visible(), ["name", "project", "description", "auth", "command", "args", "env"]);
+      await page.type("#mcp-dialog [name=name]", "local");
+      await page.type("#mcp-dialog [name=description]", "Knows itself");
+      await page.js(`document.querySelector("#mcp-dialog [name=project]").value = "site"`);
+      await page.type("#mcp-dialog [name=command]", process.execPath);
+      await page.type("#mcp-dialog [name=args]", path.resolve(import.meta.dirname, "../claude-service/fakes.mjs"));
+      await page.type("#mcp-dialog [name=env]", "nonsense");
+      await page.click("Add");
+      await page.see("Not a NAME=value line: nonsense");
+      await page.type("#mcp-dialog [name=env]", "KEY=$API_KEY");
+      await page.click("Add");
+      await page.see("1 tools: about");
+      await page.see("Only for My site · Knows itself");
+      await page.see("sets KEY");
+      await page.js(`document.querySelector('[aria-label="Turn off local"]').click()`);
+      await page.see("Switched off.");
+      page.close();
+    }),
+  ]);
+});
