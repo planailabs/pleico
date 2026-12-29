@@ -136,7 +136,7 @@ fn in_state_folder(workspace: str, path: str) -> bool needs { std.sys.Fs, std.sy
 /// ways. In a project that allows everything, a command can reach whatever the user can.
 pub fn only_a_person(workspace: str, call: Call) -> str needs { std.sys.Fs, std.sys.Env } {
     let writes = one_of(call.name, ["write_file", "edit_file"])
-    if (try path_of(call)) is .Ok(p) && !p.is_empty() {
+    if (try path_of(call)) is .Ok(p) {
         let path = full_path(workspace, p)
         if in_state_folder(workspace, path) || (writes && is_inside(data_dir(), path) && own_worktree_folder(real_path(data_dir()), real_path(workspace)).is_empty()) { return "This call is about the agent's own state folder." }
         // What is configured there runs with git, also when pleico itself calls it.
