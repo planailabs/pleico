@@ -194,14 +194,12 @@ fn stop_local() needs { World } fails { Fault, std.sys.IoError } {
 
 // --- Update ---
 
-/// The file for a system as `uname -sm` names it.
+/// The file for a system as `uname -sm` names it. Besides those that pleico builds, the server may have the user's own.
 fn file_for(system: str) -> str {
-    match system {
-        "Linux x86_64" => "pleico-x86_64-linux",
-        "Linux aarch64" | "Linux arm64" => "pleico-aarch64-linux",
-        "Darwin arm64" => "pleico-aarch64-macos",
-        _ => "",
-    }
+    let parts = std.text.lower(system).split(" ")
+    if parts.len() != 2 { return "" }
+    let name = "pleico-${if parts[1] == "arm64" { "aarch64" } else { parts[1].replace("-", "_") }}-${if parts[0] == "darwin" { "macos" } else { parts[0].clone() }}"
+    if is_program(name) { name } else { "" }
 }
 
 fn ask_file(c: LocalConfig, name: str) -> http.HttpStream from {} needs { World } fails { Fault } {
@@ -317,7 +315,7 @@ test "the files that make it a service say what they mean, whatever is in a path
 }
 
 test "each system has its file" {
-    assert file_for("Linux x86_64") == "pleico-x86_64-linux" && file_for("Darwin arm64") == "pleico-aarch64-macos" && file_for("Linux armv7l") == "" && file_for("Darwin x86_64") == ""
+    assert file_for("Linux x86_64") == "pleico-x86_64-linux" && file_for("Darwin arm64") == "pleico-aarch64-macos" && file_for("Linux armv7l") == "pleico-armv7l-linux" && file_for("Darwin x86_64") == "pleico-x86_64-macos" && file_for("") == "" && file_for("a b c") == "" && file_for("Linux ../x") == ""
     for p in PROGRAMS { assert ["Linux x86_64", "Linux aarch64", "Darwin arm64"].to_vec().find_index({ s => file_for(s) == p.0 }).is_some() }
     assert from_nix("/nix/store/x/bin/pleico") && !from_nix("/home/u/nix/store/pleico")
 }

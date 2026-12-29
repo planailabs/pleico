@@ -90,7 +90,7 @@ async function machine(steps = ["ok"], system = "Linux x86_64") {
   cleanups.push(() => { try { process.kill(Number(readFileSync(path.join(fakes, "keeper"), "utf8")), "SIGKILL"); } catch { /* there was none */ } if (pid()) try { process.kill(pid(), "SIGKILL"); } catch { /* gone */ } });
   const log = () => (existsSync(path.join(fakes, "log")) ? readFileSync(path.join(fakes, "log"), "utf8") : "").trim().split("\n");
   /** Has the server offer a file for this system. */
-  const name = { "Linux x86_64": "pleico-x86_64-linux", "Darwin arm64": "pleico-aarch64-macos" }[system];
+  const name = { "Linux x86_64": "pleico-x86_64-linux", "Darwin arm64": "pleico-aarch64-macos", "Darwin x86_64": "pleico-x86_64-macos" }[system];
   const offer = (write, sum) => {
     const dir = path.join(s.state, "downloads"), file = path.join(dir, name);
     mkdirSync(dir, { recursive: true });
@@ -194,6 +194,22 @@ test("the server's files: who gets them, and what the page is told", async () =>
   assert.equal((await ask("SHA256SUMS", { authorization: `Bearer ${s.token}` })).status, 200);
   const cookie = (await fetch(`${s.base}/api/login`, { method: "POST", headers: { "x-pleico": "1" }, body: JSON.stringify({ password: "correct horse" }) })).headers.get("set-cookie").split(";")[0];
   assert.equal((await ask("SHA256SUMS", { cookie })).status, 200);
+});
+
+test("the user's own build for another system is offered, and an Intel Mac updates to it", async () => {
+  const s = await machine(["ok"], "Darwin x86_64"), dir = path.join(s.state, "local"), file = path.join(dir, "pleico-x86_64-macos");
+  await s.login();
+  assert.match((await s.run(["update"])).err, /no such file for other machines/);
+  mkdirSync(dir); another(file); writeFileSync(path.join(dir, "notes.txt"), "x"); mkdirSync(path.join(dir, "pleico-x-folder"));
+  const [f, ...rest] = (await s.get("/api/machines/files")).files;
+  assert.deepEqual([f, rest], [{ name: "pleico-x86_64-macos", system: "x86_64-macos, your own build", sum: sha(file) }, []]);
+  const r = await s.run(["update"]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(sha(s.me), f.sum);
+  // One that is replaced has another sum at once.
+  copyFileSync(bin, file);
+  assert.equal((await s.get("/api/machines/files")).files[0].sum, sha(file));
+  assert.equal((await fetch(`${s.base}/download/notes.txt`)).status, 404);
 });
 
 test("building them is started from the page, and what goes wrong is said", async () => {

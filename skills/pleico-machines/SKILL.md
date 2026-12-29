@@ -11,7 +11,7 @@ A project's tasks can work on another machine of yours instead of where pleico r
 
 On the page: **Settings**, Other machines, "Add a machine". It shows the token, only this once, and the commands to run on the machine. On the command line, `pleico machine add laptop` prints the token.
 
-A machine without Nix gets the program from the server, for Linux on x86-64 and ARM and for macOS on Apple silicon. The files are built once you ask for it, there on the page ("Build them") or with `pleico machine build`; that takes some minutes, and Nix on an x86-64 Linux. The command that the page shows then fetches the right file into `~/.local/bin`, checks it and logs in. The program needs `bash`, and for most work `git` and `rg`.
+A machine without Nix gets the program from the server, for Linux on x86-64 and ARM and for macOS on Apple silicon. The files are built once you ask for it, there on the page ("Build them") or with `pleico machine build`; that takes some minutes, and Nix on an x86-64 Linux. The command that the page shows then fetches the right file into `~/.local/bin`, checks it and logs in. For another system, such as a Mac with an Intel processor, build pleico there yourself and put the program into `~/.local/state/pleico/local/` on the server, named after what it is for: `pleico-x86_64-macos`, `pleico-armv7l-linux`. It is then offered like the others, also to `pleico local update`. The program needs `bash`, and for most work `git` and `rg`.
 
 ```sh
 pleico local login https://pleico.example    # asks for the token
