@@ -21,7 +21,7 @@
         });
       devShells = each (pkgs: {
         default = pkgs.mkShell {
-          # Blood finds SQLite here.
+          # Blood links SQLite from here, into the binary.
           LIBRARY_PATH = "${self.packages.${pkgs.stdenv.hostPlatform.system}.sqliteStatic}/lib";
           packages = [
             self.packages.${pkgs.stdenv.hostPlatform.system}.blood
@@ -30,7 +30,9 @@
             pkgs.nodejs_22
             pkgs.git
             pkgs.ripgrep
-            pkgs.sqlite
+            # Only the program. With the package itself the linker would find the shared library first,
+            # and nothing would find that at run time.
+            (pkgs.buildEnv { name = "sqlite3"; paths = [ pkgs.sqlite.bin ]; pathsToLink = [ "/bin" ]; })
           ];
         };
       });
