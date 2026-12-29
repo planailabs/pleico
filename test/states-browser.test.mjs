@@ -136,7 +136,7 @@ test("state machines on the page", { concurrency: true, skip }, async (t) => {
       assert.deepEqual(await page.js(`[...document.querySelectorAll("#log .state strong")].map((e) => e.textContent)`), ["fix", "review", "judge", "fix", "review"]);
       // Another tab has no contexts, and a task without a state machine nothing of all this.
       await page.click("Jobs");
-      await page.until("the choice to go", `!document.getElementById("contexts").checkVisibility()`);
+      await page.until("the choice to go", `document.getElementById("contexts")?.checkVisibility() === false`);
       await page.visit(`task/${old}`);
       await has("#log", "fixed it");
       await page.until("its tokens", `document.getElementById("facts").textContent.includes("40k of")`);
