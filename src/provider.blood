@@ -1,0 +1,371 @@
+/// The Anthropic Messages API and the OpenAI Responses API, both streamed and both stateless:
+/// every request carries the whole context and every reply's raw items go into the log.
+namespace pleico
+
+/// One model reply.
+pub struct Reply {
+    text: str,
+    /// JSON array of the provider's own output items.
+    raw: str,
+    calls: Vec<Call>,
+    tokens: u64,
+    /// Set when the reply ended early, in words for the user.
+    cut_short: str = "",
+}
+
+/// What to ask for besides the conversation.
+pub struct Ask {
+    settings: Settings,
+    system: str,
+    /// Text for one extra user message at the end; not part of the log.
+    extra: str = "",
+    /// Offer the tools. Off for one-shot questions such as an approval.
+    with_tools: bool = true,
+    /// Keep the tools in the request (for the cache) but forbid calling them.
+    no_calls: bool = false,
+    /// Where to stream text to; empty for nowhere.
+    live: str = "",
+}
+
+/// A string as a JSON literal.
+pub fn js(s: str) -> str { std.json.encode<str>(s) }
+
+/// `obj` (a JSON object) with `key` set to the JSON `value`; every other field stays as it is.
+pub fn patch(obj: str, key: str, value: str) -> str fails { std.json.Bad } {
+    let out = "{"
+    let bytes = std.bytes.of_str(obj)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    while cur.next_field()? is .Some(f) {
+        if f.key_eq(key) { continue }
+        out.push("${js(f.key_str()?)}:${std.text.from_utf8_lossy(f.value.raw()?)},")
+    }
+    out.push("${js(key)}:$value}")
+    out
+}
+
+fn is_json_object(text: str) -> bool {
+    let doc = std.json.Doc.parse(text) catch { _ => return false }
+    doc.root().is_object()
+}
+
+fn say(live: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !live.is_empty() && !text.is_empty() { append_text(live, text)? }
+}
+
+/// Sets a header without ever repeating its value in an error.
+pub fn with_secret(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { Fault } {
+    req.with_header(name, value) catch { _ => fail Fault { message: "the value for the $name header has characters that aren't allowed there" } }
+}
+
+pub fn stream_open(move req: http.ClientRequest) -> http.HttpStream from {} needs { World } fails { Fault } {
+    let timeout = http.ClientTimeout { connect_ms: 15000, headers_ms: 600000, total_ms: 0, idle_ms: 600000 }
+    // Plain HTTP is for the local Claude service and for test servers only.
+    let local = req.url.starts_with("http://127.0.0.1:")
+    let config = http.StreamConfig { allow_http: local, allow_private_ips: local }
+    http.HttpStream.open(req.with_timeout(timeout), config) catch { e => fail Fault { message: e.describe(), retry: true } }
+}
+
+/// Fails with the server's own words unless the status is 2xx.
+pub fn expect_ok(mut s: http.HttpStream) needs { World } fails { Fault } {
+    if s.is_ok() { return }
+    let status = s.status()
+    let body = s.read_all_text() ?? ""
+    fail Fault { message: "HTTP $status: ${clip(body, 2000)}", retry: status == 429 || status == 408 || status >= 500 }
+}
+
+pub fn next_event(mut s: http.HttpStream, mut p: http.SseParser) -> Option<http.SseEvent> needs { World } fails { Fault } {
+    s.next_sse(mut p) catch { e => fail Fault { message: e.describe(), retry: true } }
+}
+
+// --- Anthropic ---
+
+/// One content block while it streams in.
+struct Block { start: str, kind: str, text: str = "", signature: str = "", input: str = "" }
+
+/// Everything `message_start` to `message_stop` adds up to.
+pub struct AnthropicStream { blocks: Vec<Block> = [], tokens: u64 = 0, stop: str = "" }
+
+/// Feeds one SSE data payload; returns text to show right away.
+pub fn AnthropicStream.feed(mut a: AnthropicStream, data: str) -> str fails { std.json.Bad, Fault } {
+    let bytes = std.bytes.of_str(data)
+    let c = std.json.Cursor.new(bytes.view_of())
+    match c.str_or("type", "")? {
+        "message_start" => {
+            let u = c.field("message")?.field("usage")?
+            a.tokens = u.u64_or("input_tokens", 0)? + u.u64_or("cache_read_input_tokens", 0)? + u.u64_or("cache_creation_input_tokens", 0)?
+            ""
+        }
+        "content_block_start" => {
+            let b = c.field("content_block")?
+            a.blocks.push(Block { start: std.text.from_utf8_lossy(b.raw()?), kind: b.str_or("type", "")?, text: b.str_or("text", "")? })
+            ""
+        }
+        "content_block_delta" => {
+            let d = c.field("delta")?
+            if a.blocks.is_empty() { fail Fault { message: "the stream sent a delta before any block", retry: true } }
+            let last = a.blocks.len() - 1
+            match d.str_or("type", "")? {
+                "text_delta" => {
+                    let t = d.str_or("text", "")?
+                    a.blocks[last].text.push(t)
+                    t
+                }
+                "thinking_delta" => {
+                    a.blocks[last].text.push(d.str_or("thinking", "")?)
+                    ""
+                }
+                "signature_delta" => {
+                    a.blocks[last].signature.push(d.str_or("signature", "")?)
+                    ""
+                }
+                "input_json_delta" => {
+                    a.blocks[last].input.push(d.str_or("partial_json", "")?)
+                    ""
+                }
+                _ => "",
+            }
+        }
+        "message_delta" => {
+            a.stop = c.field("delta")?.str_or("stop_reason", "")?
+            if c.opt_field("usage")? is .Some(u) { a.tokens += u.u64_or("output_tokens", 0)? }
+            ""
+        }
+        "error" => {
+            let e = c.field("error")?
+            fail Fault { message: "${e.str_or("type", "error")?}: ${e.str_or("message", "")?}", retry: true }
+        }
+        _ => "",
+    }
+}
+
+pub fn AnthropicStream.finish(a: AnthropicStream) -> Reply fails { std.json.Bad, Fault } {
+    if a.stop.is_empty() { fail Fault { message: "the reply ended without a stop reason", retry: true } }
+    let text = ""
+    let raw: Vec<str> = []
+    let calls: Vec<Call> = []
+    for b in a.blocks {
+        match b.kind {
+            "text" => {
+                // The API refuses empty text blocks on replay.
+                if b.text.is_empty() { continue }
+                text.push(b.text)
+                raw.push(patch(b.start, "text", js(b.text))?)
+            }
+            "thinking" => raw.push(patch(patch(b.start, "thinking", js(b.text))?, "signature", js(b.signature))?),
+            "tool_use" => {
+                // Streamed input isn't checked by the API. Broken input must not run: `input` stays
+                // empty, and the turn answers the call with an error.
+                let input = if b.input.is_empty() { "{}" } else { b.input.clone() }
+                let ok = is_json_object(input) && a.stop == "tool_use"
+                raw.push(patch(b.start, "input", if ok { input } else { "{}" })?)
+                let bytes = std.bytes.of_str(b.start)
+                let c = std.json.Cursor.new(bytes.view_of())
+                calls.push(Call { id: c.str_or("id", "")?, name: c.str_or("name", "")?, input: if ok { input } else { "" } })
+            }
+            _ => raw.push(b.start.clone()),
+        }
+    }
+    if a.stop == "refusal" { fail Fault { message: "the model declined this request" } }
+    let cut_short = match a.stop {
+        "max_tokens" => "The reply hit the output limit.",
+        "model_context_window_exceeded" => "The context window is full. Compact the chat and try again.",
+        _ => "",
+    }
+    Reply { text, raw: "[${std.text.join(raw, ",")}]", calls, tokens: a.tokens, cut_short }
+}
+
+/// The `messages` array. Tool results in a row share one user message.
+pub fn anthropic_messages(ctx: Context, extra: str) -> str {
+    let out: Vec<str> = []
+    let content: Vec<str> = []
+    let prefix = ctx.prefix.clone()
+    if !prefix.is_empty() && (ctx.items.is_empty() || ctx.items[0].kind != "user") {
+        prefix.push("Continue where this left off.")
+        content.push("{\"type\":\"text\",\"text\":${js(prefix)}}")
+        prefix = ""
+    }
+    for e in ctx.items {
+        match e.kind {
+            "user" => {
+                content.push("{\"type\":\"text\",\"text\":${js("$prefix${e.text}")}}")
+                prefix = ""
+            }
+            "tool_result" => {
+                let shown = if e.text.is_empty() { "(no output)" } else { e.text.clone() }
+                content.push("{\"type\":\"tool_result\",\"tool_use_id\":${js(e.id)},\"is_error\":${e.error},\"content\":${js(shown)}}")
+            }
+            "assistant" => {
+                if e.raw.is_empty() || e.raw == "[]" { continue }
+                if !content.is_empty() {
+                    out.push("{\"role\":\"user\",\"content\":[${std.text.join(content, ",")}]}")
+                    content.clear()
+                }
+                out.push("{\"role\":\"assistant\",\"content\":${e.raw}}")
+            }
+            _ => {}
+        }
+    }
+    if !extra.is_empty() { content.push("{\"type\":\"text\",\"text\":${js(extra)}}") }
+    if !content.is_empty() { out.push("{\"role\":\"user\",\"content\":[${std.text.join(content, ",")}]}") }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn has_server_fallback(model: str) -> bool {
+    model.starts_with("claude-opus-5") || model.starts_with("claude-fable-5") || model.starts_with("claude-sonnet-5-")
+}
+
+pub fn anthropic_body(ctx: Context, ask: Ask, model: str) -> str {
+    let b = "{\"model\":${js(model)},\"max_tokens\":64000,\"stream\":true,\"cache_control\":{\"type\":\"ephemeral\"}"
+    b.push(",\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":${js(ask.settings.effort)}}")
+    if has_server_fallback(model) { b.push(",\"fallbacks\":\"default\"") }
+    b.push(",\"system\":[{\"type\":\"text\",\"text\":${js(ask.system)},\"cache_control\":{\"type\":\"ephemeral\"}}]")
+    if ask.with_tools {
+        let tools: Vec<str> = []
+        for t in tool_specs() {
+            tools.push("{\"name\":${js(t.name)},\"description\":${js(t.description)},\"input_schema\":${t.schema},\"eager_input_streaming\":true}")
+        }
+        b.push(",\"tools\":[${std.text.join(tools, ",")}]")
+        if ask.no_calls { b.push(",\"tool_choice\":{\"type\":\"none\"}") }
+    }
+    b.push(",\"messages\":${anthropic_messages(ctx, ask.extra)}}")
+    b
+}
+
+fn anthropic_step(ctx: Context, ask: Ask, model: str) -> Reply needs { World } fails { Fault, std.sys.IoError, std.json.Bad } {
+    let key = std.sys.Env.var_non_empty("ANTHROPIC_API_KEY") ?? fail Fault { message: "ANTHROPIC_API_KEY is not set" }
+    let base = env_or("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+    let req = with_secret(http.ClientRequest.post("$base/v1/messages"), "x-api-key", key)?
+    req = with_secret(move req, "anthropic-version", "2026-10-21")?.with_json_body(anthropic_body(ctx, ask, model))
+    if has_server_fallback(model) { req = with_secret(move req, "anthropic-beta", "server-side-fallback-2026-07-01")? }
+    let s = stream_open(move req)?
+    defer http.HttpStream.close(move s)
+    expect_ok(mut s)?
+    let p = http.SseParser.new()
+    let a = AnthropicStream {}
+    while next_event(mut s, mut p)? is .Some(ev) { say(ask.live, a.feed(ev.data)?)? }
+    a.finish()?
+}
+
+// --- OpenAI ---
+
+pub struct OpenAIStream { items: Vec<str> = [], text: str = "", calls: Vec<Call> = [], tokens: u64 = 0, done: bool = false, cut_short: str = "" }
+
+pub fn OpenAIStream.feed(mut o: OpenAIStream, data: str) -> str fails { std.json.Bad, Fault } {
+    let bytes = std.bytes.of_str(data)
+    let c = std.json.Cursor.new(bytes.view_of())
+    match c.str_or("type", "")? {
+        "response.output_text.delta" => {
+            let t = c.str_or("delta", "")?
+            o.text.push(t)
+            t
+        }
+        "response.output_item.done" => {
+            let item = c.field("item")?
+            o.items.push(std.text.from_utf8_lossy(item.raw()?))
+            if item.str_or("type", "")? == "function_call" {
+                let input = item.str_or("arguments", "{}")?
+                let ok = is_json_object(input)
+                o.calls.push(Call { id: item.str_or("call_id", "")?, name: item.str_or("name", "")?, input: if ok { input } else { "" } })
+            }
+            ""
+        }
+        "response.completed" | "response.incomplete" => {
+            let r = c.field("response")?
+            if r.opt_field("usage")? is .Some(u) { o.tokens = u.u64_or("input_tokens", 0)? + u.u64_or("output_tokens", 0)? }
+            o.done = true
+            if r.str_or("status", "")? == "incomplete" {
+                o.cut_short = "The reply was cut short by the provider."
+                // A call in an unfinished reply may be missing arguments.
+                for call in mut o.calls { call.input = "" }
+            }
+            ""
+        }
+        "response.failed" => {
+            let e = c.field("response")?.field("error")?
+            fail Fault { message: "${e.str_or("code", "error")?}: ${e.str_or("message", "")?}", retry: true }
+        }
+        "error" => fail Fault { message: c.str_or("message", "the stream reported an error")?, retry: true },
+        _ => "",
+    }
+}
+
+pub fn OpenAIStream.finish(o: OpenAIStream) -> Reply fails { Fault } {
+    if !o.done { fail Fault { message: "the reply ended early", retry: true } }
+    Reply { text: o.text.clone(), raw: "[${std.text.join(o.items, ",")}]", calls: o.calls.clone(), tokens: o.tokens, cut_short: o.cut_short.clone() }
+}
+
+pub fn openai_input(ctx: Context, extra: str) -> str {
+    let out: Vec<str> = []
+    let prefix = ctx.prefix.clone()
+    if !prefix.is_empty() && (ctx.items.is_empty() || ctx.items[0].kind != "user") {
+        prefix.push("Continue where this left off.")
+        out.push("{\"role\":\"user\",\"content\":${js(prefix)}}")
+        prefix = ""
+    }
+    for e in ctx.items {
+        match e.kind {
+            "user" => {
+                out.push("{\"role\":\"user\",\"content\":${js("$prefix${e.text}")}}")
+                prefix = ""
+            }
+            "tool_result" => out.push("{\"type\":\"function_call_output\",\"call_id\":${js(e.id)},\"output\":${js(e.text)}}"),
+            "assistant" => if e.raw.len() > 2 { out.push(e.raw[1..e.raw.len() - 1].clone()) },
+            _ => {}
+        }
+    }
+    if !extra.is_empty() { out.push("{\"role\":\"user\",\"content\":${js(extra)}}") }
+    "[${std.text.join(out, ",")}]"
+}
+
+pub fn openai_body(ctx: Context, ask: Ask, model: str) -> str {
+    let b = "{\"model\":${js(model)},\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"]"
+    b.push(",\"reasoning\":{\"effort\":${js(ask.settings.effort)}},\"instructions\":${js(ask.system)}")
+    if ask.with_tools {
+        let tools: Vec<str> = []
+        for t in tool_specs() {
+            tools.push("{\"type\":\"function\",\"name\":${js(t.name)},\"description\":${js(t.description)},\"parameters\":${t.schema},\"strict\":false}")
+        }
+        b.push(",\"tools\":[${std.text.join(tools, ",")}]")
+        if ask.no_calls { b.push(",\"tool_choice\":\"none\"") }
+    }
+    b.push(",\"input\":${openai_input(ctx, ask.extra)}}")
+    b
+}
+
+fn openai_step(ctx: Context, ask: Ask, model: str) -> Reply needs { World } fails { Fault, std.sys.IoError, std.json.Bad } {
+    let key = std.sys.Env.var_non_empty("OPENAI_API_KEY") ?? fail Fault { message: "OPENAI_API_KEY is not set" }
+    let base = env_or("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    let req = with_secret(http.ClientRequest.post("$base/responses"), "Authorization", "Bearer $key")?.with_json_body(openai_body(ctx, ask, model))
+    let s = stream_open(move req)?
+    defer http.HttpStream.close(move s)
+    expect_ok(mut s)?
+    let p = http.SseParser.new()
+    let o = OpenAIStream {}
+    while next_event(mut s, mut p)? is .Some(ev) {
+        if ev.data == "[DONE]" { break }
+        say(ask.live, o.feed(ev.data)?)?
+    }
+    o.finish()?
+}
+
+// --- Both ---
+
+/// One request, tried up to five times. Nothing is logged until a reply is complete, so a retry is safe.
+pub fn step(ctx: Context, ask: Ask, model: str) -> Reply needs { World } fails { Fault, std.sys.IoError } {
+    loop (attempt: u64 = 0) {
+        if !ask.live.is_empty() { std.sys.write_text(ask.live, "")? }
+        let result = try {
+            if ask.settings.provider == "openai" { openai_step(ctx, ask, model)? } else { anthropic_step(ctx, ask, model)? }
+        } catch {
+            Fault { message, retry } => {
+                if !retry || attempt >= 4 { fail Fault { message } }
+                std.sys.Stdio.eprintln("retrying after: $message")
+                std.sys.Clock.sleep(std.time.millis([2000i64, 4000, 8000, 16000][attempt]))
+                continue(attempt + 1)
+            }
+            std.json.Bad { .. } => fail Fault { message: "the provider sent JSON this app can't read" },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+        break result
+    }
+}

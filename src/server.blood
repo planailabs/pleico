@@ -1,0 +1,200 @@
+/// The web server: serves the page, reads the logs, writes user messages and starts turns.
+namespace pleico
+
+@derive(std.Json) struct NewChat { workspace: str = "" }
+@derive(std.Json) struct NewMessage { text: str }
+@derive(std.Json) struct Answer { id: str, decision: str }
+
+fn json_response(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, body).with_content_type("application/json")
+}
+
+fn error_response(status: u16, message: str) -> http.Response { json_response(status, "{\"error\":${js(message)}}") }
+
+/// Starts `pleico turn` in a session of its own, so that it outlives this server.
+fn start_turn(chat: str, compact_only: bool) needs { World } fails { std.sys.IoError } {
+    let args: Vec<str> = ["turn", chat.clone()]
+    if compact_only { args.push("--compact") }
+    let log: std.sys.Stream = .File { path: chat_file(chat, "turn.log"), append: true }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(command(std.sys.Process.self_path()?, args), options)?
+    match child.detach() {
+        .Ok(_) => {}
+        .Err(e) => {
+            let std.sys.IoDetachError { child: stuck, error } = move e
+            stuck.abort()
+            fail error
+        }
+    }
+}
+
+fn stop_turn(chat: str) needs { World } fails { std.sys.IoError, std.Malformed } {
+    for name in ["pid", "child"] {
+        let path = chat_file(chat, name)
+        if !std.sys.Fs.exists(path)? { continue }
+        let pid = std.num.parse_u64(std.sys.Fs.read_text(path)?) catch { _ => continue }
+        kill_group(pid, "KILL")
+    }
+    for _ in 0..50 { if is_running(chat) { std.sys.Clock.sleep(std.time.millis(20)) } }
+    std.sys.write_text(chat_file(chat, "live.txt"), "")?
+    append_event(chat, Event { kind: "notice", text: "Stopped." })?
+}
+
+fn list_chats() -> str needs { World } fails { std.sys.IoError } {
+    let rows: Vec<(u64, str)> = []
+    for d in std.sys.Fs.list(chats_dir())? {
+        let m = read_meta(d.name) catch { _ => continue }
+        rows.push((m.created, "{\"id\":${js(d.name)},\"title\":${js(m.title)},\"workspace\":${js(m.workspace)},\"running\":${is_running(d.name)}}"))
+    }
+    rows.sort_by({ (a: (u64, str), b: (u64, str)) -> Ordering => b.0.cmp(a.0) })
+    "[${std.text.join(rows.map({ r => r.1.clone() }), ",")}]"
+}
+
+/// New log lines from line `after` on, plus the text being written right now.
+/// ponytail: reads the whole log each time; keep byte offsets if chats grow past some 10 MB.
+fn events_since(chat: str, after: u64) -> str needs { World } fails { std.sys.IoError, std.Malformed } {
+    let running = is_running(chat)
+    let path = chat_file(chat, "events.jsonl")
+    let lines = if std.sys.Fs.exists(path)? { log_lines(std.sys.Fs.read_text(path)?) } else { [] }
+    let from = std.num.min(after, lines.len())
+    let live_path = chat_file(chat, "live.txt")
+    let live = if running && std.sys.Fs.exists(live_path)? { std.text.from_utf8_lossy(std.sys.Fs.read(live_path)?) } else { "" }
+    "{\"running\":$running,\"next\":${lines.len()},\"live\":${js(live)},\"events\":[${std.text.join(lines.slice(from, lines.len()), ",")}]}"
+}
+
+fn body<T: std.Json>(req: http.Request) -> T fails { Fault } {
+    std.json.decode_bytes<T>(req.body_bytes()) catch { b => fail Fault { message: "bad request body: ${b.format()}" } }
+}
+
+fn create_chat(req: http.Request) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let wanted = body<NewChat>(req)?.workspace
+    let workspace = if !wanted.trim().is_empty() { wanted.trim().clone() } else if !source_dir().is_empty() { source_dir() } else { env_or("HOME", "/") }
+    let dir = std.sys.Fs.resolve(workspace) catch { _ => fail Fault { message: "there is no folder $workspace" } }
+    if !(std.sys.Fs.stat(dir)?.kind is .Dir) { fail Fault { message: "$workspace is not a folder" } }
+    let id = "c${now_ms()}"
+    std.sys.Fs.make_dir_all(std.path.join(chats_dir(), id))?
+    write_atomic(chat_file(id, "meta.json"), std.json.encode(Meta { title: "New chat", workspace: dir, created: now_ms() }))?
+    "{\"id\":${js(id)}}"
+}
+
+fn post_message(chat: str, req: http.Request) needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = body<NewMessage>(req)?.text
+    if text.trim().is_empty() { fail Fault { message: "the message is empty" } }
+    let meta = read_meta(chat)?
+    if meta.title == "New chat" {
+        let line = text.trim().lines()[0].clone()
+        meta.title = line[0..line.floor_char_boundary(std.num.min(line.len(), 60))].clone()
+        write_atomic(chat_file(chat, "meta.json"), std.json.encode(meta))?
+    }
+    append_event(chat, Event { kind: "user", text })?
+    start_turn(chat, false)?
+}
+
+fn post_decision(chat: str, req: http.Request) needs { World } fails { Fault, std.sys.IoError } {
+    let a = body<Answer>(req)?
+    if !is_id(a.id) || !one_of(a.decision, ["allow", "deny"]) { fail Fault { message: "bad decision" } }
+    write_atomic(chat_file(chat, "decisions/${a.id}"), a.decision)?
+}
+
+/// Only this machine's own pages may talk to the server. The Host check stops DNS rebinding.
+/// The custom header stops other sites from posting: browsers won't send it across origins unasked.
+pub fn is_trusted(host: str, extra_host: str, is_get: bool, marker: str) -> bool {
+    let end = host.find(":") ?? host.len()
+    let name = host[0..end]
+    let known = name == "localhost" || name == "127.0.0.1" || (!extra_host.is_empty() && name == extra_host)
+    known && (is_get || marker == "1")
+}
+
+pub layer Web: http.App needs { World } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 0)?
+        b.add(.Get, "/healthz", 1)?
+        b.add(.Get, "/api/chats", 2)?
+        b.add(.Post, "/api/chats", 3)?
+        b.add(.Get, "/api/chats/{id}/events/{after}", 4)?
+        b.add(.Post, "/api/chats/{id}/messages", 5)?
+        b.add(.Post, "/api/chats/{id}/compact", 6)?
+        b.add(.Post, "/api/chats/{id}/stop", 7)?
+        b.add(.Post, "/api/chats/{id}/decisions", 8)?
+        b.add(.Get, "/api/settings", 9)?
+        b.add(.Post, "/api/settings", 10)?
+        b.add(.Post, "/api/chats/{id}/retry", 11)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let trusted = is_trusted(req.header("host") ?? "", env_or("PLEICO_HOST", ""), req.method() is .Get, req.header("x-pleico") ?? "")
+        if !trusted { return error_response(403, "This server only answers its own page. Set PLEICO_HOST to allow another host name.") }
+        try { route(req)? } catch {
+            Fault { message, .. } => error_response(400, message),
+            std.sys.IoError { kind, path } => error_response(500, "${kind.message()}: $path"),
+            std.Malformed { .. } => error_response(500, "a file is not valid UTF-8"),
+            std.json.Bad { .. } => error_response(500, "a state file is damaged"),
+        }
+    }
+}
+
+fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let chat = if is_chat_route(req.route_id()) { req.param(0) ?? "" } else { "" }
+    if is_chat_route(req.route_id()) {
+        if !is_id(chat) || !std.sys.Fs.exists(chat_file(chat, "meta.json"))? { return error_response(404, "there is no such chat") }
+        let starts = req.route_id() == 5 || req.route_id() == 6 || req.route_id() == 11
+        if starts && is_running(chat) { return error_response(409, "a turn is still running") }
+    }
+    match req.route_id() {
+        0 => {
+            let page = std.sys.Fs.read_text(std.path.join(env_or("PLEICO_SHARE", "."), "web/index.html"))?
+            http.Response.text(200, page).with_content_type("text/html; charset=utf-8")
+                .with_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'")
+        }
+        1 => http.Response.text(200, "ok ${std.sys.Process.self_path()?}\n"),
+        2 => json_response(200, list_chats()?),
+        3 => json_response(201, create_chat(req)?),
+        4 => json_response(200, events_since(chat, std.num.parse_u64(req.param(1) ?? "0") ?? 0)?),
+        5 => {
+            post_message(chat, req)?
+            json_response(202, "{}")
+        }
+        6 => {
+            start_turn(chat, true)?
+            json_response(202, "{}")
+        }
+        7 => {
+            if is_running(chat) { stop_turn(chat)? }
+            json_response(200, "{}")
+        }
+        8 => {
+            post_decision(chat, req)?
+            json_response(200, "{}")
+        }
+        9 => json_response(200, std.json.encode(read_settings()?)),
+        10 => {
+            let s = body<Settings>(req)?
+            s.validate()?
+            write_atomic(std.path.join(data_dir(), "settings.json"), std.json.encode(s))?
+            json_response(200, "{}")
+        }
+        11 => {
+            start_turn(chat, false)?
+            json_response(202, "{}")
+        }
+        _ => error_response(404, "not found"),
+    }
+}
+
+/// Routes whose first parameter is a chat.
+fn is_chat_route(id: u32) -> bool { (id >= 4 && id <= 8) || id == 11 }
+
+test "only the page itself may use the API" {
+    assert is_trusted("localhost:7717", "", true, "")
+    assert is_trusted("127.0.0.1:7717", "", false, "1")
+    assert !is_trusted("127.0.0.1:7717", "", false, "")
+    assert !is_trusted("evil.example:7717", "", true, "")
+    assert !is_trusted("", "", true, "")
+    assert is_trusted("box.lan", "box.lan", true, "")
+}
+
+test "ids can't leave the chats folder" {
+    assert is_id("c1735") && is_id("1-2")
+    assert !is_id("..") && !is_id("a/b") && !is_id("") && !is_id("A")
+}

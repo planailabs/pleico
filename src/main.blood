@@ -1,21 +1,235 @@
+/// Command line, server process and supervisor.
 namespace pleico
 
-pub fn stream(url: str) -> str needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { http.ClientError } {
-    let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout.streaming())
-    let s = http.HttpStream.open(req, http.StreamConfig { allow_http: true, allow_private_ips: true })?
-    defer http.HttpStream.close(move s)
-    "${s.status()} ${s.read_all_text()?.len()}"
+const USAGE: str = r#"usage: pleico COMMAND
+
+  up              run the server and the Claude service, restart them on deploys and crashes
+  serve           run only the web server
+  turn CHAT       run one turn of a chat in the foreground (--compact: only compact it)
+  smoke           check that this build can serve its page
+"#
+
+/// Exit status by which the server asks `up` to start the current release.
+const RESTART: u8 = 75
+
+const HEALTHY_WITHIN_MS: u64 = 15000
+
+fn port() -> u16 needs { std.sys.Env } fails { Fault } {
+    let n = std.num.parse_u64(env_or("PLEICO_PORT", "7717")) catch { _ => fail Fault { message: "PLEICO_PORT is not a number" } }
+    if n > 65535 { fail Fault { message: "PLEICO_PORT is out of range" } }
+    n.to_u16()
+}
+
+fn restart_file() -> str needs { std.sys.Env } { std.path.join(data_dir(), "restart") }
+
+fn serve(p: u16, honor_restart: bool) -> u8 needs { World, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    std.sys.Fs.make_dir_all(chats_dir())?
+    let addr = if env_or("PLEICO_LISTEN_ALL", "") == "1" { http.ANY_ADDR } else { http.LOOPBACK }
+    let listener = http.listen_on(addr, p)?
+    defer std.sys.Net.close(move listener) ?? ()
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    std.sys.Stdio.eprintln("pleico: http://127.0.0.1:$p")
+    let restart = false
+    let flag = restart_file()
+    provide { Web } {
+        let options = http.ServeOptions { addr, tick_ms: .Some(500), drain_ms: 2000, config: http.Config { max_body: 8 * 1024 * 1024 } }
+        http.serve_on_signals(listener, signals, options, { _ =>
+            if honor_restart && (std.sys.Fs.exists(flag) ?? false) {
+                restart = true
+                http.TickAction.Stop
+            } else {
+                http.TickAction.Continue
+            }
+        })?
+    }
+    if restart { RESTART } else { 0 }
+}
+
+/// GETs a path of a local server; `None` if it doesn't answer with a 200.
+fn probe(p: u16, path: str) -> Option<str> needs { World } {
+    try {
+        let s = http.HttpStream.open(
+            http.ClientRequest.get("http://127.0.0.1:$p$path").with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 2000, total_ms: 4000 }),
+            http.StreamConfig { allow_http: true, allow_private_ips: true },
+        )?
+        defer http.HttpStream.close(move s)
+        if s.status() == 200 { .Some(s.read_all_text()?) } else { .None }
+    } catch { _ => .None }
+}
+
+/// A port nobody listens on right now.
+fn free_port() -> u16 needs { World } fails { Fault } {
+    for i in 0..200 {
+        let p = (20000 + (now_ms() + i * 37) % 20000).to_u16()
+        let fd = http.listen(p) catch { _ => continue }
+        std.sys.Net.close(move fd) ?? ()
+        return p
+    }
+    fail Fault { message: "found no free port" }
+}
+
+fn spawn_self(exe: str, move args: Vec<str>, extra_env: Vec<str>) -> std.sys.IoChild needs { World } fails { std.sys.IoError } {
+    let cmd = command(exe, args)
+    let env: Vec<str> = []
+    for kv in std.sys.Env.vars() {
+        let replaced = false
+        for e in extra_env { if e.starts_with("${kv.0}=") { replaced = true } }
+        // Each release's wrapper sets its own share folder.
+        if !replaced && kv.0 != "PLEICO_SHARE" { env.push("${kv.0}=${kv.1}") }
+    }
+    for e in extra_env { env.push(e.clone()) }
+    cmd.env = .Some(env)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+}
+
+/// Starts this build's server on a spare port with an empty state folder and fetches its page.
+fn smoke() -> u8 needs { World } fails { Fault, std.sys.IoError } {
+    let p = free_port()?
+    let dir = std.path.join(env_or("TMPDIR", "/tmp"), "pleico-smoke-${std.sys.Process.pid()}-${now_ms()}")
+    std.sys.Fs.make_dir_all(dir)?
+    defer std.sys.Fs.remove_tree(dir) ?? ()
+    let child = spawn_self(self_exe()?, ["serve"], ["PLEICO_PORT=$p", "PLEICO_DATA=$dir"])?
+    let ok = loop (tries: u64 = 0) {
+        if probe(p, "/") is .Some(page) { break page.contains("<title>pleico") }
+        if tries > 50 { break false }
+        std.sys.Clock.sleep(std.time.millis(100))
+        continue(tries + 1)
+    }
+    child.abort()
+    std.sys.Stdio.eprintln(if ok { "smoke: ok" } else { "smoke: the server did not serve its page" })
+    if ok { 0 } else { 1 }
+}
+
+/// The wrapper script when there is one, so that children get the same environment.
+fn self_exe() -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    if std.sys.Env.var_non_empty("PLEICO_EXE") is .Some(exe) { return exe.clone() }
+    std.sys.Process.self_path()?
+}
+
+fn current_exe() -> str needs { World } fails { std.sys.IoError } {
+    let exe = std.path.join(releases_dir(), "current/bin/pleico")
+    if std.sys.Fs.exists(exe)? { exe } else { self_exe()? }
+}
+
+fn random_token() -> str needs { std.sys.Random } fails { Fault } {
+    std.text.to_hex(std.sys.Random.bytes(24) catch { _ => fail Fault { message: "no random numbers available" } })
+}
+
+/// Puts the previous release back. False if there is none.
+fn roll_back() -> bool needs { World } fails { std.sys.IoError } {
+    let current = std.path.join(releases_dir(), "current")
+    let previous = std.path.join(releases_dir(), "previous")
+    if (try std.sys.Fs.read_link(current)) is .Err(_) { return false }
+    if (try std.sys.Fs.read_link(previous)) is .Ok(old) {
+        relink(current, old)?
+        std.sys.Fs.remove(previous)?
+    } else {
+        // The first deploy has no release before it; go back to the installed build.
+        std.sys.Fs.remove(current)?
+    }
+    true
+}
+
+/// Runs the current release until it stops. True: start again; false: we were told to quit.
+///
+/// The Claude service gets a new port each time and the old one finishes its open turns before
+/// it exits, so a turn that deploys keeps its connection.
+fn run_release(signals: std.sys.SignalWatcher, p: u16, after_deploy: bool) -> bool needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } {
+    if std.sys.Fs.exists(restart_file())? { std.sys.Fs.remove(restart_file())? }
+    let exe = current_exe()?
+    let claude_port = free_port()?
+    let token = random_token()?
+    let service = spawn_self(exe, ["claude-service"], ["PLEICO_CLAUDE_PORT=$claude_port", "PLEICO_CLAUDE_TOKEN=$token"])?
+    let server = spawn_self(exe, ["serve"], ["PLEICO_CLAUDE_URL=http://127.0.0.1:$claude_port", "PLEICO_CLAUDE_TOKEN=$token", "PLEICO_SUPERVISED=1"]) catch { e => {
+        service.abort()
+        fail e
+    } }
+    let started = now_ms()
+    let healthy = false
+    let quit = false
+    let exit: Option<std.sys.Exit> = .None
+    while exit.is_none() {
+        exit = server.wait_within(300000000) catch { _ => .Some(std.sys.Exit.Unknown) }
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
+            quit = true
+            break
+        }
+        if !healthy {
+            healthy = probe(p, "/healthz").is_some()
+            if !healthy && now_ms() - started > HEALTHY_WITHIN_MS { break }
+        }
+    }
+    let wants_restart = exit is .Some(e) && e is .Code(c) && c == RESTART
+    if quit { kill_group(server.pid().to_u64(), "TERM") }
+    let gone = server.wait_within(5000000000) catch { _ => .None }
+    if gone.is_none() { kill_group(server.pid().to_u64(), "KILL") }
+    let _ = server.close_exit() ?? std.sys.Exit.Unknown
+    kill_group(service.pid().to_u64(), "TERM")
+    // On a restart the old service may still serve a turn, so it is left to finish by itself.
+    match service.detach() {
+        .Ok(_) => {}
+        .Err(stuck) => {
+            let std.sys.IoDetachError { child, .. } = move stuck
+            child.abort()
+        }
+    }
+    if quit { return false }
+    if !healthy && after_deploy {
+        std.sys.Stdio.eprintln("pleico: the new release is not healthy; rolling back")
+        if !roll_back()? { fail Fault { message: "the server does not start, and there is no release to go back to" } }
+    } else if !healthy {
+        fail Fault { message: "the server does not start; is port $p in use?" }
+    } else if !wants_restart {
+        std.sys.Stdio.eprintln("pleico: the server stopped unexpectedly; starting it again")
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+    true
+}
+
+fn up() -> u8 needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(data_dir())?
+    let p = port()?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let release = std.sys.Fs.read_link(std.path.join(releases_dir(), "current")) ?? ""
+    let deployed = false
+    while run_release(signals, p, deployed)? {
+        let now = std.sys.Fs.read_link(std.path.join(releases_dir(), "current")) ?? ""
+        deployed = now != release
+        release = now
+    }
+    0
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, http.DnsLookup, http.tls.Live } {
+        let args = std.os.args()
+        let verb = if args.is_empty() { "" } else { args[0].clone() }
         try {
-            std.sys.Stdio.write_out("${stream("https://api.anthropic.com/v1/models")?}\n")?
-            std.sys.Stdio.write_out("${stream("https://api.openai.com/v1/models")?}\n")?
-            0
+            match verb {
+                "up" => up()?,
+                "serve" => serve(port()?, env_or("PLEICO_SUPERVISED", "") == "1")?,
+                "smoke" => smoke()?,
+                "turn" => {
+                    if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "turn needs a chat id" } }
+                    turn_main(args[1], args.len() > 2 && args[2] == "--compact")
+                }
+                _ => {
+                    std.sys.Stdio.eprintln(USAGE)
+                    2
+                }
+            }
         } catch {
-            std.sys.IoError { .. } => 1,
-            e => { std.sys.Stdio.eprintln(http.ClientError.describe(e)); 1 },
+            Fault { message, .. } => {
+                std.sys.Stdio.eprintln("pleico: $message")
+                1
+            }
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("pleico: ${kind.message()}: $path")
+                1
+            }
+            _ => 1,
         }
     }
 }

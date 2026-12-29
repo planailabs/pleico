@@ -1,0 +1,181 @@
+/// What the model gets to see, computed from the log. Pure code.
+///
+/// Requests must only ever grow at the end: that keeps the prompt cache warm, and Claude
+/// refuses replayed thinking whose history changed. So history that can't be replayed natively
+/// (compacted, or written by another model) becomes text in front of the first native message.
+namespace pleico
+
+pub struct Context {
+    /// Text to put before the first message.
+    prefix: str,
+    /// Events to replay natively.
+    items: Vec<Event>,
+}
+
+const KEEP_CHARS: u64 = 60000
+
+/// Cuts long text in the middle, on character boundaries.
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let head = s.floor_char_boundary(max / 2)
+    let tail = s.floor_char_boundary(s.len() - max / 2)
+    "${s[0..head]}\n[... ${tail - head} bytes left out ...]\n${s[tail..s.len()]}"
+}
+
+pub fn render_event(e: Event) -> str {
+    match e.kind {
+        "user" => "USER:\n${e.text}\n\n",
+        "assistant" => {
+            let out = if e.text.is_empty() { "" } else { "ASSISTANT:\n${e.text}\n\n" }
+            for c in e.calls { out.push("TOOL CALL ${c.name}: ${clip(c.input, 4000)}\n\n") }
+            out
+        }
+        "tool_result" => "TOOL RESULT ${e.name}:\n${clip(e.text, 8000)}\n\n",
+        _ => "",
+    }
+}
+
+fn last_compact(events: Vec<Event>) -> Option<u64> {
+    loop (i: u64 = events.len()) {
+        if i == 0 { break .None }
+        if events[i - 1].kind == "compact" { break .Some(i - 1) }
+        continue(i - 1)
+    }
+}
+
+pub fn build_context(events: Vec<Event>, key: str) -> Context {
+    let prefix = ""
+    let start: u64 = 0
+    if last_compact(events) is .Some(at) {
+        prefix = "<earlier_conversation>\nThis conversation was compacted. Summary of everything before:\n\n${events[at].text}\n\nThe most recent part, verbatim:\n\n${events[at].raw}</earlier_conversation>\n\n"
+        start = at + 1
+    }
+    // History up to the last foreign assistant event, with its tool results, becomes text.
+    let base = start
+    for i in start..events.len() {
+        let e = events[i]
+        let foreign = e.kind == "assistant" && e.by != key
+        if foreign || (e.kind == "tool_result" && base == i && i > start) { base = i + 1 }
+    }
+    if base > start {
+        prefix.push("<earlier_conversation>\nAn earlier part of this conversation, handled by another model:\n\n")
+        for i in start..base { prefix.push(render_event(events[i])) }
+        prefix.push("</earlier_conversation>\n\n")
+    }
+    let items: Vec<Event> = []
+    for i in base..events.len() {
+        let e = events[i]
+        if e.kind == "user" || e.kind == "assistant" || e.kind == "tool_result" || e.kind == "session" { items.push(e.clone()) }
+    }
+    Context { prefix, items }
+}
+
+/// Context size: the provider's last count plus a guess for what came after it.
+/// ponytail: 3 bytes per token is a cautious guess; ask the provider's counter if it proves off.
+pub fn context_tokens(events: Vec<Event>) -> u64 {
+    let start: u64 = 0
+    let chars: u64 = 0
+    if last_compact(events) is .Some(at) {
+        start = at + 1
+        chars = events[at].text.len() + events[at].raw.len()
+    }
+    let counted: u64 = 0
+    for i in start..events.len() {
+        let e = events[i]
+        if e.kind == "assistant" && e.tokens > 0 {
+            counted = e.tokens
+            chars = 0
+        } else if e.kind == "user" || e.kind == "tool_result" || e.kind == "assistant" {
+            chars += e.text.len() + e.raw.len()
+        }
+    }
+    counted + chars / 3
+}
+
+/// Compact at 80% of the window, but never twice without progress in between.
+pub fn needs_compaction(events: Vec<Event>, window: u64) -> bool {
+    if context_tokens(events) < window / 5 * 4 { return false }
+    let start = if last_compact(events) is .Some(at) { at + 1 } else { 0 }
+    for i in start..events.len() { if events[i].kind == "assistant" { return true } }
+    false
+}
+
+/// The most recent events as text, whole events only, to stay verbatim through a compaction.
+pub fn recent_tail(events: Vec<Event>, window: u64) -> str {
+    let budget = std.num.min(KEEP_CHARS, window / 2)
+    let start = if last_compact(events) is .Some(at) { at + 1 } else { 0 }
+    let first = loop (i: u64 = events.len(), used: u64 = 0) {
+        if i == start { break i }
+        let size = render_event(events[i - 1]).len()
+        if used + size > budget { break i }
+        continue(i - 1, used + size)
+    }
+    let out = ""
+    for i in first..events.len() { out.push(render_event(events[i])) }
+    out
+}
+
+/// Calls a crashed or stopped turn left without a result. Providers refuse such a history.
+pub fn dangling_calls(events: Vec<Event>) -> Vec<Call> {
+    let open: Vec<Call> = []
+    for e in events {
+        if e.kind == "assistant" || e.kind == "compact" { open.clear() }
+        if e.kind == "assistant" { for c in e.calls { open.push(c.clone()) } }
+        if e.kind == "tool_result" { open.retain({ c => c.id != e.id }) }
+    }
+    open
+}
+
+test "compaction replaces old history and keeps the tail" {
+    let events: Vec<Event> = [
+        Event { kind: "user", text: "old" },
+        Event { kind: "assistant", text: "gone", by: "a/m", tokens: 900 },
+        Event { kind: "compact", text: "SUMMARY", raw: "TAIL" },
+        Event { kind: "user", text: "next" },
+    ]
+    let c = build_context(events, "a/m")
+    assert c.prefix.contains("SUMMARY") && c.prefix.contains("TAIL") && !c.prefix.contains("gone")
+    assert c.items.len() == 1 && c.items[0].text == "next"
+    assert context_tokens(events) < 100
+}
+
+test "another model's history becomes text, and the prefix stays stable as the chat grows" {
+    let events: Vec<Event> = [
+        Event { kind: "user", text: "hi" },
+        Event { kind: "assistant", text: "there", by: "a/m", calls: [Call { id: "1", name: "shell", input: "{}" }] },
+        Event { kind: "tool_result", id: "1", name: "shell", text: "out" },
+        Event { kind: "user", text: "switch" },
+    ]
+    let before = build_context(events, "b/n")
+    assert before.prefix.contains("there") && before.prefix.contains("out")
+    assert before.items.len() == 1
+    events.push(Event { kind: "assistant", text: "ok", by: "b/n" })
+    events.push(Event { kind: "user", text: "more" })
+    let after = build_context(events, "b/n")
+    assert after.prefix == before.prefix && after.items.len() == 3
+}
+
+test "compaction triggers at 80 percent, and not twice in a row" {
+    let events: Vec<Event> = [Event { kind: "user", text: "q" }, Event { kind: "assistant", by: "a/m", tokens: 79000 }]
+    assert !needs_compaction(events, 100000)
+    events[1].tokens = 80000
+    assert needs_compaction(events, 100000)
+    events.push(Event { kind: "compact", text: "s" })
+    events.push(Event { kind: "user", text: std.text.repeat("x", 300000) })
+    assert !needs_compaction(events, 100000)
+}
+
+test "dangling calls are found" {
+    let events: Vec<Event> = [
+        Event { kind: "assistant", calls: [Call { id: "1", name: "a", input: "{}" }, Call { id: "2", name: "b", input: "{}" }] },
+        Event { kind: "tool_result", id: "1" },
+    ]
+    let open = dangling_calls(events)
+    assert open.len() == 1 && open[0].id == "2"
+}
+
+test "clip keeps both ends and whole characters" {
+    let s = clip("ääääääääää", 7)
+    assert s.starts_with("ä") && s.ends_with("ä") && s.contains("left out")
+    assert clip("short", 100) == "short"
+}

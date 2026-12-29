@@ -1,0 +1,168 @@
+/// On-disk state. Each chat is a folder with `meta.json` and an append-only `events.jsonl`;
+/// the server and the per-turn processes share nothing else.
+namespace pleico
+
+/// Anything that stops an operation, in words a person can act on.
+@derive(Show)
+pub struct Fault {
+    message: str,
+    /// Trying the same thing again may work.
+    retry: bool = false,
+}
+
+/// One line of a chat's log. Unused fields are left out of the JSON.
+///
+/// kinds: user, assistant, tool_result, approval_request, approval, session, compact, notice, error
+@derive(std.Json)
+pub struct Event {
+    kind: str,
+    @std.Json(omit_empty) text: str = "",
+    /// The provider's own output items, replayed to it byte for byte.
+    @std.Json(omit_empty) raw: str = "",
+    /// `provider/model` that wrote an assistant event.
+    @std.Json(omit_empty) by: str = "",
+    @std.Json(omit_empty) calls: Vec<Call> = [],
+    @std.Json(omit_empty) id: str = "",
+    @std.Json(omit_empty) name: str = "",
+    @std.Json(omit_empty) input: str = "",
+    error: bool = false,
+    /// Context size after this event, as the provider counted it.
+    tokens: u64 = 0,
+    at: u64 = 0,
+}
+
+/// A tool call; `input` is a JSON object as text.
+@derive(std.Json)
+pub struct Call { id: str, name: str, input: str }
+
+@derive(std.Json)
+pub struct Meta { title: str, workspace: str, created: u64 }
+
+@derive(std.Json)
+pub struct Settings {
+    provider: str = "anthropic",
+    anthropic_model: str = "claude-opus-5-6",
+    openai_model: str = "gpt-6.3-astra",
+    claude_model: str = "claude-opus-5-6",
+    effort: str = "medium",
+    auto_approve: bool = true,
+    /// Empty: the model that is doing the work.
+    approver_model: str = "",
+    context_window: u64 = 1000000,
+}
+
+pub fn Settings.model(s: Settings) -> str {
+    match s.provider {
+        "openai" => s.openai_model.clone(),
+        "claude" => s.claude_model.clone(),
+        _ => s.anthropic_model.clone(),
+    }
+}
+
+pub fn Settings.key(s: Settings) -> str { "${s.provider}/${s.model()}" }
+
+pub fn one_of(s: str, options: Vec<str>) -> bool { options.contains(s) }
+
+/// Refuses values that would only fail later, inside a turn.
+pub fn Settings.validate(s: Settings) fails { Fault } {
+    if !one_of(s.provider, ["anthropic", "openai", "claude"]) { fail Fault { message: "unknown provider ${s.provider}" } }
+    if !one_of(s.effort, ["low", "medium", "high", "xhigh", "max"]) { fail Fault { message: "unknown effort ${s.effort}" } }
+    if s.model().is_empty() { fail Fault { message: "the model must not be empty" } }
+    if s.context_window < 20000 { fail Fault { message: "the context window must be at least 20000 tokens" } }
+}
+
+pub fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name) ?? fallback.clone()
+}
+
+pub fn data_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("PLEICO_DATA") is .Some(dir) { return dir.clone() }
+    let state = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? std.path.join(env_or("HOME", "."), ".local/state")
+    std.path.join(state, "pleico")
+}
+
+/// Ids come from URLs and become file names, so only these characters pass.
+pub fn is_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn chats_dir() -> str needs { std.sys.Env } { std.path.join(data_dir(), "chats") }
+
+pub fn chat_file(chat: str, name: str) -> str needs { std.sys.Env } {
+    std.path.join(std.path.join(chats_dir(), chat), name)
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000).to_u64() }
+
+/// Replaces a file in one step, so readers never see half of it.
+pub fn write_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = "$path.tmp"
+    std.sys.write_text(tmp, text)?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+pub fn append_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+pub fn append_event(chat: str, move e: Event) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    e.at = now_ms()
+    append_text(chat_file(chat, "events.jsonl"), "${std.json.encode(e)}\n")?
+}
+
+/// The whole log as text lines. A last line without its newline is still being written.
+pub fn log_lines(text: str) -> Vec<str> {
+    let lines = text.split("\n")
+    let _ = lines.pop() ?? ""
+    lines
+}
+
+pub fn parse_log(text: str) -> Vec<Event> fails { Fault } {
+    let out: Vec<Event> = []
+    for line in log_lines(text) {
+        if line.is_empty() { continue }
+        let e = try { std.json.decode<Event>(line)? } catch { b => fail Fault { message: "bad line in the chat log: ${b.format()}" } }
+        out.push(move e)
+    }
+    out
+}
+
+pub fn read_events(chat: str) -> Vec<Event> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
+    let path = chat_file(chat, "events.jsonl")
+    if !std.sys.Fs.exists(path)? { return [] }
+    parse_log(std.sys.Fs.read_text(path)?)?
+}
+
+pub fn read_meta(chat: str) -> Meta needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    std.json.decode<Meta>(std.sys.Fs.read_text(chat_file(chat, "meta.json"))?)?
+}
+
+pub fn read_settings() -> Settings needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.path.join(data_dir(), "settings.json")
+    if !std.sys.Fs.exists(path)? { return std.json.decode<Settings>("{}")? }
+    std.json.decode<Settings>(std.sys.Fs.read_text(path)?)?
+}
+
+/// Whether a turn process holds the chat's lock. The kernel drops it if that process dies.
+pub fn is_running(chat: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let fd = std.sys.Fs.open(chat_file(chat, "lock"), .ReadWriteCreate) catch { _ => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+        .Ok(_) => false,
+        .Err(_) => true,
+    }
+}
+
+/// Every host service a turn uses.
+pub bundle World = {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio,
+    http.HostLookup, http.Tls,
+}

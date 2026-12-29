@@ -1,0 +1,178 @@
+// Claude through the user's own subscription. The Agent SDK runs the model loop; every tool call
+// is sent back over the open stream, and pleico answers it on /tool-result.
+//
+//   POST /turn         {model, effort, system, cwd, session, prompt, noCalls, tools} -> SSE:
+//                      session {id} | text {text} | usage {tokens} | tool_call {id,name,input} | done {} | failed {message}
+//   POST /tool-result  {id, text, error}
+import http from "node:http";
+import { randomUUID, timingSafeEqual } from "node:crypto";
+import { accessSync, constants } from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { query as sdkQuery, tool, createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
+import { z } from "zod";
+
+const DAY_MS = 24 * 3600 * 1000;
+
+/** The SDK's own 300 MB copy of Claude Code is not installed; use the one on PATH. */
+export function findClaude(env = process.env) {
+  if (env.PLEICO_CLAUDE_BIN) return env.PLEICO_CLAUDE_BIN;
+  for (const dir of (env.PATH ?? "").split(path.delimiter)) {
+    const file = path.join(dir, "claude");
+    try {
+      accessSync(file, constants.X_OK);
+      return file;
+    } catch {}
+  }
+  throw new Error("Claude Code was not found. Install `claude` or set PLEICO_CLAUDE_BIN.");
+}
+
+/** Only the subscription may pay here: an API key in the environment would silently win over it. */
+export function subscriptionEnv(env = process.env) {
+  const { ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_BASE_URL, OPENAI_API_KEY, PLEICO_CLAUDE_TOKEN, ...rest } = env;
+  return { ...rest, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", CLAUDE_AGENT_SDK_CLIENT_APP: "pleico" };
+}
+
+/** pleico's tool schemas are flat objects of strings and integers. */
+export function toZod(schema) {
+  const required = new Set(schema.required ?? []);
+  return Object.fromEntries(
+    Object.entries(schema.properties ?? {}).map(([name, prop]) => {
+      let type = prop.type === "integer" ? z.number().int() : z.string();
+      if (prop.description) type = type.describe(prop.description);
+      return [name, required.has(name) ? type : type.optional()];
+    }),
+  );
+}
+
+export function contextTokens(usage) {
+  return (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + (usage.output_tokens ?? 0);
+}
+
+async function readJson(req) {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+export function createService({ token, query = sdkQuery, claudePath = findClaude }) {
+  const pending = new Map();
+  let open = 0;
+  let onIdle = null;
+  const want = Buffer.from(`Bearer ${token}`);
+
+  async function turn(req, res) {
+    const ask = await readJson(req);
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+    const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    const beat = setInterval(() => res.write(": waiting\n\n"), 15000);
+    const abortController = new AbortController();
+    const mine = new Set();
+    open++;
+    res.on("close", () => {
+      abortController.abort();
+      for (const id of mine) pending.get(id)?.({ text: "The turn was stopped.", error: true });
+    });
+
+    const call = (name) => (input) =>
+      new Promise((resolve) => {
+        if (ask.noCalls) return resolve({ isError: true, content: [{ type: "text", text: "Tools are off for this message. Answer in text." }] });
+        const id = randomUUID();
+        mine.add(id);
+        pending.set(id, ({ text, error }) => {
+          pending.delete(id);
+          mine.delete(id);
+          resolve({ isError: error, content: [{ type: "text", text: text || "(no output)" }] });
+        });
+        send("tool_call", { id, name, input });
+      });
+
+    try {
+      const options = {
+        abortController,
+        model: ask.model,
+        effort: ask.effort,
+        systemPrompt: ask.system,
+        cwd: ask.cwd,
+        env: subscriptionEnv(),
+        pathToClaudeCodeExecutable: claudePath(),
+        includePartialMessages: true,
+        // Nothing from the user's Claude Code setup, and none of its built-in tools.
+        tools: [],
+        settingSources: [],
+        strictMcpConfig: true,
+        // pleico compacts by itself.
+        settings: { autoCompactEnabled: false },
+        persistSession: ask.tools.length > 0,
+      };
+      if (ask.tools.length > 0) {
+        const tools = ask.tools.map((t) => tool(t.name, t.description, toZod(t.schema), call(t.name)));
+        options.mcpServers = { pleico: createSdkMcpServer({ name: "pleico", tools, alwaysLoad: true, timeout: DAY_MS }) };
+        // pleico judges each call itself before it runs.
+        options.allowedTools = ["mcp__pleico__*"];
+      }
+      if (ask.session) options.resume = ask.session;
+      if (ask.session && ask.noCalls) options.forkSession = true;
+
+      let failure = "Claude ended without a result.";
+      for await (const m of query({ prompt: ask.prompt, options })) {
+        if (m.type === "system" && m.subtype === "init") send("session", { id: m.session_id });
+        else if (m.type === "stream_event" && m.event.type === "content_block_delta" && m.event.delta.type === "text_delta") send("text", { text: m.event.delta.text });
+        else if (m.type === "assistant" && m.message.usage) send("usage", { tokens: contextTokens(m.message.usage) });
+        else if (m.type === "result") failure = m.subtype === "success" && !m.is_error ? "" : (m.result ?? m.errors?.join("; ") ?? m.subtype);
+      }
+      if (failure) send("failed", { message: failure });
+      else send("done", {});
+    } catch (e) {
+      if (!res.destroyed) send("failed", { message: String(e?.message ?? e) });
+    } finally {
+      clearInterval(beat);
+      res.end();
+      if (--open === 0) onIdle?.();
+    }
+  }
+
+  const server = http.createServer(async (req, res) => {
+    const reply = (status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
+    const got = Buffer.from(req.headers.authorization ?? "");
+    if (got.length !== want.length || !timingSafeEqual(got, want)) return reply(401, { error: "wrong token" });
+    try {
+      if (req.method === "POST" && req.url === "/turn") return await turn(req, res);
+      if (req.method === "POST" && req.url === "/tool-result") {
+        const { id, text, error } = await readJson(req);
+        const resolve = pending.get(id);
+        if (!resolve) return reply(404, { error: "no such call" });
+        resolve({ text, error });
+        return reply(200, {});
+      }
+      reply(404, { error: "not found" });
+    } catch (e) {
+      if (!res.headersSent) reply(400, { error: String(e?.message ?? e) });
+      else res.end();
+    }
+  });
+  /** Stops once no turn is open. Until then it must keep listening, for the turns' tool results. */
+  server.retire = () =>
+    new Promise((resolve) => {
+      onIdle = () => {
+        server.close(resolve);
+        server.closeIdleConnections();
+      };
+      if (open === 0) onIdle();
+    });
+  return server;
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+  const { PLEICO_CLAUDE_PORT, PLEICO_CLAUDE_TOKEN } = process.env;
+  if (!PLEICO_CLAUDE_PORT || !PLEICO_CLAUDE_TOKEN) {
+    console.error("PLEICO_CLAUDE_PORT and PLEICO_CLAUDE_TOKEN must be set");
+    process.exit(2);
+  }
+  const server = createService({ token: PLEICO_CLAUDE_TOKEN });
+  server.listen(Number(PLEICO_CLAUDE_PORT), "127.0.0.1");
+  // Finish open turns first: one of them may have asked for the deploy that is stopping us.
+  const stop = () => server.retire().then(() => process.exit(0));
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+}

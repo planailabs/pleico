@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>pleico</title>
+<style>
+  :root { color-scheme: light dark; --bg: light-dark(#fafaf8, #17181a); --panel: light-dark(#f0f0ec, #1f2123); --line: light-dark(#d9d9d2, #35383b); --text: light-dark(#1d1e20, #e4e4e1); --dim: light-dark(#5f6266, #a0a4a8); --accent: light-dark(#8c2f2b, #e58a80); --bad: light-dark(#b3261e, #ff8a80); }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100dvh; display: grid; grid-template-columns: 250px 1fr; font: 15px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--text); }
+  nav { background: var(--panel); border-right: 1px solid var(--line); padding: 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
+  nav h1 { font-size: 17px; margin: 0 0 8px; }
+  nav .chat { text-align: left; border-color: transparent; background: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  nav .chat[aria-current=true] { background: var(--bg); border-color: var(--line); }
+  main { display: grid; grid-template-rows: auto 1fr auto; min-width: 0; min-height: 0; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 10px 18px; border-bottom: 1px solid var(--line); }
+  header .where { flex: 1; color: var(--dim); overflow-wrap: anywhere; }
+  #log { overflow-y: auto; padding: 18px; }
+  #log > * { max-width: 820px; margin: 0 auto 14px; }
+  form#send { padding: 12px 18px; border-top: 1px solid var(--line); }
+  form#send > div { max-width: 820px; margin: auto; display: flex; gap: 8px; align-items: end; }
+  textarea { flex: 1; resize: vertical; min-height: 62px; }
+  button, select, input, textarea { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 11px; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.main { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .user { background: var(--panel); border-radius: 8px; padding: 10px 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .assistant { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .note { color: var(--dim); font-size: 13.5px; }
+  .bad { color: var(--bad); }
+  details { border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; }
+  summary { cursor: pointer; overflow-wrap: anywhere; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.45 ui-monospace, monospace; margin: 8px 0; max-height: 420px; overflow-y: auto; }
+  .ask { border: 2px solid var(--accent); border-radius: 8px; padding: 12px 14px; }
+  .ask p { margin: 0 0 6px; }
+  dialog { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 10px; width: min(480px, 92vw); }
+  dialog label { display: block; margin: 0 0 12px; }
+  dialog input:not([type=checkbox]), dialog select { display: block; width: 100%; margin-top: 3px; }
+  dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
+  @media (max-width: 720px) { body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } nav { max-height: 26dvh; border-right: 0; border-bottom: 1px solid var(--line); } }
+</style>
+<nav aria-label="Chats">
+  <h1>pleico</h1>
+  <button id="new" class="main">New chat</button>
+  <div id="chats" style="display:contents"></div>
+</nav>
+<main>
+  <header>
+    <span class="where" id="where">No chat selected</span>
+    <span class="note" id="context"></span>
+    <button id="compact" disabled>Compact</button>
+    <button id="settings">Settings</button>
+  </header>
+  <div id="log" role="log" aria-live="polite" tabindex="0" aria-label="Conversation"></div>
+  <form id="send">
+    <div>
+      <textarea id="text" aria-label="Message" placeholder="What should be done?" disabled></textarea>
+      <button id="go" class="main" disabled>Send</button>
+      <button id="stop" type="button" hidden>Stop</button>
+    </div>
+  </form>
+</main>
+<dialog id="new-dialog" aria-label="New chat">
+  <form method="dialog">
+    <label>Folder to work in
+      <input name="workspace" placeholder="Leave empty for pleico's own source">
+    </label>
+    <p class="bad" role="alert"></p>
+    <div class="row"><button value="cancel" formnovalidate>Cancel</button><button class="main" value="ok">Create</button></div>
+  </form>
+</dialog>
+<dialog id="settings-dialog" aria-label="Settings">
+  <form method="dialog">
+    <label>Provider
+      <select name="provider">
+        <option value="anthropic">Anthropic API</option>
+        <option value="openai">OpenAI API</option>
+        <option value="claude">Claude subscription</option>
+      </select>
+    </label>
+    <label>Anthropic API model <input name="anthropic_model" required></label>
+    <label>OpenAI API model <input name="openai_model" required></label>
+    <label>Claude subscription model <input name="claude_model" required></label>
+    <label>Effort
+      <select name="effort"><option>low<option>medium<option>high<option>xhigh<option>max</select>
+    </label>
+    <label>Context window in tokens (compacts at 80%) <input name="context_window" type="number" min="20000" required></label>
+    <label><input name="auto_approve" type="checkbox"> Let a model approve safe calls and ask me about the rest</label>
+    <label>Approver model <input name="approver_model" placeholder="Same as the working model"></label>
+    <p class="bad" role="alert"></p>
+    <div class="row"><button value="cancel" formnovalidate>Cancel</button><button class="main" value="ok">Save</button></div>
+  </form>
+</dialog>
+<script>
+const $ = (id) => document.getElementById(id);
+let chats = [], chat = null, next = 0, running = false, settings = null, live = null, generation = 0;
+const open = new Map(); // approval id -> its box
+
+async function api(path, body) {
+  const res = await fetch("/api" + path, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json", "x-pleico": "1" }, body: JSON.stringify(body) });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error ?? res.statusText);
+  return data;
+}
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function pretty(input) {
+  try {
+    return Object.entries(JSON.parse(input)).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n");
+  } catch { return input; }
+}
+
+function fold(title, body, bad) {
+  const d = el("details");
+  d.append(el("summary", bad ? "bad" : "", title), el("pre", "", body));
+  return d;
+}
+
+function firstLine(input) {
+  const line = pretty(input).split("\n")[0];
+  return line.length > 110 ? line.slice(0, 110) + "…" : line;
+}
+
+function render(e) {
+  switch (e.kind) {
+    case "user": return el("div", "user", e.text);
+    case "assistant": {
+      const box = el("div");
+      if (e.text) box.append(el("div", "assistant", e.text));
+      for (const c of e.calls ?? []) box.append(fold(`${c.name} ${firstLine(c.input)}`, pretty(c.input)));
+      return box.childNodes.length ? box : null;
+    }
+    case "tool_result": return fold(`${e.error ? "Failed" : "Result"}: ${e.name}`, e.text ?? "", e.error);
+    case "approval_request": {
+      const box = el("div", "ask");
+      box.append(el("p", "", `Allow ${e.name}?`), el("p", "note", e.text ?? ""), el("pre", "", pretty(e.input ?? "")));
+      for (const decision of ["allow", "deny"]) {
+        const b = el("button", decision === "allow" ? "main" : "", decision === "allow" ? "Allow" : "Deny");
+        b.style.marginRight = "8px";
+        b.onclick = () => attempt(() => api(`/chats/${chat}/decisions`, { id: e.id, decision }));
+        box.append(b);
+      }
+      open.set(e.id, box);
+      return box;
+    }
+    case "approval": {
+      open.get(e.id)?.querySelectorAll("button").forEach((b) => b.remove());
+      open.delete(e.id);
+      return el("div", e.error ? "note bad" : "note", e.text);
+    }
+    case "compact": return fold("Conversation compacted. The model now sees this summary and the most recent messages.", e.text);
+    case "notice": return el("div", "note", e.text);
+    case "error": {
+      const box = el("div", "bad", e.text + " ");
+      const b = el("button", "", "Try again");
+      b.onclick = () => attempt(() => api(`/chats/${chat}/retry`, {}));
+      box.append(b);
+      return box;
+    }
+  }
+  return null;
+}
+
+function show(message) { $("log").append(el("div", "bad", message)); $("log").scrollTop = $("log").scrollHeight; }
+async function attempt(f) { try { return await f(); } catch (e) { show(e.message); } }
+
+async function poll(mine) {
+  while (mine === generation && chat) {
+    try {
+      const r = await api(`/chats/${chat}/events/${next}`);
+      if (mine !== generation) return;
+      const log = $("log"), atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+      live?.remove(); live = null;
+      for (const e of r.events) {
+        const node = render(e);
+        if (node) log.append(node);
+        if (e.kind === "assistant" && e.tokens) $("context").textContent = `${Math.round(e.tokens / 1000)}k of ${Math.round(settings.context_window / 1000)}k tokens`;
+        if (e.kind === "compact") $("context").textContent = "just compacted";
+      }
+      next = r.next;
+      if (r.live) { live = el("div", "assistant", r.live); live.setAttribute("aria-live", "off"); log.append(live); }
+      else if (r.running && !open.size) { live = el("div", "note", "Working…"); log.append(live); }
+      if (!r.running) for (const box of open.values()) box.querySelectorAll("button").forEach((b) => b.remove());
+      if (atEnd && (r.events.length || live)) log.scrollTop = log.scrollHeight;
+      if (r.running !== running) { running = r.running; loadChats(); }
+      $("go").disabled = $("text").disabled = $("compact").disabled = false;
+      $("go").hidden = running; $("compact").disabled = running; $("stop").hidden = !running;
+      document.title = "pleico";
+    } catch { document.title = "pleico (reconnecting)"; } // The server restarts during a deploy.
+    await new Promise((r) => setTimeout(r, running ? 300 : 1200));
+  }
+}
+
+function select(id) {
+  chat = id; next = 0; running = false; live = null; open.clear();
+  $("log").replaceChildren(); $("context").textContent = "";
+  $("where").textContent = chats.find((c) => c.id === id)?.workspace ?? "";
+  location.hash = id;
+  drawChats();
+  poll(++generation);
+}
+
+function drawChats() {
+  $("chats").replaceChildren(...chats.map((c) => {
+    const b = el("button", "chat", (c.running ? "● " : "") + c.title);
+    b.title = c.workspace;
+    b.setAttribute("aria-current", c.id === chat);
+    b.onclick = () => select(c.id);
+    return b;
+  }));
+}
+
+async function loadChats() { chats = await api("/chats"); drawChats(); }
+
+function dialog(id, submit) {
+  const d = $(id), form = d.querySelector("form"), alert = d.querySelector("[role=alert]");
+  form.onsubmit = async (ev) => {
+    if (ev.submitter?.value === "cancel") return;
+    ev.preventDefault();
+    alert.textContent = "";
+    try { await submit(form); d.close(); } catch (e) { alert.textContent = e.message; }
+  };
+  return d;
+}
+
+const newDialog = dialog("new-dialog", async (form) => {
+  const { id } = await api("/chats", { workspace: form.workspace.value });
+  form.reset();
+  await loadChats();
+  select(id);
+  $("text").disabled = false;
+  $("text").focus();
+});
+$("new").onclick = () => newDialog.showModal();
+
+const settingsDialog = dialog("settings-dialog", async (form) => {
+  const s = {};
+  for (const k of Object.keys(settings)) {
+    const f = form.elements[k];
+    s[k] = f.type === "checkbox" ? f.checked : f.type === "number" ? Number(f.value) : f.value.trim();
+  }
+  await api("/settings", s);
+  settings = s;
+});
+$("settings").onclick = () => attempt(async () => {
+  settings = await api("/settings");
+  const form = settingsDialog.querySelector("form");
+  for (const [k, v] of Object.entries(settings)) form.elements[k][form.elements[k].type === "checkbox" ? "checked" : "value"] = v;
+  settingsDialog.showModal();
+});
+
+$("compact").onclick = () => attempt(() => api(`/chats/${chat}/compact`, {}));
+$("stop").onclick = () => attempt(() => api(`/chats/${chat}/stop`, {}));
+$("send").onsubmit = async (ev) => {
+  ev.preventDefault();
+  const text = $("text").value;
+  if (!text.trim() || running || $("go").disabled) return;
+  $("go").disabled = true;
+  if (await attempt(() => api(`/chats/${chat}/messages`, { text }))) { $("text").value = ""; $("log").scrollTop = $("log").scrollHeight; loadChats(); }
+  $("go").disabled = false;
+};
+$("text").onkeydown = (ev) => { if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); $("send").requestSubmit(); } };
+
+attempt(async () => {
+  settings = await api("/settings");
+  await loadChats();
+  const wanted = location.hash.slice(1);
+  if (chats.some((c) => c.id === wanted)) select(wanted); else if (chats.length) select(chats[0].id);
+});
+</script>
+</html>
