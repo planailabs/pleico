@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { sleep, fakeProvider, anthropic, verdict, isReview, start } from "./helpers.mjs";
 
@@ -205,7 +205,8 @@ test("the designer", { concurrency: true }, async (t) => {
       const names = p.requests[0].body.tools.map((x) => x.name);
       assert.ok(names.includes("ask") && names.includes("source_read") && !names.some((n) => /shell|write|edit|spawn|deploy|job|terminal|worktree|prompt_design/.test(n)));
       assert.match(p.requests[0].body.system[0].text, /You are the designer/);
-      const found = await s.get(`/api/design/${id}`);
+      const { items: [{ type, def: found }] } = await s.get(`/api/design/${id}`);
+      assert.equal(type, "task");
       assert.deepEqual([found.title, found.prompt, found.kind, found.profile, found.skills, found.budget.cost, found.workspace], ["Fix the footer", "Fix it:\n```sh\nmake\n```", "code", "", ["pleico-jobs"], 2, s.workspace]);
       // What the page sends back starts the work; a clone of the designer is one as well.
       const work = await s.post("/api/chats", found);
@@ -214,6 +215,45 @@ test("the designer", { concurrency: true }, async (t) => {
       const copy = await s.post(`/api/chats/${id}/clone`);
       assert.equal((await s.get("/api/chats")).find((c) => c.id === copy.id).origin, "design");
       assert.equal((await s.get(`/api/design/${s.id}`)).error, "this task designs nothing");
+    }),
+
+    t.test("proposes what starts by itself, and the skill it needs", async () => {
+      const items = [
+        { type: "cron", title: "Morning", expr: "0 7 * * *", prompt: "Look.", skills: ["look-well", "made-up"] },
+        { type: "trigger", name: "ci", title: "CI", every: "5m", prompt: "Fix {{key}}.", script: "echo '{\"key\":\"1\"}'", profile: "made-up" },
+        { type: "task", title: "Now", prompt: "Go.", worktree: "w", locks: ["deploy"], template: "x" },
+        { type: "rocket", name: "r" },
+        { type: "cron", title: "No time", prompt: "Look." },
+        { type: "skill", name: "look-well", description: "Use it to: look", text: "# Look\n\nWell." },
+      ];
+      const p = await fakeProvider(() => anthropic({ text: "```json\n" + JSON.stringify({ items }) + "\n```" }));
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      const folder = path.join(s.root, "proj");
+      mkdirSync(folder);
+      assert.equal((await s.post("/api/projects", { id: "p", folder })).status, 200);
+      const { id } = await s.post("/api/design", { goal: "watch it", project: "p" });
+      await finished(s, id);
+      const r = await s.get(`/api/design/${id}`), [skill, cron, trigger, task, rocket, bad] = r.items;
+      assert.deepEqual([r.project, r.items.map((i) => i.type)], ["p", ["skill", "cron", "trigger", "task", "rocket", "cron"]]);
+      assert.match(rocket.problem, /nothing called rocket/);
+      assert.match(bad.problem, /can't be read/);
+      assert.deepEqual([cron.def.skills, trigger.def.profile, trigger.name, task.def.worktree, task.def.locks, task.def.template], [["look-well"], "", "ci", "", [], ""]);
+      // Nothing is there before the user makes it, and then it is what they enter themselves.
+      assert.ok(!existsSync(path.join(folder, ".agents")));
+      assert.equal((await s.post("/api/crons", { project: "p", id: "", def: cron.def })).status, 400);
+      assert.equal((await s.post("/api/skills", skill.def)).status, 200);
+      assert.equal((await s.post("/api/crons", { project: "p", id: "", def: cron.def })).status, 200);
+      assert.match(readFileSync(path.join(folder, ".agents/skills/look-well/SKILL.md"), "utf8"), /^---\nname: look-well\ndescription: "Use it to: look"\n---\n\n# Look\n\nWell\.\n$/);
+      const no = async (change, why) => assert.match((await s.post("/api/skills", { ...skill.def, ...change })).error, why);
+      await no({}, /already/);
+      await no({ name: "../x" }, /may have/);
+      await no({ name: "pleico-jobs" }, /already/);
+      await no({ name: "other", text: " " }, /needs/);
+      rmSync(path.join(folder, ".agents"), { recursive: true });
+      mkdirSync(path.join(s.root, "elsewhere"));
+      symlinkSync(path.join(s.root, "elsewhere"), path.join(folder, ".agents"));
+      await no({}, /leads out/);
+      assert.deepEqual(readdirSync(path.join(s.root, "elsewhere")), []);
     }),
 
     t.test("a task has a prompt designed and gets the proposal", async () => {

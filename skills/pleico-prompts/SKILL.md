@@ -22,7 +22,8 @@ Settings: a **kind** if one fits (it brings tools and instructions), a **profile
 
 # The designer
 
-Give it a rough goal, and a task works out with the user what they actually want. It can only read and ask. It ends with a proposal: a title, a prompt, and settings.
+Give it a rough goal, and a task works out with the user what they actually want. It can only read and ask. It ends with a proposal: usually a task with its prompt and settings, and for what comes up again also cron entries, triggers, and the skills they share.
 
-- **On the page:** "Design a prompt" on the form for a new task and next to the templates. When the task is done, "Proposal" opens what it proposes, to change, start, or keep as a template. For another version, write to the task.
-- **For tasks:** `prompt_design` starts one as a subtask. The user answers its questions, and its report brings the proposal, to be passed to `task_spawn`.
+- **On the page:** "Design a prompt" on the form for a new task and next to the templates. When the task is done, "Proposal" opens what it proposes. A single task can be changed, started, or kept as a template. Several parts are listed, to look at, change and create one by one, the skills first. Nothing exists before that. For another version, write to the task.
+- **For tasks:** `prompt_design` starts one as a subtask. The user answers its questions, and its report brings the proposal, to be passed to `task_spawn`, `cron_*` or `trigger_*`.
+- **On the command line:** `pleico task proposal ID` shows it, and `--start` with `--item N` makes one part. A trigger made that way waits to be allowed.

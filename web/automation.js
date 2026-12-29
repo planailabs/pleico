@@ -23,19 +23,20 @@ const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 const withWords = (def, key) => ({ ...def, [key]: def[key] ? "yes" : "no" });
 const withoutWords = (def, key) => ({ ...def, [key]: def[key] === "yes" });
 
-function editCron(project, c) {
-  const def = c?.def ?? { ...blankWork(), expr: "0 7 * * 1-5", tz: zone(), catch_up: true };
+/** `draft` is what a design proposes; `done` runs once it is saved. */
+export function editCron(project, c, draft, done = redraw) {
+  const def = c?.def ?? draft ?? { ...blankWork(), expr: "0 7 * * 1-5", tz: zone(), catch_up: true };
   editItem(c ? `Edit ${def.title}` : `New cron entry in ${project.name}`, [
     { key: "expr", label: "When", required: true, hint: "Minute, hour, day, month, weekday: 0 7 * * 1-5 is 7:00 from Monday to Friday" },
     { key: "tz", label: "Time zone", required: true },
     ...work(),
     { key: "catch_up", label: "Make up for a run missed while pleico was down", type: "select", options: YES_NO },
     { key: "prompt", label: "Prompt", type: "textarea", rows: 8, hint: "It counts as your own words when calls of the task are judged" },
-  ], withWords(def, "catch_up"), async (out) => { await api("/crons", { project: project.id, id: c?.id ?? "", def: withoutWords(out, "catch_up") }); await redraw(); });
+  ], withWords(def, "catch_up"), async (out) => { await api("/crons", { project: project.id, id: c?.id ?? "", def: withoutWords(out, "catch_up") }); await done(); });
 }
 
-function editTrigger(project, t) {
-  const def = t?.def ?? { ...blankWork(), description: "", mode: "poll", every: "5m", cron: "", tz: zone(), script: "", timeout: 60, devshell: true };
+export function editTrigger(project, t, draft, done = redraw) {
+  const def = t?.def ?? draft?.def ?? { ...blankWork(), description: "", mode: "poll", every: "5m", cron: "", tz: zone(), script: "", timeout: 60, devshell: true };
   editItem(t ? `Edit trigger ${t.name}` : `New trigger in ${project.name}`, [
     { key: "name", label: "Name", required: true, fixed: !!t, hint: "Lowercase letters, digits and dashes. It stays" },
     { key: "description", label: "What it is for" },
@@ -48,10 +49,10 @@ function editTrigger(project, t) {
     ...work(),
     { key: "script", label: "Script", type: "textarea", rows: 10, hint: 'Bash, or anything with a #! line. For each event it prints a line such as {"key":"812","vars":{"url":"…"}}; a key is taken once. A webhook\'s script gets {headers, body} on its standard input; without a script the body is the event' },
     { key: "prompt", label: "Prompt", type: "textarea", rows: 6, hint: "{{key}}, {{message}} and {{vars.url}} stand for what the event says. The prompt counts as your own words when calls of the task are judged, what the event says doesn't" },
-  ], { ...withWords(def, "devshell"), name: t?.name ?? "" }, async (out) => {
+  ], { ...withWords(def, "devshell"), name: t?.name ?? draft?.name ?? "" }, async (out) => {
     const { name, ...rest } = withoutWords(out, "devshell");
     await api("/triggers", { project: project.id, name, new: !t, def: rest });
-    await redraw();
+    await done();
   });
 }
 

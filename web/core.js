@@ -60,7 +60,7 @@ export const addPage = (name, draw) => { pages[name] = draw; };
 export function go(path) { if (location.hash === `#/${path}`) showPage(); else location.hash = `/${path}`; }
 
 /** Where a page belongs in the navigation. */
-const UNDER = { project: "projects", task: "projects" };
+const UNDER = { project: "projects", task: "projects", proposal: "projects" };
 
 export async function showPage() {
   const hash = location.hash.slice(1);

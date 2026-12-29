@@ -73,6 +73,29 @@ test("the library", { concurrency: true, skip }, async (t) => {
       page.close();
     }),
 
+    t.test("a design of several parts is created one by one", async () => {
+      const items = [{ type: "trigger", name: "ci", title: "CI", every: "5m", prompt: "Fix.", script: "echo hi" }, { type: "skill", name: "look-well", description: "Look", text: "Well." }];
+      const p = await fakeProvider(() => anthropic({ text: "```json\n" + JSON.stringify({ items }) + "\n```" }));
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      await s.post("/api/projects", { id: "p", folder: s.workspace });
+      const { id } = await s.post("/api/design", { goal: "watch", project: "p" });
+      const page = await open(s.base);
+      await page.visit(`task/${id}`);
+      await page.click("Proposal");
+      await page.until("the part", `!!document.querySelector('[aria-label="Look at ci"]')`);
+      await page.js(`document.querySelector('[aria-label="Look at ci"]').click()`);
+      await page.type("#edit-dialog [name=script]", "echo changed");
+      await page.js(`document.querySelector("#edit-dialog button.main").click()`);
+      await page.see("Created");
+      const [t1] = (await s.get("/api/automation"))[0].triggers;
+      assert.deepEqual([t1.name, t1.def.script, t1.waits], ["ci", "echo changed", false]);
+      await page.until("the part", `!!document.querySelector('[aria-label="Look at look-well"]')`);
+      await page.js(`document.querySelector('[aria-label="Look at look-well"]').click()`);
+      await page.js(`document.querySelector("#edit-dialog button.main").click()`);
+      await page.until("both to be created", `document.querySelectorAll(".item .note:last-child").length >= 2 && !document.querySelector(".item button")`);
+      page.close();
+    }),
+
     t.test("a goal is designed, and the proposal started and kept", async () => {
       const p = await fakeProvider((body) => (body.system[0].text.includes("You are the designer") ? anthropic({ text: "```json\n" + JSON.stringify({ title: "Fix: the \"footer\"", prompt: "Make it blue." }) + "\n```" }) : anthropic({ text: "Working on it." })));
       const s = await start({ ANTHROPIC_BASE_URL: p.url });

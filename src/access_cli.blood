@@ -121,7 +121,8 @@ enum TaskCli {
     @cli.Command(help: "Show what a design task proposes, or start it")
     Proposal {
         @cli.Command(positional: true, help: "Its id") task: str,
-        @cli.Command(help: "Start a task with it, and print its id") start: bool,
+        @cli.Command(help: "Make it: start the task, or add the cron entry, trigger or skill. Prints its id or name") start: bool,
+        @cli.Command(help: "Only this one, counted from 1") item: Option<u64>,
         @cli.Command(help: "Print JSON") json: bool,
     },
     @cli.Command(help: "List the tasks, the newest first")
@@ -307,11 +308,23 @@ fn task_command(c: TaskCli) -> u8 needs { World } fails { std.sys.IoError, std.M
             if project.is_some() && folder.is_some() { fail Fault { message: "give a project or a folder, not both" } }
             started(start_design(text_or_stdin(goal)?, project.clone() ?? "", folder.clone() ?? ".", profile.clone() ?? "", "")?, json)?
         }
-        .Proposal { task, start, json } => {
-            let p = proposal_of(known_task(task)?)?
-            if start { started(create_task(p, "cli", "")?, json)? } else if json { put_line(std.json.encode(p))? } else {
-                put_line(p.title)?
-                put_line("Kind: ${or_none(p.kind)}; profile: ${or_none(p.profile)}; skills: ${or_none(std.text.join(p.skills, ", "))}; budget: ${std.json.encode(p.budget)}\n\n${p.prompt}")?
+        .Proposal { task, start, item, json } => {
+            let all = proposal_of(known_task(task)?)?
+            if json && !start {
+                put_line(proposal_json(task)?)?
+                return FINE
+            }
+            if item is .Some(n) && (n == 0 || n > all.len()) { fail Fault { message: "there are ${all.len()} items" } }
+            if start && item.is_none() && all.len() > 1 { fail Fault { message: "it proposes ${all.len()} things; choose one with --item" } }
+            for n in 0..all.len() {
+                if item is .Some(only) && only != n + 1 { continue }
+                let i = all[n]
+                if start {
+                    let made = make_item(task, i)?
+                    if i.type == "trigger" { tell("It waits for you: pleico trigger allow ${i.name} --project ${meta_of(task)?.project}") }
+                    put_line(if json { "{${js(i.type)}:${js(made)}}" } else { made })?
+                    mention_server()?
+                } else { put_line(visible("${n + 1}. ${i.type}: ${i.name}${if i.problem.is_empty() { "" } else { " (${i.problem})" }}\n${indented(shown_def(i)?)}"))? }
             }
         }
         .List { project, limit, json } => {
@@ -355,7 +368,19 @@ fn started(id: str, json: bool) needs { World } fails { std.sys.IoError, Fault }
     mention_server()?
 }
 
-fn or_none(text: str) -> str { if text.is_empty() { "none" } else { text.clone() } }
+/// The settings as JSON, and the long texts below as they are.
+fn shown_def(i: DesignItem) -> str fails { Fault } {
+    let v = parsed(i.def)?
+    let texts = ""
+    let left = i.def.clone()
+    for key in ["prompt", "script", "text"] {
+        let text = event_text(v, key)
+        if text.is_empty() { continue }
+        texts.push("\n\n${key}:\n${indented(text)}")
+        left = patch(left, key, js("(below)")) catch { _ => fail Fault { message: "the proposal can't be read" } }
+    }
+    "${std.json.encode_pretty(parsed(left)?)}$texts"
+}
 
 /// Splits `NAME=VALUE`.
 fn assignment(text: str) -> (str, str) fails { Fault } {

@@ -29,7 +29,6 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 
 - [x] Cron, triggers and webhooks, services, git sync, locks, the sweeper
 - [ ] What happens when a lock is busy (wait, skip, fail), and locks held by merges, syncs and trigger scripts
-- [ ] The designer proposes cron entries, triggers and skills as well
 - [ ] Triggers that watch, and moving triggers and services between pleico and the repository
 - [x] Prompt templates, the designer, plugins
 - [x] Notifications: Web Push and Apprise

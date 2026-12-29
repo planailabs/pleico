@@ -51,7 +51,7 @@ Scripts that a task wrote or that came with a repository run only after you have
 
 ## Library
 
-**Templates** are prompts with fields, from `.agents/templates` or kept by pleico. **Plugins** are git repositories whose skills, rules and templates every task gets; add only what you trust. **Design a prompt** works a rough goal out with you. **Docs** explain pleico, to you and to the agent.
+**Templates** are prompts with fields, from `.agents/templates` or kept by pleico. **Plugins** are git repositories whose skills, rules and templates every task gets; add only what you trust. **Design a prompt** works a rough goal out with you, and proposes a task, or also cron entries, triggers and skills. **Docs** explain pleico, to you and to the agent.
 
 ## Notifications and secrets
 

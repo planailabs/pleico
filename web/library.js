@@ -3,6 +3,7 @@ import { addPage, api, button, el, fill, go, link, panel, section, tabs } from "
 import { markdown } from "./markdown.js";
 import { config, editItem } from "./settings.js";
 import { projects } from "./projects.js";
+import { editCron, editTrigger } from "./automation.js";
 
 const named = (b, label) => { b.setAttribute("aria-label", label); return b; };
 
@@ -76,7 +77,7 @@ export function templateForm(box, t) {
 
 export function designForm({ project = "", workspace = "" }) {
   editItem("Design a prompt", [
-    { key: "goal", label: "What do you want done, roughly?", type: "textarea", rows: 6, hint: "A task reads the project, asks you what isn't clear, and proposes a prompt" },
+    { key: "goal", label: "What do you want done, roughly?", type: "textarea", rows: 6, hint: "A task reads the project, asks you what isn't clear, and proposes a prompt, or what starts tasks by itself" },
     { key: "project", label: "Project", type: "select", options: [["", "None, just a folder"], ...projects.map((p) => [p.id, p.name])] },
     { key: "workspace", label: "Folder, without a project", hint: "Empty: pleico's own source" },
     { key: "profile", label: "Model profile", type: "select", options: [["", "The default"], ...config.profiles.map((p) => p.name)] },
@@ -86,9 +87,40 @@ export function designForm({ project = "", workspace = "" }) {
   }, { save: "Start" });
 }
 
-/** The proposal of a design task: to change, start, or keep as a template. */
+const TYPES = { task: "Task", cron: "Task by the clock", trigger: "Trigger", skill: "Skill" };
+// ponytail: what was made is only known until the page is loaded again; the server refuses a trigger or a skill twice.
+const made = new Set();
+
+/** The proposal of a design task: to change and create each part of it. */
 export async function openProposal(chat) {
-  const p = await api(`/design/${chat}`);
+  const { items } = await api(`/design/${chat}`);
+  if (items.length === 1 && items[0].type === "task" && !items[0].problem) editTask(items[0].def); else go(`proposal/${chat}`);
+}
+
+addPage("proposal", async (box, chat) => {
+  const { project, items } = await api(`/design/${chat}`), where = { id: project, name: projects.find((p) => p.id === project)?.name ?? project };
+  box.append(el("h1", "", "The proposal"), el("p", "note", "Nothing of it exists yet. Look at each part, change what you like, and create it."), link("Back to the task", `task/${chat}`));
+  items.forEach((item, n) => {
+    const key = `${chat} ${n}`, r = row(item.name || TYPES[item.type] || item.type, [TYPES[item.type], item.def.expr, item.def.every && `every ${item.def.every}`, item.def.description].filter(Boolean).join(" · "), item.problem && el("div", "bad", item.problem));
+    const done = () => { made.add(key); go(`proposal/${chat}`); };
+    if (made.has(key)) r.append(el("span", "note", "Created"));
+    else if (!item.problem) r.append(named(button("Look at it", () => ({
+      task: () => editTask(item.def, () => made.add(key)), cron: () => editCron(where, null, item.def, done),
+      trigger: () => editTrigger(where, null, item, done), skill: () => editSkill(item.def, done),
+    })[item.type](), "main"), `Look at ${item.name}`));
+    box.append(r);
+  });
+});
+
+function editSkill(skill, done) {
+  editItem("New skill", [
+    { key: "name", label: "Name", required: true, hint: "Lowercase letters, digits and dashes" },
+    { key: "description", label: "When to use it", required: true, hint: "Tasks choose skills by this" },
+    { key: "text", label: "Instructions", type: "textarea", rows: 16, hint: skill.project ? "It is written to .agents/skills of the project, for you to commit" : "It is kept in pleico's folder, for every task" },
+  ], skill, async (out) => { await api("/skills", out); await done(); }, { save: "Create" });
+}
+
+function editTask(task, done = () => {}) {
   editItem("The proposal", [
     { key: "title", label: "Title" },
     { key: "kind", label: "Kind of work", type: "select", options: [["", "Any work"], ...config.kinds.map((k) => k.name)] },
@@ -98,9 +130,10 @@ export async function openProposal(chat) {
     { key: "budget.cost", label: "Cost in $", type: "price", hint: "0: no limit of its own" },
     { key: "budget.minutes", label: "Minutes", type: "number", hint: "0: no limit of its own" },
     { key: "prompt", label: "Prompt", type: "textarea", rows: 14 },
-  ], p, async (out) => {
+  ], task, async (out) => {
     if (!out.prompt.trim()) throw new Error("The prompt is empty.");
     const { id } = await api("/chats", out);
+    done();
     go(`task/${id}`);
   }, {
     save: "Start",

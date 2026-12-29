@@ -7,7 +7,7 @@ pub fn library_tools() -> Vec<ToolSpec> {
     [
         ToolSpec {
             name: "prompt_design",
-            description: "Have a rough goal worked out before the work starts: a subtask reads the project, asks the user what isn't clear, and reports a prompt with settings, which you can pass to task_spawn.",
+            description: "Have a rough goal worked out before the work starts: a subtask reads the project, asks the user what isn't clear, and reports a proposal: a prompt with settings, which you can pass to task_spawn, or cron entries, triggers and skills.",
             schema: r#"{"type":"object","properties":{"goal":{"type":"string","description":"The goal, with what you know about it"},"project":{"type":"string","description":"Another project than this one"}},"required":["goal"]}"#,
         },
         ToolSpec {
@@ -132,6 +132,7 @@ pub fn library_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/api/docs/{name}", 169)?
     b.add(.Post, "/api/design", 170)?
     b.add(.Get, "/api/design/{id}", 171)?
+    b.add(.Post, "/api/skills", 172)?
 }
 
 pub fn library_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -171,8 +172,9 @@ pub fn library_route(req: http.Request) -> http.Response needs { World } fails {
         171 => {
             let id = req.param(0) ?? ""
             if !is_id(id) || !task_exists(id)? { return error_response(404, "there is no such chat") }
-            return json_response(200, std.json.encode(proposal_of(id)?))
+            return json_response(200, proposal_json(id)?)
         }
+        172 => save_skill(body<SkillForm>(req)?)?,
         _ => return error_response(404, "not found"),
     }
     json_response(200, "{}")

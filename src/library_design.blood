@@ -1,6 +1,7 @@
-/// The designer: a task that only reads and asks, and ends with a proposal of a prompt and settings
-/// for a goal. The user changes it, starts it or keeps it as a template; a task that asked for it gets
-/// it as the report of a subtask. A task is one by its origin, `design`.
+/// The designer: a task that only reads and asks, and ends with a proposal for a goal: a task, or also
+/// what makes tasks start by themselves, and the skills they share. The user changes and creates each
+/// item, by the same routes as what they enter themselves; a task that asked for it gets it as the
+/// report of a subtask. A task is one by its origin, `design`.
 namespace pleico
 
 const DESIGNER: str = r#"You are the designer: a guide more than a writer of prompts. From the rough goal in the first message, work out with the user what they actually want done, and end with a prompt for the task that will do it. Don't do the work itself; you can only read and ask.
@@ -9,9 +10,15 @@ const DESIGNER: str = r#"You are the designer: a guide more than a writer of pro
 2. Ask with the tool ask what changes the result and what you can't find out: one question at a time, each with two to four likely answers. Point out what the user may not have thought of: risks, checks that show it is done, what must not change. Ten questions at most, fewer if you can. If they tell you to decide, or to propose now, do so. If the goal came from another task, ask only what neither it nor the project tells you.
 3. End with a short note on what you assumed, and then the proposal as the last ```json block of your answer:
 
-{"title": "a few words", "prompt": "the whole prompt", "kind": "", "profile": "", "skills": [], "budget": {"tokens": 0, "cost": 0, "minutes": 0}}
+{"items": [{"type": "task", "title": "a few words", "prompt": "the whole prompt", "kind": "", "profile": "", "skills": [], "budget": {"tokens": 0, "cost": 0, "minutes": 0}}]}
 
-kind, profile and skills only by names that exist, and empty when the usual ones will do; a budget of 0 is no limit. If the user wants something changed afterwards, answer with a whole new proposal."#
+Usually one task is all it takes. If the goal is something that comes up again, propose what starts it by itself instead, and a skill for a procedure that several of them share:
+
+- {"type": "cron", "expr": "0 7 * * 1-5", "tz": "Europe/Vienna", "title", "prompt", "overlap": "skip", and kind, profile, skills and budget as above} starts a task by the clock.
+- {"type": "trigger", "name": "ci", "mode": "poll" with "every": "5m", or "webhook", "script", "title", "prompt", "description"} starts one from what a script finds. Load the skill pleico-automation before you propose one: it says what the script prints. The user reads the script before it runs, so keep it short and plain.
+- {"type": "skill", "name": "release", "description": "when to use it", "text": "the instructions, in markdown"} goes into the project's .agents/skills.
+
+Items of the types cron and trigger need a project. kind, profile and skills only by names that exist or that you propose here, and empty when the usual ones will do; a budget of 0 is no limit. If the user wants something changed afterwards, answer with a whole new proposal."#
 
 /// What a design task may do, and its instructions.
 pub fn design_kind() -> Kind {
@@ -23,7 +30,7 @@ pub fn start_design(goal: str, project: str, workspace: str, profile: str, paren
     create_task(NewTask { title: "Design: ${one_line(goal, 60)}", prompt: goal.clone(), project: project.clone(), workspace: workspace.clone(), profile: profile.clone() }, "design", parent)?
 }
 
-/// The last ```json block with a prompt in it. The JSON is read to its own end, because a prompt may
+/// The last ```json block with a proposal in it. The JSON is read to its own end, because a prompt may
 /// have fences of its own.
 pub fn find_proposal(text: str) -> Option<std.json.Value> {
     let fence = "```json"
@@ -34,31 +41,115 @@ pub fn find_proposal(text: str) -> Option<std.json.Value> {
         let bytes = std.bytes.of_str(text[at + fence.len()..text.len()])
         let raw = std.json.Cursor.new(bytes.view_of()).raw() catch { _ => continue }
         let v = std.json.Value.parse_bytes(raw) catch { _ => continue }
-        if !word(v, "prompt").trim().is_empty() { return .Some(v) }
+        if !word(v, "prompt").trim().is_empty() || ((v.get("items") ?? .Null).is_array() && (v.get("items") ?? .Null).len() > 0) { return .Some(v) }
     }
     .None
 }
 
-/// A design task's latest proposal, ready to start; what it names but doesn't exist is left out.
-pub fn proposal_of(chat: str) -> NewTask needs { World } fails { Fault, std.sys.IoError } {
+/// One thing that a design proposes. `def` is what its route takes; `problem` says why it can't be made as it is.
+pub struct DesignItem { type: str, name: str, def: str, problem: str = "" }
+
+/// `{"project": ..., "items": [{"type", "name", "problem", "def"}]}`
+pub fn proposal_json(chat: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let items = proposal_of(chat)?.map({ i => "{\"type\":${js(i.type)},\"name\":${js(i.name)},\"problem\":${js(i.problem)},\"def\":${i.def}}" })
+    "{\"project\":${js(meta_of(chat)?.project)},\"items\":[${std.text.join(items, ",")}]}"
+}
+
+fn broken(b: std.json.Bad) -> Fault { Fault { message: "the proposal can't be read: ${b.format()}" } }
+
+/// Makes one thing of a proposal for the command line, and says what came of it. A trigger waits to be
+/// allowed, because nobody was shown its script.
+pub fn make_item(chat: str, i: DesignItem) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    if !i.problem.is_empty() { fail Fault { message: "${i.name}: ${i.problem}" } }
+    let project = read_project(meta_of(chat)?.project)?
+    match i.type {
+        "cron" => save_cron(project, "", std.json.decode<CronDef>(i.def) catch { b => fail broken(b) }, "")?,
+        "trigger" => {
+            if find_trigger(project.id, i.name)?.is_some() { fail Fault { message: "there already is a trigger called ${i.name}" } }
+            save_trigger(project, i.name, std.json.decode<TriggerDef>(i.def) catch { b => fail broken(b) }, "task:$chat")?
+            i.name.clone()
+        }
+        "skill" => {
+            save_skill(std.json.decode<SkillForm>(i.def) catch { b => fail broken(b) })?
+            i.name.clone()
+        }
+        _ => create_task(std.json.decode<NewTask>(i.def) catch { b => fail broken(b) }, "cli", "")?,
+    }
+}
+
+/// A skill as it is proposed and saved.
+@derive(std.Json, std.JsonSchema) pub struct SkillForm { project: str = "", name: str, description: str, text: str }
+
+/// A design task's latest proposal, ready to use; what it names but doesn't exist is left out.
+pub fn proposal_of(chat: str) -> Vec<DesignItem> needs { World } fails { Fault, std.sys.IoError } {
     let m = meta_of(chat)?
     if m.origin != "design" { fail Fault { message: "this task designs nothing" } }
     let found: Option<std.json.Value> = .None
     for e in read_events(chat)? { if e.kind == "assistant" && find_proposal(e.text) is .Some(v) { found = .Some(v) } }
     let v = found ?? fail Fault { message: "there is no proposal yet; ask the task to end with one" }
+    let items: Vec<std.json.Value> = []
+    if v.get_view("items") is .Some(list) { for i in 0..list.len() { items.push(list.at(i) catch { _ => continue }) } } else { items.push(v) }
     let config = read_config()?
-    let project = read_project(m.project)?
-    let known = find_skills(m.workspace, project)
+    let known = find_skills(m.workspace, read_project(m.project)?).map({ k => k.name.clone() })
+    for i in items { if word(i, "type") == "skill" { known.push(word(i, "name")) } }
+    let out: Vec<DesignItem> = []
+    // Skills first, because the rest can only name those that are there.
+    for skills in [true, false] { for i in items { if (word(i, "type") == "skill") == skills { out.push(proposed(i, m, config, known)) } } }
+    out
+}
+
+fn proposed(v: std.json.Value, m: Meta, config: Config, known: Vec<str>) -> DesignItem {
     let skills = words(v, "skills")
-    skills.retain({ s => known.find_index({ k => k.name == s }).is_some() })
-    let kind = word(v, "kind")
-    let profile = word(v, "profile")
-    let b = v.get("budget") ?? .Null
-    NewTask {
-        title: word(v, "title"), prompt: word(v, "prompt"), project: m.project.clone(), workspace: m.workspace.clone(), skills,
-        kind: if config.kind(kind).name.is_empty() { "" } else { kind }, profile: if (try config.profile(profile)) is .Ok(_) { profile } else { "" },
-        budget: Budget { tokens: (b.get("tokens") ?? .Null).as_u64() ?? 0, cost: std.num.max((b.get("cost") ?? .Null).as_f64() ?? 0.0, 0.0), minutes: (b.get("minutes") ?? .Null).as_u64() ?? 0 },
-    }
+    skills.retain({ s => known.contains(s) })
+    let kind = if config.kind(word(v, "kind")).name.is_empty() { "" } else { word(v, "kind") }
+    let profile = if (try config.profile(word(v, "profile"))) is .Ok(_) { word(v, "profile") } else { "" }
+    let type = if word(v, "type").is_empty() { "task" } else { word(v, "type") }
+    let text = v.encode()
+    try {
+        for x in [("kind", js(kind)), ("profile", js(profile)), ("skills", std.json.encode(skills))] { text = patch(text, x.0, x.1)? }
+        match type {
+            "task" => {
+                let t = std.json.decode<NewTask>(text)?
+                t.project = m.project.clone()
+                t.workspace = m.workspace.clone()
+                // The page's form doesn't show these, so nobody would know of them.
+                t.worktree = ""
+                t.template = ""
+                t.values = .Null
+                t.locks = []
+                DesignItem { type, name: t.title.clone(), def: std.json.encode(t), problem: if t.prompt.trim().is_empty() { "it has no prompt" } else { "" } }
+            }
+            "cron" => {
+                let c = std.json.decode<CronDef>(text)?
+                DesignItem { type, name: c.title.clone(), def: std.json.encode(c), problem: if m.project.is_empty() { "only a project can have cron entries" } else { "" } }
+            }
+            "trigger" => {
+                let t = std.json.decode<TriggerDef>(text)?
+                DesignItem { type, name: word(v, "name"), def: std.json.encode(t), problem: if m.project.is_empty() { "only a project can have triggers" } else { "" } }
+            }
+            "skill" => {
+                let s = std.json.decode<SkillForm>(text)?
+                s.project = m.project.clone()
+                DesignItem { type, name: s.name.clone(), def: std.json.encode(s) }
+            }
+            _ => DesignItem { type: type.clone(), name: word(v, "name"), def: "{}", problem: "there is nothing called $type to make" },
+        }
+    } catch { b => DesignItem { type, name: word(v, "title"), def: "{}", problem: "it can't be read: ${b.format()}" } }
+}
+
+/// Writes a skill into the project's repository, or for every project into the state folder. Never over one that is there.
+pub fn save_skill(s: SkillForm) needs { World } fails { Fault, std.sys.IoError } {
+    if !is_id(s.name) || s.name.len() > 60 { fail Fault { message: "a skill's name may have lowercase letters, digits and dashes" } }
+    if s.description.trim().is_empty() || s.text.trim().is_empty() { fail Fault { message: "a skill needs a description, by which it is found, and its text" } }
+    let project = read_project(s.project)?
+    let place = if project.id.is_empty() { std.path.join(data_dir(), "skills") } else { std.path.join(project.folder, ".agents/skills") }
+    let dir = std.path.join(place, s.name)
+    if !project.id.is_empty() && leads_out(project.folder, project, dir) { fail Fault { message: "$place leads out of the project" } }
+    if find_skills(project.folder, project).find_index({ k => k.name == s.name }).is_some() { fail Fault { message: "there already is a skill called ${s.name}" } }
+    if exists(dir) { fail Fault { message: "$dir is there already" } }
+    std.sys.Fs.make_dir_all(dir)?
+    // JSON is YAML too, and quotes what needs it.
+    write_atomic(std.path.join(dir, "SKILL.md"), "---\nname: ${s.name}\ndescription: ${js(s.description.trim().replace("\n", " "))}\n---\n\n${s.text.trim()}\n")?
 }
 
 test "a proposal is found whatever its text holds, and the last one counts" {

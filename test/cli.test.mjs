@@ -348,13 +348,28 @@ test("with a server", { concurrency: true }, async (t) => {
       assert.deepEqual([none.code, none.out, none.err], [0, "", "Nothing found.\n"]);
     }),
 
+    t.test("a design becomes a trigger, which waits", async () => {
+      const items = [{ type: "trigger", name: "ci", title: "CI", every: "5m", prompt: "Fix.", script: "echo hi" }, { type: "cron", title: "Daily", expr: "0 7 * * *", prompt: "Look." }];
+      const s = await served(() => anthropic({ text: `\`\`\`json\n${JSON.stringify({ items })}\n\`\`\`` }));
+      const id = await s.ok(["task", "design", "Watch the CI", "--project", "p"]);
+      await s.ok(["task", "wait", id, "--timeout", "20"]);
+      assert.match(await s.ok(["task", "proposal", id]), /^1\. trigger: ci\n[^]*echo hi[^]*\n2\. cron: Daily\n/);
+      await s.no(["task", "proposal", id, "--start"], /choose one with --item/);
+      await s.no(["task", "proposal", id, "--start", "--item", "3"], /there are 2 items/);
+      assert.equal(await s.ok(["task", "proposal", id, "--start", "--item", "1"]), "ci");
+      assert.equal((await s.json("trigger", "show", "ci", "--project", "p")).waits, true);
+      await s.no(["task", "proposal", id, "--start", "--item", "1"], /already/);
+      await s.ok(["task", "proposal", id, "--start", "--item", "2"]);
+      assert.match(await s.ok(["cron", "list", "--project", "p"]), /Daily/);
+    }),
+
     t.test("a design becomes a task", async () => {
       const proposal = { title: "Better shed", prompt: "Paint it twice.", kind: "", profile: "", skills: [], budget: { tokens: 0, cost: 1, minutes: 0 } };
       const s = await served((body) => (JSON.stringify(body.messages).includes("Paint it twice.") ? anthropic({ text: "Painted." }) : anthropic({ text: `Here.\n\`\`\`json\n${JSON.stringify(proposal)}\n\`\`\`` })));
       const id = await s.ok(["task", "design", "A better shed", "--project", "p"]);
       await s.ok(["task", "wait", id, "--timeout", "20"]);
-      assert.match(await s.ok(["task", "proposal", id]), /^Better shed\n[^]*Paint it twice\.$/);
-      assert.equal((await s.json("task", "proposal", id)).budget.cost, 1);
+      assert.match(await s.ok(["task", "proposal", id]), /^1\. task: Better shed\n[^]*Paint it twice\.$/);
+      assert.equal((await s.json("task", "proposal", id)).items[0].def.budget.cost, 1);
       const task = await s.ok(["task", "proposal", id, "--start"]);
       assert.match(await s.ok(["task", "wait", task, "--timeout", "20"]), /Better shed[^]*Painted\./);
       await s.no(["task", "proposal", task], /designs nothing/);
