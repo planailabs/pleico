@@ -298,15 +298,16 @@ test("triggers", { concurrency: true }, async (t) => {
       assert.match((await x.s.post("/api/triggers", { project: "p", name: "linked", def: { ...far.def, title: "Z" } })).error, /is a link/);
       assert.match((await x.act("remove", "linked")).error, /is a link/);
       assert.match(readFileSync(path.join(away, "TRIGGER.md"), "utf8"), /title: Away/);
-      // A script that is a link is replaced, and what it led to stays as it was.
+      // So is a script that is a link, wherever that leads.
       const outside = path.join(x.s.root, "outside.sh");
       writeFileSync(outside, "touch ran-again");
       rmSync(path.join(dir, "look"));
       symlinkSync(outside, path.join(dir, "look"));
       await x.s.get("/api/automation/p");
-      assert.equal((await edit({ script: "true" })).status, 200);
-      assert.deepEqual([readFileSync(outside, "utf8"), readFileSync(path.join(dir, "look"), "utf8")], ["touch ran-again", "true"]);
+      assert.match((await edit({ script: "true" })).error, /look is a link/);
+      assert.equal(readFileSync(outside, "utf8"), "touch ran-again");
       assert.equal((await x.act("remove", "theirs")).status, 200);
+      assert.ok(existsSync(outside));
       assert.deepEqual([await x.trigger("theirs"), readdirSync(dir).sort()], [undefined, ["notes.txt", "run"]]);
       // A task can run what was allowed, and gets to see it.
       const chat = (await x.ok("/api/chats", { project: "p" })).id;
