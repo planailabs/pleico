@@ -30,7 +30,7 @@ A rule says how things are done here; a skill says how to do one job.
 
 # Prompt templates
 
-Prompts to start tasks from: `.agents/templates/NAME.md` in a project or the home folder, `templates` in the state folder, in plugins, or kept by pleico (Library on the page), for one project or all.
+Prompts to start tasks from: `.agents/templates/NAME.md` in a project or the home folder, `templates` in the state folder, in plugins, or kept by pleico (in the settings, or under Templates in the project), for one project or all.
 
 ```markdown
 ---
@@ -59,7 +59,7 @@ Tasks see them with `template_list` and start one with `task_spawn` (`template`,
 
 # Plugins
 
-Git repositories whose skills (`skills/`, `skill/`, `.agents/skills/` and so on, and what `.claude-plugin/plugin.json` names), rules (`rules/`, `.agents/rules/`) and templates (`templates/`, `.agents/templates/`) every task gets, after all others. Only the user adds, updates and removes them, under Library. Single rules can be switched off, which updates keep.
+Git repositories whose skills (`skills/`, `skill/`, `.agents/skills/` and so on, and what `.claude-plugin/plugin.json` names), rules (`rules/`, `.agents/rules/`) and templates (`templates/`, `.agents/templates/`) every task gets, after all others. Only the user adds, updates and removes them, in the settings. Single rules can be switched off, which updates keep.
 
 One may be a marketplace (`.claude-plugin/marketplace.json` or `.agents/plugins/marketplace.json`): the plugins it has in folders of its own are used as its parts. Those that come from elsewhere are listed with the URL to add.
 

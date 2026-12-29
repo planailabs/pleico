@@ -121,7 +121,7 @@ fn send_out(d: Delivery) needs { World } fails { Fault, std.sys.IoError } {
         return
     }
     let url = open_sealed(channel_place(c.id), c.target)?
-    let link = if address.is_empty() { "" } else if n.task.is_empty() { "\n\n$address/" } else { "\n\n$address/#${n.task}" }
+    let link = if address.is_empty() { "" } else if n.task.is_empty() { "\n\n$address/" } else { "\n\n$address/#/task/${n.task}" }
     // By way of a file, because every user of the machine can read a command line.
     let file = run_file("notify", "urls")
     std.sys.write_text(file, "$url\n")?

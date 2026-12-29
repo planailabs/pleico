@@ -1,4 +1,4 @@
-// The Automation dialog in a real browser.
+// Cron entries, triggers and git sync in a real browser.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -7,7 +7,7 @@ import path from "node:path";
 import { fakeProvider, anthropic, start } from "./helpers.mjs";
 import { skip, open } from "./cdp.mjs";
 
-test("the Automation dialog", { concurrency: true, skip }, async (t) => {
+test("the pages of automation", { concurrency: true, skip }, async (t) => {
   async function site() {
     const p = await fakeProvider(() => anthropic({ text: "ok" }));
     const s = await start({ ANTHROPIC_BASE_URL: p.url });
@@ -22,7 +22,7 @@ test("the Automation dialog", { concurrency: true, skip }, async (t) => {
     t.test("a cron entry: refused, made, run, switched off, removed", async () => {
       const s = await site();
       const page = await open(s.base);
-      await page.click("Automation");
+      await page.visit("project/site/cron");
       await page.click("New cron entry");
       await page.type(field("title"), "Morning round");
       await page.type(field("prompt"), "Look at the open issues");
@@ -37,9 +37,9 @@ test("the Automation dialog", { concurrency: true, skip }, async (t) => {
       await page.see("last task");
       await label(page, "Switch off Morning round");
       await page.see("switched off");
-      await page.js(`[...document.querySelectorAll("dialog[open] a")].find((a) => a.textContent === "last task").click()`);
+      await page.js(`[...document.querySelectorAll("#page a")].find((a) => a.textContent === "last task").click()`);
       await page.see("Look at the open issues");
-      await page.click("Automation");
+      await page.visit("project/site/cron");
       await label(page, "Remove Morning round");
       await page.until("it to go", `!document.querySelector('[aria-label="Remove Morning round"]')`);
       page.close();
@@ -52,11 +52,14 @@ test("the Automation dialog", { concurrency: true, skip }, async (t) => {
       writeFileSync(path.join(dir, "TRIGGER.md"), "---\nevery: 1h\ntitle: Watched\n---\nTHE PROMPT");
       writeFileSync(path.join(dir, "run"), "echo '<b>markup</b>'; touch ran");
       const page = await open(s.base);
-      await page.click("Automation (1 to allow)");
+      // It waits in the inbox, and is counted on every page.
+      await page.until("the count", `document.getElementById("waiting").textContent === "1"`);
       await page.see("echo '<b>markup</b>'; touch ran");
       await page.see("THE PROMPT");
       assert.equal(existsSync(path.join(s.workspace, "ran")), false);
       await page.click("Allow exactly this");
+      await page.see("Nothing waits for you.");
+      await page.visit("project/site/triggers");
       await page.see("next");
       for (let i = 0; i < 100 && !existsSync(path.join(s.workspace, "ran")); i++) await new Promise((r) => setTimeout(r, 50));
       assert.ok(existsSync(path.join(s.workspace, "ran")));
@@ -85,13 +88,13 @@ test("the Automation dialog", { concurrency: true, skip }, async (t) => {
       git("init");
       git("commit", "--allow-empty", "-m", "one");
       const page = await open(s.base);
-      await page.click("Automation");
+      await page.visit("project/site/sync");
       await page.see("main · not synced");
       await label(page, "Edit Folder");
       await choose(page, "enabled", "yes");
       await page.click("Save");
       await page.see("every 15m, rebase");
-      // The dialog is drawn anew after each action, so ask until the round is over.
+      // The page is drawn anew after each action, so ask until the round is over.
       for (let i = 0; i < 100 && (await s.get("/api/automation"))[0].syncs[0].settings.status !== "error"; i++) await new Promise((r) => setTimeout(r, 50));
       await label(page, "Runs Folder");
       await page.see("there is no remote called origin");

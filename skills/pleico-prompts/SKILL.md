@@ -24,5 +24,5 @@ Settings: a **kind** if one fits (it brings tools and instructions), a **profile
 
 Give it a rough goal, and a task works out with the user what they actually want. It can only read and ask. It ends with a proposal: a title, a prompt, and settings.
 
-- **On the page:** "Design a prompt" under New chat and in the Library. When the task is done, "Proposal" opens what it proposes, to change, start, or keep as a template. For another version, write to the task.
+- **On the page:** "Design a prompt" on the form for a new task and next to the templates. When the task is done, "Proposal" opens what it proposes, to change, start, or keep as a template. For another version, write to the task.
 - **For tasks:** `prompt_design` starts one as a subtask. The user answers its questions, and its report brings the proposal, to be passed to `task_spawn`.

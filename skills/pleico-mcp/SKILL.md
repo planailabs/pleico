@@ -5,7 +5,7 @@ description: Connecting MCP servers to pleico - remote ones and local programs, 
 
 # MCP servers
 
-The user connects servers under MCP servers on the page, for every project or for one: remote ones (Streamable HTTP) with an OAuth sign-in, a bearer token, a header whose value comes from a secret, or no authentication; and programs on this computer (stdio), which run with the user's permissions. The old SSE transport is not supported.
+The user connects servers on the MCP page, for every project or for one: remote ones (Streamable HTTP) with an OAuth sign-in, a bearer token, a header whose value comes from a secret, or no authentication; and programs on this computer (stdio), which run with the user's permissions. The old SSE transport is not supported.
 
 - A server's tools are called `server__tool` and are there for every chat (or every chat of its project) and every model, unless the chat's kind of work leaves them out.
 - Every call is approved like any other that changes something. Whether a server calls its tool read-only makes no difference. A project's rule can allow them: tool `github__*`, or the server's URL as the target.

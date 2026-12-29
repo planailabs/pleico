@@ -33,26 +33,17 @@ title.id = "diff-title";
 box.id = "diff-dialog";
 box.setAttribute("aria-labelledby", title.id);
 alert.setAttribute("role", "alert");
+row.append(button("Close", () => box.close()));
 box.append(title, body, alert, row);
 document.body.append(box);
 
-/**
- * Opens a change in a dialog. `load` brings the text. `discard`, if given, is {warning, run}: a way to
- * throw the change away, which asks once more.
- */
-export async function showDiff(name, load, discard) {
+/** Opens a change in a dialog. `load` brings the text. */
+export async function showDiff(name, load) {
   title.textContent = name;
   alert.textContent = "";
   body.replaceChildren(el("p", "note", "Loading…"));
-  const attempt = async (f) => { try { alert.textContent = ""; await f(); } catch (e) { alert.textContent = e.message; } };
-  const close = button("Close", () => box.close());
-  const ask = button("Discard…", () => {
-    alert.textContent = discard.warning;
-    ask.replaceWith(button("Discard for good", () => attempt(async () => { await discard.run(); box.close(); }), "main"));
-  });
-  row.replaceChildren(...(discard ? [ask] : []), close);
   if (!box.open) box.showModal();
-  await attempt(async () => body.replaceChildren(diffView(await load())));
+  try { body.replaceChildren(diffView(await load())); } catch (e) { alert.textContent = e.message; }
 }
 
 export const postDiff = (path, more) => async () => (await api(path, more)).text;

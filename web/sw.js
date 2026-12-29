@@ -12,7 +12,7 @@ self.addEventListener("notificationclick", (e) => {
   const task = e.notification.data.task;
   e.waitUntil((async () => {
     const [page] = await self.clients.matchAll({ type: "window" });
-    if (!page) return self.clients.openWindow(task ? `/#${task}` : "/");
+    if (!page) return self.clients.openWindow(task ? `/#/task/${task}` : "/");
     await page.focus();
     if (task) page.postMessage({ open: task });
   })());

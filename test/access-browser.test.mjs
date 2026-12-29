@@ -1,4 +1,4 @@
-// The login page and the Access dialog in a real browser.
+// The login page, sessions and tokens in a real browser.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
@@ -9,9 +9,8 @@ import { open, skip } from "./cdp.mjs";
 test("logging in, making a token, and logging out", { skip }, async () => {
   const s = await start({});
   const page = await open(s.base);
-  await page.click("Access");
+  await page.click("Settings");
   await page.see("There is no password");
-  await page.click("Close");
   execFileSync(process.env.PLEICO_BIN, ["passwd"], { input: "correct horse", env: { PATH: process.env.PATH, HOME: s.root, PLEICO_DATA: path.join(s.root, "state") }, stdio: ["pipe", "ignore", "ignore"] });
   // The open page notices by itself that it needs a session now.
   await page.until("the login page", `!!document.querySelector("[name=password]")`);
@@ -20,10 +19,10 @@ test("logging in, making a token, and logging out", { skip }, async () => {
   await page.see("This is not the password.");
   await page.type("[name=password]", "correct horse");
   await page.click("Log in");
-  await page.until("the page", `!!document.getElementById("log") && document.body.dataset.ready === "1"`);
+  await page.until("the page", `!!document.getElementById("nav") && document.body.dataset.ready === "1"`);
   assert.equal(await page.js("document.cookie"), "");
 
-  await page.click("Access");
+  // The page one was on comes back.
   await page.see("(this one)");
   await page.type("[name=token-name]", "Not A Name");
   await page.click("New token");

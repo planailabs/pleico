@@ -1,5 +1,5 @@
-// Services, locks and the sweeper.
-import { $, api, button, el, place } from "./core.js";
+// Services and locks, which are tabs of a project, and the sweeper, which is in the settings.
+import { api, button, el, go, keep, link, panel, section } from "./core.js";
 import { config, editItem } from "./settings.js";
 import { projects } from "./projects.js";
 
@@ -18,9 +18,10 @@ function act(label, about, f, cls) {
   b.setAttribute("aria-label", `${label} ${about}`);
   return b;
 }
-const openTask = (id) => { location.hash = id; location.reload(); };
-const change = (f) => here.attempt(async () => { await f(); await load(); });
-const section = (title, ...rest) => { const s = el("section"), h = el("header"); h.append(el("h3", "", title), ...rest); h.firstChild.style.flex = "1"; s.append(h); return s; };
+const openTask = (id) => go(`task/${id}`);
+const shownPanel = () => [services, locks, sweeper].find((p) => p.box.isConnected) ?? services;
+const load = () => { shown = ""; return shownPanel().refresh(); };
+const change = (f) => shownPanel().attempt(async () => { await f(); await load(); });
 
 function script(s) {
   const box = el("div");
@@ -29,6 +30,14 @@ function script(s) {
   box.append(el("p", "note", `Runs in ${s.worktree ? `the worktree ${s.worktree}` : "the project's folder"}${s.devshell ? "" : ", outside the dev shell"}. ${s.notes ? "Notes:" : ""}`));
   if (s.notes) box.append(el("pre", "", s.notes));
   return box;
+}
+
+/** Asks whether a service may run, with all of it to read. `change` does what was decided and draws again. */
+export function askService({ service: s, digest }, change) {
+  const ask = el("div", "ask"), about = `${s.name} in ${nameOf(s.project)}`;
+  const decide = (label, action, cls) => act(label, about, () => change(() => api("/services/action", { project: s.project, name: s.name, action, digest })), cls);
+  ask.append(el("p", "", `Let ${s.name} run? This is all of it:`), script(s), decide("Allow this script", "approve", "main"), " ", decide("Don't run it", "stop"));
+  return ask;
 }
 
 function serviceRow({ service: s, digest }) {
@@ -44,9 +53,7 @@ function serviceRow({ service: s, digest }) {
   if (s.source !== "repo") row.append(act("Edit", about, () => edit(s)));
   box.append(row);
   if (s.status === "approval") {
-    const ask = el("div", "ask");
-    ask.append(el("p", "", `Let ${s.name} run? This is all of it:`), script(s), act1("Allow this script", "approve", "main"), " ", act1("Don't run it", "stop"));
-    box.append(ask);
+    box.append(askService({ service: s, digest }, change));
   } else {
     const more = el("details");
     more.open = unfolded.has(about);
@@ -63,10 +70,9 @@ function serviceRow({ service: s, digest }) {
   return box;
 }
 
-function edit(s) {
-  const item = s ? { ...s, devshell: s.devshell ? "yes" : "no" } : { project: projects[0]?.id ?? "", name: "", description: "", script: "", health: "", interval: 30, ready_timeout: 60, stop_timeout: 10, worktree: "", devshell: "yes", notes: "" };
+function edit(s, project) {
+  const item = s ? { ...s, devshell: s.devshell ? "yes" : "no" } : { project, name: "", description: "", script: "", health: "", interval: 30, ready_timeout: 60, stop_timeout: 10, worktree: "", devshell: "yes", notes: "" };
   editItem(s ? `Edit service ${s.name}` : "New service", [
-    { key: "project", label: "Project", type: "select", options: s ? [[s.project, nameOf(s.project)]] : projects.map((p) => [p.id, p.name]) },
     { key: "name", label: "Name", required: true, fixed: !!s, hint: "Lowercase letters, digits and dashes" },
     { key: "script", label: "Script", type: "textarea", rows: 6, hint: "Runs in the foreground and doesn't end. Saving it here approves it" },
     { key: "health", label: "Health check", hint: "A command that succeeds while all is well. Empty: it is up while it runs" },
@@ -124,44 +130,50 @@ function editSweeper(s) {
   ], { ...s, enabled: s.enabled ? "yes" : "no" }, async (out) => { await api("/sweeper", { ...out, enabled: out.enabled === "yes" }); await load(); });
 }
 
-/** Draws again only what is new, and not while somebody is writing in it. */
-async function draw(body, force = true) {
-  const [{ services, problems }, uses, sweeper] = await Promise.all([api("/services"), api("/locks"), api("/sweeper")]);
+/** A panel that follows what happens. It draws again only what is new, and not while somebody writes in it. */
+function following(load, draw) {
+  let running = null;
+  const p = panel(async (body, project) => {
+    if (running !== body) {
+      running = body; shown = "";
+      keep(body, 1000, async () => { if (!document.querySelector("dialog[open]")) await update(body, project, false); });
+    }
+    await update(body, project, true);
+  });
+  async function update(body, project, force) {
+    const data = await load(project);
+    // The clock moves on too, but not more often than every 5 seconds.
+    const now = JSON.stringify([data, Math.floor(Date.now() / 5000)]), focus = document.activeElement;
+    if (!force && (now === shown || (body.contains(focus) && focus.tagName === "TEXTAREA"))) return;
+    shown = now;
+    const label = body.contains(focus) && focus.getAttribute("aria-label");
+    body.replaceChildren(draw(data, project));
+    if (label) [...body.querySelectorAll("[aria-label]")].find((e) => e.getAttribute("aria-label") === label)?.focus();
+  }
+  return p;
+}
+
+export const services = following(async (project) => {
+  const { services, problems } = await api("/services");
   if (watched) Object.assign(watched, await api("/services/logs", watched).catch(() => ({ text: "It is gone.", runs: [] })));
-  // The clock moves on too, but not more often than every 5 seconds.
-  const now = JSON.stringify([services, problems, uses, sweeper, watched, Math.floor(Date.now() / 5000)]);
-  const focus = document.activeElement;
-  if (!force && (now === shown || (body.contains(focus) && focus.tagName === "TEXTAREA"))) return;
-  shown = now;
-  const label = body.contains(focus) && focus.getAttribute("aria-label");
+  return { services: services.filter((s) => s.service.project === project.id), problems: problems.filter((p) => p.startsWith(`${project.name}: `)), watched: structuredClone(watched) };
+}, ({ services, problems }, project) => {
+  const s = section("Services", button("New service", () => edit(null, project.id)));
+  s.append(...services.map(serviceRow), ...problems.map((p) => el("p", "bad", p)));
+  if (!services.length) s.append(el("p", "note", "None yet. A service is a command of a project that always runs: a dev server, a database, a worker. It is restarted when it fails, and repaired by a task when that doesn't help."));
+  return s;
+});
 
-  const first = section("Services", button("New service", () => edit(null)));
-  first.append(...services.map(serviceRow), ...problems.map((p) => el("p", "bad", p)));
-  if (!services.length) first.append(el("p", "note", "None yet. A service is a command of a project that always runs: a dev server, a database, a worker. It is restarted when it fails, and repaired by a task when that doesn't help."));
-  const second = section("Locks");
-  second.append(...(uses.length ? lockRows(uses) : [el("p", "note", "Nobody holds one. Tasks take named locks for what may not happen twice at a time, such as a deploy.")]));
-  const third = section("The sweeper", button("Settings of the sweeper", () => editSweeper(sweeper.settings)), button("Sweep now", () => change(() => api("/sweeper/run", {}))));
-  const { last } = sweeper;
-  third.append(el("p", "note", `Looks through old tasks that never finished and proposes what to do with them. ${sweeper.next ? `Next: ${when(sweeper.next)}.` : "It is off."}`));
-  if (last.at) third.append(el("p", "note", `Last: ${when(last.at)}${last.problem ? `, ${last.problem}` : ""}`));
-  third.append(...sweeper.items.map(proposal));
-  body.replaceChildren(first, second, third);
-  if (label) [...body.querySelectorAll("[aria-label]")].find((e) => e.getAttribute("aria-label") === label)?.focus();
-}
+export const locks = following(async (project) => (await api("/locks")).filter((u) => !u.project || u.project === project.id), (uses) => {
+  const s = section("Locks");
+  s.append(...(uses.length ? lockRows(uses) : [el("p", "note", "Nobody holds one. Tasks take named locks for what may not happen twice at a time, such as a deploy.")]));
+  return s;
+});
 
-const here = place("Services", (body) => draw(body));
-const load = async () => { await draw(here.body); await count(); };
-
-// Something that waits for the user shows on the button.
-const opener = $("places").lastChild;
-async function count() {
-  const { count } = await api("/services/attention");
-  opener.textContent = count ? `Services (${count})` : "Services";
-}
-let round = 0;
-setInterval(async () => {
-  try {
-    if (here.dialog.open && !document.getElementById("edit-dialog").open) await draw(here.body, false);
-    if (round++ % 5 === 0) await count();
-  } catch {} // The server restarts during a deploy.
-}, 1000);
+export const sweeper = following(() => api("/sweeper"), (sweeper) => {
+  const s = section("The sweeper", button("Settings of the sweeper", () => editSweeper(sweeper.settings)), button("Sweep now", () => change(() => api("/sweeper/run", {})))), { last } = sweeper;
+  s.append(el("p", "note", `Looks through old tasks that never finished and proposes what to do with them. ${sweeper.next ? `Next: ${when(sweeper.next)}.` : "It is off."}`));
+  if (last.at) { const p = el("p", "note", `Last: ${when(last.at)}${last.problem ? `, ${last.problem}` : ""} `); if (last.sweep) p.append(link("Its task", `task/${last.sweep}`)); s.append(p); }
+  s.append(...sweeper.items.map(proposal));
+  return s;
+});

@@ -19,14 +19,6 @@ fn json_response(status: u16, move body: str) -> http.Response {
 
 fn error_response(status: u16, message: str) -> http.Response { json_response(status, "{\"error\":${js(message)}}") }
 
-fn list_chats() -> str needs { World } fails { std.sys.IoError } {
-    let all = tasks_where(sql"1 = 1")?.map({ t =>
-        let m = t.1
-        "{\"id\":${js(t.0)},\"title\":${js(m.title)},\"workspace\":${js(m.workspace)},\"profile\":${js(m.profile)},\"kind\":${js(m.kind)},\"project\":${js(m.project)},\"parent\":${js(m.parent)},\"origin\":${js(m.origin)},\"state\":${js(state_of(t.0, m))}}"
-    })
-    "[${std.text.join(all, ",")}]"
-}
-
 /// What is new in the log after event `after`, plus the text being written right now.
 fn events_since(chat: str, after: i64) -> str needs { World } fails { std.sys.IoError, Fault } {
     // In the order in which a message moves on: from the inbox to a turn, and from there to the log.
@@ -202,6 +194,9 @@ pub layer Web: http.App needs { World, Caller } {
         b.add(.Post, "/api/memory/write", 24)?
         b.add(.Post, "/api/memory/remove", 25)?
         b.add(.Get, "/api/starter-rules", 26)?
+        b.add(.Get, "/api/inbox", 27)?
+        b.add(.Post, "/api/notifications/seen", 28)?
+        b.add(.Post, "/api/search", 29)?
         b.add(.Post, "/api/chats/{id}/pause", 40)?
         b.add(.Post, "/api/chats/{id}/cancel", 41)?
         b.add(.Post, "/api/chats/{id}/clone", 42)?
@@ -358,6 +353,12 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
             json_response(200, "{}")
         }
         26 => json_response(200, std.json.encode(starter_rules())),
+        27 => json_response(200, inbox_json()?),
+        28 => {
+            mark_seen(req)?
+            json_response(200, "{}")
+        }
+        29 => json_response(200, search_all(req)?),
         40 => {
             // Running calls finish; the turn looks before its next step.
             set_task(chat, sql"state = 'paused'")?

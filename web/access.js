@@ -1,5 +1,5 @@
 // Who may use pleico: sessions of this page, and API tokens for other agents.
-import { api, button, el, place } from "./core.js";
+import { $, api, button, el, panel } from "./core.js";
 
 const when = (ms) => (ms ? new Date(ms).toLocaleString() : "never");
 
@@ -12,7 +12,7 @@ function item(name, about, ...buttons) {
 
 function section(title, ...nodes) {
   const s = el("section");
-  s.append(el("h3", "", title), ...nodes);
+  s.append(el("h2", "", title), ...nodes);
   return s;
 }
 
@@ -20,7 +20,6 @@ function sessions(state) {
   if (!state.password) return section("Login", el("p", "note", "There is no password, so pleico only answers on this machine. Set one with `pleico passwd` to use it from elsewhere."));
   const row = el("div", "row-inline");
   row.append(
-    button("Log out", () => access.attempt(async () => { await api("/logout", {}); location.reload(); })),
     button("End all sessions", () => access.attempt(async () => { await api("/access/end-sessions", {}); location.reload(); })),
   );
   return section("Sessions", ...state.sessions.map((s) => item(s.current ? `${s.address} (this one)` : s.address, `Since ${when(s.created)}, last seen ${when(s.seen)}. ${s.agent}`)), row);
@@ -50,7 +49,13 @@ function tokens(state, body) {
   return section("API tokens", el("p", "note", `With one, an agent of yours can start and steer tasks here over MCP, at ${location.origin}/mcp. What it writes counts as your words, and it may allow what tasks ask for.`), ...list, form, shown);
 }
 
-const access = place("Access", async (body) => {
+export const access = panel(async (body) => {
   const state = await api("/access");
   body.replaceChildren(sessions(state), tokens(state, body));
 });
+
+/** The button in the navigation, for those who logged in. */
+export async function offerLogout() {
+  $("logout").hidden = !(await api("/access")).password;
+  $("logout").onclick = async () => { await api("/logout", {}); location.reload(); };
+}

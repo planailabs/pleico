@@ -95,7 +95,7 @@ fn put_trigger(project: str, name: str, source: str, by: str, d: TriggerDef, app
     let waits = approved != hash_of(def)
     let secret = if d.mode == "webhook" { random_token()? } else { "" }
     let _ = change(sql"INSERT INTO triggers (project, name, source, made_by, def, approved, waits, secret, next_run) VALUES ($project, $name, $source, $by, $def, $approved, $waits, $secret, ${first_poll(d)?}) ON CONFLICT (project, name) DO UPDATE SET source = excluded.source, made_by = excluded.made_by, def = excluded.def, approved = excluded.approved, waits = excluded.waits, secret = CASE secret WHEN '' THEN excluded.secret ELSE secret END, next_run = excluded.next_run, failures = 0, repair = '', problem = ''")?
-    if waits { notify("trigger", "The trigger $name waits for you", "It is new or has changed. Look at it under Automation; it runs once you allow it.", "")? }
+    if waits { notify("trigger", "The trigger $name waits for you", "It is new or has changed. It is in the inbox; it runs once you allow it.", "")? }
 }
 
 /// Allows the definition with this hash, which is the one the user was shown.
@@ -564,7 +564,7 @@ fn trigger_run_tool(chat: str, project: str, name: str) -> (bool, str) needs { W
 }
 
 fn run_now(t: TriggerRow) -> str needs { World } fails { Fault, std.sys.IoError } {
-    if t.waits { fail Fault { message: "${t.name} waits for the user to allow it, on the Automation page" } }
+    if t.waits { fail Fault { message: "${t.name} waits for the user to allow it, in the inbox" } }
     if trigger_def(t)?.mode == "webhook" { fail Fault { message: "a webhook runs when it is called" } }
     if open_runs("trigger", t.project, t.name)? > 0 { fail Fault { message: "${t.name} is running already" } }
     add_run("trigger", t.project, t.name, "")?

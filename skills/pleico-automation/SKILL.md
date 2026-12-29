@@ -5,7 +5,7 @@ description: Tasks that start by themselves in pleico - cron entries, triggers (
 
 # Automation
 
-All of it belongs to a project, and the user sees it under Automation.
+All of it belongs to a project, and has tabs on the project's page: Cron, Triggers and Sync. What waits to be allowed is in the inbox.
 
 ## Cron entries
 

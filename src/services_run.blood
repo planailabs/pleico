@@ -217,7 +217,7 @@ pub fn tend_daemons() needs { World } fails { Fault, std.sys.IoError } {
         } else if !d.enabled {
             set_status(d, "stopped")?
         } else if d.approved != daemon_digest(d) {
-            if d.status != "approval" { notify("service", "The service ${d.name} waits for you", "Its script is new or has changed. Look at it under Services; it runs once you allow it.", "")? }
+            if d.status != "approval" { notify("service", "The service ${d.name} waits for you", "Its script is new or has changed. It is in the inbox; it runs once you allow it.", "")? }
             set_status(d, "approval")?
         } else if d.next_start <= now_ms() {
             launch(d)?

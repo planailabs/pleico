@@ -1,7 +1,6 @@
-// Cron entries, triggers with webhooks, and git sync: one dialog with what each project does by itself.
-import { $, api, button, el, place } from "./core.js";
+// Cron entries, triggers with webhooks, and git sync: a tab of the project for each.
+import { api, button, el, link, panel, section } from "./core.js";
 import { config, editItem } from "./settings.js";
-import { select } from "./chat.js";
 
 const YES_NO = [["yes", "Yes"], ["no", "No"]];
 const OVERLAP = [["skip", "Skip the new one"], ["queue", "Let the new one wait"], ["parallel", "Run both"]];
@@ -32,7 +31,7 @@ function editCron(project, c) {
     ...work(),
     { key: "catch_up", label: "Make up for a run missed while pleico was down", type: "select", options: YES_NO },
     { key: "prompt", label: "Prompt", type: "textarea", rows: 8, hint: "It counts as your own words when calls of the task are judged" },
-  ], withWords(def, "catch_up"), async (out) => { await api("/crons", { project: project.id, id: c?.id ?? "", def: withoutWords(out, "catch_up") }); await page.refresh(); });
+  ], withWords(def, "catch_up"), async (out) => { await api("/crons", { project: project.id, id: c?.id ?? "", def: withoutWords(out, "catch_up") }); await redraw(); });
 }
 
 function editTrigger(project, t) {
@@ -52,7 +51,7 @@ function editTrigger(project, t) {
   ], { ...withWords(def, "devshell"), name: t?.name ?? "" }, async (out) => {
     const { name, ...rest } = withoutWords(out, "devshell");
     await api("/triggers", { project: project.id, name, new: !t, def: rest });
-    await page.refresh();
+    await redraw();
   });
 }
 
@@ -64,7 +63,7 @@ function editSync(project, s) {
     { key: "remote", label: "Remote", hint: "Empty: the one the branch follows, else origin" },
     { key: "branch", label: "Branch there", hint: "Empty: the one the branch follows, else the same name" },
     { key: "notes", label: "Notes for the task that sorts things out", type: "textarea", hint: "These count as your own words" },
-  ], withWords(s, "enabled"), async (out) => { await api("/syncs", withoutWords(out, "enabled")); await page.refresh(); });
+  ], withWords(s, "enabled"), async (out) => { await api("/syncs", withoutWords(out, "enabled")); await redraw(); });
 }
 
 const when = (ms) => new Date(ms).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
@@ -76,7 +75,7 @@ function row(name, about, problem, ...buttons) {
   if (problem) text.append(el("div", "bad", problem));
   const all = el("span", "row-inline");
   for (const [label, run] of buttons.filter(Boolean)) {
-    const b = button(label, () => page.attempt(run));
+    const b = button(label, () => shown().attempt(run));
     b.setAttribute("aria-label", `${label} ${name}`);
     all.append(b);
   }
@@ -101,39 +100,37 @@ async function showRuns(at, project, kind, name) {
 }
 
 function drawCron(project, c) {
-  const act = (action) => async () => { await api("/crons/action", { project: project.id, id: c.id, action }); await page.refresh(); };
+  const act = (action) => async () => { await api("/crons/action", { project: project.id, id: c.id, action }); await redraw(); };
   const box = row(c.def.title, [`${c.def.expr} (${c.def.tz})`, c.enabled ? `next ${when(c.next)}` : "switched off", c.last && `last ${when(c.last)}`, c.queued && "one waits", by(c.by)], c.problem,
     ["Edit", () => editCron(project, c)], ["Run now", act("run")], c.enabled ? ["Switch off", act("off")] : ["Switch on", act("on")], ["Remove", act("remove")]);
   if (c.task) box.querySelector(".note").append(" · ", taskLink(c.task, "last task"));
   return box;
 }
 
-function taskLink(id, label) {
-  const a = el("a", "", label);
-  a.href = `#${id}`;
-  a.onclick = (ev) => { ev.preventDefault(); page.dialog.close(); select(id); };
-  return a;
+const taskLink = (id, label) => link(label, `task/${id}`);
+
+/** Asks whether a trigger may run, with all of it to read. `change` does what was decided and draws again. */
+export function askTrigger(project, t, change) {
+  const ask = el("div", "ask");
+  const { script, prompt, ...rest } = t.def;
+  ask.append(el("p", "", `Allow ${t.name} to run? The script runs with your rights, and the prompt counts as your own words. Files that the script calls aren't shown here.`),
+    el("pre", "", script || "(no script: each call of the webhook starts a task)"), el("p", "note", "Prompt"), el("pre", "", prompt),
+    el("p", "note", "Settings"), el("pre", "", Object.entries(rest).filter(([, v]) => v !== "" && !(Array.isArray(v) && !v.length)).map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`).join("\n")));
+  const act = (action, more) => () => change(() => api("/triggers/action", { project, name: t.name, action, ...more }));
+  ask.append(button("Allow exactly this", act("allow", { hash: t.hash }), "main"), " ", button("Don't run it", act("off")));
+  return ask;
 }
 
 function drawTrigger(project, t) {
   const d = t.def, send = (action, more) => api("/triggers/action", { project: project.id, name: t.name, action, ...more });
-  const act = (action, more) => async () => { await send(action, more); await page.refresh(); };
+  const act = (action, more) => async () => { await send(action, more); await redraw(); };
   const hook = d.mode === "webhook", repo = t.source === "repo";
   const box = row(t.name, [d.description, hook ? "webhook" : d.every ? `every ${d.every}` : `${d.cron} (${d.tz})`, !t.enabled && "switched off", !hook && t.enabled && !t.waits && `next ${when(t.next)}`, t.last && `last ${when(t.last)}`, by(t.by)],
     t.problem && `${t.failures > 1 ? `${t.failures} times in a row: ` : ""}${t.problem}`,
     !repo && ["Edit", () => editTrigger(project, t)], !hook && !t.waits && ["Run now", act("run")], ["Runs", () => showRuns(box, project.id, "trigger", t.name)],
     hook && ["Address and secret", async () => showSecret(box, project, t, await send("secret"), send)], t.enabled ? ["Switch off", act("off")] : ["Switch on", act("on")], !repo && ["Remove", act("remove")]);
   if (/^c\d/.test(t.repair)) box.querySelector(".note").append(" · ", taskLink(t.repair, "a task looks at it"));
-  if (t.waits) {
-    const ask = el("div", "ask");
-    const { script, prompt, ...rest } = d;
-    ask.append(el("p", "", `Allow ${t.name} to run? The script runs with your rights, and the prompt counts as your own words. Files that the script calls aren't shown here.`),
-      el("pre", "", script || "(no script: each call of the webhook starts a task)"), el("p", "note", "Prompt"), el("pre", "", prompt),
-      el("p", "note", "Settings"), el("pre", "", Object.entries(rest).filter(([, v]) => v !== "" && !(Array.isArray(v) && !v.length)).map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`).join("\n")));
-    const allow = button("Allow exactly this", () => page.attempt(act("allow", { hash: t.hash })), "main");
-    ask.append(allow);
-    box.querySelector("div").append(ask);
-  }
+  if (t.waits) box.querySelector("div").append(askTrigger(project.id, t, (f) => shown().attempt(async () => { await f(); await redraw(); })));
   return box;
 }
 
@@ -142,7 +139,7 @@ function showSecret(box, project, t, { secret }, send) {
   const s = el("div", "secret");
   s.append(el("p", "note", "POST to this address. The secret goes into the webhook settings of GitHub or GitLab, or into a header Authorization: Bearer."),
     el("pre", "", `${location.origin}/hook/${project.id}/${t.name}\n${secret}`),
-    button("New secret", () => page.attempt(async () => showSecret(box, project, t, await send("new-secret"), send))));
+    button("New secret", () => shown().attempt(async () => showSecret(box, project, t, await send("new-secret"), send))));
   box.querySelector("div").append(s);
 }
 
@@ -151,34 +148,22 @@ const STATUS = { ok: "in sync", skipped: "skipped", fixing: "a task is at it", s
 function drawSync(project, { settings: s, branch, problem, running }) {
   const name = s.place ? `Worktree ${s.place}` : "Folder", bad = s.status === "error" || s.status === "stuck";
   const box = row(name, [branch, s.enabled ? `every ${s.every}, ${s.strategy}` : "not synced", running ? "syncing" : s.status && STATUS[s.status], s.last_ok && `last in sync ${when(s.last_ok)}`, !bad && s.message], [bad && s.message, problem].filter(Boolean).join(" "),
-    ["Edit", () => editSync(project, s)], ["Sync now", async () => { await api("/syncs/run", { project: project.id, place: s.place }); await page.refresh(); }], ["Runs", () => showRuns(box, project.id, "sync", s.place)]);
+    ["Edit", () => editSync(project, s)], ["Sync now", async () => { await api("/syncs/run", { project: project.id, place: s.place }); await redraw(); }], ["Runs", () => showRuns(box, project.id, "sync", s.place)]);
   if (s.fixer) box.querySelector(".note").append(" · ", taskLink(s.fixer, "its task"));
   return box;
 }
 
-const page = place("Automation", async (body) => {
-  const all = await api("/automation");
-  count(all);
-  body.replaceChildren(...all.map((p) => {
-    const s = el("section"), head = el("header"), adds = el("span", "row-inline");
-    adds.append(button("New cron entry", () => editCron(p)), button("New trigger", () => editTrigger(p)));
-    head.append(el("h3", "", p.name), adds);
-    s.append(head, ...p.problems.map((x) => el("p", "bad", x)));
-    const part = (title, items) => { if (items.length) s.append(el("p", "note", title), ...items); };
-    part("By the clock", p.crons.map((c) => drawCron(p, c)));
-    part("Triggers", p.triggers.map((t) => drawTrigger(p, t)));
-    part("Git sync", p.syncs.map((x) => drawSync(p, x)));
-    return s;
-  }));
-  if (!all.length) body.append(el("p", "note", "There are no projects yet. A project can start tasks by the clock or from what a script or a webhook reports, and keep its folder in sync with its remote."));
+const part = (title, about, add, items) => panel(async (body, project) => {
+  const p = (await api("/automation")).find((p) => p.id === project.id), s = section(title, ...add(project));
+  s.append(...p.problems.map((x) => el("p", "bad", x)), ...items(p));
+  if (s.childNodes.length === 1) s.append(el("p", "note", about));
+  body.replaceChildren(s);
 });
 
-// The sidebar says when something waits to be allowed: a trigger can come with a git pull.
-const opener = $("places").lastChild;
-function count(all) {
-  const n = all.flatMap((p) => p.triggers).filter((t) => t.waits && t.enabled).length;
-  opener.textContent = n ? `Automation (${n} to allow)` : "Automation";
-}
-const look = async () => { try { count(await api("/automation")); } catch { /* the server restarts now and then */ } };
-look();
-setInterval(() => { if (!document.hidden && !page.dialog.open) look(); }, 30000);
+export const crons = part("Tasks by the clock", "None yet. An entry starts a task at certain times, such as every morning.", (p) => [button("New cron entry", () => editCron(p))], (p) => p.crons.map((c) => drawCron(p, c)));
+export const triggers = part("Triggers", "None yet. A trigger starts tasks from what a script finds, or when a webhook is called.", (p) => [button("New trigger", () => editTrigger(p))], (p) => p.triggers.map((t) => drawTrigger(p, t)));
+export const syncs = part("Git sync", "The folder isn't in a git repository, so there is nothing to keep in sync.", () => [], (p) => p.syncs.map((x) => drawSync(p, x)));
+
+/** The one of them that is on the page. */
+const shown = () => [crons, triggers, syncs].find((p) => p.box.isConnected) ?? crons;
+const redraw = () => shown().refresh();

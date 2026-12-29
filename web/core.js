@@ -44,20 +44,84 @@ export function dialog(id, submit) {
   return d;
 }
 
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+export function link(label, path, cls) {
+  const a = el("a", cls, label);
+  a.href = `#/${path}`;
+  return a;
+}
+
+// --- Pages: `#/name/argument/...`, each drawn into #page ---
+
+const pages = {};
+/** `draw(box, ...args)` fills a page. What it leaves running has to stop once `box` is no longer shown. */
+export const addPage = (name, draw) => { pages[name] = draw; };
+export function go(path) { if (location.hash === `#/${path}`) showPage(); else location.hash = `/${path}`; }
+
+/** Where a page belongs in the navigation. */
+const UNDER = { project: "projects", task: "projects" };
+
+export async function showPage() {
+  const hash = location.hash.slice(1);
+  // What links looked like before there were pages.
+  if (/^c\d/.test(hash)) return location.replace(`#/task/${hash}`);
+  const [name = "inbox", ...args] = hash.split("/").filter(Boolean).map(decodeURIComponent);
+  const box = el("div", "page");
+  for (const d of document.querySelectorAll("dialog[open]")) d.close();
+  $("page").replaceChildren(box);
+  for (const a of $("nav").querySelectorAll("a")) {
+    const here = a.hash === `#/${UNDER[name] ?? name}`;
+    if (here) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+  }
+  scrollTo(0, 0);
+  try {
+    if (pages[name]) await pages[name](box, ...args); else box.append(el("p", "note", "There is no such page."), link("To the inbox", "inbox"));
+  } catch (e) { box.append(el("p", "bad", e.message)); }
+}
+
+/** Calls `f` again and again while `box` is on the page. The server restarts during a deploy, so failures don't count. */
+export async function keep(box, ms, f) {
+  for (;;) {
+    await sleep(ms);
+    if (!box.isConnected) return;
+    if (!document.hidden) try { await f(); } catch { /* the next time, then */ }
+  }
+}
+
 /**
- * A dialog of one's own without touching index.html: adds a button for it to the sidebar. `draw(body)`
- * fills it when it opens, and again after `refresh()`. Errors of either are shown in it.
+ * A part of a page that draws itself: `draw(body, project)`. `show(into, project)` puts it on a page.
+ * It shows its errors, and is only ever in one place.
  */
-export function place(label, draw) {
-  const d = el("dialog", "wide"), title = el("h2", "", label), body = el("div"), alert = el("p", "bad"), row = el("div", "row");
+export function panel(draw) {
+  const box = el("div", "panel"), alert = el("p", "bad");
   alert.setAttribute("role", "alert");
-  title.id = `place-${label.toLowerCase().replace(/[^a-z]+/g, "-")}`;
-  d.setAttribute("aria-labelledby", title.id);
-  row.append(button("Close", () => d.close()));
-  d.append(title, body, alert, row);
-  document.body.append(d);
-  const attempt = async (f) => { alert.textContent = ""; try { return await f(); } catch (e) { alert.textContent = e.message; } };
-  const refresh = () => attempt(() => draw(body));
-  $("places").append(button(label, async () => { await refresh(); d.showModal(); }));
-  return { dialog: d, body, attempt, refresh };
+  const p = {
+    box, body: el("div"), project: undefined,
+    attempt: async (f) => { alert.textContent = ""; try { return await f(); } catch (e) { alert.textContent = e.message; } },
+    refresh: () => { const { body, project } = p; return p.attempt(() => draw(body, project)); },
+    show: (into, project) => {
+      // A body of its own each time: what an earlier drawing still brings must not land in this one.
+      p.body = el("div"); p.project = project;
+      box.replaceChildren(p.body, alert);
+      into.append(box);
+      return p.refresh();
+    },
+  };
+  return p;
+}
+
+export function section(title, ...buttons) {
+  const s = el("section"), head = el("header");
+  head.append(el("h2", "", title), ...buttons);
+  s.append(head);
+  return s;
+}
+
+/** Tabs that are links: [path, label] each. */
+export function tabs(label, items, current) {
+  const nav = el("nav", "tabs");
+  nav.setAttribute("aria-label", label);
+  nav.append(...items.map(([path, name]) => { const a = link(name, path); if (path === current) a.setAttribute("aria-current", "page"); return a; }));
+  return nav;
 }

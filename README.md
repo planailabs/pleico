@@ -13,6 +13,14 @@ Run from this checkout, the agent works on its own source by default. For the Cl
 
 A reviewer model approves safe tool calls and asks you about the rest. It is a convenience, not a sandbox: approved commands run with your full permissions. Turn it off in Settings to approve every call yourself.
 
+## The page
+
+- **Inbox:** what waits for you (approvals, questions, merges, scripts to allow, failed tasks), what goes on, and what is new.
+- **Quick prompt** starts a task for any project. **Search** looks through every task's conversation.
+- **Projects:** each has its tasks, templates, worktrees, git sync, cron entries, triggers, services, locks, policy, memory, skills, MCP servers, secrets and settings in tabs.
+- **A task** shows what it waits for on top, then how it stands, its reports, todo list and subtasks, and in tabs the transcript, jobs, terminals, changes and working memory. ↓ follows the end of the page.
+- **Settings** has what counts for every project.
+
 ## Projects
 
 A project is a folder with its own rules, memory, environment, dev shell and model profile.
@@ -20,7 +28,7 @@ A project is a folder with its own rules, memory, environment, dev shell and mod
 - **Rules** allow, ask or deny tool calls by tool, command and target. The first that fits decides, and what none covers goes to the approver, or wherever you set it. "Always allow this" on a question adds a rule for exactly that call.
 - **Instructions:** `AGENTS.md` files (in the folder, in subfolders the agent works in, in `~/.agents`) and rules in `.agents/rules` are given to the model when they apply.
 - **Skills** are found in `.agents/skills`, `.claude/skills` and `.codex/skills`, in the project and in your home folder.
-- **Memory** is markdown the agent keeps for later chats, one for everything and one per project. You can read and edit it under Knowledge.
+- **Memory** is markdown the agent keeps for later chats, one for everything and one per project. You can read and edit it under Memory in the project, or in the settings.
 
 ## Tasks
 
@@ -34,7 +42,7 @@ Every chat is a task. You can write to it while it works, and it reads your mess
 
 ## Automation
 
-- **Cron entries, triggers and webhooks** start tasks by the clock, from a script that watches something, or from a call to `POST /hook/PROJECT/NAME` with the secret shown under Automation. Behind a proxy, only `/hook/` has to be reachable from outside.
+- **Cron entries, triggers and webhooks** start tasks by the clock, from a script that watches something, or from a call to `POST /hook/PROJECT/NAME` with the secret shown under Triggers in the project. Behind a proxy, only `/hook/` has to be reachable from outside.
 - **Git sync** keeps a project's folder level with its remote; a task sorts out conflicts.
 - **Services** keep a project's commands running, and start a task to repair one that keeps failing. Named **locks** keep tasks out of each other's way. The **sweeper** proposes what to do with old unfinished tasks.
 
@@ -46,7 +54,7 @@ Scripts that a task wrote or that came with a repository run only after you have
 
 ## Notifications and secrets
 
-Subscribe a browser under **Notifications** (needs https or localhost), or add [Apprise](https://github.com/caronc/apprise) URLs (needs `apprise` on `PATH`).
+The inbox has what is new. To hear of it elsewhere, subscribe a browser in the settings (needs https or localhost), or add [Apprise](https://github.com/caronc/apprise) URLs (needs `apprise` on `PATH`).
 
 **Secrets** are tokens that commands get as environment variables, for one project or all. They are encrypted with `secret.key` in the state folder; back it up separately from `pleico.db`. Their values are hidden in results, logs and messages, unless the agent asks for one with `secret_get`, which needs no approval.
 
@@ -60,7 +68,7 @@ Set a password with `pleico passwd`. Then `PLEICO_LISTEN_ALL=1` listens on all a
 
 ## LLM profiles
 
-Under **Settings** you define providers (Anthropic, OpenAI, a Claude subscription, or anything that speaks Chat Completions: DeepSeek, OpenRouter, Ollama, vLLM and so on) and profiles on them: model, effort, context window, prices. Each chat has a profile, which you can change at any time in its header.
+Under **Settings** you define providers (Anthropic, OpenAI, a Claude subscription, or anything that speaks Chat Completions: DeepSeek, OpenRouter, Ollama, vLLM and so on) and profiles on them: model, effort, context window, prices. Each chat has a profile, which you can change at any time on its page.
 
 - **Fallback:** when a profile's provider fails or is out of credit, another profile takes over for the rest of the turn. A request the provider rejects as wrong is not sent elsewhere.
 - **Escalation:** a chat moves to a stronger profile for good, when the model asks for it or after a number of failed tool calls in a row.
@@ -71,7 +79,7 @@ API keys entered there are stored unencrypted in the state folder, readable only
 
 ## MCP servers
 
-Add MCP servers under **MCP servers**, for every project or for one: remote ones (Streamable HTTP) with an OAuth sign-in, a bearer token, a header with a secret, or no authentication, and programs on this computer, which run with your permissions. Their tools work with every provider and go through the same approval. For OAuth servers that can't register clients by themselves, create a client there with the redirect address `http://localhost:7717/oauth/callback` and enter its ID. Tokens entered there are stored unencrypted in the state folder, readable only by you. The old SSE transport is not supported.
+Add MCP servers on the **MCP** page, for every project or for one: remote ones (Streamable HTTP) with an OAuth sign-in, a bearer token, a header with a secret, or no authentication, and programs on this computer, which run with your permissions. Their tools work with every provider and go through the same approval. For OAuth servers that can't register clients by themselves, create a client there with the redirect address `http://localhost:7717/oauth/callback` and enter its ID. Tokens entered there are stored unencrypted in the state folder, readable only by you. The old SSE transport is not supported.
 
 ## Settings from the environment
 

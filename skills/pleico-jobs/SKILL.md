@@ -10,7 +10,7 @@ description: Shell commands, background jobs and terminals in pleico - time limi
 - `job_output` shows the last lines, or those that contain a text. `job_wait` waits for the end. `job_input` writes to its input. `job_kill` ends it with everything it started.
 - `terminal_open` is for programs that need a terminal: prompts, REPLs, debuggers. `terminal_send` types and shows the screen; special keys are `<enter>`, `<tab>`, `<esc>`, `<up>`, `<C-c>` and so on, and `<lt>` is a plain `<`. `terminal_screen` only looks.
 
-The user sees all of them under Jobs in the chat, can type into terminals and open some of their own.
+The user sees all of them under Jobs and Terminals of the task, can type into terminals and open some of their own.
 
 Jobs don't depend on the server or the turn: they go on across restarts and deploys, and after the turn ends. Stopping a task ends what it waits for; cancelling it ends all of its jobs.
 

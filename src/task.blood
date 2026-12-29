@@ -59,7 +59,7 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
     }
     let id = new_id("c")?
     insert_task(id, Meta {
-        title: if ask.title.trim().is_empty() { "New chat" } else { one_line(ask.title, 120) }, workspace: dir.clone(), created: now_ms(),
+        title: if ask.title.trim().is_empty() { "New task" } else { one_line(ask.title, 120) }, workspace: dir.clone(), created: now_ms(),
         profile: ask.profile.clone(), kind: ask.kind.clone(), project: project.id.clone(), origin: origin.clone(), parent: parent.clone(), budget, worktree: ask.worktree.clone(),
     })?
     want_locks(id, locks)?
@@ -94,7 +94,7 @@ pub fn post_message(chat: str, text: str, from: str) needs { World } fails { Fau
     let title = one_line(text, 60)
     // The user's word gets a paused task going again; nobody else's does.
     let state = if from.is_empty() { sql"''" } else { sql"state" }
-    set_task(chat, sql"title = CASE title WHEN 'New chat' THEN $title ELSE title END, state = $state, wake = max(wake, 1)")?
+    set_task(chat, sql"title = CASE title WHEN 'New task' THEN $title ELSE title END, state = $state, wake = max(wake, 1)")?
 }
 
 @derive(sql.Row) struct MessageRow { id: str, text: str, sender: str }

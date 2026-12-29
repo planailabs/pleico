@@ -24,7 +24,7 @@ export class McpError extends Error {}
 
 /** Puts secrets in for `$NAME` and `${NAME}`. */
 function fill(text, secrets) {
-  return text.replace(/\$(?:\{(\w+)\}|(\w+))/g, (_, a, b) => secrets.get(a ?? b) ?? (() => { throw new McpError(`There is no secret called ${a ?? b} that this server may use. Add it under Secrets.`); })());
+  return text.replace(/\$(?:\{(\w+)\}|(\w+))/g, (_, a, b) => secrets.get(a ?? b) ?? (() => { throw new McpError(`There is no secret called ${a ?? b} that this server may use. Add it in the settings, or under Secrets in the project.`); })());
 }
 
 function isLocal(url) {
@@ -116,7 +116,7 @@ export function createMcp(dir) {
       saveTokens: (tokens) => update(name, { tokens }),
       redirectToAuthorization: (url) => {
         // In the middle of a turn there is nobody to redirect.
-        if (!redirect) throw new McpError(`${name} needs you to sign in again, under MCP servers.`);
+        if (!redirect) throw new McpError(`${name} needs you to sign in again, on the MCP page.`);
         p.authorizationUrl = url.href;
       },
       saveCodeVerifier: (verifier) => { p.verifier = verifier; },
@@ -135,7 +135,7 @@ export function createMcp(dir) {
   /** All that a connection is made from. `key` tells whether an open one is still the right one. */
   function settings(name) {
     const s = server(name);
-    if (!s.enabled) throw new McpError(`${name} is switched off, under MCP servers.`);
+    if (!s.enabled) throw new McpError(`${name} is switched off, on the MCP page.`);
     const secrets = readSecrets(db(), dir, s.project);
     const headerValue = s.auth === "header" ? fill(s.headerValue, secrets) : undefined;
     const env = Object.fromEntries((s.env ?? []).map((v) => [v.name, fill(v.value, secrets)]));
@@ -206,7 +206,7 @@ export function createMcp(dir) {
   function explain(name, e) {
     if (e instanceof McpError) return new McpError(withoutSecrets(name, e.message));
     if (e instanceof UnauthorizedError || e?.code === 401) {
-      return new McpError(server(name).auth === "oauth" ? `${name} needs you to sign in, under MCP servers.` : `${name} refused the credentials.`);
+      return new McpError(server(name).auth === "oauth" ? `${name} needs you to sign in, on the MCP page.` : `${name} refused the credentials.`);
     }
     return new McpError(withoutSecrets(name, `${name}: ${e?.cause?.message ?? e?.message ?? e}`));
   }

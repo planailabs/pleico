@@ -24,13 +24,14 @@ test("the page for services, locks and the sweeper", { skip }, async () => {
   await s.task("HOLDER");
   const page = await open(s.base);
   const press = async (label) => { const b = `[...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === ${JSON.stringify(label)} && b.checkVisibility())`; await page.until(`the button ${label}`, `!!${b}`); await page.js(`${b}.click()`); };
-  await page.click("Services (1)");
+  await page.until("the count", `document.getElementById("waiting").textContent === "1"`);
   await page.see("Let repo run?");
   await page.see("echo SCRIPT-TO-READ > ran");
   await page.see("Just notes, <b>bold</b>.");
   assert.ok(!existsSync(s.file("ran")));
   await press("Allow this script repo in p");
   await wait("it to run", () => s.read("ran"));
+  await page.visit("project/p/services");
   await press("Stop repo in p");
   await press("Start repo in p");
 
@@ -44,20 +45,22 @@ test("the page for services, locks and the sweeper", { skip }, async () => {
   await press("Output mine in p");
   await page.see("hello-out");
 
+  await page.visit("project/p/locks");
   await page.see("deploy in p");
   await press("Release the lock deploy in p");
   await page.see("Nobody holds one.");
   writeFileSync(s.file("go"), "");
 
+  await page.visit("settings/sweeper");
   await page.click("Sweep now");
   await page.see(`Resume "OLD"?`);
-  await page.type("dialog[open] .ask textarea", "go on, but gently");
+  await page.type("#page .ask textarea", "go on, but gently");
   await press(`Do it Resume "OLD"`);
   await wait("the message", async () => (await s.get(`/api/chats/${old}/events/0`)).events.some((e) => e.kind === "user" && e.text === "go on, but gently" && !e.by));
   await page.click("Settings of the sweeper");
   await page.js(`document.querySelector("#edit-fields [name=enabled]").value = "yes"`);
   await page.click("Save");
   await page.see("Next: ");
-  await page.until("the count to go", `[...document.querySelectorAll("#places button")].some((b) => b.textContent === "Services")`);
+  await page.until("the count to go", `document.getElementById("waiting").hidden`);
   page.close();
 });

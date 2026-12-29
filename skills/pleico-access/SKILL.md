@@ -5,13 +5,13 @@ description: Using pleico from elsewhere - the password, sessions, a reverse pro
 
 # Access
 
-Without a password pleico only listens on its own machine, and refuses to start with `PLEICO_LISTEN_ALL` or `PLEICO_HOST`. `pleico passwd` sets one and ends all sessions. A login lasts 30 days in that browser; Access on the page shows the sessions and ends them. After five wrong passwords in a minute an address has to wait.
+Without a password pleico only listens on its own machine, and refuses to start with `PLEICO_LISTEN_ALL` or `PLEICO_HOST`. `pleico passwd` sets one and ends all sessions. A login lasts 30 days in that browser; the settings show the sessions and end them. After five wrong passwords in a minute an address has to wait.
 
 Behind a reverse proxy with TLS, set `PLEICO_HOST` to the host name people use, and `PLEICO_PROXY` to the proxy's address, so that login tries are counted for each visitor and not for the proxy.
 
 # API tokens and the MCP API
 
-`pleico token add NAME`, or Access on the page, makes a token for another agent of the user's. It is shown once. The agent connects to `/mcp` (Streamable HTTP) with it as a bearer token, and can start tasks, follow them, send messages, answer questions, allow or deny what tasks ask for, and stop them.
+`pleico token add NAME`, or the settings page, makes a token for another agent of the user's. It is shown once. The agent connects to `/mcp` (Streamable HTTP) with it as a bearer token, and can start tasks, follow them, send messages, answer questions, allow or deny what tasks ask for, and stop them.
 
 - **What it writes counts as the user's own words**, and it may allow calls. Give a token only to an agent that may do all of that.
 - It can't change projects, rules or settings, and secrets show as `***`.

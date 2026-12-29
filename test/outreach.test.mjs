@@ -200,7 +200,7 @@ test("notifications", { concurrency: true }, async (t) => {
       const asked = await s.wait(id, "the question", (r) => r.events.at(-1)?.kind === "approval_request");
       const first = await eventually("the first message", () => a.sent()[0]);
       assert.deepEqual([first.url, first.title], ["json://all/token123", "Work waits for an approval"]);
-      assert.match(first.body, new RegExp(`^shell\nbecause\n\nhttps://pleico.example/#${id}$`));
+      assert.match(first.body, new RegExp(`^shell\nbecause\n\nhttps://pleico.example/#/task/${id}$`));
       // Neither the command line nor its environment tells other users anything of value.
       assert.ok(!first.args.join(" ").includes("token123") && !first.keys.includes("ANTHROPIC_API_KEY"));
       await s.post(`/api/chats/${id}/decisions`, { id: asked.at(-1).id, decision: "allow" });

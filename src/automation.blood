@@ -23,7 +23,7 @@ pub fn automation_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "trigger_add",
-            description: "Have a script watch something for this project and start tasks from what it finds, or replace the trigger with that name. It runs every so often (every: 5m, 2h; or cron), or with mode webhook when POST /hook/PROJECT/NAME is called; it then gets {headers, body} on standard input, and without a script the body is the event. For each event the script prints one line of JSON: {\"key\":\"unique id\",\"vars\":{...}}, optionally with title, message and to: new (default) starts a task, running writes the message to the trigger's latest task, close ends it, a task's id writes to that one; of picks the task that the event with that key started. A key is taken once. title and prompt may use {{key}}, {{message}} and {{vars.a.b}}. Scripts run in the project's folder and may keep files in $$PLEICO_STATE; $$PLEICO_TASKS lists the trigger's tasks. The user has to allow it on the Automation page before it runs, and again after every change.",
+            description: "Have a script watch something for this project and start tasks from what it finds, or replace the trigger with that name. It runs every so often (every: 5m, 2h; or cron), or with mode webhook when POST /hook/PROJECT/NAME is called; it then gets {headers, body} on standard input, and without a script the body is the event. For each event the script prints one line of JSON: {\"key\":\"unique id\",\"vars\":{...}}, optionally with title, message and to: new (default) starts a task, running writes the message to the trigger's latest task, close ends it, a task's id writes to that one; of picks the task that the event with that key started. A key is taken once. title and prompt may use {{key}}, {{message}} and {{vars.a.b}}. Scripts run in the project's folder and may keep files in $$PLEICO_STATE; $$PLEICO_TASKS lists the trigger's tasks. The user has to allow it in the inbox before it runs, and again after every change.",
             schema: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"poll\",\"webhook\"]},\"every\":{\"type\":\"string\"},\"cron\":{\"type\":\"string\"},\"tz\":{\"type\":\"string\"},\"script\":{\"type\":\"string\",\"description\":\"bash, or anything with a #! line\"},\"timeout\":{\"type\":\"integer\",\"description\":\"Seconds, default 60\"},\"devshell\":{\"type\":\"boolean\"},\"description\":{\"type\":\"string\"},$work},\"required\":[\"name\",\"title\",\"prompt\"]}",
         },
         ToolSpec {
@@ -67,8 +67,8 @@ pub fn automation_run(chat: str, workspace: str, ask: Ask, call: Call) -> Option
             let name = arg_str(call.input, "name")?
             save_trigger(project, name, tool_def<TriggerDef>(call.input)?, by)?
             let t = read_trigger(project.id, name)?
-            if t.waits { append_event(chat, Event { kind: "notice", text: "The trigger $name waits for you to allow it, on the Automation page." })? }
-            .Some((true, if t.waits { "Kept. The user has to allow it on the Automation page before it runs." } else { "Kept. It is what the user has allowed already." }))
+            if t.waits { append_event(chat, Event { kind: "notice", text: "The trigger $name waits for you to allow it. It is in your inbox." })? }
+            .Some((true, if t.waits { "Kept. The user has to allow it in the inbox before it runs." } else { "Kept. It is what the user has allowed already." }))
         }
         "trigger_list" => .Some((true, trigger_lines(project.id)?)),
         "trigger_remove" => {

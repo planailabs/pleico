@@ -1,9 +1,8 @@
 // Background jobs and terminals of a task.
-import { $, api, button, el } from "./core.js";
+import { $, api, button, el, panel } from "./core.js";
 
-const box = $("jobs-dialog"), alert = box.querySelector("[role=alert]"), screen = $("job-screen");
-let chat = null, watched = null, round = 0;
-async function attempt(f) { alert.textContent = ""; try { return await f(); } catch (e) { alert.textContent = e.message; } }
+let screen = null, chat = null, terminals = false, watched = null, round = 0;
+const attempt = (f) => jobs.attempt(f);
 
 const KEYS = { Enter: "\r", Tab: "\t", Escape: "\x1b", Backspace: "\x7f", Delete: "\x1b[3~", ArrowUp: "\x1b[A", ArrowDown: "\x1b[B", ArrowRight: "\x1b[C", ArrowLeft: "\x1b[D", Home: "\x1b[H", End: "\x1b[F", PageUp: "\x1b[5~", PageDown: "\x1b[6~" };
 
@@ -23,7 +22,7 @@ function send(text) {
   sending = sending.then(() => attempt(() => api(`/jobs/${id}/input`, { text })));
 }
 
-screen.onkeydown = (ev) => {
+const onKey = (ev) => {
   // Shift+Tab leaves the terminal, or the keyboard would be trapped in it.
   if (!screen.dataset.terminal || (ev.key === "Tab" && ev.shiftKey)) return;
   const bytes = keyBytes(ev);
@@ -31,7 +30,7 @@ screen.onkeydown = (ev) => {
   ev.preventDefault();
   send(bytes);
 };
-screen.onpaste = (ev) => { if (screen.dataset.terminal) { ev.preventDefault(); send(ev.clipboardData.getData("text")); } };
+const onPaste = (ev) => { if (screen.dataset.terminal) { ev.preventDefault(); send(ev.clipboardData.getData("text")); } };
 
 function show(j) {
   const atEnd = screen.scrollHeight - screen.scrollTop - screen.clientHeight < 40;
@@ -47,7 +46,7 @@ async function watch(id) {
   watched = id;
   const mine = ++round;
   let sized = false;
-  while (box.open && mine === round) {
+  while (screen.isConnected && mine === round) {
     const j = await attempt(() => api(`/jobs/${id}`));
     if (!j || mine !== round) return;
     $("job-title").textContent = `${j.name}: ${j.state}`;
@@ -69,8 +68,9 @@ async function watch(id) {
 }
 
 async function list() {
-  const jobs = await attempt(() => api(`/chats/${chat}/jobs`));
-  if (!jobs) return;
+  const all = await attempt(() => api(`/chats/${chat}/jobs`));
+  if (!all || !$("jobs-body")) return;
+  const jobs = all.filter((j) => j.terminal === terminals);
   $("jobs-body").replaceChildren(...jobs.reverse().map((j) => {
     const row = el("div", "item"), text = el("div");
     text.append(el("strong", "", j.name), el("div", "note", `${j.terminal ? "terminal" : j.background ? "background job" : "the task waits for it"} · ${j.state}`));
@@ -80,14 +80,20 @@ async function list() {
     if (j.state === "running") row.append(act("End", () => attempt(async () => { await api(`/jobs/${j.id}/kill`, {}); await list(); })));
     return row;
   }));
-  if (!jobs.length) $("jobs-body").append(el("p", "note", "Nothing runs or ran in the background."));
+  if (!jobs.length) $("jobs-body").append(el("p", "note", terminals ? "No terminals. The agent opens them for programs that need one, and you can open some of your own." : "Nothing runs or ran in the background."));
 }
 
-export function openJobs(id) {
-  chat = id; round++; screen.hidden = true; $("job-title").textContent = "";
-  box.showModal();
-  list();
-}
-$("jobs-terminal").onclick = () => attempt(async () => { const { id } = await api(`/chats/${chat}/terminal`, {}); await list(); watch(id); });
-$("jobs-refresh").onclick = list;
-$("jobs-close").onclick = () => box.close();
+const jobs = panel(async (body) => {
+  round++;
+  const row = el("div", "row-inline");
+  if (terminals) row.append(button("New terminal", () => attempt(async () => { const { id } = await api(`/chats/${chat}/terminal`, {}); await list(); watch(id); }), "main"));
+  row.append(button("Refresh", list));
+  body.replaceChildren(row, $("jobs-view").content.cloneNode(true));
+  screen = body.querySelector("#job-screen");
+  screen.onkeydown = onKey;
+  screen.onpaste = onPaste;
+  await list();
+});
+
+/** A task's commands and background jobs, or its terminals. */
+export function showJobs(box, id, wanted) { chat = id; terminals = wanted; return jobs.show(box); }

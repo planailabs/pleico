@@ -1,6 +1,6 @@
 // Providers, profiles, kinds and roles. Every change is sent as the whole configuration, which the
 // server checks as a whole.
-import { $, api, button, dialog, el, fill } from "./core.js";
+import { $, api, button, dialog, el, fill, panel, section } from "./core.js";
 
 export let config = null;
 let keys = {};
@@ -17,7 +17,7 @@ async function save(change) {
   change(copy);
   await api("/config", copy);
   await loadConfig();
-  draw();
+  await Promise.all([general.refresh(), models.refresh()]);
 }
 
 const names = (list) => config[list].map((x) => x.name);
@@ -100,7 +100,7 @@ function rulesField(f, rules) {
   return box;
 }
 
-const readRules = () => [...$("edit-fields").querySelectorAll(".rule")].map((row) => Object.fromEntries([...row.querySelectorAll("[name]")].map((i) => [i.name, i.value.trim()])));
+const readRules = (form) => [...form.querySelectorAll(".rule")].map((row) => Object.fromEntries([...row.querySelectorAll("[name]")].map((i) => [i.name, i.value.trim()])));
 
 function field(f, value) {
   if (f.type === "rules") return rulesField(f, value);
@@ -121,8 +121,8 @@ function field(f, value) {
   return label;
 }
 
-function readField(f, input) {
-  if (f.type === "rules") return readRules();
+function readField(f, input, form) {
+  if (f.type === "rules") return readRules(form);
   if (f.type === "env") return input.value.split("\n").filter((l) => l.trim()).map((l) => { const i = l.indexOf("="); if (i < 1) throw new Error(`Not a NAME=value line: ${l}`); return { name: l.slice(0, i).trim(), value: l.slice(i + 1) }; });
   if (f.type === "number" || f.type === "price") return Number(input.value);
   if (f.type === "lines") return input.value.split("\n").map((l) => l.trim()).filter(Boolean);
@@ -144,13 +144,28 @@ function rename(c, list, from, to) {
 const at = (o, key) => key.split(".").reduce((x, k) => x?.[k], o);
 const put = (o, key, value) => { const path = key.split("."), last = path.pop(); path.reduce((x, k) => x[k], o)[last] = value; };
 
-let editing = null;
-function edited(form) {
-  const out = structuredClone(editing.item);
-  for (const f of editing.fields) if (f.key !== "$key") put(out, f.key, readField(f, form.elements[f.key]));
+function read(form, { fields, item }) {
+  const out = structuredClone(item);
+  for (const f of fields) if (f.key !== "$key") put(out, f.key, readField(f, form.elements[f.key], form));
   return out;
 }
-const editDialog = dialog("edit-dialog", (form) => editing.submit(edited(form), form));
+
+/** The same editor as part of a page. `submit` returns what to say once it is saved. */
+export function editForm(fields, item, submit, label = "Save") {
+  const form = el("form"), grid = el("div", "grid"), said = el("p", "note"), alert = el("p", "bad");
+  alert.setAttribute("role", "alert"); said.setAttribute("role", "status");
+  grid.append(...fields.map((f) => field(f, at(item, f.key))));
+  form.append(grid, alert, said, el("button", "main", label));
+  form.onsubmit = async (ev) => {
+    ev.preventDefault();
+    alert.textContent = said.textContent = "";
+    try { said.textContent = (await submit(read(form, { fields, item }))) ?? "Saved."; } catch (e) { alert.textContent = e.message; }
+  };
+  return form;
+}
+
+let editing = null;
+const editDialog = dialog("edit-dialog", (form) => editing.submit(read(form, editing), form));
 
 /**
  * Opens the editor for any object. `extra` is one more button, such as Remove; its `run` gets a function
@@ -162,7 +177,7 @@ export function editItem(title, fields, item, submit, extra) {
   $("edit-fields").replaceChildren(...fields.map((f) => field(f, f.key === "$key" ? "" : at(item, f.key))));
   const alert = editDialog.querySelector("[role=alert]");
   alert.textContent = "";
-  $("edit-extra").replaceChildren(...(extra?.label ? [button(extra.label, async () => { try { await extra.run(() => edited(editDialog.querySelector("form"))); editDialog.close(); } catch (e) { alert.textContent = e.message; } })] : []));
+  $("edit-extra").replaceChildren(...(extra?.label ? [button(extra.label, async () => { try { await extra.run(() => read(editDialog.querySelector("form"), editing)); editDialog.close(); } catch (e) { alert.textContent = e.message; } })] : []));
   editDialog.querySelector("button[value=ok]").textContent = extra?.save ?? "Save";
   editDialog.showModal();
 }
@@ -173,7 +188,7 @@ async function submitItem(list, index, item, out, form) {
     else { c[list][index] = out; if (item.name !== out.name) rename(c, list, item.name, out.name); }
   });
   const key = form.elements.$key?.value.trim();
-  if (key) { await api("/keys", { provider: out.name, key: key === "-" ? "" : key }); await loadConfig(); draw(); }
+  if (key) { await api("/keys", { provider: out.name, key: key === "-" ? "" : key }); await loadConfig(); await models.refresh(); }
 }
 
 function edit(list, index) {
@@ -181,39 +196,39 @@ function edit(list, index) {
   editItem(index < 0 ? `New ${spec.one}` : `Edit ${spec.one} ${item.name}`, fields, item, (out, form) => submitItem(list, index, item, out, form));
 }
 
-const settingsDialog = $("settings-dialog"), alert = settingsDialog.querySelector("[role=alert]");
-async function attempt(f) { alert.textContent = ""; try { await f(); } catch (e) { alert.textContent = e.message; draw(); } }
-
-function draw() {
-  const lists = Object.entries(LISTS).map(([list, spec]) => {
-    const section = el("section"), head = el("header");
-    head.append(el("h3", "", spec.title), button(`New ${spec.one}`, () => edit(list, -1)));
-    section.append(head, ...config[list].map((item, i) => {
+/** Providers, profiles and kinds of work. */
+export const models = panel((body) => {
+  body.replaceChildren(...Object.entries(LISTS).map(([list, spec]) => {
+    const s = section(spec.title, button(`New ${spec.one}`, () => edit(list, -1)));
+    s.append(...config[list].map((item, i) => {
       const row = el("div", "item"), text = el("div");
       text.append(el("strong", "", item.name), el("div", "note", spec.about(item)));
       const act = (label, f) => { const b = button(label, f); b.setAttribute("aria-label", `${label} ${spec.one} ${item.name}`); return b; };
-      row.append(text, act("Edit", () => edit(list, i)), act("Remove", () => attempt(() => save((c) => c[list].splice(i, 1)))));
+      row.append(text, act("Edit", () => edit(list, i)), act("Remove", () => models.attempt(() => save((c) => c[list].splice(i, 1)))));
       return row;
     }));
-    return section;
-  });
-  const roles = el("section"), grid = el("div", "grid");
+    return s;
+  }));
+});
+
+/** Who does what, and how much at once. */
+export const general = panel((body) => {
+  const s = section("Tasks and approval"), grid = el("div", "grid");
+  // What was refused goes back to what is kept.
+  const change = async (f) => { let failed; try { await save(f); } catch (e) { failed = e; } if (failed) { await general.refresh(); await general.attempt(() => { throw failed; }); } };
   const role = (key, label, options) => {
     const l = field({ key, label, type: "select", options }, config[key]);
-    l.querySelector("select").onchange = (ev) => attempt(() => save((c) => { c[key] = ev.target.value; }));
+    l.querySelector("select").onchange = (ev) => change((c) => { c[key] = ev.target.value; });
     return l;
   };
   const same = [["", "The one doing the work"], ...names("profiles")];
   const auto = el("label", "full"), box = el("input");
   box.type = "checkbox"; box.name = "auto_approve"; box.checked = config.auto_approve;
-  box.onchange = () => attempt(() => save((c) => { c.auto_approve = box.checked; }));
+  box.onchange = () => change((c) => { c.auto_approve = box.checked; });
   auto.append(box, " Let a model approve safe calls and ask me about the rest");
   const limit = field({ key: "max_tasks", label: "Tasks at once", type: "number", hint: "0: no limit. Subtasks don't count" }, config.max_tasks);
-  limit.querySelector("input").onchange = (ev) => attempt(() => save((c) => { c.max_tasks = Number(ev.target.value); }));
+  limit.querySelector("input").onchange = (ev) => change((c) => { c.max_tasks = Number(ev.target.value); });
   grid.append(role("default_profile", "Default profile", names("profiles")), role("approver_profile", "Approver", same), role("compaction_profile", "Compaction", same), limit, auto);
-  roles.append(el("h3", "", "Roles"), grid);
-  $("settings-body").replaceChildren(roles, ...lists);
-}
-
-$("settings").onclick = () => attempt(async () => { await loadConfig(); draw(); settingsDialog.showModal(); });
-$("settings-close").onclick = () => settingsDialog.close();
+  s.append(grid);
+  body.replaceChildren(s);
+});

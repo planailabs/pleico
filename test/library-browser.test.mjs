@@ -15,7 +15,7 @@ test("the library", { concurrency: true, skip }, async (t) => {
       await s.post("/api/projects", { id: "site", name: "My site", folder: s.workspace });
       const page = await open(s.base);
       const label = async (text) => { const b = `document.querySelector('[aria-label="${text}"]')`; await page.until(text, `!!${b} && ${b}.checkVisibility()`); await page.js(`${b}.click()`); };
-      await page.click("Library");
+      await page.visit("settings/templates");
       await page.click("New template");
       await page.type("#edit-dialog [name=name]", "greet");
       await page.type("#edit-dialog [name=text]", "---\nfields: [{name: who, type: radio}]\n---\nx");
@@ -24,22 +24,23 @@ test("the library", { concurrency: true, skip }, async (t) => {
       await page.see("unknown type radio");
       await page.type("#edit-dialog [name=text]", "---\ndescription: Greets\nfields: [{name: who, label: Who, required: true}, {name: how, type: select, options: [loud, soft]}, {name: now, type: checkbox, default: yes}]\n---\nGreet {{who}}, {{how}}, {{now}}.");
       await page.click("Save");
+      await page.until("it to be kept", `!document.getElementById("edit-dialog").open`);
+      await page.visit("project/site/templates");
       await page.see("only for site");
       await label("Start template greet");
       // It is for the project, so that one is chosen.
-      await page.until("the form", `document.querySelector("#new-dialog [data-field=who]")?.checkVisibility() && document.querySelector("#new-dialog [name=project]").value === "site"`);
-      await page.click("Create");
-      assert.equal(await page.js(`document.getElementById("new-dialog").open`), true);
+      await page.until("the form", `document.querySelector("[data-field=who]")?.checkVisibility() && document.querySelector("#page [name=project]")?.value === "site" && document.querySelector("[name=prompt]")?.checkVisibility() === false`);
+      await page.click("Start");
+      assert.ok((await page.js("location.hash")).startsWith("#/quick"));
       await page.type("[data-field=who]", "<b>Ann</b>");
-      await page.click("Create");
+      await page.click("Start");
       await page.see("Greet <b>Ann</b>, , yes.");
       await page.see("Understood.");
       assert.equal((await s.get("/api/chats"))[0].project, "site");
-      // The next new chat starts from nothing again.
-      await page.click("New chat");
-      assert.equal(await page.js(`document.querySelectorAll("#template-fields *").length`), 0);
-      await page.click("Cancel");
-      await page.click("Library");
+      // The next new task starts from nothing again.
+      await page.click("Quick prompt");
+      await page.until("the prompt", `document.querySelector("[name=prompt]")?.checkVisibility() && !document.querySelector("[data-field]")`);
+      await page.visit("project/site/templates");
       await label("Remove template greet");
       await page.see("None yet. Keep one here");
       page.close();
@@ -52,7 +53,7 @@ test("the library", { concurrency: true, skip }, async (t) => {
       writeFileSync(path.join(repo, "rules/tone.md"), "Be brief.");
       for (const args of [["init", "-q", "-b", "main"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "first"]]) execFileSync("git", args, { cwd: repo });
       const page = await open(s.base);
-      await page.click("Library");
+      await page.click("Settings");
       await page.click("Add a plugin");
       await page.type("#edit-dialog [name=url]", "tools");
       await page.click("Add");
@@ -61,14 +62,13 @@ test("the library", { concurrency: true, skip }, async (t) => {
       await page.click("Add");
       await page.see("Rule tone");
       await page.see("first");
-      await page.js(`document.querySelector("dialog[open] .check input").click()`);
+      await page.js(`document.querySelector("#page .check input").click()`);
       await page.until("the rule to be off", `fetch("/api/plugins").then((r) => r.json()).then((p) => p[0].rules_off[0] === "tone")`);
       await page.js(`document.querySelector('[aria-label="Remove plugin tools"]').click()`);
       await page.until("it to go", `!document.querySelector('[aria-label="Remove plugin tools"]')`);
-      await page.js(`document.querySelector('[aria-label="Read pleico-worktrees"]').click()`);
+      await page.click("Docs");
+      await page.click("pleico-worktrees");
       await page.see("`worktree_start` makes a worktree");
-      await page.click("Back");
-      await page.see("Prompt templates");
       page.close();
     }),
 
@@ -76,11 +76,11 @@ test("the library", { concurrency: true, skip }, async (t) => {
       const p = await fakeProvider((body) => (body.system[0].text.includes("You are the designer") ? anthropic({ text: "```json\n" + JSON.stringify({ title: "Fix: the \"footer\"", prompt: "Make it blue." }) + "\n```" }) : anthropic({ text: "Working on it." })));
       const s = await start({ ANTHROPIC_BASE_URL: p.url });
       const page = await open(s.base);
-      await page.click("New chat");
-      await page.type("#new-dialog [name=workspace]", s.workspace);
+      await page.click("Quick prompt");
+      await page.type("[name=workspace]", s.workspace);
       await page.click("Design a prompt");
       await page.type("#edit-dialog [name=goal]", "a better footer");
-      await page.click("Start");
+      await page.js(`document.querySelector("#edit-dialog button.main").click()`);
       await page.click("Proposal");
       await page.click("Keep as a template");
       await page.until("it to close", `!document.getElementById("edit-dialog").open`);

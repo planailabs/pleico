@@ -64,24 +64,29 @@ export async function open(url) {
   };
   await send("Page.enable");
   await send("Runtime.enable");
+  // Every tab counts as the one in front, or pages would rest as they do in the background.
+  await send("Emulation.setFocusEmulationEnabled", { enabled: true });
   const until = async (what, expression) => {
     for (let i = 0; i < 120; i++) { if (await js(expression)) return; await sleep(60); }
     assert.fail(`timed out waiting for ${what}; the page shows:\n${await js("document.body.innerText")}`);
   };
-  // Shown, enabled buttons only: what a person could click.
-  const button = (label) => `[...document.querySelectorAll("button")].find((b) => b.textContent === ${JSON.stringify(label)} && b.checkVisibility() && !b.disabled)`;
+  // Shown, enabled buttons and links only: what a person could click, so nothing behind
+  // an open dialog.
+  const button = (label) => `[...([...document.querySelectorAll("dialog[open]")].at(-1) ?? document).querySelectorAll("button, a")].find((b) => b.textContent === ${JSON.stringify(label)} && b.checkVisibility() && !b.disabled)`;
   const page = {
     js, until, send, problems,
     see: (text) => until(JSON.stringify(text), `document.body.innerText.includes(${JSON.stringify(text)})`),
-    click: async (label) => { await until(`a button "${label}"`, `!!${button(label)}`); await js(`${button(label)}.click()`); },
+    click: async (label) => { await until(`a button or link "${label}"`, `!!${button(label)}`); await js(`${button(label)}.click()`); },
     type: async (selector, text) => {
       const field = `document.querySelector(${JSON.stringify(selector)})`;
       await until(selector, `!!${field} && ${field}.checkVisibility() && !${field}.disabled`);
       await js(`{ const e = ${field}; e.focus(); e.select(); }`);
       await send("Input.insertText", { text });
     },
+    /** Goes to a page of pleico, such as project/ID/cron. */
+    visit: async (path) => { await js(`location.hash = ${JSON.stringify(`/${path}`)}`); await until(path, `!!document.querySelector("#page > .page")?.childNodes.length && location.hash === ${JSON.stringify(`#/${path}`)}`); },
     enter: () => send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" }),
-    goto: async (to) => { await send("Page.navigate", { url: to }); await until("the page", `document.readyState === "complete" && location.href.startsWith(${JSON.stringify(to)}) && document.body.dataset.ready === "1"`); },
+    goto: async (to) => { await send("Page.navigate", { url: to }); await until("the page", `document.readyState === "complete" && location.href.startsWith(${JSON.stringify(to.split("#")[0])}) && document.body.dataset.ready === "1"`); },
     close: () => { ws.close(); assert.deepEqual(problems, []); },
   };
   await page.goto(url);

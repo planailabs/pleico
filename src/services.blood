@@ -92,7 +92,7 @@ pub fn services_run(chat: str, workspace: str, ask: Ask, call: Call) -> Option<(
         let d = std.json.decode<NewDaemon>(call.input) catch { b => fail Fault { message: "bad arguments: ${b.format()}" } }
         save_daemon(ask.project, d, "task:$chat")?
         let now = find_daemon(project, d.name)?
-        return .Some((true, if now.approved == daemon_digest(now) { "Kept. The user has approved this script, so it runs with it." } else { "Kept. It starts once the user has approved the script on the page under Services." }))
+        return .Some((true, if now.approved == daemon_digest(now) { "Kept. The user has approved this script, so it runs with it." } else { "Kept. It starts once the user has approved the script in the inbox." }))
     }
     let name = arg_str(call.input, "name") ?? ""
     if call.name == "service_list" && name.is_empty() {

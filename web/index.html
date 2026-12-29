@@ -5,63 +5,64 @@
 <title>pleico</title>
 <link rel="stylesheet" href="/web/app.css">
 <script type="module" src="/web/main.js"></script>
-<nav aria-label="Chats">
-  <h1>pleico</h1>
-  <button id="new" class="main">New chat</button>
-  <div id="chats" style="display:contents"></div>
-  <div id="places" class="places"></div>
-</nav>
-<main>
-  <header>
-    <span class="where" id="where">No chat selected</span>
-    <span class="note" id="branch"></span>
-    <span class="note" id="cost" title="What this chat has cost, by the profiles' prices"></span>
-    <span class="note" id="context"></span>
-    <select id="profile" aria-label="Model profile" hidden></select>
-    <span id="task-actions" style="display:contents"></span>
-    <button id="compact" disabled>Compact</button>
-    <button id="projects">Projects</button>
-    <button id="mcp">MCP servers</button>
-    <button id="settings">Settings</button>
-  </header>
-  <div id="log" role="log" aria-live="polite" tabindex="0" aria-label="Conversation"></div>
-  <div id="pinned" aria-live="polite"></div>
+<header id="nav">
+  <span class="brand">pleico</span>
+  <nav aria-label="Main">
+    <a href="#/inbox">Inbox<span id="waiting" class="badge" hidden></span></a>
+    <a href="#/quick">Quick prompt</a>
+    <a href="#/projects">Projects</a>
+    <a href="#/search">Search</a>
+    <a href="#/mcp">MCP</a>
+    <a href="#/settings">Settings</a>
+    <a href="#/docs">Docs</a>
+  </nav>
+  <button type="button" id="logout" hidden>Log out</button>
+</header>
+<main id="page"></main>
+<div class="jump">
+  <button type="button" id="to-top" aria-label="To the top" title="To the top">↑</button>
+  <button type="button" id="to-bottom" aria-label="To the bottom, and follow it" title="To the bottom, and follow it" aria-pressed="false">↓</button>
+</div>
+
+<template id="task-view">
+  <div id="pinned" aria-live="polite" hidden>
+    <div class="row-inline"><strong id="pinned-title">Waits for you</strong><button type="button" id="pinned-fold" aria-expanded="true">Fold</button></div>
+    <div id="asks"></div>
+  </div>
+  <div class="task-head"><span id="glyph"></span><h1 id="title"></h1><a id="project" class="note"></a></div>
+  <p class="note" id="facts"></p>
+  <p class="note" id="where"></p>
+  <div class="controls"><span id="task-actions"></span>
+    <button type="button" id="compact" disabled>Compact</button>
+    <select id="profile" aria-label="Model profile"></select>
+  </div>
+  <p class="bad" role="alert" id="task-alert"></p>
+  <section id="reports" aria-label="Reports" hidden></section>
   <form id="send">
-    <div>
-      <textarea id="text" aria-label="Message" placeholder="What should be done?" disabled></textarea>
-      <button id="go" class="main" disabled>Send</button>
-    </div>
+    <textarea id="text" aria-label="Message" placeholder="What should be done?" rows="3" disabled></textarea>
+    <button id="go" class="main" disabled>Send</button>
   </form>
-</main>
-<dialog id="new-dialog" aria-label="New chat">
-  <form method="dialog">
-    <label>Project <select name="project"></select></label>
-    <label id="folder-field">Folder to work in
-      <input name="workspace" placeholder="Leave empty for pleico's own source">
-    </label>
-    <label id="worktree-field" hidden>Worktree <select name="worktree"></select></label>
-    <label>Start from a template <select name="template"></select></label>
-    <div id="template-fields"></div>
-    <label>Kind of work <select name="kind"></select></label>
-    <label>Model profile <select name="profile"></select></label>
-    <label>Locks it needs before it starts <input name="locks" placeholder="None, or such as deploy, db:shared"></label>
-    <details><summary>Budget</summary>
-      <label>Tokens, read and written <input name="tokens" type="number" min="0" placeholder="The project's, or no limit"></label>
-      <label>Cost in $ <input name="cost" type="number" min="0" step="any" placeholder="The project's, or no limit"></label>
-      <label>Minutes <input name="minutes" type="number" min="0" placeholder="The project's, or no limit"></label>
-    </details>
-    <p class="bad" role="alert"></p>
-    <div class="row"><button type="button" id="new-design">Design a prompt</button><button value="cancel" formnovalidate>Cancel</button><button class="main" value="ok">Create</button></div>
-  </form>
-</dialog>
-<dialog id="mcp-dialog" aria-labelledby="mcp-title">
-  <h2 id="mcp-title">MCP servers</h2>
+  <div id="unread" aria-live="polite"></div>
+  <section id="todo" hidden></section>
+  <section id="subtasks" hidden></section>
+  <nav class="tabs" id="task-tabs" aria-label="Parts of this task"></nav>
+  <div id="log" role="log" aria-live="polite" tabindex="0" aria-label="Conversation"></div>
+  <div id="other"></div>
+</template>
+
+<template id="jobs-view">
+  <div id="jobs-body"></div>
+  <h3 id="job-title" aria-live="polite"></h3>
+  <pre id="job-screen" tabindex="0" role="textbox" aria-multiline="true" hidden></pre>
+</template>
+
+<template id="mcp-view">
   <div id="servers" aria-live="polite"></div>
-  <form>
-    <fieldset>
-      <legend>Add a server</legend>
+  <form id="mcp-form" class="card">
+    <h3>Add a server</h3>
+    <div class="grid">
       <label>Name <input name="name" required maxlength="20" placeholder="lowercase, like github"></label>
-      <label>For <select name="project"></select></label>
+      <label id="mcp-for">For <select name="project"></select></label>
       <label>What it is for <input name="description" maxlength="500" placeholder="Agents read this, too"></label>
       <label>Kind
         <select name="auth"><option value="oauth">Remote, OAuth sign-in<option value="bearer">Remote, bearer token<option value="header">Remote, a header with a secret<option value="none">Remote, no sign-in<option value="command">A program on this computer</select>
@@ -74,22 +75,15 @@
       <label data-for="command">Arguments, one per line <textarea name="args" rows="3" placeholder="-y"></textarea></label>
       <label data-for="command">Environment, one NAME=value per line <textarea name="env" rows="2" placeholder="API_KEY=$MY_KEY"></textarea><span class="hint">$NAME stands for the secret of that name. The program runs with your permissions</span></label>
       <label data-for="bearer">Token <input name="token" type="password" autocomplete="off"></label>
-      <details data-for="oauth"><summary>Own OAuth client, if the server can't register one</summary>
-        <label>Client ID <input name="client_id" autocomplete="off"></label>
-        <label>Client secret <input name="client_secret" type="password" autocomplete="off"></label>
-      </details>
-      <button class="main">Add</button>
-    </fieldset>
-    <p class="bad" role="alert"></p>
-    <div class="row"><button type="button" id="mcp-close">Close</button></div>
+    </div>
+    <details data-for="oauth"><summary>Own OAuth client, if the server can't register one</summary>
+      <label>Client ID <input name="client_id" autocomplete="off"></label>
+      <label>Client secret <input name="client_secret" type="password" autocomplete="off"></label>
+    </details>
+    <button class="main">Add</button>
   </form>
-</dialog>
-<dialog id="settings-dialog" class="wide" aria-labelledby="settings-title">
-  <h2 id="settings-title">Settings</h2>
-  <div id="settings-body"></div>
-  <p class="bad" role="alert"></p>
-  <div class="row"><button type="button" id="settings-close">Close</button></div>
-</dialog>
+</template>
+
 <dialog id="edit-dialog" class="wide" aria-labelledby="edit-title">
   <form method="dialog">
     <h2 id="edit-title"></h2>
@@ -97,32 +91,5 @@
     <p class="bad" role="alert"></p>
     <div class="row"><span id="edit-extra" style="flex:1"></span><button value="cancel" formnovalidate>Cancel</button><button class="main" value="ok">Save</button></div>
   </form>
-</dialog>
-<dialog id="projects-dialog" class="wide" aria-labelledby="projects-title">
-  <h2 id="projects-title">Projects</h2>
-  <div id="projects-body"></div>
-  <p class="bad" role="alert"></p>
-  <div class="row"><button type="button" id="projects-global">Global knowledge</button><button type="button" id="projects-new" class="main">New project</button><button type="button" id="projects-close">Close</button></div>
-</dialog>
-<dialog id="worktrees-dialog" class="wide" aria-labelledby="worktrees-title">
-  <h2 id="worktrees-title"></h2>
-  <div id="worktrees-body"></div>
-  <p class="note" role="status" id="worktrees-said"></p>
-  <p class="bad" role="alert"></p>
-  <div class="row"><button type="button" id="worktrees-adopt">Adopt one</button><button type="button" id="worktrees-new" class="main">New worktree</button><button type="button" id="worktrees-close">Close</button></div>
-</dialog>
-<dialog id="jobs-dialog" class="wide" aria-labelledby="jobs-title">
-  <h2 id="jobs-title">Jobs and terminals</h2>
-  <div id="jobs-body"></div>
-  <h3 id="job-title" aria-live="polite"></h3>
-  <pre id="job-screen" tabindex="0" role="textbox" aria-multiline="true" hidden></pre>
-  <p class="bad" role="alert"></p>
-  <div class="row"><button type="button" id="jobs-terminal">New terminal</button><button type="button" id="jobs-refresh">Refresh</button><button type="button" id="jobs-close">Close</button></div>
-</dialog>
-<dialog id="knowledge-dialog" class="wide" aria-labelledby="knowledge-title">
-  <h2 id="knowledge-title"></h2>
-  <div id="knowledge-body"></div>
-  <p class="bad" role="alert"></p>
-  <div class="row"><button type="button" id="knowledge-new">New memory file</button><button type="button" id="knowledge-close">Close</button></div>
 </dialog>
 </html>

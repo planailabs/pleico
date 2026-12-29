@@ -1,9 +1,8 @@
-// The MCP servers dialog.
-import { $, api, el, fill } from "./core.js";
+// MCP servers: of every project on their own page, and of one project in its tab.
+import { $, addPage, api, el, fill, keep, panel } from "./core.js";
 import { projects } from "./projects.js";
 
-const mcpDialog = $("mcp-dialog"), mcpForm = mcpDialog.querySelector("form"), mcpAlert = mcpDialog.querySelector("[role=alert]");
-let drawnServers = "";
+let mcpForm = null, drawnServers = "", only = "";
 
 function serverStatus(s) {
   if (s.busy) return "Connecting…";
@@ -13,7 +12,8 @@ function serverStatus(s) {
   return `${s.tools.length} tools: ${s.tools.join(", ")}`;
 }
 
-function drawServers(servers) {
+function drawServers(all) {
+  const servers = only ? all.filter((s) => s.project === only) : all;
   // Redrawing would take the focus away, so only do it when something changed.
   if (JSON.stringify(servers) === drawnServers) return;
   drawnServers = JSON.stringify(servers);
@@ -43,29 +43,33 @@ function drawServers(servers) {
 }
 
 async function mcpDo(f) {
-  mcpAlert.textContent = "";
-  try { await f(); drawServers(await api("/mcp")); return true; } catch (e) { mcpAlert.textContent = e.message; }
+  return await mcp.attempt(async () => { await f(); drawServers(await api("/mcp")); return true; });
 }
 
-mcpForm.auth.onchange = () => mcpForm.querySelectorAll("[data-for]").forEach((e) => {
+const onKind = () => mcpForm.querySelectorAll("[data-for]").forEach((e) => {
   e.hidden = !e.dataset.for.split(" ").includes(mcpForm.auth.value);
   // A hidden field must not be required, or the form couldn't be sent.
   e.querySelectorAll("input, textarea").forEach((i) => { i.disabled = e.hidden; });
 });
 const lines = (text) => text.split("\n").map((l) => l.trim()).filter(Boolean);
 const variables = (text) => lines(text).map((l) => { const i = l.indexOf("="); if (i < 1) throw new Error(`Not a NAME=value line: ${l}`); return { name: l.slice(0, i).trim(), value: l.slice(i + 1) }; });
-mcpForm.onsubmit = async (ev) => {
+const onSubmit = async (ev) => {
   ev.preventDefault();
   const fields = Object.fromEntries(["name", "url", "auth", "token", "client_id", "client_secret", "project", "description", "scopes", "header", "header_value", "command"].map((k) => [k, mcpForm.elements[k].value.trim()]));
-  if (await mcpDo(() => api("/mcp", { ...fields, args: lines(mcpForm.args.value), env: variables(mcpForm.env.value), origin: location.origin }))) { mcpForm.reset(); mcpForm.auth.onchange(); }
+  if (await mcpDo(() => api("/mcp", { ...fields, args: lines(mcpForm.args.value), env: variables(mcpForm.env.value), origin: location.origin }))) { mcpForm.reset(); if (only) mcpForm.project.value = only; onKind(); }
 };
-$("mcp-close").onclick = () => mcpDialog.close();
-$("mcp").onclick = async () => {
-  drawnServers = ""; $("servers").replaceChildren(); mcpForm.auth.onchange();
-  fill(mcpForm.project, [["", "Every project"], ...projects.map((p) => [p.id, p.name])]);
-  mcpDialog.showModal();
-  while (mcpDialog.open) {
-    try { drawServers(await api("/mcp")); } catch (e) { mcpAlert.textContent = e.message; }
-    await new Promise((r) => setTimeout(r, 1000));
-  }
-};
+/** With a project, only the servers of its own. */
+export const mcp = panel(async (body, project) => {
+  only = project ?? ""; drawnServers = "";
+  body.replaceChildren($("mcp-view").content.cloneNode(true));
+  mcpForm = body.querySelector("form");
+  mcpForm.auth.onchange = onKind;
+  mcpForm.onsubmit = onSubmit;
+  onKind();
+  fill(mcpForm.project, [["", "Every project"], ...projects.map((p) => [p.id, p.name])], only);
+  $("mcp-for").hidden = !!only;
+  keep(body, 1000, async () => drawServers(await api("/mcp")));
+  drawServers(await api("/mcp"));
+});
+
+addPage("mcp", async (box) => { box.append(el("h1", "", "MCP servers")); await mcp.show(box); });

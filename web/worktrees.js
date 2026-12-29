@@ -1,22 +1,22 @@
 // The worktrees a project keeps: long-lived branches in folders of their own that tasks can start in.
-import { $, api, button, el } from "./core.js";
+import { api, button, el, panel, section } from "./core.js";
 import { editItem } from "./settings.js";
 import { postDiff, showDiff } from "./diff.js";
 
-const box = $("worktrees-dialog"), alert = box.querySelector("[role=alert]"), said = $("worktrees-said");
+const said = el("p", "note");
+said.setAttribute("role", "status");
 let project = null, adoptable = [];
-async function attempt(f) { alert.textContent = said.textContent = ""; try { return await f(); } catch (e) { alert.textContent = e.message; } }
+const attempt = (f) => { said.textContent = ""; return worktrees.attempt(f); };
 const act = (what, more) => api(`/worktrees/${what}`, { project: project.id, ...more });
 const SHARING = [["", "Any number"], ["1", "One; others wait in the queue"]];
 
 export const listWorktrees = async (id) => (await api("/worktrees", { project: id })).worktrees;
 
 async function draw() {
-  const r = await api("/worktrees", { project: project.id });
+  const { body } = worktrees, r = await api("/worktrees", { project: project.id });
   adoptable = r.adoptable;
-  $("worktrees-adopt").hidden = !adoptable.length;
-  $("worktrees-new").hidden = !!r.problem;
-  $("worktrees-body").replaceChildren(...r.worktrees.map((w) => {
+  const s = section("Persistent worktrees", ...(adoptable.length ? [button("Adopt one", adoptOne)] : []), ...(r.problem ? [] : [button("New worktree", newOne)]));
+  s.append(...r.worktrees.map((w) => {
     const row = el("div", "item"), text = el("div");
     text.append(el("strong", "", w.name), el("div", "note", [`${w.branch}: ${w.standing}`, w.exclusive && "one task at a time", w.adopted && "adopted", w.path].filter(Boolean).join(" · ")));
     const b = (label, f) => { const x = button(label, f); x.setAttribute("aria-label", `${label} worktree ${w.name}`); return x; };
@@ -26,7 +26,9 @@ async function draw() {
       b("Remove", () => attempt(() => remove(w, row, false))));
     return row;
   }));
-  if (!r.worktrees.length) $("worktrees-body").append(el("p", "note", r.problem ? `${r.problem}.` : "None yet. One is a branch in a folder of its own, for a feature or a release that takes many tasks."));
+  if (!r.worktrees.length) s.append(el("p", "note", r.problem ? `${r.problem}.` : "None yet. One is a branch in a folder of its own, for a feature or a release that takes many tasks."));
+  s.append(said);
+  body.replaceChildren(s);
 }
 
 function merge(w) {
@@ -54,24 +56,16 @@ async function remove(w, row, force) {
 
 const add = (out) => act("add", { ...out, exclusive: out.exclusive === "1" }).then(() => attempt(draw));
 
-$("worktrees-new").onclick = () => editItem("New worktree", [
+const newOne = () => editItem("New worktree", [
   { key: "name", label: "Name", required: true, hint: "Lowercase letters, digits and dashes" },
   { key: "branch", label: "Branch", hint: "Empty: as the name. Made if there is none" },
   { key: "base", label: "Merged into", hint: "Empty: the branch the project's folder is on" },
   { key: "exclusive", label: "Tasks at once", type: "select", options: SHARING },
 ], { name: "", branch: "", base: "", exclusive: "" }, add);
-$("worktrees-adopt").onclick = () => editItem("Adopt a worktree", [
+const adoptOne = () => editItem("Adopt a worktree", [
   { key: "path", label: "Worktree", type: "select", options: adoptable.map((a) => [a.path, `${a.branch}: ${a.path}`]) },
   { key: "name", label: "Name", required: true, hint: "Lowercase letters, digits and dashes" },
   { key: "base", label: "Merged into", hint: "Empty: the branch the project's folder is on" },
   { key: "exclusive", label: "Tasks at once", type: "select", options: SHARING },
 ], { path: adoptable[0].path, name: "", base: "", exclusive: "" }, add);
-$("worktrees-close").onclick = () => box.close();
-
-export async function openWorktrees(p) {
-  project = p;
-  $("worktrees-title").textContent = `Worktrees of ${p.name}`;
-  alert.textContent = said.textContent = "";
-  await draw();
-  box.showModal();
-}
+export const worktrees = panel((_, p) => { project = p; said.textContent = ""; return draw(); });

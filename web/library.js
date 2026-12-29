@@ -1,8 +1,7 @@
 // Prompt templates, plugins, the designer, and pleico's own documentation.
-import { api, button, el, fill, place } from "./core.js";
+import { addPage, api, button, el, fill, go, panel, section, tabs } from "./core.js";
 import { config, editItem } from "./settings.js";
 import { projects } from "./projects.js";
-import { openChat, openNew } from "./chat.js";
 
 const named = (b, label) => { b.setAttribute("aria-label", label); return b; };
 
@@ -13,44 +12,21 @@ function row(title, ...about) {
   return d;
 }
 
-function section(title, ...buttons) {
-  const s = el("section"), head = el("header");
-  head.append(el("h3", "", title), ...buttons);
-  s.append(head);
-  return s;
-}
-
-let project = "", doc = null;
-
-const library = place("Library", async (body) => {
-  if (doc) {
-    const { text } = await api(`/docs/${doc}`);
-    const s = section(doc, button("Back", () => { doc = null; library.refresh(); }));
-    s.append(el("pre", "", text));
-    return body.replaceChildren(s);
-  }
-  const [templates, plugins, docs] = await Promise.all([api("/templates", { id: project }), api("/plugins"), api("/docs")]);
-  body.replaceChildren(templatesSection(templates), pluginsSection(plugins), docsSection(docs));
-  if (plugins.some((p) => p.busy)) setTimeout(() => { if (library.dialog.open && !doc) library.refresh(); }, 700);
-});
-
 // --- Templates ---
 
-function templatesSection(templates) {
-  const pick = el("select");
-  pick.setAttribute("aria-label", "Templates for");
-  fill(pick, [["", "For every project"], ...projects.map((p) => [p.id, p.name])], project);
-  pick.onchange = () => { project = pick.value; library.refresh(); };
-  const s = section("Prompt templates", pick, button("Design a prompt", () => designForm({ project })), button("New template", () => editTemplate({ id: 0, project, name: "", text: SAMPLE })));
+/** Those that can be used in a project, or without one those for every project. */
+export const templatePanel = panel(async (body, project = "") => {
+  const templates = await api("/templates", { id: project });
+  const s = section("Prompt templates", button("Design a prompt", () => designForm({ project })), button("New template", () => editTemplate({ id: 0, project, name: "", text: SAMPLE })));
   s.append(...templates.map((t) => {
     const r = row(t.name, t.description, [t.source, t.project && `only for ${t.project}`, t.fields.length && `fields: ${t.fields.map((f) => f.name).join(", ")}`].filter(Boolean).join(" · "), t.problem && el("div", "bad", `Can't be used: ${t.problem}`));
-    if (!t.problem) r.append(named(button("Start", () => { library.dialog.close(); openNew({ project: t.project || project, template: t.name }); }), `Start template ${t.name}`));
-    if (t.id) r.append(named(button("Edit", () => editTemplate(t)), `Edit template ${t.name}`), named(button("Remove", () => library.attempt(async () => { await api("/templates/remove", { id: t.id }); await library.refresh(); })), `Remove template ${t.name}`));
+    if (!t.problem) r.append(named(button("Start", () => go(`quick/${t.project || project || "-"}/${encodeURIComponent(t.name)}`)), `Start template ${t.name}`));
+    if (t.id) r.append(named(button("Edit", () => editTemplate(t)), `Edit template ${t.name}`), named(button("Remove", () => templatePanel.attempt(async () => { await api("/templates/remove", { id: t.id }); await templatePanel.refresh(); })), `Remove template ${t.name}`));
     return r;
   }));
   if (!templates.length) s.append(el("p", "note", "None yet. Keep one here, or put markdown files into .agents/templates of a project or your home folder."));
-  return s;
-}
+  body.replaceChildren(s);
+});
 
 const SAMPLE = `---
 description: What it is for
@@ -68,7 +44,7 @@ function editTemplate(t) {
     { key: "name", label: "Name", required: true, hint: "Letters, digits, - and _" },
     { key: "project", label: "Project", type: "select", options: [["", "Every project"], ...projects.map((p) => [p.id, p.name])] },
     { key: "text", label: "Template", type: "textarea", rows: 16, hint: "The front matter may have description, title, skills, locks, budget, profile, kind, project, worktree and fields. A field has name, label, type (text, multiline, select, checkbox), options, default and required" },
-  ], { id: t.id, name: t.name, project: t.project, text: t.text }, async (out) => { await api("/templates/save", out); await library.refresh(); });
+  ], { id: t.id, name: t.name, project: t.project, text: t.text }, async (out) => { await api("/templates/save", out); await templatePanel.refresh(); });
 }
 
 /** Shows the form of a template; the returned function reads what was filled in. */
@@ -105,9 +81,7 @@ export function designForm({ project = "", workspace = "" }) {
     { key: "profile", label: "Model profile", type: "select", options: [["", "The default"], ...config.profiles.map((p) => p.name)] },
   ], { goal: "", project, workspace, profile: "" }, async (out) => {
     const { id } = await api("/design", out);
-    library.dialog.close();
-    for (const d of document.querySelectorAll("#new-dialog[open]")) d.close();
-    await openChat(id);
+    go(`task/${id}`);
   }, { save: "Start" });
 }
 
@@ -126,7 +100,7 @@ export async function openProposal(chat) {
   ], p, async (out) => {
     if (!out.prompt.trim()) throw new Error("The prompt is empty.");
     const { id } = await api("/chats", out);
-    await openChat(id);
+    go(`task/${id}`);
   }, {
     save: "Start",
     label: "Keep as a template",
@@ -142,13 +116,15 @@ export async function openProposal(chat) {
 
 // --- Plugins ---
 
-function pluginsSection(plugins) {
+export const pluginPanel = panel(async (body) => {
+  const plugins = await api("/plugins");
+  if (plugins.some((p) => p.busy)) setTimeout(() => { if (body.isConnected) pluginPanel.refresh(); }, 700);
   const s = section("Plugins", ...(plugins.length ? [button("Update all", () => change("/plugins/update", { id: "" }))] : []), button("Add a plugin", () => editItem("Add a plugin", [
     { key: "url", label: "URL of the git repository", required: true, hint: "Every task gets its skills, rules and templates, so add only what you trust" },
     { key: "ref", label: "Branch or tag", hint: "Empty: the default branch" },
     { key: "id", label: "Id", hint: "Empty: from the URL" },
-  ], { url: "", ref: "", id: "" }, async (out) => { await api("/plugins/add", out); await library.refresh(); }, { save: "Add" })));
-  const change = (path, body) => library.attempt(async () => { await api(path, body); await library.refresh(); });
+  ], { url: "", ref: "", id: "" }, async (out) => { await api("/plugins/add", out); await pluginPanel.refresh(); }, { save: "Add" })));
+  const change = (path, body) => pluginPanel.attempt(async () => { await api(path, body); await pluginPanel.refresh(); });
   s.append(...plugins.map((p) => {
     const parts = p.parts.filter((x) => x.name || x.skills.length || x.rules.length).map((x) => {
       const d = el("div");
@@ -171,14 +147,16 @@ function pluginsSection(plugins) {
     return r;
   }));
   if (!plugins.length) s.append(el("p", "note", "None yet. A plugin is a git repository whose skills, rules and templates every task gets."));
-  return s;
-}
+  body.replaceChildren(s);
+});
 
 // --- Docs ---
 
-function docsSection(docs) {
-  const s = section("Docs");
-  s.append(...docs.map((d) => { const r = row(d.name, d.description); r.append(named(button("Read", () => { doc = d.name; library.refresh(); }), `Read ${d.name}`)); return r; }));
-  if (!docs.length) s.append(el("p", "note", "The documentation was not found next to this build."));
-  return s;
-}
+addPage("docs", async (box, name) => {
+  const docs = await api("/docs"), wanted = docs.find((d) => d.name === name) ?? docs[0];
+  if (!wanted) return box.append(el("p", "note", "The documentation was not found next to this build."));
+  const grid = el("div", "docs"), text = el("article");
+  grid.append(tabs("Documentation", docs.map((d) => [`docs/${d.name}`, d.name]), `docs/${wanted.name}`), text);
+  box.append(grid);
+  text.append(el("pre", "", (await api(`/docs/${wanted.name}`)).text));
+});
