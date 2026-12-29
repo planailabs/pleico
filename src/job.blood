@@ -30,6 +30,8 @@ pub struct Job {
     stdin: Option<str> = .None,
     /// It runs on this other machine; what is known of it here is in machines_jobs.blood.
     machine: str = "",
+    /// 0 while it runs, or if nobody noted it.
+    ended_at: u64 = 0,
 }
 
 pub fn job_log(id: str) -> str needs { std.sys.Env } { std.path.join(data_dir(), "jobs/$id.log") }
@@ -65,12 +67,12 @@ enum JobMove {
 }
 
 /// False: it has ended already, and nothing has changed.
-fn advance_job(id: str, m: JobMove) -> bool needs { sql.Db } fails { std.sys.IoError } {
+fn advance_job(id: str, m: JobMove) -> bool needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
     let columns = match m {
         .Detach => sql"background = 1",
         .Watch => sql"seen = 1",
         .Unwatch => sql"seen = 0",
-        .End { how } => sql"ended = $how",
+        .End { how } => sql"ended = $how, ended_at = ${now_ms()}",
     }
     change(sql"UPDATE jobs SET $columns WHERE id = $id AND ended = ''")? > 0
 }
@@ -85,6 +87,14 @@ pub fn job_state(j: Job) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock }
     // Its runner needs a moment to take the lock.
     if is_locked(run_file(j.id, "lock")) || now_ms() < j.created + 5000 { "running" } else { INTERRUPTED.clone() }
 }
+
+/// The same for a model, with how long it took if it ended by itself.
+fn job_words(j: Job) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let state = job_state(j)
+    if j.ended.is_empty() || j.ended == INTERRUPTED || j.ended_at <= j.created { state } else { "$state, ${duration(j.ended_at - j.created)}" }
+}
+
+fn duration(ms: u64) -> str { if ms < 60000 { "${ms / 1000}.${ms % 1000 / 100} s" } else if ms < 3600000 { "${ms / 60000} min ${ms / 1000 % 60} s" } else { "${ms / 3600000} h ${ms / 60000 % 60} min" } }
 
 pub fn list_jobs(chat: str) -> Vec<Job> needs { sql.Db } fails { std.sys.IoError } {
     let all = rows<Job>(sql"SELECT * FROM jobs WHERE task = $chat ORDER BY id")?
@@ -266,7 +276,7 @@ pub fn job_main(id: str) -> u8 needs { World, pty.PtySys, std.os.Libc, std.sys.P
     let now = read_job(id)?
     if !first || !end_is_news(now) { return 0 }
     let what = if j.terminal { "Terminal" } else { "Job" }
-    post_message(j.chat, "$what \"${j.name}\" ($id) ended: $how. The end of its output:\n\n${clip(job_output(id, j.project, 4000)?, 3000)}", "job:$id") catch { Fault { .. } => return 0, _ => ? }
+    post_message(j.chat, "$what \"${j.name}\" ($id) ended: ${job_words(now)}. The end of its output:\n\n${clip(job_output(id, j.project, 4000)?, 3000)}", "job:$id") catch { Fault { .. } => return 0, _ => ? }
     job_news()
     0
 }
@@ -362,7 +372,8 @@ pub fn resize_terminal(id: str, lines: u64, cols: u64) needs { World } fails { F
     send_input(id, "resize", "$l $c")?
 }
 
-pub struct Screen { text: str, row: u64, col: u64 }
+/// `above`: how many of the lines are from before the screen.
+pub struct Screen { text: str, row: u64, col: u64, above: u64 = 0 }
 
 /// The screen as text, by replaying what the terminal printed.
 /// ponytail: replays the last 1 MB each time; keep an emulator per viewer if that gets slow.
@@ -371,10 +382,11 @@ pub fn screen_of(id: str, j: Job, scrollback: u64) -> Screen needs { std.sys.Fs,
     t.feed_str(output_in(log_of(j), floor_of(j)?, j.project, 1000000)?)
     let out = ""
     let back = t.scrollback_len()
-    for i in (if back > scrollback { back - scrollback } else { 0 })..back { out.push("${t.scrollback_row_text(i)}\n") }
+    let above = std.num.min(back, scrollback)
+    for i in back - above..back { out.push("${t.scrollback_row_text(i)}\n") }
     for i in 0..t.rows() { out.push("${t.row_text(i)}\n") }
     let c = t.cursor()
-    Screen { text: out, row: c.row, col: c.col }
+    Screen { text: out, row: c.row, col: c.col, above }
 }
 
 /// `<enter>`, `<C-c>` and the like become what a keyboard sends; everything else stays.
@@ -407,8 +419,8 @@ pub fn keys_to_bytes(keys: str) -> str {
     out
 }
 
-/// The screen once nothing has been printed for a moment.
-pub fn quiet_screen(id: str, quiet_ms: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
+/// The screen once nothing has been printed for a moment, with some of the lines that were on it before.
+pub fn quiet_screen(id: str, quiet_ms: u64, scrollback: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
     let _ = read_job(id)?
     let size: u64 = 0
     let since = now_ms()
@@ -421,8 +433,16 @@ pub fn quiet_screen(id: str, quiet_ms: u64) -> str needs { World } fails { Fault
             since = now_ms()
         }
     }
-    let s = screen_of(id, read_job(id)?, 0)?
-    "${s.text.trim_end()}\n[cursor at row ${s.row + 1}, column ${s.col + 1}; ${job_state(read_job(id)?)}]"
+    let j = read_job(id)?
+    let s = screen_of(id, j, scrollback)?
+    let lines = s.text.trim_end().split("\n")
+    let above = std.num.min(s.above, lines.len())
+    // The latest of them, if all would be too much.
+    let from: u64 = 0
+    let size = s.text.len()
+    while from < above && size > MAX_OUTPUT { size -= lines[from].len() + 1; from += 1 }
+    let before = if above == 0 { "" } else { "${std.text.join(lines.slice(from, above), "\n")}\n--- now on the screen ---\n" }
+    "$before${std.text.join(lines.slice(above, lines.len()), "\n")}\n[cursor at row ${s.row + 1}, column ${s.col + 1}; ${job_state(read_job(id)?)}]"
 }
 
 // --- Tools ---
@@ -476,7 +496,7 @@ pub fn await_job(chat: str, id: str, project: Project, timeout_s: u64) -> (bool,
         }
         if state != "running" {
             let out = job_output(id, project.id, 20000000)?
-            return (state == "exit status 0", "${keep_result(chat, out, 30000)?}\n[${if state == INTERRUPTED { CUT_OFF } else { state }}]")
+            return (state == "exit status 0", "${keep_result(chat, out, 30000)?}\n[${if state == INTERRUPTED { CUT_OFF } else { job_words(j) }}]")
         }
         let moved = j.background
         if moved || now_ms() > end {
@@ -493,7 +513,7 @@ pub fn await_job(chat: str, id: str, project: Project, timeout_s: u64) -> (bool,
 
 pub fn job_list_text(chat: str) -> str needs { World } fails { std.sys.IoError } {
     let out = ""
-    for j in list_jobs(chat)? { if !j.personal { out.push("${j.id}  ${if j.terminal { "terminal  " } else { "" }}${job_state(j)}  ${j.name}\n") } }
+    for j in list_jobs(chat)? { if !j.personal { out.push("${j.id}  ${if j.terminal { "terminal  " } else { "" }}${job_words(j)}  ${j.name}\n") } }
     if out.is_empty() { "No jobs." } else { out }
 }
 
@@ -502,16 +522,22 @@ pub fn job_list_text(chat: str) -> str needs { World } fails { std.sys.IoError }
 const MOST_NUMBERED: u64 = 50000000
 
 /// `from`, `to`: the numbers of the first and last line; 0 if they weren't given.
-pub fn job_read(chat: str, id: str, pattern: str, tail: u64, from: u64, to: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
-    let j = own_job(chat, id)?
+pub fn job_read(chat: str, id: str, pattern: str, tail: u64, from: u64, to: u64) -> str needs { World } fails { Fault, std.sys.IoError } { job_lines(own_job(chat, id)?, pattern, tail, from, to, MOST_NUMBERED)? }
+
+/// Lines of a job's output. `most`: how long it may be for its lines to be counted.
+fn job_lines(j: Job, pattern: str, tail: u64, from: u64, to: u64, most: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
     if from > 0 || to > 0 {
-        if std.sys.Fs.stat(job_log(id))?.len > MOST_NUMBERED { fail Fault { message: "the output is too long to count its lines; use tail or pattern" } }
-        return "${line_range(job_output(id, j.project, MOST_NUMBERED)?, pattern, from, to)?}\n[${job_state(j)}]"
+        if !j.machine.is_empty() { fail Fault { message: "only a part of this output is here, because the job is on ${j.machine}, so its lines can't be counted; use tail or pattern" } }
+        if std.sys.Fs.stat(job_log(j.id))?.len > most { fail Fault { message: "the output is too long to count its lines; use tail or pattern" } }
+        return "${line_range(job_output(j.id, j.project, most)?, pattern, from, to)?}\n[${job_words(j)}]"
     }
-    let lines = job_output(id, j.project, 4000000)?.split("\n")
-    if !pattern.is_empty() { lines.retain({ l => std.text.lower(l).contains(std.text.lower(pattern)) }) }
+    let lines = output_in(log_of(j), floor_of(j)?, j.project, std.num.min(most, 4000000))?.split("\n")
+    if !pattern.is_empty() {
+        let m = pattern_of(pattern)?
+        lines.retain({ l => fits_line(m, l) })
+    }
     let from = if lines.len() > tail { lines.len() - tail } else { 0 }
-    "${clip(std.text.join(lines.slice(from, lines.len()), "\n"), 30000)}\n[${job_state(j)}]"
+    "${clip(std.text.join(lines.slice(from, lines.len()), "\n"), 30000)}\n[${job_words(j)}]"
 }
 
 fn line_range(text: str, pattern: str, from: u64, to: u64) -> str fails { Fault } {
@@ -521,13 +547,7 @@ fn line_range(text: str, pattern: str, from: u64, to: u64) -> str fails { Fault 
     if to > 0 && to < first { fail Fault { message: "to is before from" } }
     if first > lines.len() { return "(there are ${lines.len()} lines so far)" }
     let last = std.num.min(if to > 0 { to } else { first + 399 }, lines.len())
-    let wanted = std.text.lower(pattern)
-    let out = ""
-    for i in first - 1..last {
-        if !wanted.is_empty() && !std.text.lower(lines[i]).contains(wanted) { continue }
-        out.push("${i + 1}\t${clip(lines[i], 2000)}\n")
-        if out.len() > 25000 { last = i + 1; break }
-    }
+    let out = numbered(lines, pattern, first, mut last, 0, 25000)?
     "$out(lines $first to $last of ${lines.len()}${if last < lines.len() { "; from ${last + 1} reads on" } else { "" }})"
 }
 
@@ -589,10 +609,10 @@ pub fn sleep_tool(chat: str, call: Call) -> str needs { World } fails { Fault, s
     if until.is_empty() { "Slept ${(end - start) / 1000} seconds." } else { "It is $until now (${show_time(end)})." }
 }
 
-pub fn terminal_open(chat: str, workspace: str, project: Project, script: str, rows: u64, cols: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
+pub fn terminal_open(chat: str, folder: str, project: Project, script: str, devshell: bool, rows: u64, cols: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
     let what = if script.trim().is_empty() { "exec bash -i" } else { script.clone() }
     start_job(Job {
-        chat: chat.clone(), name: if script.trim().is_empty() { "bash" } else { one_line(script, 60) }, script: what, cwd: workspace.clone(), project: project.id.clone(), terminal: true,
+        chat: chat.clone(), name: if script.trim().is_empty() { "bash" } else { one_line(script, 60) }, script: what, cwd: folder.clone(), project: project.id.clone(), devshell, terminal: true,
         rows: std.num.clamp(rows, 5, 200), cols: std.num.clamp(cols, 20, 400),
     }, true)?
 }
@@ -633,7 +653,7 @@ test "a time to wake up is the next one after the call" {
 test "lines of an output by their numbers" {
     let text = "a\nb\nab\nd\n"
     assert line_range(text, "", 2, 3)? == "2\tb\n3\tab\n(lines 2 to 3 of 4; from 4 reads on)" && line_range(text, "", 0, 1)?.starts_with("1\ta\n(lines 1 to 1")
-    assert line_range(text, "B", 1, 0)? == "2\tb\n3\tab\n(lines 1 to 4 of 4)" && line_range(text, "", 9, 0)?.contains("4 lines so far") && (try line_range(text, "", 3, 2)).is_err() && line_range("", "", 1, 0)?.contains("0 lines")
+    assert line_range(text, "B$", 1, 0)? == "2\tb\n3\tab\n(lines 1 to 4 of 4)" && line_range(text, "", 9, 0)?.contains("4 lines so far") && (try line_range(text, "", 3, 2)).is_err() && line_range("", "", 1, 0)?.contains("0 lines")
 }
 
 test "keys" {

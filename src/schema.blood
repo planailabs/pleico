@@ -603,6 +603,11 @@ const TERMINALS: str = r#"
 CREATE TABLE terminals (name TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0) STRICT;
 "#
 
+const JOB_TIMES: str = r#"
+-- When a job ended; 0 for one that an older release looked after.
+ALTER TABLE jobs ADD COLUMN ended_at INTEGER NOT NULL DEFAULT 0;
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -633,6 +638,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 33, name: "far jobs", up: FAR_JOBS },
         sql.Migration { version: 34, name: "terminals", up: TERMINALS },
         sql.Migration { version: 35, name: "graph", up: GRAPH },
+        sql.Migration { version: 38, name: "job times", up: JOB_TIMES },
     ]
     // One that comes before what was applied already could never run, and the driver doesn't say so.
     if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'schema_migrations'")? > 0 {

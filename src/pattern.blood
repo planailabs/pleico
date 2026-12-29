@@ -1,0 +1,73 @@
+/// Regular expressions in lines of text: conversations, results and the output of jobs. Files and the
+/// memory are searched by ripgrep.
+///
+/// A pattern comes from a model or a page, and some are matched in the server's thread. So it is compiled
+/// for `regex.Matcher` with fixed budgets: that never goes back in the text, and a pattern that would
+/// need a large machine is refused.
+namespace pleico
+
+/// A pattern that fits in any case.
+fn pattern_of(text: str) -> regex.Matcher fails { Fault } {
+    regex.Matcher.compile("(?i)$text", regex.CompileOptions {}) catch { r => fail Fault { message: "the pattern can't be used: ${r.why}. It is a regular expression; a sign such as ( or [ that is meant as it is needs a \\ in front" } }
+}
+
+/// Whether a line has something that fits. One that ends as on Windows or in a terminal does so without its \r.
+fn fits_line(m: regex.Matcher, line: str) -> bool { regex.is_match(m, if line.ends_with("\r") { line[0..line.len() - 1] } else { line }) }
+
+/// Whether a pattern is only letters, digits and spaces of ASCII, so that a plain search finds at least as much.
+fn is_plain(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == ' ' || b == '_' || b == '-' || b == '/' || b == ':' || b == ',') { return false } }
+    true
+}
+
+/// The lines of a text from `first` to `last` (from 1), numbered. With a pattern only those that fit, with
+/// `context` lines around each, and -- where some are left out between. At most `room` bytes: then `last` says how far it got.
+fn numbered(lines: Vec<str>, pattern: str, first: u64, mut last: u64, context: u64, room: u64) -> str fails { Fault } {
+    let end = std.num.min(last, lines.len())
+    let out = ""
+    if pattern.is_empty() {
+        for i in std.num.max(first, 1)..end + 1 {
+            out.push("$i\t${clip(lines[i - 1], 2000)}\n")
+            if out.len() > room { last = i; return out }
+        }
+        return out
+    }
+    let m = pattern_of(pattern)?
+    // The last line that is written, and the last that belongs to the one that was found.
+    let done: u64 = 0
+    let until: u64 = 0
+    for i in std.num.max(first, 1)..end + 1 {
+        let hit = fits_line(m, lines[i - 1])
+        if hit {
+            let from = std.num.max(std.num.max(if i > context { i - context } else { 1 }, first), done + 1)
+            if context > 0 && done > 0 && from > done + 1 { out.push("--\n") }
+            for k in from..i { out.push("$k\t${clip(lines[k - 1], 2000)}\n") }
+            until = i + context
+        }
+        if hit || i <= until {
+            out.push("$i\t${clip(lines[i - 1], 2000)}\n")
+            done = i
+            if out.len() > room { last = i; return out }
+        }
+    }
+    out
+}
+
+test "patterns fit in any case, and say what is wrong with them" {
+    let m = pattern_of("error\\[E\\d+\\]$")?
+    assert fits_line(m, "an ERROR[E0308]") && fits_line(m, "Error[E1]\r") && !fits_line(m, "error[E1] x") && !fits_line(m, "error")
+    assert fits_line(pattern_of("ÄÖ|ü")?, "xäöx") && fits_line(pattern_of("^a|b$")?, "xB")
+    for bad in ["foo(", "[", "a{99999}", "(?=a)", "\\1", "((a{60}){60}){60}"] { assert (try pattern_of(bad)) is .Err(f) && f.message.contains("the pattern can't be used") }
+    // What takes a backtracking engine for ever.
+    let long = std.text.repeat("a", 200000)
+    for p in ["(a+)+$$x", "(a|aa)+$$x", "(.*)*x", "(\\w+\\s?)+!$"] { assert !fits_line(pattern_of(p)?, long) }
+    assert is_plain("line 12") && !is_plain("a.b") && !is_plain("ä")
+}
+
+test "lines that fit, with what is around them" {
+    let lines = "a\nb\nc\nd\ne\nf\ng\nb".split("\n")
+    let end: u64 = 100
+    assert numbered(lines, "", 2, mut end, 0, 1000)?.starts_with("2\tb\n3\tc\n") && numbered(lines, "^[bc]$", 1, mut end, 0, 1000)? == "2\tb\n3\tc\n8\tb\n"
+    assert numbered(lines, "a|c|g", 1, mut end, 1, 1000)? == "1\ta\n2\tb\n3\tc\n4\td\n--\n6\tf\n7\tg\n8\tb\n" && numbered(lines, "d", 4, mut end, 2, 1000)? == "4\td\n5\te\n6\tf\n"
+    assert end == 100 && numbered(lines, "", 1, mut end, 0, 5)? == "1\ta\n2\tb\n" && end == 2
+}

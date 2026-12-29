@@ -45,9 +45,9 @@ const DEEPEST: u64 = 4
 /// Makes a task. With a prompt it starts as soon as there is room; without, at its first message.
 pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     let ask = from_template(asked)?
-    // Persistent worktrees and machines are for the user to give out, not for a template.
+    // Not from a template: a task says itself which worktree or machine a subtask gets (`task_spawn`).
     if !parent.is_empty() {
-        ask.worktree = ""
+        ask.worktree = asked.worktree.clone()
         ask.machine = asked.machine.clone()
     }
     let config = read_config()?
@@ -67,8 +67,8 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
         if !ask.machine.is_empty() && ask.machine != w.machine { fail Fault { message: "the worktree ${w.name} is ${if w.machine.is_empty() { "not on another machine" } else { "on ${w.machine}" }}" } }
         ask.machine = w.machine.clone()
     }
-    let machine = if ask.machine.is_empty() && beside { meta_of(parent)?.machine } else { ask.machine.clone() }
-    let dir = if machine.is_empty() { folder_here(wanted)? } else if beside && machine == meta_of(parent)?.machine { ask.workspace.clone() } else {
+    let machine = if tree is .Some(w) { w.machine.clone() } else if ask.machine.is_empty() && beside { meta_of(parent)?.machine } else { ask.machine.clone() }
+    let dir = if machine.is_empty() { folder_here(wanted)? } else if tree.is_none() && beside && machine == meta_of(parent)?.machine { ask.workspace.clone() } else {
         let place = find_checkout(project.id, machine)?
         if tree is .Some(w) { w.path.clone() } else { place.folder.clone() }
     }
@@ -201,10 +201,11 @@ fn why_wait(id: str, meta: Meta, config: Config) -> str needs { World } fails { 
     if meta.held_until > now_ms() { return meta.queued.clone() }
     let project = read_project(meta.project) catch { Fault { .. } => return "", _ => ? }
     if project.daily_cost > 0.0 && cost_today(project.id)? >= project.daily_cost { return "the project's budget for today is used up" }
+    let alone = if worktree_taken(meta, id)? { "another task works alone in the worktree ${meta.worktree}" } else { "" }
     // A parent waits for its subtasks, so they must never wait for its place.
-    if !meta.parent.is_empty() { return "" }
+    if !meta.parent.is_empty() { return alone }
     if is_repair(meta.origin) && number_of(sql"SELECT count(*) AS value FROM tasks WHERE project = ${meta.project} AND id <> $id AND parent IS NULL AND (${in_turn()} OR (phase IN ('queued', 'starting') AND held_until <= ${now_ms()} AND origin NOT LIKE 'trigger-repair:%' AND origin NOT LIKE 'service:%'))")? > 0 { return "a repair waits until nothing else goes on in the project" }
-    if worktree_taken(meta, id)? { return "another task works alone in the worktree ${meta.worktree}" }
+    if !alone.is_empty() { return alone }
     let all = number_of(sql"SELECT count(*) AS value FROM tasks WHERE ${in_turn()} AND parent IS NULL")?.to_u64()
     let here = if meta.project.is_empty() { 0 } else { number_of(sql"SELECT count(*) AS value FROM tasks WHERE ${in_turn()} AND parent IS NULL AND project = ${meta.project}")?.to_u64() }
     if config.max_tasks > 0 && all >= config.max_tasks { return "${config.max_tasks} tasks are running" }
@@ -450,7 +451,7 @@ fn is_under(chat: str, top: str) -> bool needs { sql.Db } {
     false
 }
 
-fn describe(chat: str, m: Meta) -> str needs { World } { "$chat  ${state_of(m)}  ${m.title}${if m.project.is_empty() { "" } else { "  [${m.project}]" }}" }
+fn describe(chat: str, m: Meta) -> str needs { World } { "$chat  ${state_of(m)}${if state_of(m) == "queued" && !m.queued.is_empty() { " (${m.queued})" } else { "" }}  ${m.title}${if m.project.is_empty() { "" } else { "  [${m.project}]" }}" }
 
 /// Fails if a task may not have another subtask now.
 pub fn room_below(chat: str) needs { World } fails { Fault, std.sys.IoError } {
@@ -468,8 +469,12 @@ pub fn task_spawn(chat: str, input: str) -> str needs { World } fails { Fault, s
     if t.project.is_empty() { t.project = me.project.clone() }
     // Its workspace is not its own to choose: the project's folder, or this task's.
     t.workspace = me.workspace.clone()
-    // Persistent worktrees are for the user to give out.
-    t.worktree = ""
+    if !t.worktree.is_empty() {
+        if t.project != me.project { fail Fault { message: "a subtask can only get a persistent worktree of your own project" } }
+        let w = find_worktree(t.project, t.worktree)?
+        // Where this task works itself, the subtask works beside it, as any other does.
+        if w.path == me.workspace && w.machine == me.machine { t.worktree = "" }
+    }
     // Whoever only maps can't have others do more than that.
     if me.kind == MAP_KIND { t.kind = MAP_KIND.clone() }
     let id = create_task(t, "task", chat)?
@@ -483,7 +488,8 @@ pub fn task_spawn(chat: str, input: str) -> str needs { World } fails { Fault, s
 }
 
 pub fn task_wait(chat: str, id: str, timeout_s: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
-    if !is_id(id) || !is_under(id, chat) { fail Fault { message: "$id is not a subtask of this task" } }
+    if !is_id(id) || id == chat || !task_exists(id)? { fail Fault { message: "there is no other task called $id" } }
+    if is_under(chat, id) { fail Fault { message: "$id is above this task and gets its report, so it can't be waited for" } }
     let end = now_ms() + std.num.clamp(timeout_s, 1, 86400) * 1000
     while now_ms() < end {
         let m = meta_of(id)?
@@ -491,26 +497,30 @@ pub fn task_wait(chat: str, id: str, timeout_s: u64) -> str needs { World } fail
         if !one_of(state, ["running", "waiting", "queued"]) {
             // Its report is here now, so it needn't come as a message as well.
             for x in read_inbox(chat)? { if x.1.from == "task:$id" { drop_message(x.0)? } }
-            return "${describe(id, m)}\n\n${mask_for(id, m.report)?}"
+            return mask_for(id, "${describe(id, m)}\n\n${m.report}")?
         }
         // The user's messages shouldn't have to wait for a subtask.
-        if user_wrote(chat)? { return "Stopped waiting, because the user wrote. ${describe(id, m)}" }
+        if user_wrote(chat)? { return mask_for(id, "Stopped waiting, because the user wrote. ${describe(id, m)}")? }
         std.sys.Clock.sleep(std.time.millis(400))
     }
-    "Still at work after $timeout_s seconds: ${describe(id, meta_of(id)?)}"
+    mask_for(id, "Still at work after $timeout_s seconds: ${describe(id, meta_of(id)?)}")?
 }
 
-pub fn task_list(chat: str, all: bool) -> str needs { World } fails { Fault, std.sys.IoError } {
-    let project = meta_of(chat)?.project
+const TASKS_LISTED: u64 = 100
+
+pub fn task_list(chat: str, input: str, rules: Vec<Rule>) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let scope = list_scope(chat, input)?
+    let which = if scope.everywhere { sql"1 = 1" } else if !scope.task.is_empty() { sql"parent = $chat" } else { sql"project = ${scope.project}" }
+    let found = tasks_where(if arg_bool(input, "unfinished", false)? { sql"$which AND ${unfinished()}" } else { which })?
+    if scope.everywhere { found.retain({ t => !kept_out(rules, "task_list", t.1.project) }) }
     let out = ""
-    let found = tasks_where(if all { sql"project = $project" } else { sql"parent = $chat" })?
-    for i in 0..std.num.min(found.len(), 100) { out.push("${describe(found[i].0, found[i].1)}\n") }
+    for i in 0..std.num.min(found.len(), TASKS_LISTED) { out.push("${mask_for(found[i].0, describe(found[i].0, found[i].1))?}\n") }
+    if found.len() > TASKS_LISTED { out.push("(${found.len() - TASKS_LISTED} older ones)\n") }
     if out.is_empty() { "No tasks." } else { out }
 }
 
 pub fn task_message(chat: str, to: str, text: str) needs { World } fails { Fault, std.sys.IoError } {
     if !is_id(to) || to == chat || !task_exists(to)? { fail Fault { message: "there is no other task called $to" } }
-    if meta_of(to)?.project != meta_of(chat)?.project && !is_under(to, chat) { fail Fault { message: "$to belongs to another project" } }
     post_message(to, text, "task:$chat")?
 }
 
@@ -553,35 +563,62 @@ fn history_scope(chat: str, input: str) -> HistoryScope needs { sql.Db } fails {
     if all || !project.is_empty() { HistoryScope { project: own } } else { HistoryScope { task: chat.clone() } }
 }
 
+/// Whose tasks task_list is asked for; `task`: only the ones below this.
+fn list_scope(chat: str, input: str) -> HistoryScope needs { sql.Db } fails { Fault, std.sys.IoError } {
+    let project = opt_arg(input, "project")? ?? ""
+    let own = meta_of(chat)?.project
+    if project == "all" { return HistoryScope { everywhere: true, abroad: "project:*" } }
+    if !project.is_empty() && project != own { return HistoryScope { project: read_project(project)?.id, abroad: "project:$project" } }
+    if arg_bool(input, "all", false)? || !project.is_empty() { HistoryScope { project: own } } else { HistoryScope { task: chat.clone() } }
+}
+
+/// The other project that a call would read of or write to: `project:ID`, or `project:*` for all.
+/// Empty if it stays in the task's own, or with its subtasks. None: the tool has nothing to do with that.
+fn abroad_of(chat: str, call: Call) -> Option<str> needs { sql.Db } fails { Fault, std.sys.IoError } {
+    match call.name {
+        "search_history" => .Some(history_scope(chat, call.input)?.abroad),
+        "task_list" => .Some(list_scope(chat, call.input)?.abroad),
+        "task_message" | "task_wait" => {
+            let id = arg_str(call.input, "task")?
+            if !is_id(id) || !task_exists(id)? { fail Fault { message: "there is no other task called $id" } }
+            let theirs = meta_of(id)?.project
+            .Some(if theirs == meta_of(chat)?.project || is_under(id, chat) { "" } else { "project:$theirs" })
+        }
+        _ => .None,
+    }
+}
+
+/// Whether a rule keeps a tool from a project by its target. What goes through all of them has to leave it out.
+fn kept_out(rules: Vec<Rule>, tool: str, project: str) -> bool { first_fit(rules, tool, "", "project:$project") is .Some(r) && !r.target.is_empty() && one_of(r.action, ["ask", "deny"]) }
+
 const HITS_A_PAGE: u64 = 50
 const HITS_A_TASK: u64 = 5
 const TASKS_A_PAGE: u64 = 20
 
-/// The lines of a task's conversation that contain `wanted`, which is in lower case.
-fn hits_in(task: str, hidden: Vec<str>, wanted: str) -> Vec<str> needs { sql.Db } fails { std.sys.IoError } {
-    // SQLite only knows the case of ASCII letters, so other words have to be looked for here alone.
-    let ascii = true
-    for i in 0..wanted.len() { if wanted.byte(i) >= 128 { ascii = false } }
-    let likely = if ascii { sql"instr(lower(text), $wanted) > 0" } else { sql"1 = 1" }
+/// The lines of a task's conversation that fit a pattern, `m`.
+fn hits_in(task: str, hidden: Vec<str>, pattern: str, m: regex.Matcher) -> Vec<str> needs { sql.Db } fails { std.sys.IoError } {
+    // A plain word SQLite can look for itself, so that not all texts have to be read.
+    let likely = if is_plain(pattern) { sql"instr(lower(text), ${std.text.lower(pattern)}) > 0" } else { sql"1 = 1" }
     let out: Vec<str> = []
     // What secret_get gave is there as it was, and the secret may have been replaced since, so that nothing would hide it.
     for h in rows<Hit>(sql"SELECT task, kind, text FROM events WHERE task = $task AND kind IN ('user', 'assistant', 'tool_result', 'compact') AND name <> 'secret_get' AND $likely ORDER BY id")? {
         // Before it is cut into lines, and looked through: a search must not tell what is hidden either.
-        for line in mask_texts(hidden, h.text).lines() { if std.text.lower(line).contains(wanted) { out.push("  ${h.kind}: ${clip(line, 300)}\n") } }
+        for line in mask_texts(hidden, h.text).lines() { if fits_line(m, line) { out.push("  ${h.kind}: ${clip(line, 300)}\n") } }
     }
     out
 }
 
 /// Searches conversations: this task's or another's, all of a project's, or all there are.
 pub fn search_history(chat: str, input: str, rules: Vec<Rule>) -> str needs { World } fails { Fault, std.sys.IoError } {
-    let wanted = std.text.lower(arg_str(input, "pattern")?.trim())
-    if wanted.is_empty() { fail Fault { message: "the pattern is empty" } }
+    let pattern = arg_str(input, "pattern")?.trim().clone()
+    if pattern.is_empty() { fail Fault { message: "the pattern is empty" } }
+    let wanted = pattern_of(pattern)?
     let page = std.num.max(arg_u64(input, "page", 1)?, 1)
     let scope = history_scope(chat, input)?
     if !scope.task.is_empty() {
         let m = meta_of(scope.task)?
         let hidden = hidden_texts(m.project)?
-        let hits = hits_in(scope.task, hidden, wanted)?
+        let hits = hits_in(scope.task, hidden, pattern, wanted)?
         if hits.is_empty() { return "Nothing found." }
         let pages = (hits.len() + HITS_A_PAGE - 1) / HITS_A_PAGE
         if page > pages { fail Fault { message: "there are only $pages pages" } }
@@ -598,7 +635,7 @@ pub fn search_history(chat: str, input: str, rules: Vec<Rule>) -> str needs { Wo
     for t in tasks_where(if scope.everywhere { sql"1 = 1" } else { sql"project = ${scope.project}" })? {
         let p = t.1.project
         // A search of all of them must not reach what a rule keeps from a search of that one.
-        if scope.everywhere && first_fit(rules, "search_history", "", "project:$p") is .Some(r) && !r.target.is_empty() && one_of(r.action, ["ask", "deny"]) {
+        if scope.everywhere && kept_out(rules, "search_history", p) {
             if !left_out.contains(p) { left_out.push(p.clone()) }
             continue
         }
@@ -606,7 +643,7 @@ pub fn search_history(chat: str, input: str, rules: Vec<Rule>) -> str needs { Wo
             hidden = hidden_texts(p)?
             of = p.clone()
         }
-        let hits = hits_in(t.0, hidden, wanted)?
+        let hits = hits_in(t.0, hidden, pattern, wanted)?
         if hits.is_empty() { continue }
         found += 1
         if found <= (page - 1) * TASKS_A_PAGE { continue }

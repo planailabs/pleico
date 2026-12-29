@@ -141,7 +141,7 @@ fn always_allow(chat: str, request: str) needs { World } fails { Fault, std.sys.
     // The server must not wait for a machine to say where a path leads.
     if !meta.machine.is_empty() && script.is_empty() { fail Fault { message: "on another machine only commands can be allowed for good; allow this once instead" } }
     let rules = rules_for_always(if script.is_empty() { call.name.clone() } else { "shell" }, script, target_of(chat, meta.workspace, all_tools(project.id)?, call))
-    if rules.is_empty() || call.name == "worktree_drop" || (try arg_str(call.input, "stdin")) is .Ok(_) || !only_a_person(meta.workspace, call).is_empty() || !other_project(project, call)?.is_empty() { fail Fault { message: "no rule can say exactly this; allow it once instead" } }
+    if rules.is_empty() || call.name == "worktree_drop" || (try arg_str(call.input, "stdin")) is .Ok(_) || !only_a_person(meta.workspace, call).is_empty() || !other_project(chat, project, call)?.is_empty() { fail Fault { message: "no rule can say exactly this; allow it once instead" } }
     for r in project.rules { rules.push(r.clone()) }
     project.rules = rules
     save_project(move project)?

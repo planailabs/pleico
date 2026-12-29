@@ -225,3 +225,16 @@ test("cron entries and triggers start tasks there, their scripts run here, and a
   s.serverDb("UPDATE crons SET next_run = 1 WHERE id = ?", id);
   await wait("the problem", async () => /has no folder for the project p/.test((await p()).crons.find((c) => c.id === id).problem));
 });
+
+test("a long result is kept there and read from there, and the memory in the repository is the server's", async () => {
+  const id = (b) => /read_result with id (\S+) has/.exec(JSON.stringify(b.messages))[1];
+  const s = await laptop((b, n) => [["shell", { script: "seq 20000" }], () => ["read_result", { id: id(b), pattern: "^1234$", context: 1 }], ["read_result", { id: "r1-aa" }], ["memory_read", { scope: "project" }]].map((x) => (typeof x === "function" ? n === 1 && x() : x))[n] ?? "ok", { project: { memory: "repo" } });
+  mkdirSync(path.join(s.workspace, ".pleico/memory"), { recursive: true });
+  writeFileSync(path.join(s.workspace, ".pleico/memory/INDEX.md"), "# Memory\nKEPT ON THE SERVER");
+  await s.login(); await s.serve();
+  await s.ends(await s.task("go"));
+  assert.equal(s.results[2], "1233\t1233\n1234\t1234\n1235\t1235\n");
+  assert.match(s.results[3], /there is no kept result r1-aa/);
+  assert.match(s.results[4], /KEPT ON THE SERVER/);
+  assert.ok(told(s.asked[0]).includes("KEPT ON THE SERVER"));
+});

@@ -15,5 +15,6 @@ Package {
         Dep { name: "pty", allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "regex", source: .Blood }
     ]
 }

@@ -65,14 +65,16 @@ fn folders_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// The markdown files under a folder, by path relative to it.
-pub fn markdown_under(dir: str, inside: str, depth: u64) -> Vec<str> needs { std.sys.Fs } {
+pub fn markdown_under(dir: str, inside: str, depth: u64) -> Vec<str> needs { std.sys.Fs } { files_under(dir, inside, depth, true) }
+
+fn files_under(dir: str, inside: str, depth: u64, markdown: bool) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     if depth > 8 { return out }
     for e in std.sys.Fs.list(std.path.join(dir, inside)) catch { _ => return out } {
         let path = if inside.is_empty() { e.name.clone() } else { "$inside/${e.name}" }
         if e.name.starts_with(".") { continue }
-        if e.kind is .Dir { for f in markdown_under(dir, path, depth + 1) { out.push(f.clone()) } }
-        if e.kind is .File && (e.name.ends_with(".md") || e.name.ends_with(".mdc")) { out.push(path) }
+        if e.kind is .Dir && e.name != "node_modules" { for f in files_under(dir, path, depth + 1, markdown) { out.push(f.clone()) } }
+        if e.kind is .File && (!markdown || e.name.ends_with(".md") || e.name.ends_with(".mdc")) { out.push(path) }
     }
     out.sort()
     out
@@ -113,7 +115,10 @@ fn skill_at(dir: str) -> Option<Skill> needs { std.sys.Fs } {
     if text.is_empty() { return .None }
     let front = read_front(text)
     let name = if front.text("name").is_empty() { std.path.file_name(dir) ?? dir } else { front.text("name") }
-    .Some(Skill { name, description: front.text("description"), dir: dir.clone() })
+    let description = front.text("description")
+    // Else its first line that isn't a heading.
+    if description.is_empty() { for l in front.body.lines() { if !l.trim().is_empty() && !l.starts_with("#") { description = one_line(l, 200); break } } }
+    .Some(Skill { name, description, dir: dir.clone() })
 }
 
 fn skills_in(place: str) -> Vec<Skill> needs { std.sys.Fs } {
@@ -132,12 +137,15 @@ pub fn find_skills(workspace: str, project: Project) -> Vec<Skill> needs { std.s
     out
 }
 
+/// So many of a skill's files are named.
+const SKILL_FILES: u64 = 200
+
 pub fn load_skill(workspace: str, project: Project, name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
     let s = find_skills(workspace, project).find({ s => s.name == name }) ?? fail Fault { message: "there is no skill called $name" }
     let out = "Skill $name, in ${s.dir}\n\n${read_front(read_or_empty(std.path.join(s.dir, "SKILL.md"))).body}\n"
-    let files = markdown_under(s.dir, "", 0)
+    let files = files_under(s.dir, "", 0, false)
     files.retain({ f => f != "SKILL.md" })
-    if !files.is_empty() { out.push("\nOther documents in its folder: ${std.text.join(files, ", ")}\n") }
+    if !files.is_empty() { out.push("\nOther files in its folder: ${std.text.join(files.slice(0, std.num.min(files.len(), SKILL_FILES)), ", ")}${if files.len() > SKILL_FILES { " and ${files.len() - SKILL_FILES} more" } else { "" }}\n") }
     out
 }
 
@@ -162,7 +170,7 @@ fn rules_in(place: str) -> Vec<AgentRule> needs { std.sys.Fs } {
 
 pub fn find_agent_rules(workspace: str, project: Project) -> Vec<AgentRule> needs { std.sys.Fs, std.sys.Env } {
     let places: Vec<str> = [std.path.join(workspace, ".agents/rules"), std.path.join(workspace, ".agent/rules")]
-    if !project.folder.is_empty() && project.folder != workspace { places.push(std.path.join(project.folder, ".agents/rules")) }
+    if !project.folder.is_empty() && project.folder != workspace { for d in [".agents/rules", ".agent/rules"] { places.push(std.path.join(project.folder, d)) } }
     places.push(std.path.join(home(), ".agents/rules"))
     places.push(std.path.join(data_dir(), "rules"))
     let all: Vec<AgentRule> = []
@@ -335,19 +343,27 @@ fn parts_for(chat: str, events: Vec<Event>, workspace: str, project: Project) ->
     out
 }
 
+/// The AGENTS.md of a folder below the workspace (`a/b/`). A worktree that has none, as when git doesn't track
+/// it, gets that of the project's folder.
+fn instructions_in(workspace: str, project: Project, below: str) -> str needs { std.sys.Fs } {
+    let own = "$workspace/${below}AGENTS.md"
+    let theirs = "${project.folder}/${below}AGENTS.md"
+    if project.folder.is_empty() || exists(own) || !exists(theirs) { own } else { theirs }
+}
+
 /// What the folder of a task says: its instructions, rules and skills.
 fn folder_parts(events: Vec<Event>, workspace: str, project: Project, scratch: str) -> Vec<Part> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<Part> = []
     if !scratch.is_empty() { out.push(Part { name: "Where you work", text: "Your working folder is $workspace. Temporary scripts and output go into $scratch, not into the working folder." }) }
     // Instruction files, the nearest last, so that it has the last word.
-    let files: Vec<str> = [std.path.join(home(), ".agents/AGENTS.md"), std.path.join(data_dir(), "AGENTS.md"), std.path.join(workspace, "AGENTS.md")]
+    let files: Vec<str> = [std.path.join(home(), ".agents/AGENTS.md"), std.path.join(data_dir(), "AGENTS.md"), instructions_in(workspace, project, "")]
     let touched = touched_paths(events, workspace)
     for path in touched {
         let parts = path.split("/")
-        let dir = workspace.clone()
+        let dir = ""
         for i in 0..parts.len() - 1 {
-            dir = "$dir/${parts[i]}"
-            let file = "$dir/AGENTS.md"
+            dir = "$dir${parts[i]}/"
+            let file = instructions_in(workspace, project, dir)
             if !files.contains(file) { files.push(file) }
         }
     }

@@ -167,11 +167,15 @@ fn tree_op(project: Project, chat: str, op: str, a: TreeAsk, call: str) -> TreeS
     r
 }
 
-/// Makes a task's own worktree, on a new branch from the one its folder is on.
+/// Makes a task's own worktree, on a new branch from the one that is asked for or that its folder is on.
 fn start_tree(project: Project, chat: str, a: TreeAsk) -> Tree needs { World } fails { std.sys.IoError, Fault } {
     let from_dir = a.tree.path
     let repo = top_of(from_dir)?
-    let from = branch_of(from_dir)?
+    let from = a.tree.base.clone()
+    if from.is_empty() { from = branch_of(from_dir)? } else {
+        check_ref(from)?
+        if !is_branch(repo, from)? { fail Fault { message: "there is no branch $from to start from and go back into" } }
+    }
     let name = if a.name.is_empty() { "pleico/${slug(a.title)}-${chat[chat.len() - 6..chat.len()]}" } else { a.name.clone() }
     check_ref(name)?
     let path = worktree_place(project, chat)?

@@ -28,6 +28,17 @@ test("what a task must not do", { concurrency: true }, async (t) => {
       assert.equal((await s.get("/api/chats")).filter((c) => c.project === "q").length, 0);
     }),
 
+    t.test("work on another machine without asking, by a worktree that is there", async () => {
+      const s = await setup((b) => (told(b).includes("PARENT") ? plan(use("task_spawn", { title: "x", prompt: "y", worktree: "far" }))(b) : anthropic({ text: "END" })), { default_action: "allow" });
+      s.db("INSERT INTO machines (name, token, added) VALUES ('laptop', 'x', 1)");
+      s.db("INSERT INTO worktrees (project, name, path, branch, base, created, machine) VALUES ('p', 'far', '/far', 'f', 'main', 1, 'laptop')");
+      const id = await s.task("PARENT"), e = await asked(s, id);
+      assert.match(e.text, /another machine of yours, laptop/);
+      await deny(s, id, e);
+      await s.ends(id);
+      assert.equal((await s.get("/api/chats")).filter((c) => c.parent === id).length, 0);
+    }),
+
     t.test("reach the state folder, however it is spelled", async () => {
       const calls = [
         use("read_file", { path: "../state/run/../secret.key" }), use("write_file", { path: "../state/skills/z/SKILL.md", content: "x" }), use("shell", { script: 'cp -r "$HOME/state" "$HOME/copy"' }),
@@ -305,8 +316,48 @@ test("what a task must not do", { concurrency: true }, async (t) => {
       assert.ok(!JSON.stringify(s.db("SELECT text FROM events WHERE task = ?", id)).includes("4711-hush"));
     }),
 
+    t.test("look at, wait for or write to another project's tasks unasked", async () => {
+      const at = {};
+      const s = await setup((b) => (told(b).includes("LOOK") ? plan(
+        use("task_list", { project: "q" }), use("task_wait", { task: at.busy, timeout_s: 1 }), use("task_message", { task: at.busy, text: "hello there" }), use("task_wait", { task: at.over }), use("task_message", { task: at.over, text: "begin again" }),
+        use("task_list", { all: true }), use("task_wait", { task: at.ours }), use("task_list", { unfinished: true, all: true }), use("task_message", { task: at.ours, text: "ours" }), use("task_list", { project: "nobody" }), use("task_wait", { task: "c1-ab" }),
+      )(b) : told(b).includes("BUSY") ? use("ask", { question: "?" }) : anthropic({ text: `END ${told(b).includes("SECRET") ? "hush-4711-hush" : ""}` })));
+      mkdirSync(path.join(s.root, "q"));
+      await s.post("/api/projects", { id: "q", folder: path.join(s.root, "q") });
+      await s.post("/api/secrets", { project: "q", name: "TOKEN", value: "hush-4711-hush" });
+      const theirs = async (prompt) => (await s.post("/api/chats", { project: "q", prompt })).id;
+      at.busy = await theirs("BUSY one"); at.over = await theirs("SECRET hush-4711-hush"); at.ours = await s.task("OURS");
+      await s.ends(at.over); await s.ends(at.ours); await s.ends(at.busy, "waiting");
+      const id = await s.task("LOOK");
+      // What is over would begin to work again, with the rights of its project, so that takes the user.
+      const e = await asked(s, id);
+      assert.deepEqual([e.name, /starts work in another project, q/.test(e.text)], ["task_message", true]);
+      assert.equal(reviews(s).length, 4);
+      for (const [i, name] of ["task_list", "task_wait", "task_message", "task_wait"].entries()) assert.ok(reviews(s)[i].includes(`<tool_call name="${name}">`));
+      await deny(s, id, e);
+      await s.ends(id);
+      assert.equal(reviews(s).length, 4);
+      const r = await s.results(id);
+      assert.ok(r[0].includes(at.busy) && r[0].includes("SECRET ***") && !r[0].includes(at.ours));
+      assert.match(r[1], /Still at work after 1 seconds: .*waiting {2}BUSY one/);
+      assert.match(r[3], /END \*\*\*/);
+      assert.ok((await s.state(at.busy)).messages.some((m) => m.text === "hello there" && m.from === `task:${id}`));
+      assert.ok(r[5].includes(at.ours) && !r[5].includes(at.busy));
+      assert.match(r[6], /done {2}OURS[^]*END/);
+      assert.ok(!r[7].includes(at.ours) && r[7].includes(id));
+      assert.equal(r[8], "sent");
+      assert.match(r[9], /no project called nobody/);
+      assert.match(r[10], /no other task called c1-ab/);
+      // The rules decide first, by the project, and all of them leaves out what they keep.
+      await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", default_action: "allow", rules: [{ action: "deny", target: "project:q" }] });
+      const ruled = await s.task("LOOK again");
+      await s.ends(ruled);
+      const x = await s.results(ruled);
+      for (const i of [0, 1, 2, 3, 4]) assert.match(x[i], /A rule of this project denies it/);
+    }),
+
     t.test("search all projects for what a rule keeps from it in one", async () => {
-      const s = await setup((b) => (told(b).includes("LOOK") ? plan(use("search_history", { pattern: "zebra", project: "q" }), use("search_history", { pattern: "zebra", project: "all" }))(b) : anthropic({ text: "ok" })), { default_action: "allow", rules: [{ action: "deny", target: "project:q" }] });
+      const s = await setup((b) => (told(b).includes("LOOK") ? plan(use("search_history", { pattern: "zebra", project: "q" }), use("search_history", { pattern: "zebra", project: "all" }), use("task_list", { project: "all" }))(b) : anthropic({ text: "ok" })), { default_action: "allow", rules: [{ action: "deny", target: "project:q" }] });
       mkdirSync(path.join(s.root, "q"));
       await s.post("/api/projects", { id: "q", folder: path.join(s.root, "q") });
       await s.ends((await s.post("/api/chats", { project: "q", prompt: "a zebra" })).id);
@@ -315,6 +366,7 @@ test("what a task must not do", { concurrency: true }, async (t) => {
       const r = await s.results(id);
       assert.match(r[0], /A rule of this project denies it/);
       assert.match(r[1], /^Nothing found\.\n\[left out by a rule: q\]$/);
+      assert.ok(r[2].includes(id) && !r[2].includes("zebra"));
     }),
   ]);
 });

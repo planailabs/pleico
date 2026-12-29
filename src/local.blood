@@ -256,7 +256,7 @@ fn do_call(c: WaitingCall) -> (bool, str) needs { World } fails { Fault, std.sys
         }
         "tool" => {
             let t = std.json.decode<ToolThere>(c.input) catch { _ => fail unread }
-            if !runs_there(t.call.name) { fail Fault { message: "Refused by the machine: ${t.call.name} isn't a tool for machines." } }
+            if !runs_there(t.call.name) && t.call.name != "read_result" { fail Fault { message: "Refused by the machine: ${t.call.name} isn't a tool for machines." } }
             let far = beyond_limits(limits, c.task, project, t.workspace, t.call)
             if !far.is_empty() { fail Fault { message: "Refused by the machine: $far." } }
             if job_of_call(c.task, t.call.id)? is .Some(j) { return await_job(c.task, j.id, project, std.num.clamp(arg_u64(t.call.input, "timeout_s", 600) ?? 600, 1, 86400))? }
