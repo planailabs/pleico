@@ -636,7 +636,6 @@ pub fn write_graph_types(project: str, by: str, v: std.json.Value) -> i64 needs 
 pub fn undo_graph(project: str, by: str, write: i64, change_id: i64) -> GraphWrite needs { World } fails { std.sys.IoError, Fault } {
     sql.tx_write({ mut tx =>
         let _ = tx
-        // The last first, so that the oldest is what stays if something is there twice.
         let list = rows<GraphChange>(sql"SELECT c.id, c.write, c.what, c.key, c.was, w.made_by, w.about, w.at FROM graph_changes c JOIN graph_writes w ON w.id = c.write WHERE c.project = $project AND ${if change_id > 0 { sql"c.id = $change_id" } else { sql"c.write = $write" }} ORDER BY c.id")?
         if list.is_empty() { fail Fault { message: "there is no such change in this map" } }
         let p = Problems {}
