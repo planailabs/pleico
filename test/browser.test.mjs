@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { sleep, fakeProvider, anthropic, verdict, isReview, start, startService } from "./helpers.mjs";
-import { endpoint, open, skip } from "./cdp.mjs";
+import { endpoint, open, shot, skip } from "./cdp.mjs";
 import { fakeMcp } from "../claude-service/fakes.mjs";
 
 test("the page", { concurrency: true, skip }, async (t) => {
@@ -338,6 +338,21 @@ test("the page", { concurrency: true, skip }, async (t) => {
       assert.ok(webSocketDebuggerUrl);
       await page.see("2 tools: echo.item, fail");
       assert.equal(new URL(oauth.log.registrations[0].redirect_uris[0]).origin, s.base);
+      // Changed: what is kept stays, but not for another address.
+      await page.js(`document.querySelector('[aria-label="Edit tokens"]').click()`);
+      await page.see("Edit tokens");
+      assert.deepEqual(await page.js(`((f) => [f.name.value, f.name.readOnly, f.url.value, f.token.value, f.token.placeholder])(document.querySelector("#mcp-form").elements)`), ["tokens", true, bearer.url, "", "Stored. Empty: as it is"]);
+      await shot(page, "mcp");
+      await page.type("#mcp-form [name=url]", oauth.url);
+      await page.click("Save");
+      await page.see("Enter the token. The old one is only for the old address.");
+      await page.type("#mcp-form [name=url]", bearer.url);
+      await page.type("#mcp-form [name=token]", "sesame");
+      await page.type("#mcp-form [name=description]", "Echoes");
+      await page.click("Save");
+      await page.see("For every project · Echoes");
+      await page.see("Add a server");
+      await page.until("its tools", `[...document.querySelectorAll("#servers .server")].find((x) => x.innerText.includes("tokens")).innerText.includes("2 tools")`);
       await page.sure("Remove tokens");
       await page.until("the server to go", `!document.getElementById("servers").innerText.includes("tokens")`);
       page.close();

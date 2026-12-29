@@ -481,6 +481,12 @@ test("MCP servers, through the Node service", async () => {
   assert.match((await server("local")).command, /--project of its own$/);
   assert.match(await s.ok(["mcp", "list", "--project", "p"]), /token {2}http.* {2}2 tools {2}\[p\]/);
 
+  // Changed, it keeps the token that nobody types, but only for its address.
+  await s.ok(["mcp", "add", "token", "--replace", "--url", remote.bearer.url, "--bearer", "--description", "Mine", "--project", "p"], "\n");
+  assert.deepEqual([(await server("token")).description, (await server("token")).phase], ["Mine", "ready"]);
+  await s.no(["mcp", "add", "token", "--replace", "--url", remote.none.url, "--bearer"], /only for the old address/, 1, "\n");
+  await s.no(["mcp", "add", "nobody", "--replace", "--url", remote.none.url], /no MCP server called nobody/);
+
   // The page to open comes at once; the command ends when the user is back.
   const signIn = async (...args) => {
     const p = spawn(process.env.PLEICO_BIN, ["mcp", ...args], { env: s.env, stdio: ["ignore", "pipe", "pipe"] });

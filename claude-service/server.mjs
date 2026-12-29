@@ -171,6 +171,7 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
   const mcpRoutes = {
     "/mcp/list": () => mcp.list(),
     "/mcp/add": (b) => mcp.start.add(b),
+    "/mcp/change": (b) => mcp.start.change(b),
     "/mcp/remove": (b) => mcp.remove(b.name),
     "/mcp/refresh": (b) => mcp.start.refresh(b.name),
     "/mcp/sign-in": (b) => mcp.start.signIn(b.name, b.redirect),

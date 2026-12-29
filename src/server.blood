@@ -58,6 +58,9 @@ fn body<T: std.Json>(req: http.Request) -> T fails { Fault } {
     project: str = "", description: str = "", scopes: str = "", header: str = "", header_value: str = "", command: str = "", args: Vec<str> = [], env: Vec<Variable> = [],
     /// auto, always or needed
     offer: str = "auto",
+    /// It is there already and gets these settings. A token, client_secret or value of `env` that is left out
+    /// stays, unless the address or the program is another one; keep_env names such variables.
+    change: bool = false, keep_env: Vec<str> = [],
 }
 @derive(std.Json, std.JsonSchema) struct ServerAction { name: str, action: str, origin: str, offer: str = "" }
 
@@ -67,10 +70,10 @@ pub fn redirect_for(origin: str, host: str) -> str fails { Fault } {
     "$origin/oauth/callback"
 }
 
-/// Adds an MCP server. `redirect` is where a sign-in sends the browser.
+/// Adds an MCP server, or changes one. `redirect` is where a sign-in sends the browser.
 pub fn add_server(s: NewServer, redirect: str) needs { World } fails { Fault, std.sys.IoError } {
     check_offer(s.offer)?
-    let _ = service_ask("/mcp/add", "{\"name\":${js(s.name)},\"url\":${js(s.url)},\"auth\":${js(s.auth)},\"token\":${js(s.token)},\"clientId\":${js(s.client_id)},\"clientSecret\":${js(s.client_secret)},\"project\":${js(s.project)},\"description\":${js(s.description)},\"scopes\":${js(s.scopes)},\"header\":${js(s.header)},\"headerValue\":${js(s.header_value)},\"command\":${js(s.command)},\"args\":${std.json.encode(s.args)},\"env\":${std.json.encode(s.env)},\"offer\":${js(s.offer)},\"redirect\":${js(redirect)}}")?
+    let _ = service_ask(if s.change { "/mcp/change" } else { "/mcp/add" }, "{\"name\":${js(s.name)},\"url\":${js(s.url)},\"auth\":${js(s.auth)},\"token\":${js(s.token)},\"clientId\":${js(s.client_id)},\"clientSecret\":${js(s.client_secret)},\"project\":${js(s.project)},\"description\":${js(s.description)},\"scopes\":${js(s.scopes)},\"header\":${js(s.header)},\"headerValue\":${js(s.header_value)},\"command\":${js(s.command)},\"args\":${std.json.encode(s.args)},\"env\":${std.json.encode(s.env)},\"keepEnv\":${std.json.encode(s.keep_env)},\"offer\":${js(s.offer)},\"redirect\":${js(redirect)}}")?
 }
 
 fn check_offer(offer: str) fails { Fault } { if !one_of(offer, ["auto", "always", "needed"]) { fail Fault { message: "tools are offered auto, always or needed" } } }

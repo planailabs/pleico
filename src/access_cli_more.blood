@@ -61,6 +61,7 @@ struct McpAdd {
     @cli.Command(help: "A variable for the program, as NAME=VALUE; $$NAME in the value takes a secret. May be repeated") env: Vec<str>,
     @cli.Command(help: "What it is for; tasks are told") description: Option<str>,
     @cli.Command(help: "Only for this project's tasks") project: Option<str>,
+    @cli.Command(help: "Change the one with this name to all of this. An empty token or client secret leaves the one it has, if its address stays the same") replace: bool,
     @cli.Command(positional: true, trailing_var_arg: true, help: "After --: a program to run here instead, with its arguments") command: Vec<str>,
 }
 
@@ -152,7 +153,8 @@ fn mcp_add(a: McpAdd) -> u8 needs { World, std.sys.Tty } fails { std.sys.IoError
     let project = read_project(a.project.clone() ?? "")?.id
     let s = NewServer {
         name: a.name.clone(), url: a.url.clone() ?? "", auth: if local { "command" } else if a.bearer { "bearer" } else if a.oauth { "oauth" } else if a.header.is_some() { "header" } else { "none" },
-        client_id: a.client_id.clone() ?? "", scopes: a.scopes.clone() ?? "", project, description: a.description.clone() ?? "",
+        client_id: a.client_id.clone() ?? "", scopes: a.scopes.clone() ?? "", project, description: a.description.clone() ?? "", change: a.replace,
+        offer: if a.replace { event_text(mcp_server(a.name)?, "offer") } else { "auto" },
     }
     if a.header is .Some(h) {
         let at = h.find(":") catch { _ => fail Fault { message: "a header is NAME: VALUE, such as \"X-Api-Key: $$MY_KEY\"" } }

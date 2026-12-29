@@ -62,7 +62,7 @@ fn page_tools() -> Vec<PageTool> {
         PageTool { route: 10, name: "config_save", about: "Replace that configuration as a whole. Start from what config_get has.", input: input_of<Config>() },
         PageTool { route: 16, name: "key_set", about: "Keep a provider's API key; an empty one forgets it.", input: input_of<NewKey>() },
         PageTool { route: 12, name: "mcp_list", about: "The MCP servers that tasks can use.", reads: true },
-        PageTool { route: 13, name: "mcp_add", about: "Add an MCP server: auth is none, bearer, oauth, header or command.", input: input_of<NewServer>() },
+        PageTool { route: 13, name: "mcp_add", about: "Add an MCP server: auth is none, bearer, oauth, header or command. With change, one that is there gets these settings, all of them; a token, client_secret or variable (keep_env) that is left out stays while its address does.", input: input_of<NewServer>() },
         PageTool { route: 14, name: "mcp_action", about: "Do something with an MCP server: refresh, sign-in, enable, disable, remove, or offer with when tasks see its tools: always, needed (they look for them) or auto.", input: input_of<ServerAction>() },
         PageTool { route: 70, name: "worktree_list", about: "A project's persistent worktrees, and those of git it could adopt.", input: input_of<WorktreeAction>(), reads: true },
         PageTool { route: 76, name: "worktree_there", about: "How a project's persistent worktrees on another machine stand, in the order of worktree_list, and those it could adopt there. machine_call has the answer.", input: input_of<WorktreeAction>(), reads: true },
