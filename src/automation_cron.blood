@@ -1,0 +1,172 @@
+/// Cron entries: a project's tasks that start by the clock.
+namespace pleico
+
+@derive(std.Json)
+pub struct CronDef {
+    /// Five fields, read in the time zone `tz`.
+    expr: str, tz: str = "UTC", title: str, prompt: str,
+    profile: str = "", kind: str = "", budget: Budget = Budget {}, skills: Vec<str> = [],
+    /// While the last run is still going: skip, queue or parallel.
+    overlap: str = "skip",
+    /// Whether a run that was missed while pleico was down is made up for, once.
+    catch_up: bool = true,
+}
+
+@derive(sql.Row)
+struct CronRow { id: str, project: str, made_by: str, enabled: bool, def: str, next_run: u64, last_run: u64, queued: bool, problem: str }
+
+/// A run this late was missed: pleico wasn't there.
+const LATE_MS: u64 = 120000
+
+/// The rules of a time zone, from the system's database.
+fn load_zone(name: str) -> time.TimeZone needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    if name == "UTC" { return time.TimeZone.utc() }
+    if !time.is_valid_zone_name(name) { fail Fault { message: "$name is not a time zone; it looks like Europe/Vienna or UTC" } }
+    for dir in [env_or("TZDIR", "/etc/zoneinfo"), "/etc/zoneinfo", "/usr/share/zoneinfo"] {
+        let path = std.sys.Fs.resolve(std.path.join(dir, name)) catch { _ => continue }
+        let bytes = std.sys.Fs.read_regular_bounded(path, 1000000) catch { _ => continue }
+        return time.TimeZone.parse(bytes.view_of()) catch { _ => continue }
+    }
+    fail Fault { message: "this system knows no time zone called $name; it looks like Europe/Vienna or UTC" }
+}
+
+/// The first time after `after` that an expression names. An hour that the clocks skip counts as the
+/// moment they jump, one they repeat only once.
+fn next_in(expr: str, zone: time.TimeZone, after: u64) -> u64 fails { Fault } {
+    let s = schedule.CronSchedule.parse(expr) catch { e => fail Fault { message: "\"$expr\" is not a cron expression with five fields, such as 0 7 * * 1-5 (${e.kind} in ${e.field})" } }
+    let at = s.next_after_with_offset(after.to_i64() * 1000000, { ns => zone.offset_at(ns / 1000000000).offset_secs }, .ShiftForward, .First)
+    let ns = at ?? fail Fault { message: "\"$expr\" never comes" }
+    (ns / 1000000).to_u64()
+}
+
+pub fn next_time(expr: str, tz: str, after: u64) -> u64 needs { std.sys.Fs, std.sys.Env } fails { Fault } { next_in(expr, load_zone(tz)?, after)? }
+
+/// Checks what cron entries and triggers have in common.
+fn check_work(project: Project, title: str, prompt: str, profile: str, kind: str, skills: Vec<str>, budget: Budget, overlap: str) needs { World } fails { Fault, std.sys.IoError } {
+    if title.trim().is_empty() || prompt.trim().is_empty() { fail Fault { message: "it needs a title and a prompt for its tasks" } }
+    if !one_of(overlap, ["skip", "queue", "parallel"]) { fail Fault { message: "while the last task is still going, the next is skip, queue or parallel" } }
+    if budget.cost < 0.0 { fail Fault { message: "a budget can't be negative" } }
+    let config = read_config()?
+    if !profile.is_empty() { let _ = config.profile(profile)? }
+    if !kind.is_empty() && config.kind(kind).name.is_empty() { fail Fault { message: "there is no kind called $kind" } }
+    if skills.is_empty() { return }
+    let known = find_skills(project.folder, project)
+    for s in skills { if known.find_index({ k => k.name == s }).is_none() { fail Fault { message: "there is no skill called $s" } } }
+}
+
+/// Adds an entry, or changes the one with an id. `by` is empty for the user, else the task that made it.
+fn save_cron(project: Project, id: str, def: CronDef, by: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    if project.id.is_empty() { fail Fault { message: "only a project can have cron entries" } }
+    check_work(project, def.title, def.prompt, def.profile, def.kind, def.skills, def.budget, def.overlap)?
+    let next = next_time(def.expr, def.tz, now_ms())?
+    if id.is_empty() {
+        let new = new_id("r")?
+        let _ = change(sql"INSERT INTO crons (id, project, made_by, def, next_run) VALUES ($new, ${project.id}, $by, ${std.json.encode(def)}, $next)")?
+        return new
+    }
+    if change(sql"UPDATE crons SET made_by = $by, def = ${std.json.encode(def)}, next_run = $next, queued = 0, problem = '' WHERE id = $id AND project = ${project.id}")? == 0 { fail Fault { message: "there is no such cron entry" } }
+    id.clone()
+}
+
+fn read_crons(filter: sql.Query) -> Vec<CronRow> needs { sql.Db } fails { std.sys.IoError } { rows<CronRow>(sql"SELECT * FROM crons WHERE $filter ORDER BY id")? }
+
+fn cron_def(c: CronRow) -> CronDef fails { Fault } { std.json.decode<CronDef>(c.def) catch { _ => fail Fault { message: "the cron entry ${c.id} is damaged" } } }
+
+/// The tasks something started that aren't over yet, the newest first. A paused one will go on.
+fn still_going(origin: str) -> Vec<str> needs { sql.Db } fails { std.sys.IoError } {
+    rows<IdRow>(sql"SELECT id FROM tasks WHERE origin = $origin AND state <> 'cancelled' AND (active = 1 OR wake > 0 OR state = 'paused') ORDER BY created DESC, id DESC")?.map({ r => r.id.clone() })
+}
+
+/// Makes a task from messages that keep their senders: only what the user wrote may count as the
+/// user's word for the approver. It starts once all of them are there.
+fn start_from(move ask: NewTask, origin: str, messages: Vec<Message>) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    ask.prompt = ""
+    let id = create_task(ask, origin, "")?
+    let m = meta_of(id)?
+    let all: Vec<Message> = []
+    for s in ask.skills { all.push(Message { text: load_skill(m.workspace, read_project(m.project)?, s)?, from: "pleico" }) }
+    for x in messages { all.push(Message { text: x.text.clone(), from: x.from.clone() }) }
+    for x in all {
+        let _ = change(sql"INSERT INTO messages (id, task, text, sender, at) VALUES (${new_id("m")?}, $id, ${x.text}, ${x.from}, ${now_ms()})")?
+        // They are read in the order of their ids, which start with the time.
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    wake(id)?
+    id
+}
+
+fn start_cron(c: CronRow, def: CronDef) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    start_from(NewTask { project: c.project.clone(), title: def.title.clone(), profile: def.profile.clone(), kind: def.kind.clone(), budget: def.budget, skills: def.skills.clone() }, "cron:${c.id}", [Message { text: def.prompt.clone(), from: if c.made_by.is_empty() { "" } else { "cron:${c.id}" } }])?
+}
+
+/// Starts a run, and notes on the entry how that went.
+fn run_cron(c: CronRow) needs { World } fails { std.sys.IoError, std.Malformed } {
+    let problem = try {
+        let _ = start_cron(c, cron_def(c)?)?
+        ""
+    } catch { Fault { message, .. } => "It didn't start: $message", _ => ? }
+    let _ = change(sql"UPDATE crons SET last_run = ${now_ms()}, queued = 0, problem = $problem WHERE id = ${c.id}")?
+}
+
+fn cron_tick() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let now = now_ms()
+    for c in read_crons(sql"enabled = 1 AND next_run <= $now")? {
+        let def = cron_def(c)?
+        // First of all, so that whatever goes wrong below can't start it twice.
+        let next = next_time(def.expr, def.tz, now) catch { Fault { message, .. } => {
+            let _ = change(sql"UPDATE crons SET next_run = ${now + 3600000}, problem = $message WHERE id = ${c.id}")?
+            continue
+        } }
+        let _ = change(sql"UPDATE crons SET next_run = $next WHERE id = ${c.id}")?
+        if now - c.next_run > LATE_MS && !def.catch_up {
+            let _ = change(sql"UPDATE crons SET problem = 'The last run was missed, because pleico was not running.' WHERE id = ${c.id}")?
+            continue
+        }
+        let going = if def.overlap == "parallel" { [] } else { still_going("cron:${c.id}")? }
+        if going.is_empty() { run_cron(c)? } else if def.overlap == "queue" {
+            let _ = change(sql"UPDATE crons SET queued = 1 WHERE id = ${c.id}")?
+        } else {
+            let _ = change(sql"UPDATE crons SET problem = ${"The last run was skipped, because task ${going[0]} is still going or paused."} WHERE id = ${c.id}")?
+        }
+    }
+    for c in read_crons(sql"enabled = 1 AND queued = 1")? { if still_going("cron:${c.id}")?.is_empty() { run_cron(c)? } }
+}
+
+fn cron_lines(project: str) -> str needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let out = ""
+    for c in read_crons(sql"project = $project")? {
+        let d = cron_def(c)?
+        out.push("${c.id}  ${d.expr} (${d.tz})  ${d.title}  ${if c.enabled { "next ${show_time(c.next_run)}" } else { "switched off" }}${if c.problem.is_empty() { "" } else { "  ${c.problem}" }}\n")
+    }
+    if out.is_empty() { "No cron entries." } else { out }
+}
+
+fn show_time(ms: u64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms.to_i64() * 1000000 }) }
+
+fn cron_json(c: CronRow) -> str needs { sql.Db } fails { std.sys.IoError } {
+    let last = text_of(sql"SELECT id AS value FROM tasks WHERE origin = ${"cron:${c.id}"} ORDER BY created DESC, id DESC LIMIT 1")? ?? ""
+    "{\"id\":${js(c.id)},\"by\":${js(c.made_by)},\"enabled\":${c.enabled},\"def\":${c.def},\"next\":${c.next_run},\"last\":${c.last_run},\"queued\":${c.queued},\"problem\":${js(c.problem)},\"task\":${js(last)}}"
+}
+
+test "times follow the zone and its daylight saving" {
+    // 2026-01-01 00:00 UTC
+    let t: u64 = 1767225600000
+    let hour: u64 = 3600000
+    assert next_in("0 3 * * *", time.TimeZone.utc(), t)? == t + 3 * hour
+    assert next_in("0 3 * * *", time.TimeZone.fixed(3600, "CET"), t)? == t + 2 * hour
+    assert next_in("*/15 * * * *", time.TimeZone.utc(), t)? == t + 900000
+    for bad in ["nope", "0 3 * *", "61 * * * *", "0 0 30 2 *"] {
+        let r: Option<u64> = try next_in(bad, time.TimeZone.utc(), t)
+        assert r.is_none()
+    }
+}
+
+test "a zone comes from the system's database, and names can't leave it" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(in_test_home()?) } {
+        for bad in ["Mars/Olympus", "../etc/passwd", "", "/etc/passwd"] {
+            let r: Option<u64> = try next_time("0 3 * * *", bad, 0)
+            assert r.is_none()
+        }
+        assert next_time("0 3 * * *", "UTC", 0)? == 10800000
+    }
+}

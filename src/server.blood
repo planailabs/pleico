@@ -99,6 +99,15 @@ fn tend_now() needs { World } {
 fn clone_task(chat: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     let m = meta_of(chat)?
     let events = read_events(chat)?
+    // What automation and outside events said keeps its senders, or the clone would take it for the user's word.
+    if !m.origin.is_empty() && m.parent.is_empty() {
+        let messages: Vec<Message> = []
+        for e in events {
+            if e.kind == "assistant" { break }
+            if e.kind == "user" { messages.push(Message { text: e.text.clone(), from: e.by.clone() }) }
+        }
+        if !messages.is_empty() { return start_from(NewTask { workspace: m.workspace.clone(), profile: m.profile.clone(), kind: m.kind.clone(), project: m.project.clone(), title: m.title.clone(), budget: m.budget }, "", messages)? }
+    }
     let first = events.find({ e => e.kind == "user" }) ?? fail Fault { message: "this task has no message to start from" }
     create_task(NewTask { workspace: m.workspace.clone(), profile: m.profile.clone(), kind: m.kind.clone(), project: m.project.clone(), title: m.title.clone(), prompt: first.text.clone(), budget: m.budget }, "", "")?
 }
@@ -203,6 +212,8 @@ pub layer Web: http.App needs { World } {
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }
+        // The one route for other machines: any host name, no header. The trigger's secret lets a call in.
+        if req.route_id() == HOOK_ROUTE { return hook(req) }
         let trusted = is_trusted(req.header("host") ?? "", env_or("PLEICO_HOST", ""), req.method() is .Get, req.header("x-pleico") ?? "")
         if !trusted { return error_response(403, "This server only answers its own page. Set PLEICO_HOST to allow another host name.") }
         try { route(req)? } catch {

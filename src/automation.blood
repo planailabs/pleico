@@ -1,33 +1,281 @@
-/// Cron entries, triggers with webhooks, and git sync.
+/// Cron entries, triggers with webhooks, and git sync: what a project does by itself. This file has
+/// the tools, the routes and the clockwork; the three have files of their own.
 namespace pleico
 
 /// Tools this part adds. Their order and text are part of every request, so keep them stable.
-pub fn automation_tools() -> Vec<ToolSpec> { [] }
+pub fn automation_tools() -> Vec<ToolSpec> {
+    let work = r#""title":{"type":"string"},"prompt":{"type":"string","description":"The task sees nothing of this conversation, so it has to say everything"},"profile":{"type":"string"},"kind":{"type":"string"},"skills":{"type":"array","items":{"type":"string"}},"budget":{"type":"object","properties":{"tokens":{"type":"integer"},"cost":{"type":"number"},"minutes":{"type":"integer"}}},"overlap":{"type":"string","enum":["skip","queue","parallel"],"description":"While the last task is still going; skip is the default"}"#
+    [
+        ToolSpec {
+            name: "cron_add",
+            description: "Have this project start a task by the clock. expr has five fields (minute hour day month weekday), read in the time zone tz, such as Europe/Vienna; UTC without one. catch_up (default true): a run missed while pleico was down is made up for.",
+            schema: "{\"type\":\"object\",\"properties\":{\"expr\":{\"type\":\"string\"},\"tz\":{\"type\":\"string\"},$work,\"catch_up\":{\"type\":\"boolean\"}},\"required\":[\"expr\",\"title\",\"prompt\"]}",
+        },
+        ToolSpec {
+            name: "cron_list",
+            description: "This project's cron entries, with their ids and next times.",
+            schema: r#"{"type":"object","properties":{}}"#,
+        },
+        ToolSpec {
+            name: "cron_remove",
+            description: "Remove a cron entry of this project.",
+            schema: r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+        },
+        ToolSpec {
+            name: "trigger_add",
+            description: "Have a script watch something for this project and start tasks from what it finds, or replace the trigger with that name. It runs every so often (every: 5m, 2h; or cron), or with mode webhook when POST /hook/PROJECT/NAME is called; it then gets {headers, body} on standard input, and without a script the body is the event. For each event the script prints one line of JSON: {\"key\":\"unique id\",\"vars\":{...}}, optionally with title, message and to: new (default) starts a task, running writes the message to the trigger's latest task, close ends it, a task's id writes to that one; of picks the task that the event with that key started. A key is taken once. title and prompt may use {{key}}, {{message}} and {{vars.a.b}}. Scripts run in the project's folder and may keep files in $$PLEICO_STATE; $$PLEICO_TASKS lists the trigger's tasks. The user has to allow it on the Automation page before it runs, and again after every change.",
+            schema: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"poll\",\"webhook\"]},\"every\":{\"type\":\"string\"},\"cron\":{\"type\":\"string\"},\"tz\":{\"type\":\"string\"},\"script\":{\"type\":\"string\",\"description\":\"bash, or anything with a #! line\"},\"timeout\":{\"type\":\"integer\",\"description\":\"Seconds, default 60\"},\"devshell\":{\"type\":\"boolean\"},\"description\":{\"type\":\"string\"},$work},\"required\":[\"name\",\"title\",\"prompt\"]}",
+        },
+        ToolSpec {
+            name: "trigger_list",
+            description: "This project's triggers and how they are doing.",
+            schema: r#"{"type":"object","properties":{}}"#,
+        },
+        ToolSpec {
+            name: "trigger_remove",
+            description: "Remove a trigger of this project, with what its script kept.",
+            schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#,
+        },
+        ToolSpec {
+            name: "trigger_run",
+            description: "Run a trigger now, if the user has allowed it, and get what it printed and did.",
+            schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#,
+        },
+    ]
+}
+
+fn tool_def<T: std.Json>(input: str) -> T fails { Fault } { std.json.decode<T>(input) catch { b => fail Fault { message: "bad arguments: ${b.format()}" } } }
 
 /// Runs one of them; `None` if the call isn't for this part.
 pub fn automation_run(chat: str, workspace: str, ask: Ask, call: Call) -> Option<(bool, str)> needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
-    let _ = (chat.len(), workspace.len(), ask.tools.len(), call.name.len())
-    .None
+    let _ = workspace.len()
+    if !call.name.starts_with("cron_") && !call.name.starts_with("trigger_") { return .None }
+    let project = ask.project
+    if project.id.is_empty() { fail Fault { message: "this chat has no project, and only projects have cron entries and triggers" } }
+    let by = "task:$chat"
+    match call.name {
+        "cron_add" => {
+            let id = save_cron(project, "", tool_def<CronDef>(call.input)?, by)?
+            .Some((true, "Added $id.\n${cron_lines(project.id)?}"))
+        }
+        "cron_list" => .Some((true, cron_lines(project.id)?)),
+        "cron_remove" => {
+            remove_cron(project.id, arg_str(call.input, "id")?)?
+            .Some((true, "removed"))
+        }
+        "trigger_add" => {
+            let name = arg_str(call.input, "name")?
+            save_trigger(project, name, tool_def<TriggerDef>(call.input)?, by)?
+            let t = read_trigger(project.id, name)?
+            if t.waits { append_event(chat, Event { kind: "notice", text: "The trigger $name waits for you to allow it, on the Automation page." })? }
+            .Some((true, if t.waits { "Kept. The user has to allow it on the Automation page before it runs." } else { "Kept. It is what the user has allowed already." }))
+        }
+        "trigger_list" => .Some((true, trigger_lines(project.id)?)),
+        "trigger_remove" => {
+            remove_trigger(read_trigger(project.id, arg_str(call.input, "name")?)?)?
+            .Some((true, "removed"))
+        }
+        "trigger_run" => .Some(trigger_run_tool(chat, project.id, arg_str(call.input, "name")?)?),
+        _ => .None,
+    }
 }
+
+fn remove_cron(project: str, id: str) needs { sql.Db } fails { Fault, std.sys.IoError } { if change(sql"DELETE FROM crons WHERE id = $id AND project = $project")? == 0 { fail Fault { message: "this project has no cron entry $id" } } }
 
 /// Whether a call needs no approval. `None`: no opinion.
 pub fn automation_is_free(chat: str, workspace: str, project: Project, call: Call) -> Option<bool> needs { World } {
-    let _ = (chat.len(), workspace.len(), project.id.len(), call.name.len())
-    .None
+    let _ = (chat.len(), workspace.len(), project.id.len())
+    if one_of(call.name, ["cron_list", "trigger_list"]) { .Some(true) } else { .None }
 }
+
+// --- The page ---
+
+@derive(std.Json) struct SavedCron { project: str, id: str = "", def: CronDef }
+@derive(std.Json) struct CronAction { project: str, id: str, action: str }
+@derive(std.Json) struct SavedTrigger { project: str, name: str, new: bool = false, def: TriggerDef }
+@derive(std.Json) struct TriggerAction { project: str, name: str, action: str, hash: str = "" }
+@derive(std.Json) struct Place { project: str, place: str = "" }
+@derive(std.Json) struct RunsOf { project: str, kind: str, name: str }
 
 /// Routes 100 to 129.
 pub fn automation_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    let _ = b.len()
+    b.add(.Get, "/api/automation", 100)?
+    b.add(.Post, "/api/crons", 101)?
+    b.add(.Post, "/api/crons/action", 102)?
+    b.add(.Post, "/api/triggers", 103)?
+    b.add(.Post, "/api/triggers/action", 104)?
+    b.add(.Post, "/api/syncs", 105)?
+    b.add(.Post, "/api/syncs/run", 106)?
+    b.add(.Post, "/api/automation/runs", 107)?
+    b.add(.Post, "/hook/{project}/{name}", HOOK_ROUTE)?
 }
 
 pub fn automation_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let _ = req.route_id()
-    error_response(404, "not found")
+    match req.route_id() {
+        100 => json_response(200, automation_json()?),
+        101 => {
+            let c = body<SavedCron>(req)?
+            let id = save_cron(read_project(c.project)?, c.id, c.def, "")?
+            json_response(200, "{\"id\":${js(id)}}")
+        }
+        102 => {
+            act_on_cron(body<CronAction>(req)?)?
+            json_response(200, "{}")
+        }
+        103 => {
+            let t = body<SavedTrigger>(req)?
+            if t.new && find_trigger(t.project, t.name)?.is_some() { fail Fault { message: "there already is a trigger called ${t.name}" } }
+            save_trigger(read_project(t.project)?, t.name, t.def, "")?
+            json_response(200, "{}")
+        }
+        104 => json_response(200, act_on_trigger(body<TriggerAction>(req)?)?),
+        105 => {
+            save_sync(body<Sync>(req)?)?
+            json_response(200, "{}")
+        }
+        106 => {
+            let p = body<Place>(req)?
+            sync_now(p.project, p.place)?
+            json_response(200, "{}")
+        }
+        107 => {
+            let of = body<RunsOf>(req)?
+            let all = rows<AutomationRun>(sql"SELECT * FROM automation_runs WHERE project = ${of.project} AND kind = ${of.kind} AND name = ${of.name} ORDER BY id DESC LIMIT 20")?
+                .map({ r => "{\"started\":${r.started},\"ended\":${r.ended},\"error\":${js(r.error)},\"output\":${js(r.output)}}" })
+            json_response(200, "[${std.text.join(all, ",")}]")
+        }
+        _ => error_response(404, "not found"),
+    }
 }
 
+fn act_on_cron(a: CronAction) needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let c = read_crons(sql"id = ${a.id} AND project = ${a.project}")?.find({ _ => true }) ?? fail Fault { message: "there is no such cron entry" }
+    match a.action {
+        "run" => run_cron(c)?,
+        "on" => {
+            let d = cron_def(c)?
+            let _ = change(sql"UPDATE crons SET enabled = 1, problem = '', next_run = ${next_time(d.expr, d.tz, now_ms())?} WHERE id = ${c.id}")?
+        }
+        "off" => { let _ = change(sql"UPDATE crons SET enabled = 0, queued = 0 WHERE id = ${c.id}")? }
+        "remove" => remove_cron(c.project, c.id)?,
+        _ => fail Fault { message: "unknown action" },
+    }
+}
+
+fn act_on_trigger(a: TriggerAction) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let t = read_trigger(a.project, a.name)?
+    match a.action {
+        "run" => { let _ = run_now(t)? }
+        "on" => set_trigger(t, sql"enabled = 1, failures = 0, repair = '', problem = '', next_run = ${first_poll(trigger_def(t)?)?}")?,
+        "off" => set_trigger(t, sql"enabled = 0")?,
+        "allow" => approve_trigger(t, a.hash)?,
+        "remove" => remove_trigger(t)?,
+        "secret" => return "{\"secret\":${js(t.secret)}}",
+        "new-secret" => {
+            if t.secret.is_empty() { fail Fault { message: "only a webhook has a secret" } }
+            let secret = random_token()?
+            set_trigger(t, sql"secret = $secret")?
+            return "{\"secret\":${js(secret)}}"
+        }
+        _ => fail Fault { message: "unknown action" },
+    }
+    "{}"
+}
+
+fn automation_json() -> str needs { World } fails { Fault, std.sys.IoError } {
+    let out: Vec<str> = []
+    for p in read_projects()? {
+        let problems = scan_repo(p)?
+        let crons: Vec<str> = []
+        for c in read_crons(sql"project = ${p.id}")? { crons.push(cron_json(c)?) }
+        let triggers = list_triggers(p.id)?.map({ t => trigger_json(t) })
+        let syncs: Vec<str> = []
+        // A folder without git has nothing to sync.
+        if git(p.folder, ["rev-parse", "--git-dir"])?.ok { for s in list_syncs(p)? { syncs.push(sync_json(s, p)?) } }
+        out.push("{\"id\":${js(p.id)},\"name\":${js(p.name)},\"problems\":${std.json.encode(problems)},\"crons\":[${std.text.join(crons, ",")}],\"triggers\":[${std.text.join(triggers, ",")}],\"syncs\":[${std.text.join(syncs, ",")}]}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+// --- The clockwork ---
+
 /// Called by the server twice a second; it has to return quickly.
-pub fn automation_tick() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {}
+pub fn automation_tick() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    collect_runs()?
+    cron_tick()?
+    trigger_tick()?
+    sync_tick()?
+    start_runs()?
+}
+
+/// How many runs may be at work at once, so that a flood of webhooks doesn't take the machine down.
+const RUNS_AT_ONCE: i64 = 8
+
+/// Starts waiting runs, one at a time for each trigger or sync.
+fn start_runs() needs { World } fails { std.sys.IoError } {
+    let room = RUNS_AT_ONCE - number_of(sql"SELECT count(*) AS value FROM automation_runs WHERE ended = 0 AND started > 0")?
+    if room < 1 { return }
+    for r in rows<IdRow>(sql"SELECT min(id) AS id FROM automation_runs r WHERE ended = 0 AND started = 0 AND NOT EXISTS (SELECT 1 FROM automation_runs o WHERE o.ended = 0 AND o.started > 0 AND o.project = r.project AND o.kind = r.kind AND o.name = r.name) GROUP BY project, kind, name ORDER BY id LIMIT $room")? {
+        let _ = change(sql"UPDATE automation_runs SET started = ${now_ms()} WHERE id = ${r.id}")?
+        let log: std.sys.Stream = .File { path: run_file(r.id, "log"), append: true }
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true }
+        // In a group of its own, which is noted, so that one that hangs can be ended.
+        let bash = std.sys.spawn_io(command("bash", ["-c", "echo $$$$ > \"$$1\"; shift; \"$$@\" &", "bash", run_file(r.id, "pid"), std.sys.Process.self_path()?, "automation", r.id.clone()]), options)?
+        let _ = bash.wait()?
+    }
+}
+
+/// Notices runs whose process is gone without a word, and ends those that hang.
+fn collect_runs() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    for r in rows<AutomationRun>(sql"SELECT * FROM automation_runs WHERE ended = 0 AND started > 0")? {
+        if now_ms() < r.started + 5000 { continue }
+        if is_locked(run_file(r.id, "lock")) {
+            // A script has its own time limit; this is for git.
+            if r.kind == "sync" && now_ms() > r.started + LONGEST_ROUND_MS { kill_noted(run_file(r.id, "pid"))? }
+            continue
+        }
+        // It may have ended between the two looks.
+        if read_run(r.id)?.ended > 0 { continue }
+        fail_run(r, "The run ended unexpectedly or took too long.")?
+        drop_run_files(r.id)?
+    }
+}
+
+fn fail_run(r: AutomationRun, why: str) needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    if r.kind == "sync" {
+        if row<Sync>(sql"SELECT * FROM syncs WHERE project = ${r.project} AND place = ${r.name}")? is .Some(s) { set_sync(s, "error", why, "")? }
+    } else if find_trigger(r.project, r.name)? is .Some(t) { end_trigger(t, why, "")? }
+    end_run(r, why, "")?
+}
+
+fn drop_run_files(id: str) needs { World } fails { std.sys.IoError } {
+    kill_noted(run_file(id, "child"))?
+    for f in ["pid", "in", "out", "err", "script", "log", "lock"] { forget(run_file(id, f))? }
+}
+
+/// `pleico automation ID`: one run of a trigger or a sync.
+pub fn automation_main(id: str) -> u8 needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let lock = std.sys.Fs.open(run_file(id, "lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Whoever checks for a running process holds the lock for an instant.
+    for _ in 0..100 {
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Ok(_) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let r = read_run(id)?
+    if r.ended > 0 { return 0 }
+    let problem = try {
+        if r.kind == "sync" { run_sync(r)? } else { run_trigger(r)? }
+        ""
+    } catch {
+        Fault { message, .. } => message,
+        std.sys.IoError { kind, path } => "${kind.message()}: $path",
+        std.Malformed { .. } => "a file is not valid UTF-8",
+    }
+    if !problem.is_empty() { fail_run(r, problem)? }
+    drop_run_files(id)?
+    0
+}
 
 /// What this part adds to a task's context.
 pub fn automation_context(chat: str, workspace: str, project: Project) -> Vec<Part> needs { World } fails { Fault, std.sys.IoError } {
