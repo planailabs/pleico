@@ -113,7 +113,7 @@ fn clone_task(chat: str) -> str needs { World } fails { Fault, std.sys.IoError, 
     let events = read_events(chat)?
     let ask = NewTask {
         workspace: if m.home.is_empty() { m.workspace.clone() } else { m.home.clone() }, worktree: m.worktree.clone(), profile: m.profile.clone(), kind: m.kind.clone(),
-        project: m.project.clone(), title: m.title.clone(), budget: m.budget, locks: wanted_locks(chat)?,
+        project: m.project.clone(), machine: m.machine.clone(), title: m.title.clone(), budget: m.budget, locks: wanted_locks(chat)?,
         goals_ok: number_of(sql"SELECT goals_ok AS value FROM tasks WHERE id = $chat")? > 0,
         state_json: std.json.Value.parse(text_of(sql"SELECT state_json AS value FROM tasks WHERE id = $chat")? ?? "{}") catch { _ => .Null },
     }
@@ -138,6 +138,8 @@ fn always_allow(chat: str, request: str) needs { World } fails { Fault, std.sys.
     let e = events.find({ e => e.kind == "approval_request" && e.id == request }) ?? fail Fault { message: "there is no such question" }
     let call = Call { id: "", name: e.name.clone(), input: e.input.clone() }
     let script = command_of(call)
+    // The server must not wait for a machine to say where a path leads.
+    if !meta.machine.is_empty() && script.is_empty() { fail Fault { message: "on another machine only commands can be allowed for good; allow this once instead" } }
     let rules = rules_for_always(if script.is_empty() { call.name.clone() } else { "shell" }, script, target_of(chat, meta.workspace, all_tools(project.id)?, call))
     if rules.is_empty() || call.name == "worktree_drop" || (try arg_str(call.input, "stdin")) is .Ok(_) || !only_a_person(meta.workspace, call).is_empty() || !other_project(project, call)?.is_empty() { fail Fault { message: "no rule can say exactly this; allow it once instead" } }
     for r in project.rules { rules.push(r.clone()) }
@@ -233,6 +235,7 @@ pub fn all_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     services_routes(mut b)?
     library_routes(mut b)?
     states_routes(mut b)?
+    machines_routes(mut b)?
     outreach_routes(mut b)?
     access_routes(mut b)?
     b.add(.Post, "/api/jobs/{id}/input", 61)?
@@ -287,6 +290,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
     if id >= 130 && id < 160 { return services_route(req)? }
     if id >= 160 && id < 190 { return library_route(req)? }
     if id >= 240 && id < 250 { return states_route(req)? }
+    if id >= 250 && id < 260 { return machines_route(req)? }
     if id >= 190 && id < 220 { return outreach_route(req)? }
     if id >= 220 && id < 250 { return access_route(req)? }
     match id {

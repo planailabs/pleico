@@ -307,6 +307,7 @@ struct HeldCall { from: http.Request, conn: u64, token: str, version: mcp.Versio
 pub layer Site(watching: std.sync.Shared<std.sync.Atomic<i32>>): http.Exchange needs { http.App, World, Caller } {
     let waits: std.sync.Mutex<Vec<HeldCall>> = std.sync.Mutex.new<Vec<HeldCall>>([])
     let viewers: std.sync.Mutex<Vec<Viewer>> = std.sync.Mutex.new<Vec<Viewer>>([])
+    let machines: std.sync.Mutex<Vec<HeldMachine>> = std.sync.Mutex.new<Vec<HeldMachine>>([])
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
@@ -324,6 +325,18 @@ pub layer Site(watching: std.sync.Shared<std.sync.Atomic<i32>>): http.Exchange n
             })
             if !held { return .Reply(error_response(503, "Too many jobs are being watched already.")) }
             return .Pull { head: live_head() }
+        }
+        if req.route_id() == MACHINE_NEXT {
+            let asked = req.clone()
+            let answer = http.App.handle(mut req)
+            let name = answer.header(MACHINE_HOLD) ?? return .Reply(answer)
+            let h = held_machine(meta.conn_id.raw(), asked, name)
+            std.sync.Mutex.with<Vec<HeldMachine>, ()>(machines, { mut all =>
+                // One that asks again has given up its last question.
+                all.retain({ x => x.machine != h.machine })
+                all.push(h.clone())
+            })
+            return .Pull { head: http.ResponseHead.new(200).with_content_type("application/json") ?? http.ResponseHead.new(200) }
         }
         if req.route_id() != MCP { return .Reply(http.App.handle(mut req)) }
         let message = req.body_bytes().to_vec()
@@ -362,6 +375,25 @@ pub layer Site(watching: std.sync.Shared<std.sync.Atomic<i32>>): http.Exchange n
             std.sync.Mutex.with<Vec<Viewer>, ()>(viewers, { mut all => if all.find_index({ x => x.conn == conn }) is .Some(i) { all[i] = v.clone() } })
             return if rests { .Wait } else { step }
         }
+        let asked = std.sync.Mutex.with<Vec<HeldMachine>, Option<HeldMachine>>(machines, { mut all =>
+            let i = all.find_index({ h => h.conn == conn }) ?? return .None
+            .Some(all[i].clone())
+        })
+        if asked is .Some(h) {
+            if now < h.next { return .Wait }
+            let h = h.clone()
+            let text = machine_look(mut h) ?? return .Abort
+            if !text.is_empty() {
+                out.push_str(text)
+                return .Done
+            }
+            // While calls come one after the other, the server looks more often than by its own rhythm.
+            let busy = machines_busy()
+            set_noted(watching, std.sync.Mutex.with<Vec<Viewer>, i32>(viewers, { mut all => all.len().to_i32() }) + if busy { 1 } else { 0 })
+            h.next = now + if busy { 20 } else { 200 }
+            std.sync.Mutex.with<Vec<HeldMachine>, ()>(machines, { mut all => if all.find_index({ x => x.conn == conn }) is .Some(i) { all[i] = h.clone() } })
+            return .Wait
+        }
         let found = std.sync.Mutex.with<Vec<HeldCall>, Option<HeldCall>>(waits, { mut all =>
             let i = all.find_index({ w => w.conn == conn }) ?? return .None
             if now < all[i].next { return .Some(HeldCall { message: [], ..all[i].clone() }) }
@@ -398,6 +430,7 @@ pub layer Site(watching: std.sync.Shared<std.sync.Atomic<i32>>): http.Exchange n
             all.retain({ v => v.conn != conn })
             set_noted(watching, all.len().to_i32())
         })
+        std.sync.Mutex.with<Vec<HeldMachine>, ()>(machines, { mut all => all.retain({ h => h.conn != conn }) })
     }
 }
 

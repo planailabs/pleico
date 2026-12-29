@@ -94,6 +94,7 @@ fn slug(title: str) -> str {
 
 pub fn worktree_start(chat: str, project: Project, branch: str) -> str needs { World } fails { std.sys.IoError, Fault } {
     let m = meta_of(chat)?
+    if !m.machine.is_empty() { fail Fault { message: "worktrees of your own don't work on other machines yet; work in ${m.workspace} itself" } }
     if !m.branch.is_empty() { fail Fault { message: "you are in your own worktree already, on ${m.branch}" } }
     let repo = top_of(m.workspace)?
     let from = branch_of(m.workspace)?

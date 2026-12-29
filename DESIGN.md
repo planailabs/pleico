@@ -66,6 +66,7 @@ What has a life of its own has one list of states, and one function that moves i
 | Trigger | `phase`: off, approval, failing, on | `advance_trigger`, `automation_trigger.blood` |
 | Git sync | `status`: waiting, ok, skipped, error, fixing, stuck | `advance_sync`, `automation_sync.blood` |
 | Service | `status`: approval, starting, up, stopping, backoff, stopped | `advance_service`, `services_run.blood` |
+| Call for another machine | `state`: waiting, taken, done, dropped | `advance_call`, `machines.blood` |
 | Goal of a planner | `state`: draft, open, working, checking, proven, disproven, blocked, dropped | `advance_goal`, `goals.blood` |
 | Job | running or how it ended, and who hears of that | `advance_job`, `job.blood` |
 | MCP server | busy, off, problem, signing-in, signed-out, ready | `phaseOf`, `mcp.mjs`; overtaken work has no say |
@@ -88,6 +89,19 @@ A kind of work with `planner` (`goals.blood`) sets goals and has others reach th
 - **Findings** and the goals are in the database, so workers can be thrown away. A worker that fills a context without a finding is stopped (`is_lost`), because each summary would lose what it knows.
 - **The planner's turn ends while workers work,** and their reports start it again. That is no news to anybody (`plan_goes_on`). If it ends with the plan open, it is told once (`goals_left`).
 - Checks run in the planner's turn. If it dies, `goal_check` runs again, a command left behind is killed first, and a question to the user still stands (`ask_or_wait`).
+
+## Other machines
+
+A task with `machine` works with the files and commands of another machine (`machines.blood` on the server, `local.blood` there). [docs/MACHINES.md](docs/MACHINES.md) has what is still to come.
+
+- **The same program runs there,** as `pleico local`, with a state folder and database of its own. A call is done by `run_tool` like here, for a stand-in of the task and the project (`accept_call`). So a tool needs nothing extra to work there; `THERE` lists those that do. Whatever else a tool does (memory, notes, subtasks) stays on the server.
+- **A mailbox, not a socket:** a call is a row in `machine_calls`. The machine asks for calls with a request that `Site` holds open, and says which it `have`s; it is given all others that are open, so a lost response loses nothing. Answers go with a request of their own. While calls come one after the other, the server looks every 20 ms.
+- **A call happens once.** Its id is made from the task and the model's call, so a turn that takes over asks for the same one (`recover_calls`). The machine writes a call down before it begins, and keeps the answer until the server has it. A process that died there starts again only for what can be repeated, or for a command, which outlives it (`revive_calls`).
+- **Away is not an error.** `on_machine` waits, however long, and tells the user after a minute. The server itself never waits for a machine; only turns do.
+- **Facts come from where the files are** (`facts_there`): whether a path is in the workspace, where a link leads, what only a person may allow. The decision is made here, with the machine named to the approver.
+- **The machine's limits** (`beyond_limits`) are asked again before each call is done, whoever allowed it. They are in its own settings, and a command that names these isn't run.
+- **A machine's token** is good for `/machine/next` and `/machine/answer`, for its own calls and tasks. What it reports unasked is never in the user's name.
+- **Secrets** are sent only if the checkout says so, and are encrypted there as here. What comes back is masked on the server.
 
 ## State machines of the user's
 

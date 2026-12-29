@@ -28,6 +28,8 @@ pub struct NewTask {
     state_json: std.json.Value = .Null,
     /// For a planner: start on its goals without asking the user first. Only the user can say so.
     goals_ok: bool = false,
+    /// One of the user's other machines to work on. A subtask works where its parent does.
+    machine: str = "",
     /// When one of them is busy: wait, skip (it isn't started) or fail (it ends at once). Empty: as the project says.
     on_busy: str = "",
 }
@@ -55,12 +57,12 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
     if !parent.is_empty() && !ask.unlimited.is_empty() { fail Fault { message: "a subtask can't leave the project's limits; only the user can" } }
     if !ask.kind.is_empty() && config.kind(ask.kind).name.is_empty() { fail Fault { message: "there is no kind called ${ask.kind}" } }
     if ask.budget.cost < 0.0 { fail Fault { message: "a budget can't be negative" } }
-    let workspace = if !wanted.is_empty() { wanted } else if !source_dir().is_empty() { source_dir() } else { env_or("HOME", "/") }
-    let dir = std.sys.Fs.resolve(workspace) catch { _ => fail Fault { message: "there is no folder $workspace" } }
-    let found = std.sys.Fs.stat(dir) catch { _ => fail Fault { message: "there is no folder $workspace" } }
-    if !(found.kind is .Dir) { fail Fault { message: "$workspace is not a folder" } }
-    let known = find_skills(dir, project)
-    for s in ask.skills { if known.find_index({ k => k.name == s }).is_none() { fail Fault { message: "there is no skill called $s" } } }
+    let machine = if ask.machine.is_empty() && beside { meta_of(parent)?.machine } else { ask.machine.clone() }
+    let dir = if machine.is_empty() { folder_here(wanted)? } else if beside && machine == meta_of(parent)?.machine { ask.workspace.clone() } else { find_checkout(project.id, machine)?.folder }
+    if machine.is_empty() {
+        let known = find_skills(dir, project)
+        for s in ask.skills { if known.find_index({ k => k.name == s }).is_none() { fail Fault { message: "there is no skill called $s" } } }
+    } else if !ask.worktree.is_empty() || config.kind(ask.kind).planner { fail Fault { message: "persistent worktrees and planners don't work on other machines yet" } }
     check_locks(project.id, ask.locks, ask.on_busy)?
     let own = project.budget
     if ask.unlimited.contains("tokens") { own.tokens = 0 }
@@ -76,14 +78,17 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
     let id = new_id("c")?
     insert_task(id, Meta {
         title: if !ask.title.trim().is_empty() { one_line(ask.title, 120) } else if !ask.prompt.trim().is_empty() { one_line(ask.prompt, 60) } else { "New task" }, workspace: dir.clone(), created: now_ms(),
-        profile: ask.profile.clone(), kind: ask.kind.clone(), project: project.id.clone(), origin: origin.clone(), parent: parent.clone(), budget, worktree: ask.worktree.clone(),
+        profile: ask.profile.clone(), kind: ask.kind.clone(), project: project.id.clone(), origin: origin.clone(), parent: parent.clone(), budget, worktree: ask.worktree.clone(), machine: machine.clone(),
     })?
     set_task(id, sql"state_json = $json, goals_ok = ${ask.goals_ok}")?
     want_locks(id, parse_locks(project.id, ask.locks)?)?
     if !ask.prompt.trim().is_empty() {
         let refused = locks_or_not(id, busy_rule(project.locking, ask.on_busy, origin, !parent.is_empty()))?
         // Skills come from files, so they are not the user's words.
-        for s in ask.skills { queue_message(id, load_skill(dir, project, s)?, "pleico")? }
+        if machine.is_empty() { for s in ask.skills { queue_message(id, load_skill(dir, project, s)?, "pleico")? } } else if !ask.skills.is_empty() {
+            // They are on the machine, which nobody may wait for here.
+            queue_message(id, "Load these skills first, with load_skill: ${std.text.join(ask.skills, ", ")}.", "pleico")?
+        }
         let from = if parent.is_empty() { "" } else { "task:$parent" }
         if refused.is_empty() { post_message(id, ask.prompt, from)? } else {
             queue_message(id, ask.prompt, from)?
@@ -91,6 +96,15 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
         }
     }
     id
+}
+
+/// The folder for a task on this machine.
+fn folder_here(wanted: str) -> str needs { World } fails { Fault } {
+    let workspace = if !wanted.is_empty() { wanted.clone() } else if !source_dir().is_empty() { source_dir() } else { env_or("HOME", "/") }
+    let dir = std.sys.Fs.resolve(workspace) catch { _ => fail Fault { message: "there is no folder $workspace" } }
+    let found = std.sys.Fs.stat(dir) catch { _ => fail Fault { message: "there is no folder $workspace" } }
+    if !(found.kind is .Dir) { fail Fault { message: "$workspace is not a folder" } }
+    dir
 }
 
 /// Sorts by time, and is unique even among those made in the same millisecond.
@@ -292,6 +306,7 @@ fn kill_turn(chat: str) -> bool needs { World } fails { std.sys.IoError, std.Mal
     }
     kill_noted(run_file(chat, "child"))?
     kill_jobs_of(chat, false)?
+    stop_there(chat, false)?
     close_calls(chat)?
     true
 }
@@ -325,6 +340,7 @@ pub fn cancel_task(chat: str) needs { World } fails { std.sys.IoError, std.Malfo
     if meta_of(chat)?.phase == "cancelled" { return }
     end_by_hand(chat, .Cancel, "cancelled", "Cancelled.")?
     kill_jobs_of(chat, true)?
+    stop_there(chat, true)?
     for c in children_of(chat)? { cancel_task(c)? }
     release_worktree(chat)?
 }

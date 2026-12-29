@@ -266,6 +266,9 @@ pub fn user_adds(everywhere: str, here: str) -> str {
     out
 }
 
+/// The same, asked of the machine that the task works on.
+fn really_outside(chat: str, workspace: str, call: Call) -> str needs { World } fails { Fault, std.sys.IoError } { if facts_there(chat, workspace, call)? is .Some(f) { f.outside.clone() } else { leads_outside(chat, workspace, call) } }
+
 /// Where a file or a command's folder really is, if that is outside the workspace and the task's own
 /// scratch folder. A link hides it from whoever only sees the call.
 fn leads_outside(chat: str, workspace: str, call: Call) -> str needs { std.sys.Fs, std.sys.Env } {
@@ -274,8 +277,21 @@ fn leads_outside(chat: str, workspace: str, call: Call) -> str needs { std.sys.F
     if said.is_empty() || is_inside(workspace, path) || is_inside(scratch_dir(chat), path) { "" } else { real_path(path) }
 }
 
+/// A folder, with the machine it is on if that isn't this one.
+fn on_which(chat: str, workspace: str) -> str needs { sql.Db } {
+    let machine = machine_of_task(chat) ?? ""
+    if machine.is_empty() { workspace.clone() } else { "$workspace on the machine $machine" }
+}
+
+/// Another machine that a call would start work on.
+fn other_machine(chat: str, call: Call) -> str needs { World } fails { std.sys.IoError } {
+    if call.name != "task_spawn" { return "" }
+    let wanted = arg_str(call.input, "machine") ?? ""
+    if wanted == machine_of_task(chat)? { "" } else { wanted }
+}
+
 fn ask_model(chat: str, asks: Vec<str>, task: str, workspace: str, work: Ask, call: Call, why: str) -> Decision needs { World } {
-    let question = approval_question(asks, task, workspace, leads_outside(chat, workspace, call), work.tools, call, why)
+    let question = approval_question(asks, task, on_which(chat, workspace), really_outside(chat, workspace, call) ?? "", work.tools, call, why)
     // A clipped call can hide its worst part in the middle.
     if call.input.len() > 20000 && !one_of(call.name, ["write_file", "edit_file"]) { return Decision { verdict: .Ask, reason: "The call is too long to review automatically." } }
     try {
@@ -293,7 +309,7 @@ fn ask_model(chat: str, asks: Vec<str>, task: str, workspace: str, work: Ask, ca
 /// Blocks until the user has clicked Allow or Deny.
 fn ask_person(chat: str, call: Call, why: str, cause: str, cost: f64) -> Decision needs { World } fails { std.sys.IoError, Fault } {
     let id = new_id("a")?
-    let outside = leads_outside(chat, meta_of(chat)?.workspace, call)
+    let outside = really_outside(chat, meta_of(chat)?.workspace, call)?
     let reason = if outside.is_empty() { cause.clone() } else { "$cause It is about $outside, outside the workspace." }
     append_event(chat, Event { kind: "approval_request", id: id.clone(), name: call.name.clone(), input: call.input.clone(), text: if why.is_empty() { reason.clone() } else { "$reason\nThe task says why: $why" }, cost })?
     // The first line is the decision; the user may have added a reason.
@@ -320,14 +336,21 @@ pub fn decide(chat: str, workspace: str, work: Ask, call: Call, claimed: str) ->
     let script = command_of(call)
     // Everything that runs commands goes by the shell's rules.
     let tool = if one_of(call.name, ["job_start", "terminal_open", "terminal_send", "job_input"]) { "shell" } else { call.name.clone() }
-    let ruled = judge(work.project.rules, tool, script, target_of(chat, workspace, work.tools, call)) ?? ""
+    // On another machine only that can say where a path leads.
+    let there = facts_there(chat, workspace, call)?
+    if there is .Some(f) && !f.refused.is_empty() { return Decision { verdict: .Deny, reason: f.refused.clone() } }
+    let target = if there is .Some(f) { f.target.clone() } else { target_of(chat, workspace, work.tools, call) }
+    let ruled = judge(work.project.rules, tool, script, target) ?? ""
     if ruled == "deny" { return Decision { verdict: .Deny, reason: "A rule of this project denies it." } }
     let shown = call_for_review(work.project.id, call)?
     let why = mask(work.project.id, claimed)?
     let elsewhere = other_project(work.project, call)?
     if !elsewhere.is_empty() { return ask_person(chat, shown, why, "This starts work in another project, $elsewhere, with its rules, secrets and MCP servers.", 0.0)? }
-    if ruled == "" && needs_nobody(chat, workspace, work.project, call)? { return Decision { verdict: .Allow, reason: "" } }
-    let person = only_a_person(workspace, call)
+    let machine = other_machine(chat, call)?
+    if !machine.is_empty() { return ask_person(chat, shown, why, "This starts work on another machine of yours, $machine.", 0.0)? }
+    let free = if there is .Some(f) { f.free } else { needs_nobody(chat, workspace, work.project, call)? }
+    if ruled == "" && free { return Decision { verdict: .Allow, reason: "" } }
+    let person = if there is .Some(f) { f.person.clone() } else { only_a_person(workspace, call) }
     if !person.is_empty() { return ask_person(chat, shown, why, person, 0.0)? }
     match if ruled.is_empty() { work.project.default_action.clone() } else { ruled } {
         "allow" => return Decision { verdict: .Allow, reason: "" },

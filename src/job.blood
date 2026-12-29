@@ -213,6 +213,7 @@ pub fn job_main(id: str) -> u8 needs { World, pty.PtySys, std.os.Libc, std.sys.P
         Fault { message, .. } => {
             std.sys.write_text(job_log(id), message)?
             if advance_job(id, .End { how: "not started" })? && end_is_news(read_job(id)?) { post_message(j.chat, "Job \"${j.name}\" ($id) could not start: $message", "job:$id")? }
+            job_news()
             return 1
         }
         _ => ?
@@ -240,6 +241,7 @@ pub fn job_main(id: str) -> u8 needs { World, pty.PtySys, std.os.Libc, std.sys.P
     if !first || !end_is_news(now) { return 0 }
     let what = if j.terminal { "Terminal" } else { "Job" }
     post_message(j.chat, "$what \"${j.name}\" ($id) ended: $how. The end of its output:\n\n${clip(job_output(id, j.project, 4000)?, 3000)}", "job:$id") catch { Fault { .. } => return 0, _ => ? }
+    job_news()
     0
 }
 

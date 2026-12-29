@@ -422,6 +422,32 @@ UPDATE settings SET value = json_insert(value, '$.kinds[#]', json('{"name":"plan
 WHERE name = 'config' AND json_valid(value) AND json_type(value, '$.kinds') = 'array' AND NOT EXISTS (SELECT 1 FROM json_each(value, '$.kinds') k WHERE json_extract(k.value, '$.name') = 'planner');
 "#
 
+const COMPUTERS: str = r#"
+-- The user's other machines. token: its SHA-256. seen: when it last asked for something to do.
+CREATE TABLE machines (
+    name TEXT PRIMARY KEY, token TEXT NOT NULL UNIQUE, system TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '',
+    added INTEGER NOT NULL, seen INTEGER NOT NULL DEFAULT 0
+) STRICT;
+-- A project's folder on a machine, and whether its secrets go there. The server's own folder is in projects.
+CREATE TABLE checkouts (
+    project TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE, machine TEXT NOT NULL REFERENCES machines (name) ON DELETE CASCADE,
+    folder TEXT NOT NULL, secrets INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (project, machine)
+) STRICT;
+-- What a machine has to do. On the machine, the same table has what it was given.
+CREATE TABLE machine_calls (
+    id TEXT PRIMARY KEY, machine TEXT NOT NULL, task TEXT NOT NULL, op TEXT NOT NULL, input TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'waiting' CHECK (state IN ('waiting', 'taken', 'done', 'dropped')),
+    ok INTEGER NOT NULL DEFAULT 0, answer TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX machine_calls_open ON machine_calls (machine, at) WHERE state IN ('waiting', 'taken');
+CREATE INDEX machine_calls_task ON machine_calls (task);
+-- News from machines that have been delivered, so that none comes twice.
+CREATE TABLE machine_news (id TEXT PRIMARY KEY, at INTEGER NOT NULL) STRICT;
+-- Where a task works; empty: here.
+ALTER TABLE tasks ADD COLUMN machine TEXT NOT NULL DEFAULT '';
+ALTER TABLE worktrees ADD COLUMN machine TEXT NOT NULL DEFAULT '';
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -445,6 +471,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 21, name: "tools", up: TOOLS },
         sql.Migration { version: 22, name: "states", up: STATES },
         sql.Migration { version: 23, name: "goals", up: GOALS },
+        sql.Migration { version: 24, name: "computers", up: COMPUTERS },
     ]
     // One that comes before what was applied already could never run, and the driver doesn't say so.
     if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'schema_migrations'")? > 0 {

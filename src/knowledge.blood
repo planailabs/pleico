@@ -281,6 +281,7 @@ pub fn memory_change(project: Project, scope: str, file: str, text: Option<str>,
 
 // --- What applies now ---
 
+@derive(std.Json)
 pub struct Part { name: str, text: str }
 
 /// Paths the chat's file tools were used on, relative to the workspace.
@@ -299,6 +300,23 @@ fn touched_paths(events: Vec<Event>, workspace: str) -> Vec<str> {
 }
 
 pub fn context_parts(events: Vec<Event>, workspace: str, project: Project, scratch: str) -> Vec<Part> needs { std.sys.Fs, std.sys.Env } {
+    let out = folder_parts(events, workspace, project, scratch)
+    for p in kept_parts(events, workspace, project) { out.push(p.clone()) }
+    out
+}
+
+/// The same for a task on another machine: what is in its folder comes from there, the rest from here.
+fn parts_for(chat: str, events: Vec<Event>, workspace: str, project: Project) -> Vec<Part> needs { World } fails { Fault, std.sys.IoError } {
+    let machine = machine_of_task(chat)?
+    if machine.is_empty() { return context_parts(events, workspace, project, scratch_dir(chat)) }
+    let out = parts_there(chat, workspace, touched_paths(events, workspace))?
+    for p in kept_parts(events, "", Project { folder: "", ..project.clone() }) { out.push(p.clone()) }
+    out.push(Part { name: "The machine", text: "You work on the user's machine $machine: files and commands are there. pleico itself, its memory and your subtasks' reports are not." })
+    out
+}
+
+/// What the folder of a task says: its instructions, rules and skills.
+fn folder_parts(events: Vec<Event>, workspace: str, project: Project, scratch: str) -> Vec<Part> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<Part> = []
     if !scratch.is_empty() { out.push(Part { name: "Where you work", text: "Your working folder is $workspace. Temporary scripts and output go into $scratch, not into the working folder." }) }
     // Instruction files, the nearest last, so that it has the last word.
@@ -328,6 +346,12 @@ pub fn context_parts(events: Vec<Event>, workspace: str, project: Project, scrat
     let skills = ""
     for s in find_skills(workspace, project) { if !s.own { skills.push("- ${s.name} — ${clip(s.description, 1000)}\n") } }
     if !skills.is_empty() { out.push(Part { name: "Skills", text: "Load one with load_skill when its description fits the task:\n${clip(skills, PART_LIMIT)}" }) }
+    out
+}
+
+/// What pleico keeps: the memory and the todo list.
+fn kept_parts(events: Vec<Event>, workspace: str, project: Project) -> Vec<Part> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Part> = []
     let shared = read_or_empty(std.path.join(memory_dir(Project { id: "" }), "INDEX.md"))
     if !shared.is_empty() { out.push(Part { name: "Global memory", text: clip(shared, PART_LIMIT) }) }
     if !project.id.is_empty() {

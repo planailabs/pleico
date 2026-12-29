@@ -12,7 +12,8 @@ const LOGIN: u32 = 220
 pub const MCP: u32 = 230
 
 /// Routes that need no session, although there is a password. Everything else does.
-const OPEN: [u32; 5] = [
+const OPEN: [u32; 7] = [
+    MACHINE_NEXT, MACHINE_ANSWER, // each needs a machine's token
     1, // health, which then says nothing but ok
     15, // back from a sign-in at an MCP server: another site sends the browser here, so there is no cookie
     LOGIN,
@@ -21,7 +22,7 @@ const OPEN: [u32; 5] = [
 ]
 
 /// Routes that other programs post to, not the page. Each checks a secret of its own.
-const FOR_PROGRAMS: [u32; 1] = [MCP]
+const FOR_PROGRAMS: [u32; 3] = [MCP, MACHINE_NEXT, MACHINE_ANSWER]
 
 /// What the login page needs before there is a session.
 const LOGIN_FILES: [str; 2] = ["login.js", "app.css"]

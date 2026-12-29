@@ -11,7 +11,7 @@ import { createService } from "../claude-service/server.mjs";
 import { createMcp } from "../claude-service/mcp.mjs";
 import { createPush } from "../claude-service/push.mjs";
 
-const bin = process.env.PLEICO_BIN ?? assert.fail("set PLEICO_BIN to a built pleico");
+export const bin = process.env.PLEICO_BIN ?? assert.fail("set PLEICO_BIN to a built pleico");
 const share = path.resolve(import.meta.dirname, "..");
 export const cleanups = [];
 setMaxListeners(0, process); // one for each reserved port

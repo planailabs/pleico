@@ -88,6 +88,8 @@ pub struct Meta {
     reminded: str = "",
     /// The persistent worktree it was started in.
     worktree: str = "",
+    /// The machine whose files and commands it works with; empty: this one.
+    machine: str = "",
 }
 
 @derive(sql.Row)
@@ -95,7 +97,7 @@ struct TaskRow {
     id: str, title: str, workspace: str, created: u64, profile: str, kind: str, project: str, origin: str, parent: Option<str>,
     budget_tokens: u64, budget_cost: f64, budget_minutes: u64, state: str, queued: str, start_now: bool, outcome: str, report: str,
     held_until: u64, holds: u64, phase: str, running_call: str, pause_after: bool,
-    started: u64, wake: u64, active: bool, waiting: str, home: str, branch: str, base: str, reminded: str, worktree: str,
+    started: u64, wake: u64, active: bool, waiting: str, home: str, branch: str, base: str, reminded: str, worktree: str, machine: str,
 }
 
 fn to_meta(r: TaskRow) -> Meta {
@@ -103,7 +105,7 @@ fn to_meta(r: TaskRow) -> Meta {
         title: r.title.clone(), workspace: r.workspace.clone(), created: r.created, profile: r.profile.clone(), kind: r.kind.clone(), project: r.project.clone(),
         origin: r.origin.clone(), parent: r.parent.clone() ?? "", budget: Budget { tokens: r.budget_tokens, cost: r.budget_cost, minutes: r.budget_minutes },
         phase: r.phase.clone(), running_call: r.running_call.clone(), pause_after: r.pause_after, held_until: r.held_until, holds: r.holds, state: r.state.clone(), queued: r.queued.clone(), start_now: r.start_now, outcome: r.outcome.clone(), report: r.report.clone(),
-        started: r.started, wake: r.wake, active: r.active, waiting: r.waiting.clone(), home: r.home.clone(), branch: r.branch.clone(), base: r.base.clone(), reminded: r.reminded.clone(), worktree: r.worktree.clone(),
+        started: r.started, wake: r.wake, active: r.active, waiting: r.waiting.clone(), home: r.home.clone(), branch: r.branch.clone(), base: r.base.clone(), reminded: r.reminded.clone(), worktree: r.worktree.clone(), machine: r.machine.clone(),
     }
 }
 
@@ -149,7 +151,7 @@ pub fn write_atomic(path: str, text: str) needs { std.sys.Fs } fails { std.sys.I
 
 pub fn insert_task(id: str, m: Meta) needs { sql.Db } fails { std.sys.IoError } {
     let parent: Option<str> = if m.parent.is_empty() { .None } else { .Some(m.parent.clone()) }
-    let _ = change(sql"INSERT INTO tasks (id, title, workspace, created, profile, kind, project, origin, parent, budget_tokens, budget_cost, budget_minutes, worktree) VALUES ($id, ${m.title}, ${m.workspace}, ${m.created}, ${m.profile}, ${m.kind}, ${m.project}, ${m.origin}, $parent, ${m.budget.tokens}, ${m.budget.cost}, ${m.budget.minutes}, ${m.worktree})")?
+    let _ = change(sql"INSERT INTO tasks (id, title, workspace, created, profile, kind, project, origin, parent, budget_tokens, budget_cost, budget_minutes, worktree, machine) VALUES ($id, ${m.title}, ${m.workspace}, ${m.created}, ${m.profile}, ${m.kind}, ${m.project}, ${m.origin}, $parent, ${m.budget.tokens}, ${m.budget.cost}, ${m.budget.minutes}, ${m.worktree}, ${m.machine})")?
 }
 
 pub fn task_exists(id: str) -> bool needs { sql.Db } fails { std.sys.IoError } { number_of(sql"SELECT count(*) AS value FROM tasks WHERE id = $id")? > 0 }

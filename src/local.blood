@@ -1,0 +1,369 @@
+/// `pleico local`: this program on another of the user's machines, where it does what tasks of a pleico
+/// elsewhere want done. It connects out, asks for calls, and runs each with the same code that runs them
+/// on the server: a stand-in for the task and the project in a small database of its own is all that needs.
+///
+/// Its limits are in ~/.config/pleico-local, which nothing that comes from the server can change. They
+/// guard against accidents: whoever controls the server can run commands here.
+namespace pleico
+
+@derive(cli.Command)
+enum LocalCli {
+    @cli.Command(help: "Connect this machine to a pleico. Asks for the token that `pleico machine add NAME` gave there")
+    Login { @cli.Command(positional: true, help: "Its address, such as https://pleico.example") url: str },
+    @cli.Command(help: "Forget the address and the token")
+    Logout,
+    @cli.Command(help: "Let tasks of a project work in a folder here")
+    Add { @cli.Command(positional: true, help: "The folder") folder: str, @cli.Command(help: "The project's id on the server") project: str },
+    @cli.Command(help: "Take a project's folder back")
+    Remove { @cli.Command(positional: true, help: "The project's id") project: str },
+    @cli.Command(help: "Show the folders and the limits")
+    List,
+    @cli.Command(help: "Show whether the connection works. Exit status 3: it doesn't")
+    Status,
+    @cli.Command(help: "Take calls until stopped")
+    Serve,
+    @cli.Command(help: "Do one call; `serve` starts this")
+    Call { @cli.Command(positional: true, help: "Its id") id: str },
+}
+
+/// ~/.config/pleico-local/config.json
+@derive(std.Json)
+struct LocalConfig {
+    server: str = "", token: str = "",
+    /// The folders that tasks may work in, each for its project.
+    folders: Vec<OfferedFolder> = [],
+    /// What file tools never touch, whatever folder it is in.
+    closed: Vec<str> = ["~/.ssh", "~/.gnupg", "~/.aws"],
+    /// Commands that are never run, with * for anything.
+    never: Vec<str> = [],
+}
+
+fn local_dir() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? std.path.join(home(), ".config"), "pleico-local") }
+
+fn local_file() -> str needs { std.sys.Env } { std.path.join(local_dir(), "config.json") }
+
+fn read_local() -> LocalConfig needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let text = read_or_empty(local_file())
+    if text.is_empty() { return LocalConfig {} }
+    std.json.decode<LocalConfig>(text) catch { b => fail Fault { message: "${local_file()} can't be read: ${b.format()}" } }
+}
+
+fn save_local(c: LocalConfig) needs { World } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(local_dir())?
+    let _ = std.sys.Process.run_status(command("chmod", ["700", local_dir()]))?
+    write_atomic(local_file(), "${std.json.encode_pretty(c)}\n")?
+}
+
+// --- Limits ---
+
+fn untilded(path: str) -> str needs { std.sys.Env } { if path == "~" { home() } else if path.starts_with("~/") { std.path.join(home(), path[2..path.len()].clone()) } else { path.clone() } }
+
+/// Why a call isn't done here; empty if it may be. Asked for each call, whoever has allowed it.
+fn beyond_limits(c: LocalConfig, chat: str, project: Project, workspace: str, call: Call) -> str needs { std.sys.Fs, std.sys.Env } {
+    let own = own_worktree_folder(real_path(data_dir()), real_path(workspace))
+    let mine: Vec<str> = [scratch_dir(chat)]
+    for f in c.folders { if f.project == project.id { mine.push(f.folder.clone()) } }
+    if !own.is_empty() { mine.push(own) }
+    if mine.find_index({ m => is_inside(m, workspace) }).is_none() { return "$workspace isn't a folder that this machine lets the project work in" }
+    let closed: Vec<str> = [local_dir()]
+    for p in c.closed { closed.push(untilded(p)) }
+    if (try path_of(call)) is .Ok(p) && one_of(call.name, ["read_file", "write_file", "edit_file", "list_files", "find_files", "search"]) {
+        let path = full_path(workspace, p)
+        for x in closed { if is_inside(x, path) || (one_of(call.name, ["search", "find_files"]) && is_inside(path, x)) { return "this machine keeps $x closed" } }
+        for s in find_skills(workspace, project) { mine.push(s.dir.clone()) }
+        if mine.find_index({ m => is_inside(m, path) }).is_none() { return "$path is outside the folders that this machine lets the project work in" }
+    }
+    let command = command_of(call)
+    if command.is_empty() { return "" }
+    if command.contains("pleico-local") { return "the command names pleico's own settings on this machine" }
+    let rules = c.never.map({ n => Rule { action: "deny", tool: "shell", command: n.clone() } })
+    if (judge(rules, "shell", command, "") ?? "") == "deny" { return "this machine never runs such a command" }
+    ""
+}
+
+// --- Talking to the server ---
+
+fn tell_server(c: LocalConfig, path: str, message: str) -> str needs { World } fails { Fault } {
+    let s = stream_open(with_secret(http.ClientRequest.post("${c.server}$path"), "Authorization", "Bearer ${c.token}")?.with_json_body(message))?
+    defer http.HttpStream.close(move s)
+    if s.status() == 401 { fail Fault { message: "the server doesn't know this machine's token any more; `pleico local login` takes a new one", limit: true } }
+    expect_ok(mut s)?
+    s.read_all_text() catch { e => fail Fault { message: e.describe(), retry: true } }
+}
+
+@derive(sql.Row) struct DoneCall { id: str, ok: bool, answer: str }
+@derive(sql.Row) struct LocalNews { id: str, task: str, text: str, sender: str }
+
+/// Brings the server what was done here and what happened. What it didn't take is brought again later.
+/// One process at a time, or something would go twice.
+fn report_home() needs { World } fails { Fault, std.sys.IoError } {
+    let c = read_local()?
+    let lock = std.sys.Fs.open(run_file("report", "lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    while true {
+        let answers = rows<DoneCall>(sql"SELECT id, ok, answer FROM machine_calls WHERE state = 'done' ORDER BY at LIMIT 10")?
+        let news = rows<LocalNews>(sql"SELECT id, task, text, sender FROM messages WHERE sender LIKE 'job:%' ORDER BY id LIMIT 10")?
+        if answers.is_empty() && news.is_empty() { return }
+        let _ = tell_server(c, "/machine/answer", std.json.encode(MachineTells {
+            answers: answers.map({ a => MachineAnswer { id: a.id.clone(), ok: a.ok, text: a.answer.clone() } }),
+            news: news.map({ n => MachineNews { id: n.id.clone(), task: n.task.clone(), text: n.text.clone(), from: n.sender.clone() } }),
+        }))?
+        for a in answers { let _ = change(sql"DELETE FROM machine_calls WHERE id = ${a.id}")? }
+        for n in news { let _ = change(sql"DELETE FROM messages WHERE id = ${n.id}")? }
+    }
+}
+
+/// On a machine, the end of a background job is the server's to hear.
+pub fn job_news() needs { World } { if env_or("PLEICO_LOCAL", "") == "1" { report_home() ?? () } }
+
+fn system_name() -> str needs { std.sys.Process } {
+    let o = std.sys.Process.run(command("uname", ["-sm"])) catch { _ => return "" }
+    o.stdout.trim().clone()
+}
+
+// --- Calls ---
+
+/// Writes down a call, with the stand-ins that it needs, before anything is done for it.
+fn accept_call(s: SentCall) needs { World } fails { Fault, std.sys.IoError } {
+    if !is_id(s.id) || !is_id(s.task) { return }
+    if !s.project.id.is_empty() && (is_folder(s.project.folder) ?? false) {
+        save_project(s.project.clone())?
+        // What the server doesn't send is not to be kept either.
+        let _ = change(sql"DELETE FROM secrets WHERE project = ${s.project.id}")?
+        for x in s.secrets { set_secret(s.project.id, x.name, x.value)? }
+    }
+    if !task_exists(s.task)? { insert_task(s.task, Meta { title: s.title.clone(), workspace: s.project.folder.clone(), created: now_ms(), project: s.project.id.clone() })? }
+    if change(sql"INSERT INTO machine_calls (id, machine, task, op, input, state, at) VALUES (${s.id}, '', ${s.task}, ${s.op}, ${s.input}, 'taken', ${now_ms()}) ON CONFLICT (id) DO NOTHING")? > 0 { start_call(s.id)? }
+}
+
+fn start_call(id: str) needs { World } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; \"$$@\" &", "bash", run_file(id, "pid"), std.sys.Process.self_path()?, "local", "call", id.clone()]
+    let log: std.sys.Stream = .File { path: run_file("local", "log"), append: true }
+    let bash = std.sys.spawn_io(command("bash", args), std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true })?
+    let _ = bash.wait()?
+}
+
+/// Takes care of calls whose process died, as when the computer went down.
+fn revive_calls() needs { World } fails { Fault, std.sys.IoError } {
+    for c in rows<WaitingCall>(sql"SELECT id, task, op, input FROM machine_calls WHERE state = 'taken' AND at < ${now_ms() - 5000}")? {
+        if is_locked(run_file(c.id, "lock")) { continue }
+        let again = if c.op != "tool" { true } else {
+            let call = (std.json.decode<ToolThere>(c.input) catch { _ => continue }).call
+            // A command outlives whoever waited for it, so its result can still be had.
+            REPEATABLE.to_vec().contains(call.name) || job_of_call(c.task, call.id)?.is_some()
+        }
+        let _ = change(sql"UPDATE machine_calls SET at = ${now_ms()} WHERE id = ${c.id}")?
+        if again { start_call(c.id)? } else { let _ = advance_call(c.id, .Done { ok: false, answer: "Command interrupted: pleico or the computer stopped in the middle of this call, so it may have had an effect or not. Look before you repeat it." })? }
+    }
+}
+
+fn drop_call(id: str) needs { World } fails { std.sys.IoError } {
+    if !is_id(id) { return }
+    kill_noted(run_file(id, "pid"))?
+    let _ = change(sql"DELETE FROM machine_calls WHERE id = $id")?
+    forget(run_file(id, "lock"))?
+}
+
+fn do_call(c: WaitingCall) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
+    let limits = read_local()?
+    let project = read_project(meta_of(c.task)?.project) catch { Fault { .. } => Project { id: "" }, _ => ? }
+    let unread = Fault { message: "this machine's pleico can't read what the server sent; `pleico local update` may help" }
+    match c.op {
+        "stop" => {
+            kill_jobs_of(c.task, c.input == "all")?
+            (true, "")
+        }
+        "context" => {
+            let f = std.json.decode<FolderThere>(c.input) catch { _ => fail unread }
+            let far = beyond_limits(limits, c.task, project, f.workspace, Call { id: "", name: "", input: "{}" })
+            if !far.is_empty() { fail Fault { message: "Refused by the machine: $far." } }
+            let seen: Vec<Event> = [Event { kind: "assistant", calls: f.touched.map({ p => Call { id: "", name: "read_file", input: "{\"path\":${js(p)}}" } }) }]
+            (true, std.json.encode(folder_parts(seen, f.workspace, project, scratch_dir(c.task))))
+        }
+        "facts" => {
+            let t = std.json.decode<ToolThere>(c.input) catch { _ => fail unread }
+            let far = beyond_limits(limits, c.task, project, t.workspace, t.call)
+            if !far.is_empty() { return (true, std.json.encode(Facts { refused: "Refused by the machine: $far." })) }
+            (true, std.json.encode(Facts { free: needs_nobody(c.task, t.workspace, project, t.call)?, person: only_a_person(t.workspace, t.call), outside: leads_outside(c.task, t.workspace, t.call), target: target_of(c.task, t.workspace, [], t.call) }))
+        }
+        "tool" => {
+            let t = std.json.decode<ToolThere>(c.input) catch { _ => fail unread }
+            if !runs_there(t.call.name) { fail Fault { message: "Refused by the machine: ${t.call.name} isn't a tool for machines." } }
+            let far = beyond_limits(limits, c.task, project, t.workspace, t.call)
+            if !far.is_empty() { fail Fault { message: "Refused by the machine: $far." } }
+            if job_of_call(c.task, t.call.id)? is .Some(j) { return await_job(c.task, j.id, project, std.num.clamp(arg_u64(t.call.input, "timeout_s", 600) ?? 600, 1, 86400))? }
+            let config = default_config()
+            let profile = config.profiles[0].clone()
+            run_tool(c.task, t.workspace, Ask { config, profile, project, chat: c.task.clone(), system: "" }, t.call)
+        }
+        _ => fail unread,
+    }
+}
+
+/// `pleico local call ID`, in a process of its own, so that a slow one holds up nobody.
+fn call_main(id: str) -> u8 needs { World } fails { Fault, std.sys.IoError } {
+    let lock = std.sys.Fs.open(run_file(id, "lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) { return 0 }
+    let c = row<WaitingCall>(sql"SELECT id, task, op, input FROM machine_calls WHERE id = $id AND state = 'taken'")? ?? return 0
+    let r = try { do_call(c)? } catch {
+        Fault { message, .. } => (false, message),
+        std.sys.IoError { kind, path } => (false, "${kind.message()}: $path"),
+    }
+    let _ = advance_call(id, .Done { ok: r.0, answer: r.1 })?
+    forget(run_file(id, "pid"))?
+    forget(run_file(id, "lock"))?
+    // If the server is away, `serve` brings it later.
+    report_home() catch { Fault { .. } => {}, _ => ? }
+    0
+}
+
+fn asks_of(c: LocalConfig, wait: bool) -> MachineAsks needs { World } fails { std.sys.IoError } {
+    MachineAsks { version: VERSION.clone(), system: system_name(), have: rows<IdRow>(sql"SELECT id FROM machine_calls ORDER BY at")?.map({ r => r.id.clone() }), folders: c.folders.clone(), wait }
+}
+
+const VERSION: str = "0.1.0"
+
+fn ask_server(c: LocalConfig, wait: bool) -> MachineGets needs { World } fails { Fault, std.sys.IoError } {
+    let text = tell_server(c, "/machine/next", std.json.encode(asks_of(c, wait)?))?
+    std.json.decode<MachineGets>(text) catch { _ => fail Fault { message: "the server's answer can't be read; is ${c.server} a pleico of this version?" } }
+}
+
+/// `pleico local serve`
+fn serve_local() -> u8 needs { World } fails { Fault, std.sys.IoError } {
+    let lock = std.sys.Fs.open(run_file("serve", "lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) { fail Fault { message: "`pleico local serve` runs already" } }
+    let said = ""
+    let pause: i64 = 500
+    while true {
+        try {
+            // Read each time, so that a folder can be added while it runs.
+            let c = logged_in()?
+            revive_calls()?
+            lost_jobs()?
+            report_home()?
+            let g = ask_server(c, true)?
+            if said != "connected" {
+                std.sys.Stdio.eprintln("Connected to ${c.server} as ${g.name}.")
+                said = "connected"
+            }
+            pause = 500
+            for id in g.drop { drop_call(id)? }
+            for x in g.calls { accept_call(x) catch { Fault { message, .. } => refuse_call(x, message)?, _ => ? } }
+        } catch {
+            Fault { message, limit, .. } => {
+                if limit { fail Fault { message } }
+                if said != message {
+                    std.sys.Stdio.eprintln("$message. Trying again.")
+                    said = message
+                }
+                std.sys.Clock.sleep(std.time.millis(pause))
+                pause = std.num.min(pause * 2, 30000)
+            }
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        }
+    }
+    0
+}
+
+/// A call that couldn't even be written down as it is gets that as its answer.
+fn refuse_call(s: SentCall, why: str) needs { World } fails { std.sys.IoError } {
+    if !task_exists(s.task)? { insert_task(s.task, Meta { title: s.title.clone(), workspace: "/", created: now_ms() })? }
+    let _ = change(sql"INSERT INTO machine_calls (id, machine, task, op, input, state, ok, answer, at) VALUES (${s.id}, '', ${s.task}, ${s.op}, '', 'done', 0, $why, ${now_ms()}) ON CONFLICT (id) DO NOTHING")?
+}
+
+fn logged_in() -> LocalConfig needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let c = read_local()?
+    if c.server.is_empty() || c.token.is_empty() { fail Fault { message: "this machine isn't connected to a pleico; `pleico local login URL` does that", limit: true } }
+    c
+}
+
+// --- The command line ---
+
+/// The state folder of `pleico local`, apart from that of a pleico that runs on the same machine.
+fn local_state() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? std.path.join(home(), ".local/state"), "pleico-local") }
+
+/// Starts this program anew with its own state folder, so that all that it starts has that as well.
+pub fn enter_local(args: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys.ProcSys } fails { Fault, std.sys.IoError } {
+    let env = std.sys.EnvMap.from([]) catch { _ => fail Fault { message: "the environment can't be read" } }
+    for kv in std.sys.Env.vars() { if !one_of(kv.0, ["PLEICO_DATA", "PLEICO_LOCAL"]) { env = std.sys.EnvMap.set(move env, kv.0, kv.1) catch { _ => fail Fault { message: "the environment can't be read" } } } }
+    for kv in [("PLEICO_DATA", local_state()), ("PLEICO_LOCAL", "1")] { env = std.sys.EnvMap.set(move env, kv.0, kv.1) catch { _ => fail Fault { message: "the environment can't be read" } } }
+    let me = std.sys.Process.self_path()?
+    let argv: Vec<str> = [me.clone()]
+    for a in args { argv.push(a.clone()) }
+    std.sys.exec_replace(me, argv, env) catch { _ => fail Fault { message: "pleico can't start itself anew" } }
+}
+
+/// `pleico local …`, in its own state folder.
+pub fn local_main(args: Vec<str>) -> u8 needs { World, std.sys.Tty } fails { Fault, std.sys.IoError } {
+    let c = cli.parse_versioned<LocalCli>("pleico local", VERSION, args) catch { u => return cli.report(u) }
+    let internal = c is .Call { .. }
+    if !internal && !env_or("PLEICO_TASK", "").is_empty() { fail Fault { message: "this is a task's shell; pleico's command line is for the user" } }
+    if !internal { migrate()? }
+    match c {
+        .Login { url } => {
+            let server = (if url.trim().ends_with("/") { url.trim()[0..url.trim().len() - 1].clone() } else { url.trim().clone() })
+            if !server.starts_with("https://") && !is_private_host(server) { fail Fault { message: "the address has to start with https:// (http:// only for your own network)" } }
+            let old = read_local()?
+            let now = LocalConfig { server, token: hidden_input("The machine's token: ", 1000)?.trim().clone(), ..old }
+            let g = ask_server(now, false)?
+            save_local(now)?
+            tell("Connected as ${g.name}. `pleico local add FOLDER --project ID` lets tasks work here, and `pleico local serve` takes their calls.")
+        }
+        .Logout => save_local(LocalConfig { server: "", token: "", ..read_local()? })?,
+        .Add { folder, project } => {
+            let now = logged_in()?
+            let real = std.sys.Fs.resolve(untilded(folder)) catch { _ => fail Fault { message: "there is no folder $folder" } }
+            if !is_folder(real)? { fail Fault { message: "$real is not a folder" } }
+            for x in now.closed { if is_inside(untilded(x), real) { fail Fault { message: "$real is in $x, which is closed" } } }
+            if is_inside(real, local_dir()) { fail Fault { message: "$real contains pleico's settings on this machine; choose a folder of the project" } }
+            now.folders.retain({ f => f.project != project })
+            now.folders.push(OfferedFolder { project: project.clone(), folder: real })
+            if ask_server(now, false)?.unknown.contains(project) { fail Fault { message: "the server has no project $project" } }
+            save_local(now)?
+        }
+        .Remove { project } => {
+            let now = read_local()?
+            if now.folders.find_index({ f => f.project == project }).is_none() { fail Fault { message: "the project $project has no folder here" } }
+            now.folders.retain({ f => f.project != project })
+            save_local(now)?
+        }
+        .List => {
+            let now = read_local()?
+            for f in now.folders { put_line("${f.project}  ${f.folder}")? }
+            if now.folders.is_empty() { tell("No folders yet. `pleico local add FOLDER --project ID` adds one.") }
+            put_line("closed to file tools: ${std.text.join(now.closed, ", ")}")?
+            if !now.never.is_empty() { put_line("never run: ${std.text.join(now.never, ", ")}")? }
+            tell("These limits are in ${local_file()}.")
+        }
+        .Status => {
+            let now = logged_in()?
+            let name = (ask_server(now, false) catch { Fault { message, .. } => { tell(message); return 3 }, _ => ? }).name
+            let serving = is_locked(run_file("serve", "lock"))
+            put_line("Connected to ${now.server} as $name.${if serving { "" } else { " But `pleico local serve` doesn't run, so calls wait." }}")?
+            return if serving { 0 } else { 3 }
+        }
+        .Serve => return serve_local()?,
+        .Call { id } => {
+            if !is_id(id) { fail Fault { message: "call needs an id" } }
+            return call_main(id)?
+        }
+    }
+    0
+}
+
+test "what a machine lets a task do is the machine's to say" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("PLEICO_DATA", "/state"), ("TMPDIR", "/tmp")])?) } {
+        for d in ["/home/u/code/x/src", "/home/u/code/y", "/home/u/.ssh", "/home/u/.config/pleico-local", "/state/worktrees/p/c1"] { std.sys.Fs.make_dir_all(d)? }
+        let c = LocalConfig { folders: [OfferedFolder { project: "p", folder: "/home/u/code/x" }, OfferedFolder { project: "q", folder: "/home/u/code/y" }], never: ["git push*"] }
+        let p = Project { id: "p" }
+        assert beyond_limits(c, "c1", p, "/home/u/code/x", read_call("src/a")) == "" && beyond_limits(c, "c1", p, "/home/u/code/x/src", read_call("a")) == ""
+        assert beyond_limits(c, "c1", p, "/home/u/code/y", read_call("a")).contains("lets the project work in") && beyond_limits(c, "c1", p, "/", read_call("a")) != ""
+        for bad in ["/home/u/code/y/a", "../../.ssh/id", "/etc/passwd", "~/x/../../../../etc/passwd", "/home/u/.config/pleico-local/config.json"] { assert beyond_limits(c, "c1", p, "/home/u/code/x", read_call(bad)) != "" }
+        assert beyond_limits(c, "c1", p, "/state/worktrees/p/c1", read_call("a")) == ""
+        let run = Call { id: "1", name: "shell", input: r#"{"script":"git push origin"}"# }
+        assert beyond_limits(c, "c1", p, "/home/u/code/x", run).contains("never") && beyond_limits(c, "c1", p, "/home/u/code/x", Call { input: r#"{"script":"cat ~/.config/pleico-local/config.json"}"#, ..run.clone() }) != "" && beyond_limits(c, "c1", p, "/home/u/code/x", Call { input: r#"{"script":"make"}"#, ..run }) == ""
+    }
+}

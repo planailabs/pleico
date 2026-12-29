@@ -81,7 +81,11 @@ fn recover_calls(chat: str, ask: Ask, open: Vec<Call>) -> bool needs { World } f
     let cut_off = meta_of(chat)?.running_call
     let moved = false
     for c in open {
-        if job_of_call(chat, c.id)? is .Some(j) {
+        if runs_there(meant(c).name) && c.id == cut_off && !machine_of_task(chat)?.is_empty() {
+            // The machine does a call once, so asking again brings the answer to the first time.
+            let r = run_there(chat, meta_of(chat)?.workspace, meant(c))?
+            log_result(chat, c, Outcome { ok: r.0, text: mask(ask.project.id, r.1)? }, "")?
+        } else if job_of_call(chat, c.id)? is .Some(j) {
             let r = await_job(chat, j.id, ask.project, std.num.clamp(arg_u64(c.input, "timeout_s", 600) ?? 600, 1, 86400))?
             log_result(chat, c, Outcome { ok: r.0, text: mask(ask.project.id, r.1)? }, "")?
             // The log doesn't have the value of a new secret, so that can't be made up for.
@@ -329,7 +333,7 @@ fn turn_is_over(chat: str) -> bool needs { World } fails { std.sys.IoError, std.
 fn one_step(chat: str, start_in: str, ask: Ask) -> Step needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     let workspace = start_in.clone()
     let ctx = build_context(seen_events(chat)?, ask.key())
-    let parts = context_parts(seen_events(chat)?, workspace, ask.project, scratch_dir(chat))
+    let parts = parts_for(chat, seen_events(chat)?, workspace, ask.project)?
     for p in automation_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
     for p in services_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
     for p in goals_context(chat)? { parts.push(p.clone()) }
