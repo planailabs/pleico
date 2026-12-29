@@ -38,6 +38,7 @@ Every chat is a task (`task.blood`). Its log, `events`, is append-only, and ever
 - **Messages** go through the `messages` table, from whomever they are. `sender` is empty only for the user's own words.
 - **What a task is doing** is its `phase`, a generated column: new, queued, starting, running, waiting, paused, done, failed, stopped or cancelled. `lifecycle.blood` has the one table of what may follow what. `advance` makes a move in a single statement that names the phases it is allowed from, and says whether it happened; nothing else writes the columns behind the phase, and a test looks for that. Ask for `phase`, or `at_work()`, `in_turn()` and `unfinished()`, never for the columns.
 - **Starting:** a message or "start" makes a task `starting`. The tick starts its turn if there is room (`why_wait`, then locks), else it is `queued` with a reason. The turn itself says that it has begun, so a task never looks idle in between.
+- **The order in the queue** is in `why_wait`. Repairs come last: they wait until nothing else goes on in their project.
 - **Ending:** the first `End` counts. A turn that is being stopped may just have ended by itself, and its parent must hear of it once.
 - **A turn** (`turn.blood`) takes the messages, asks the model, runs the calls, and starts over. How a request went is a `Step` or a `Fault`; `after_step` and `after_fault` say what is `Next`, without touching anything, so every case is tested:
   - The model has answered: finish, unless somebody wrote or work isn't merged.
@@ -109,6 +110,10 @@ The matcher doesn't try to understand shell syntax: only a plain command line ca
 `library_check.blood` refuses calls that repeat themselves or throw away work unseen, from the log. Tools that only read should have names that fit its `LOOKS`.
 
 `test/boundaries.test.mjs` has every way around this that a review found. Add to it.
+
+The model says why it makes a call in `_reason`, a field that `offered` adds to every tool that somebody may have to approve. `meant` takes it out again before anything judges, compares or runs the call. The approver otherwise sees none of the agent's words, because they can repeat what a web page told it; so this one is a single masked line, marked as a claim, and must never make a call acceptable.
+
+A reviewer's "no" is kept (`reviews`, by commit and merge message), so the same question isn't paid for twice. The next reviewer reads it as a quote to check.
 
 ## Secrets
 

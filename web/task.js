@@ -193,12 +193,12 @@ function draw() {
   part("glyph").replaceChildren(glyph(task.state));
   part("title").textContent = task.title;
   Object.assign(part("project"), { textContent: t.project ? nameOf(t.project) : "", href: `#/project/${t.project}`, hidden: !t.project });
-  part("facts").textContent = [WORDS[task.state] + (task.why ? `: ${task.why}` : ""), t.kind, used && `${count(used)} tokens used`, money(cost), context, `${ago(t.created)} old`, t.origin && `from ${t.origin}`].filter(Boolean).join(" · ");
+  part("facts").textContent = [WORDS[task.state] + (task.why ? `: ${task.why}` : "") + (task.pause_after ? ", and pauses after this turn" : ""), t.kind, used && `${count(used)} tokens used`, money(cost), context, `${ago(t.created)} old`, t.origin && `from ${t.origin}`].filter(Boolean).join(" · ");
   part("where").replaceChildren(`In ${task.workspace}${task.branch ? `, on ${task.branch}, for ${task.base}` : ""}`);
   if (task.parent) part("where").append(" · subtask of ", link(tasks.find((x) => x.id === task.parent)?.title ?? task.parent, `task/${task.parent}`));
 
   const busy = ["running", "waiting"].includes(task.state), over = budgetLines().some((b) => b.over), actions = [];
-  if (busy) actions.push(act("Stop", "stop"), act("Pause", "pause"));
+  if (busy) actions.push(act("Stop", "stop"), act("Pause", "pause"), task.pause_after ? act("Don't pause after this turn", "pause-after", { off: true }) : act("Pause after this turn", "pause-after"));
   if (task.state === "queued") actions.push(act("Start now", "retry"));
   if (["paused", "stopped", "failed"].includes(task.state)) actions.push(act("Resume", "retry"));
   if (task.state !== "cancelled" && task.state !== "new") actions.push(act("Cancel", "cancel"));
@@ -217,7 +217,7 @@ function draw() {
   const unread = budgetLines().length ? [el("p", "note", `Budget: ${budgetLines().map((b) => b.text).join(", ")}`)] : [];
   for (const m of task.messages ?? []) {
     const box = el("div", "from", `${m.from ? `From ${sender(m.from)}` : "Not read yet"}: ${m.text}`);
-    if (!m.from) box.append(" ", act("Take back", "unsend", { id: m.id }));
+    if (!m.from) box.append(" ", button("Edit", () => editItem("Edit the message", [{ key: "text", label: "Message", type: "textarea", rows: 8 }], { text: m.text }, (out) => api(`/chats/${id}/edit-message`, { id: m.id, text: out.text }))), " ", act("Take back", "unsend", { id: m.id }));
     unread.push(box);
   }
   part("unread").replaceChildren(...unread);

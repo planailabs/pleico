@@ -34,7 +34,7 @@ pub fn handle_call(chat: str, workspace: str, ask: Ask, made: Call) -> Outcome n
             by = "refused"
             out.text = "Not run. $doubt"
         } else {
-            let d = decide(chat, workspace, ask, call)?
+            let d = decide(chat, workspace, ask, call, reason_of(made))?
             if d.verdict == .Allow {
                 set_task(chat, sql"running_call = ${call.id}")?
                 let r = run_tool(chat, workspace, ask, call)
@@ -257,6 +257,8 @@ fn work(chat: str, compact_only: bool) -> bool needs { World } fails { std.sys.I
             .Fail { why: w } => fail Fault { message: w },
             // Somebody may have written while the last reply was being made.
             .Finish => {
+                // Then only the user's own words are worth another step.
+                if meta_of(chat)?.pause_after && !user_wrote(chat)? { return true }
                 let left = unfinished_work(chat)?
                 if !left.is_empty() { append_event(chat, Event { kind: "user", text: left, by: "pleico" })? } else if read_inbox(chat)?.is_empty() { return true }
             }

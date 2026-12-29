@@ -14,7 +14,7 @@ const USAGE: str = r#"usage: pleico COMMAND
                   stop, cancel, wait
   search          look through every task's conversation
   project         list, show, add, set, remove
-  worktree        a project's lasting worktrees: list, add, adopt, diff, merge, remove
+  worktree        a project's lasting worktrees: list, add, adopt, share, diff, merge, remove
   sync            git sync: list, set, run
   cron            list, add, run, on, off, remove
   trigger         scripts that watch, and webhooks: list, show, add, allow, run, on, off,

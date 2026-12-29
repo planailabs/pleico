@@ -28,7 +28,7 @@ const KINDS = [["anthropic", "Anthropic API"], ["openai", "OpenAI API (Responses
 const LISTS = {
   profiles: {
     title: "Profiles", one: "profile",
-    blank: () => ({ name: "", provider: config.providers[0]?.name ?? "", model: "", effort: "medium", context_window: 200000, max_output: 32000, price_input: 0, price_cached: 0, price_written: 0, price_output: 0, fallback: "", escalate: "", escalate_after: 0 }),
+    blank: () => ({ name: "", params: "", provider: config.providers[0]?.name ?? "", model: "", effort: "medium", context_window: 200000, max_output: 32000, price_input: 0, price_cached: 0, price_written: 0, price_output: 0, fallback: "", escalate: "", escalate_after: 0 }),
     about: (p) => [`${p.provider} / ${p.model}`, p.effort && `effort ${p.effort}`, `${p.context_window / 1000}k context`, p.fallback && `falls back to ${p.fallback}`, p.escalate && `escalates to ${p.escalate}`, config.default_profile === p.name && "default"].filter(Boolean).join(" · "),
     fields: () => [
       { key: "name", label: "Name", required: true },
@@ -44,6 +44,7 @@ const LISTS = {
       { key: "fallback", label: "If the provider fails, use", type: "select", options: [["", "Nothing"], ...names("profiles")], hint: "For the rest of the turn" },
       { key: "escalate", label: "When stuck, move up to", type: "select", options: [["", "Nothing"], ...names("profiles")], hint: "For good; the model may ask for it" },
       { key: "escalate_after", label: "Move up after failed calls in a row", type: "number", hint: "0: only when the model asks" },
+      { key: "params", label: "Other settings, as JSON", type: "textarea", rows: 3, hint: 'Sent with each request as they are, such as {"temperature": 0.2}. Claude models refuse temperature, top_p and top_k; the subscription takes none' },
     ],
   },
   providers: {
@@ -167,6 +168,7 @@ function rename(c, list, from, to) {
     c.kinds.forEach((k) => swap(k, "profile"));
     for (const k of ["default_profile", "approver_profile", "compaction_profile"]) swap(c, k);
   }
+  if (list === "kinds") { swap(c, "default_kind"); for (const k of Object.keys(c.kinds_from)) swap(c.kinds_from, k); }
 }
 
 // A key may lead into an object: budget.cost
@@ -264,10 +266,15 @@ export const general = panel((body) => {
   limit.querySelector("input").onchange = (ev) => change((c) => { c.max_tasks = Number(ev.target.value); });
   grid.append(role("default_profile", "Default profile", names("profiles")), role("approver_profile", "Approver", same), role("compaction_profile", "Compaction", same), limit, auto);
   s.append(grid);
+  const kinds = section("Kind of work of tasks that don't name one"), which = (none) => [["", none], ...names("kinds")];
+  kinds.append(editForm([
+    { key: "default_kind", label: "Usually", type: "select", options: which("Any work") },
+    ...[["subtask", "Subtasks"], ["cron", "Tasks by the clock"], ["trigger", "Tasks of triggers"], ["agent", "Tasks of outside agents"]].map(([key, label]) => ({ key: `kinds_from.${key}`, label, type: "select", options: which("As usual, or as their project says") })),
+  ], config, (out) => save((c) => { c.default_kind = out.default_kind; c.kinds_from = out.kinds_from; })));
   const words = section("Your instructions");
   words.append(editForm([
     { key: "approver_prompt", label: "For the approver, in every project", type: "textarea", hint: "Such as: Never let a call reach production hosts" },
     { key: "reviewer_prompt", label: "For whoever reviews a merge, in every project", type: "textarea", hint: "Such as: Every change needs a test that fails without it" },
   ], config, (out) => save((c) => { c.approver_prompt = out.approver_prompt; c.reviewer_prompt = out.reviewer_prompt; })));
-  body.replaceChildren(s, words);
+  body.replaceChildren(s, kinds, words);
 });

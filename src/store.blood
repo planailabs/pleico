@@ -68,6 +68,8 @@ pub struct Meta {
     held_until: u64 = 0, holds: u64 = 0,
     /// The id of the call that is being run, so that a turn that takes over knows which one was cut off.
     running_call: str = "",
+    /// It pauses once its turn has come to its end.
+    pause_after: bool = false,
     /// Skip the queue once.
     start_now: bool = false,
     /// How the last turn ended: done, failed, stopped or cancelled.
@@ -90,7 +92,7 @@ pub struct Meta {
 struct TaskRow {
     id: str, title: str, workspace: str, created: u64, profile: str, kind: str, project: str, origin: str, parent: Option<str>,
     budget_tokens: u64, budget_cost: f64, budget_minutes: u64, state: str, queued: str, start_now: bool, outcome: str, report: str,
-    held_until: u64, holds: u64, phase: str, running_call: str,
+    held_until: u64, holds: u64, phase: str, running_call: str, pause_after: bool,
     started: u64, wake: u64, active: bool, waiting: str, home: str, branch: str, base: str, reminded: str, worktree: str,
 }
 
@@ -98,7 +100,7 @@ fn to_meta(r: TaskRow) -> Meta {
     Meta {
         title: r.title.clone(), workspace: r.workspace.clone(), created: r.created, profile: r.profile.clone(), kind: r.kind.clone(), project: r.project.clone(),
         origin: r.origin.clone(), parent: r.parent.clone() ?? "", budget: Budget { tokens: r.budget_tokens, cost: r.budget_cost, minutes: r.budget_minutes },
-        phase: r.phase.clone(), running_call: r.running_call.clone(), held_until: r.held_until, holds: r.holds, state: r.state.clone(), queued: r.queued.clone(), start_now: r.start_now, outcome: r.outcome.clone(), report: r.report.clone(),
+        phase: r.phase.clone(), running_call: r.running_call.clone(), pause_after: r.pause_after, held_until: r.held_until, holds: r.holds, state: r.state.clone(), queued: r.queued.clone(), start_now: r.start_now, outcome: r.outcome.clone(), report: r.report.clone(),
         started: r.started, wake: r.wake, active: r.active, waiting: r.waiting.clone(), home: r.home.clone(), branch: r.branch.clone(), base: r.base.clone(), reminded: r.reminded.clone(), worktree: r.worktree.clone(),
     }
 }

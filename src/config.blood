@@ -35,6 +35,8 @@ pub struct Profile {
     /// itself after `escalate_after` failed tool calls in a row (0: never).
     escalate: str = "",
     escalate_after: u64 = 0,
+    /// More fields for each request, such as {"temperature": 0.2}: a JSON object, sent as it is. Empty: none.
+    params: str = "",
 }
 
 /// A role to start a chat in: its own instructions, tools and usual profile.
@@ -63,6 +65,37 @@ pub struct Config {
     auto_approve: bool = true,
     /// How many tasks may run at once, subtasks aside. 0: no limit.
     max_tasks: u64 = 0,
+    /// The kind of work of tasks that don't name one: by where they come from, else the project's, else this.
+    default_kind: str = "",
+    kinds_from: KindsFrom = KindsFrom {},
+}
+
+/// Names of kinds; empty: the project's.
+@derive(std.Json, std.JsonSchema)
+pub struct KindsFrom { subtask: str = "", cron: str = "", trigger: str = "", agent: str = "" }
+
+/// Says that a task is to have no kind, whatever the usual one is.
+pub const NO_KIND: str = "-"
+
+/// What a request is made of here, so that a profile's own fields can't change it.
+const OWN_FIELDS: [str; 16] = ["model", "messages", "system", "tools", "tool_choice", "stream", "stream_options", "input", "instructions", "max_tokens", "max_output_tokens", "max_completion_tokens", "store", "n", "include", "cache_control"]
+
+/// A profile's own fields, each with its value as JSON.
+pub fn Profile.fields(p: Profile) -> Vec<(str, str)> fails { Fault } {
+    if p.params.trim().is_empty() { return [] }
+    let wrong = Fault { message: "the other settings of ${p.name} have to be a JSON object, such as {\"temperature\": 0.2}" }
+    let v = std.json.Value.parse(p.params) catch { _ => fail wrong }
+    let out: Vec<(str, str)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push((keys[i].clone(), values[i].encode())) } } else { fail wrong }
+    out
+}
+
+/// The kind of a new task that doesn't name one. What pleico starts for a purpose of its own gets none.
+pub fn Config.usual_kind(c: Config, project: Project, origin: str, subtask: bool) -> str {
+    let own = if subtask && origin == "task" { c.kinds_from.subtask.clone() } else if origin.starts_with("cron:") { c.kinds_from.cron.clone() } else if origin.starts_with("trigger:") { c.kinds_from.trigger.clone() } else if origin.starts_with("api:") { c.kinds_from.agent.clone() } else if one_of(origin, ["", "cli"]) { "" } else { return "" }
+    // A project may still name one that was removed.
+    for k in [own, project.kind.clone(), c.default_kind.clone()] { if !k.is_empty() && !c.kind(k).name.is_empty() { return k.clone() } }
+    ""
 }
 
 fn default_config() -> Config {
@@ -164,6 +197,10 @@ pub fn Config.validate(c: Config) fails { Fault } {
             let _ = c.profile(other)?
             if other == p.name { fail Fault { message: "profile ${p.name} can't fall back or escalate to itself" } }
         }
+        for f in p.fields()? {
+            if OWN_FIELDS.to_vec().contains(f.0) { fail Fault { message: "${f.0} can't be among the other settings of ${p.name}; pleico sets that itself" } }
+            if c.provider(p.provider)?.kind == "claude" { fail Fault { message: "the Claude subscription takes no other settings, so ${p.name} can't have any" } }
+        }
         if p.escalate_after > 0 && p.escalate.is_empty() { fail Fault { message: "profile ${p.name} has no profile to escalate to" } }
     }
     let _ = c.profile(c.default_profile)?
@@ -174,7 +211,10 @@ pub fn Config.validate(c: Config) fails { Fault } {
         if seen.contains(k.name) { fail Fault { message: "there are two kinds called ${k.name}" } }
         seen.push(k.name.clone())
         if !k.profile.is_empty() { let _ = c.profile(k.profile)? }
+        if k.name == NO_KIND { fail Fault { message: "a kind can't be called $NO_KIND, which stands for none" } }
     }
+    let f = c.kinds_from
+    for name in [c.default_kind.clone(), f.subtask.clone(), f.cron.clone(), f.trigger.clone(), f.agent.clone()] { if !name.is_empty() && !seen.contains(name) { fail Fault { message: "there is no kind called $name" } } }
 }
 
 /// Matches a name against a pattern in which `*` stands for anything.

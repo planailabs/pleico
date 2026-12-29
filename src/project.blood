@@ -12,6 +12,8 @@ pub struct Project {
     folder: str = "",
     /// Empty: by the kind of work, else the default.
     profile: str = "",
+    /// Of tasks that don't name one. Empty: the usual one of the settings.
+    kind: str = "",
     /// What a call that no rule covers gets: auto, allow, ask or deny.
     default_action: str = "auto",
     rules: Vec<Rule> = [],
@@ -44,12 +46,12 @@ pub struct Project {
 struct ProjectRow {
     id: str, name: str, folder: str, profile: str, default_action: str, rules: str, env: str, devshell: str, devshell_attr: str, memory: str,
     budget_tokens: u64, budget_cost: f64, budget_minutes: u64, daily_cost: f64, max_tasks: u64, merge: str, worktrees: str, checks: str, approver_prompt: str, reviewer_prompt: str,
-    locking: str,
+    locking: str, kind: str,
 }
 
 fn to_project(r: ProjectRow) -> Project fails { Fault } {
     Project {
-        id: r.id.clone(), name: r.name.clone(), folder: r.folder.clone(), profile: r.profile.clone(), default_action: r.default_action.clone(),
+        id: r.id.clone(), name: r.name.clone(), folder: r.folder.clone(), profile: r.profile.clone(), kind: r.kind.clone(), default_action: r.default_action.clone(),
         rules: std.json.decode<Vec<Rule>>(r.rules) catch { _ => fail Fault { message: "the rules of project ${r.id} are damaged" } },
         env: std.json.decode<Vec<Variable>>(r.env) catch { _ => fail Fault { message: "the environment of project ${r.id} is damaged" } },
         devshell: r.devshell.clone(), devshell_attr: r.devshell_attr.clone(), memory: r.memory.clone(),
@@ -73,6 +75,7 @@ pub fn read_project(id: str) -> Project needs { sql.Db } fails { std.sys.IoError
 pub fn Project.validate(p: Project, c: Config) fails { Fault } {
     if !is_id(p.id) || p.id.len() > 40 { fail Fault { message: "a project's id may have lowercase letters, digits and dashes" } }
     if !p.profile.is_empty() { let _ = c.profile(p.profile)? }
+    if !p.kind.is_empty() && c.kind(p.kind).name.is_empty() { fail Fault { message: "there is no kind called ${p.kind}" } }
     if !one_of(p.default_action, ["auto", "allow", "ask", "deny"]) { fail Fault { message: "unknown default action ${p.default_action}" } }
     if !one_of(p.devshell, ["auto", "on", "off"]) { fail Fault { message: "the dev shell is auto, on or off" } }
     if !one_of(p.memory, ["central", "repo"]) { fail Fault { message: "the memory is central or in the repo" } }
@@ -99,7 +102,7 @@ pub fn save_project(move p: Project) needs { std.sys.Fs, sql.Db } fails { std.sy
     if p.name.trim().is_empty() { p.name = p.id.clone() }
     if text_of(sql"SELECT name AS value FROM projects WHERE folder = ${p.folder} AND id <> ${p.id}")? is .Some(other) { fail Fault { message: "${p.folder} already belongs to $other" } }
     let _ = change(sql"INSERT INTO projects (id, name, folder, profile, default_action, rules, env, devshell, devshell_attr, memory, budget_tokens, budget_cost, budget_minutes, daily_cost, max_tasks, merge, worktrees, checks, approver_prompt, reviewer_prompt) VALUES (${p.id}, ${p.name}, ${p.folder}, ${p.profile}, ${p.default_action}, ${std.json.encode(p.rules)}, ${std.json.encode(p.env)}, ${p.devshell}, ${p.devshell_attr}, ${p.memory}, ${p.budget.tokens}, ${p.budget.cost}, ${p.budget.minutes}, ${p.daily_cost}, ${p.max_tasks}, ${p.merge}, ${p.worktrees}, ${p.checks}, ${p.approver_prompt}, ${p.reviewer_prompt}) ON CONFLICT (id) DO UPDATE SET name = excluded.name, folder = excluded.folder, profile = excluded.profile, default_action = excluded.default_action, rules = excluded.rules, env = excluded.env, devshell = excluded.devshell, devshell_attr = excluded.devshell_attr, memory = excluded.memory, budget_tokens = excluded.budget_tokens, budget_cost = excluded.budget_cost, budget_minutes = excluded.budget_minutes, daily_cost = excluded.daily_cost, max_tasks = excluded.max_tasks, merge = excluded.merge, worktrees = excluded.worktrees, checks = excluded.checks, approver_prompt = excluded.approver_prompt, reviewer_prompt = excluded.reviewer_prompt")?
-    let _ = change(sql"UPDATE projects SET locking = ${std.json.encode(p.locking)} WHERE id = ${p.id}")?
+    let _ = change(sql"UPDATE projects SET locking = ${std.json.encode(p.locking)}, kind = ${p.kind} WHERE id = ${p.id}")?
 }
 
 /// Forgets a project. Its folder, chats and memory stay.

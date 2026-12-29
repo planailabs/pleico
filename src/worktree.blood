@@ -256,8 +256,29 @@ pub fn worktree_merge(chat: str, ask: Ask, strategy: str, message: str) -> (bool
     (true, "Merged into ${m.base} as $commit. ${leave_worktree(chat, m)?}")
 }
 
-/// Has a subtask look at the change before it is merged.
+@derive(sql.Row) struct ReviewRow { head: str, decision: str, reason: str }
+
+/// The reviewer's word on a change. Asked again with the same commit and the same message, what was sent
+/// back is sent back again without another review; the message counts, because there a task may object.
 fn review_merge(chat: str, m: Meta, message: str) -> Decision needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let head = must(m.workspace, ["rev-parse", "HEAD"])?
+    let asked = hash_of("$head\n$message")
+    if row<ReviewRow>(sql"SELECT head, decision, reason FROM reviews WHERE task = $chat AND asked = $asked AND decision = 'deny'")? is .Some(r) {
+        append_event(chat, Event { kind: "approval", name: "worktree_merge", text: "Reviewer: send it back, as before. Nothing has changed since.", error: true })?
+        return Decision { verdict: .Deny, reason: "${r.reason}\n(This is the earlier review: neither the branch nor the merge message has changed since.)" }
+    }
+    let before = row<ReviewRow>(sql"SELECT head, decision, reason FROM reviews WHERE task = $chat ORDER BY at DESC LIMIT 1")?
+    let d = new_review(chat, m, message, before)?
+    if d.verdict != .Ask {
+        let _ = change(sql"INSERT INTO reviews (task, asked, head, decision, reason, at) VALUES ($chat, $asked, $head, ${if d.verdict == .Allow { "allow" } else { "deny" }}, ${clip(d.reason, 6000)}, ${now_ms()}) ON CONFLICT (task, asked) DO UPDATE SET decision = excluded.decision, reason = excluded.reason, at = excluded.at")?
+    }
+    d
+}
+
+/// Has a subtask look at the change before it is merged.
+fn new_review(chat: str, m: Meta, message: str, before: Option<ReviewRow>) -> Decision needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    // Another reviewer may be wrong as well, so it is something to check and not a fact.
+    let earlier = if before is .Some(b) && b.decision == "deny" { "\n\nAn earlier review, of the commit ${b.head[0..std.num.min(b.head.len(), 10)]}, sent it back. It said: ${js(b.reason)}\nLook whether that is dealt with now, or answered in the merge message with a good reason. Then judge the change as a whole." } else { "" }
     let wish = std.text.join(user_words(chat)?.map({ w => "- ${clip(w, 4000)}" }), "\n")
     let log = must(m.workspace, ["log", "--format=%h %s", "${m.base}..HEAD"])?
     // The user may have removed the kind.
@@ -266,7 +287,7 @@ fn review_merge(chat: str, m: Meta, message: str) -> Decision needs { World } fa
     let adds = user_adds(config.reviewer_prompt, read_project(m.project)?.reviewer_prompt)
     let id = create_task(NewTask {
         title: "Review: ${m.title}", project: m.project.clone(), workspace: m.workspace.clone(), kind,
-        prompt: "Decide whether this branch may be merged into ${m.base}. You are in its worktree.\n\nWhat the user asked for:\n$wish\n\nThe merge message:\n$message\n\nCommits:\n$log\n\nLook at the change with `git diff ${m.base}...HEAD`, read the code around it, and run the tests that bear on it. Send it back only for real problems: it doesn't do what was asked, it breaks something, it leaves out tests that the project would expect, or it contains something that doesn't belong. Not for taste.$adds\n\nChange nothing. End your report with one line of JSON and nothing after it: {\"decision\":\"allow\"|\"deny\"|\"ask\",\"reason\":\"what has to change, precisely, or why it is fine\"}. ask means that the user should decide.",
+        prompt: "Decide whether this branch may be merged into ${m.base}. You are in its worktree.\n\nWhat the user asked for:\n$wish\n\nThe merge message:\n$message\n\nCommits:\n$log\n\nLook at the change with `git diff ${m.base}...HEAD`, read the code around it, and run the tests that bear on it. Send it back only for real problems: it doesn't do what was asked, it breaks something, it leaves out tests that the project would expect, or it contains something that doesn't belong. Not for taste.$earlier$adds\n\nChange nothing. End your report with one line of JSON and nothing after it: {\"decision\":\"allow\"|\"deny\"|\"ask\",\"reason\":\"what has to change, precisely, or why it is fine\"}. ask means that the user should decide.",
     }, "review", chat)?
     append_event(chat, Event { kind: "notice", text: "A reviewer looks at the change." })?
     while true {
@@ -384,6 +405,19 @@ pub struct Worktree { project: str, name: str, path: str, branch: str, base: str
 
 pub fn list_worktrees(project: str) -> Vec<Worktree> needs { sql.Db } fails { std.sys.IoError } { rows<Worktree>(sql"SELECT * FROM worktrees WHERE project = $project ORDER BY name")? }
 
+/// The top tasks that were started in it, the newest first.
+fn worked_in(w: Worktree) -> Vec<(str, Meta)> needs { sql.Db } fails { std.sys.IoError } {
+    let all = tasks_where(sql"project = ${w.project} AND worktree = ${w.name} AND parent IS NULL AND created >= ${w.created}")?
+    let out: Vec<(str, Meta)> = []
+    for i in 0..std.num.min(all.len(), 20) { out.push(all[i].clone()) }
+    out
+}
+
+/// Says whether only one task at a time may work in it. Whoever works there already stays.
+pub fn share_worktree(project: Project, name: str, exclusive: bool) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if change(sql"UPDATE worktrees SET exclusive = $exclusive WHERE project = ${project.id} AND name = $name")? == 0 { fail Fault { message: "this project has no worktree called $name" } }
+}
+
 /// One with how it stands, in words.
 pub fn worktree_json(w: Worktree) -> str needs { World } fails { std.sys.IoError } {
     let how = try {
@@ -393,7 +427,7 @@ pub fn worktree_json(w: Worktree) -> str needs { World } fails { std.sys.IoError
         Fault { message, .. } => message,
         std.sys.IoError { path, .. } => "not readable: $path",
     }
-    "{\"name\":${js(w.name)},\"path\":${js(w.path)},\"branch\":${js(w.branch)},\"base\":${js(w.base)},\"exclusive\":${w.exclusive},\"adopted\":${w.adopted},\"standing\":${js(how)},\"merge\":${js(merge_note(w.project, w.name)?)}}"
+    "{\"name\":${js(w.name)},\"path\":${js(w.path)},\"branch\":${js(w.branch)},\"base\":${js(w.base)},\"exclusive\":${w.exclusive},\"adopted\":${w.adopted},\"standing\":${js(how)},\"merge\":${js(merge_note(w.project, w.name)?)},\"tasks\":[${std.text.join(worked_in(w)?.map({ t => "{\"id\":${js(t.0)},\"title\":${js(t.1.title)},\"state\":${js(state_of(t.1))}}" }), ",")}]}"
 }
 
 pub fn find_worktree(project: str, name: str) -> Worktree needs { sql.Db } fails { std.sys.IoError, Fault } { row<Worktree>(sql"SELECT * FROM worktrees WHERE project = $project AND name = $name")? ?? fail Fault { message: "this project has no worktree called $name" } }

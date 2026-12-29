@@ -16,7 +16,7 @@ const labeled = (text, input) => { const l = el("label", "", text); l.append(inp
 const input = (name, more = {}) => Object.assign(el("input"), { name, ...more });
 const select = (name) => Object.assign(el("select"), { name });
 
-/** Rows of buttons for the limits, and what is chosen; 0 is the project's own. */
+/** Rows of buttons for the limits, and what is chosen; 0 is the project's own, and -1 none at all. */
 function limits(chosen, ownOf) {
   const box = el("div"), out = { tokens: 0, cost: 0, minutes: 0, ...chosen };
   const draw = () => box.replaceChildren(...LIMITS.map(([key, label, presets]) => {
@@ -24,10 +24,12 @@ function limits(chosen, ownOf) {
     row.setAttribute("role", "group");
     row.setAttribute("aria-label", `Limit: ${label}`);
     const pick = (name, value) => { const b = button(name, () => { out[key] = value; draw(); }); b.setAttribute("aria-pressed", out[key] === value); return b; };
-    if (out[key] && !presets.some(([, v]) => v === out[key])) other.value = out[key];
+    // What was kept from another project may mean nothing here.
+    if (out[key] < 0 && !ownOf(key)) out[key] = 0;
+    if (out[key] > 0 && !presets.some(([, v]) => v === out[key])) other.value = out[key];
     other.setAttribute("aria-label", `${label}, another limit`);
     other.oninput = () => { out[key] = Number(other.value); for (const b of row.querySelectorAll("button")) b.setAttribute("aria-pressed", false); };
-    row.append(el("span", "", label), pick(ownOf(key) ? `The project's (${ownOf(key)})` : "No limit", 0), ...presets.map(([name, v]) => pick(name, v)), other);
+    row.append(el("span", "", label), pick(ownOf(key) ? `The project's (${ownOf(key)})` : "No limit", 0), ...(ownOf(key) ? [pick("No limit", -1)] : []), ...presets.map(([name, v]) => pick(name, v)), other);
     return row;
   }));
   draw();
@@ -61,7 +63,7 @@ export async function newTask(box, { fixed, project: first, template }) {
   const kind = select("kind"), profile = select("profile"), locks = input("locks", { placeholder: "None, or such as deploy, db:shared" }), busy = select("on_busy"), known = el("div", "chips");
   alert.setAttribute("role", "alert");
   fill(project, [["", "None, just a folder"], ...projects.map((p) => [p.id, p.name])], fixed ?? first ?? (projects.some((p) => p.id === kept.project) ? kept.project : projects[0]?.id ?? ""));
-  fill(kind, [["", "Any work"], ...config.kinds.map((k) => [k.name, k.description ? `${k.name}: ${k.description}` : k.name])]);
+  fill(kind, [["", ""], ["-", "Any work"], ...config.kinds.map((k) => [k.name, k.description ? `${k.name}: ${k.description}` : k.name])]);
   fill(busy, BUSY);
   const named = () => locks.value.split(",").map((l) => l.trim()).filter(Boolean);
   fill(profile, [["", ""], ...config.profiles.map((p) => p.name)]);
@@ -69,7 +71,8 @@ export async function newTask(box, { fixed, project: first, template }) {
   const own = () => projects.find((p) => p.id === project.value), budget = limits(fixed ? {} : kept.budget, (key) => own()?.budget[key]), skills = skillPicker();
   const rows = { project: labeled("Project", project), folder: labeled("Folder to work in", folder), worktree: labeled("Works in", worktree), prompt: labeled("What to do", prompt), busy: labeled("When one of them is busy", busy) };
   let templates = [], filled = () => ({});
-  const name = () => { profile.options[0].textContent = `The default (${config.kinds.find((k) => k.name === kind.value)?.profile || own()?.profile || config.default_profile})`; };
+  const usual = () => own()?.kind || config.default_kind;
+  const name = () => { kind.options[0].textContent = `The usual one (${usual() || "any work"})`; profile.options[0].textContent = `The default (${config.kinds.find((k) => k.name === (kind.value || usual()))?.profile || own()?.profile || config.default_profile})`; };
   const choose = async () => {
     const t = templates[from.value];
     // One that is for another project means that project.
@@ -116,7 +119,7 @@ export async function newTask(box, { fixed, project: first, template }) {
     try {
       const { id } = await api("/chats", {
         prompt: prompt.value, ...filled(), title: title.value, project: project.value, workspace: folder.value, worktree: worktree.value, kind: kind.value, profile: profile.value,
-        locks: named(), on_busy: busy.value, skills: skills.get(), budget: budget.out,
+        locks: named(), on_busy: busy.value, skills: skills.get(), budget: Object.fromEntries(Object.entries(budget.out).map(([k, v]) => [k, Math.max(v, 0)])), unlimited: Object.keys(budget.out).filter((k) => budget.out[k] < 0),
       });
       if (!fixed) try { localStorage.setItem(KEPT, JSON.stringify({ project: project.value, budget: budget.out })); } catch { /* only a convenience */ }
       go(`task/${id}`);

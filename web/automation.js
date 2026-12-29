@@ -10,7 +10,7 @@ const OVERLAP = [["skip", "Skip the new one"], ["queue", "Let the new one wait"]
 const work = (project) => [
   { key: "title", label: "Title of the task", required: true },
   { key: "profile", label: "Model profile", type: "select", options: [["", "The usual one"], ...config.profiles.map((p) => p.name)] },
-  { key: "kind", label: "Kind of work", type: "select", options: [["", "Any"], ...config.kinds.map((k) => k.name)] },
+  { key: "kind", label: "Kind of work", type: "select", options: [["", "The usual one"], ["-", "Any"], ...config.kinds.map((k) => k.name)] },
   { key: "overlap", label: "While the last task is still going", type: "select", options: OVERLAP, hint: "A paused task counts as going" },
   { key: "budget.tokens", label: "Budget: tokens", type: "number", hint: "0: the project's" },
   { key: "budget.cost", label: "Budget: $", type: "price", hint: "0: the project's" },

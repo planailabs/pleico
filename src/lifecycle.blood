@@ -1,6 +1,6 @@
 /// The state machine of a task. The database works out the phase from a few columns (`phase` in
 /// `tasks`, migration 13), and `advance` is the only thing that writes those: active, waiting, wake,
-/// start_now, queued, held_until, holds, crashes, crashed_at, state and outcome. A test looks for others.
+/// start_now, pause_after, queued, held_until, holds, crashes, crashed_at, state and outcome. A test looks for others.
 ///
 ///   new        made, and nothing to do yet
 ///   queued     has to do something, but there is no room, a lock is busy, or a provider's limit is reached
@@ -41,6 +41,8 @@ pub enum Move {
     Revive { now: u64 },
     /// The turn is over: done, failed or paused. Also for a task that is refused before it began.
     End { outcome: str, report: str },
+    /// Pause once the turn has come to its end by itself; a task without one pauses now.
+    PauseAfter,
     /// Like Pause, but a turn doesn't get to finish its calls.
     Stop,
     Cancel,
@@ -64,7 +66,7 @@ pub fn advance(chat: str, m: Move) -> bool needs { World } fails { std.sys.IoErr
     let (from, columns) = match m {
         .Message { by_user } => (sql"phase <> 'cancelled'", if by_user { sql"state = '', wake = max(wake, 1)" } else { sql"wake = max(wake, 1)" }),
         // One that is about to pause goes on, or starts anew if it is too late for that.
-        .Resume => (sql"phase <> 'cancelled'", sql"wake = CASE WHEN active = 1 AND state = '' THEN wake ELSE 2 END, start_now = 1, held_until = 0, state = ''"),
+        .Resume => (sql"phase <> 'cancelled'", sql"wake = CASE WHEN active = 1 AND state = '' THEN wake ELSE 2 END, start_now = 1, held_until = 0, pause_after = 0, state = ''"),
         .Queue { why } => (sql"phase IN ('queued', 'starting')", sql"queued = $why"),
         .Settle => (sql"phase IN ('queued', 'starting') AND wake = 1 AND NOT EXISTS (SELECT 1 FROM messages WHERE task = tasks.id)", sql"wake = 0, queued = ''"),
         .Begin => (sql"phase IN ('queued', 'starting')", sql"active = 1, wake = 0, queued = '', start_now = 0, outcome = '', started = CASE started WHEN 0 THEN ${now_ms()} ELSE started END, $idle"),
@@ -72,6 +74,7 @@ pub fn advance(chat: str, m: Move) -> bool needs { World } fails { std.sys.IoErr
         .Ask { what } => (in_turn(), sql"waiting = $what"),
         .Answered => (in_turn(), sql"waiting = ''"),
         .Pause => (sql"phase <> 'cancelled'", sql"state = 'paused'"),
+        .PauseAfter => (sql"phase <> 'cancelled'", sql"pause_after = active, state = CASE active WHEN 1 THEN state ELSE 'paused' END"),
         .Hold { until, why } => (in_turn(), sql"active = 0, wake = 2, start_now = 0, queued = $why, held_until = $until, holds = holds + 1, $idle"),
         .Answer => (in_turn(), sql"holds = 0, held_until = 0"),
         .Revive { now } => {
@@ -79,7 +82,7 @@ pub fn advance(chat: str, m: Move) -> bool needs { World } fails { std.sys.IoErr
             (sql"phase IN ('running', 'waiting') AND state = '' AND running_call <> 'compact' AND NOT ($recent AND crashes >= $MOST_CRASHES)", sql"active = 0, wake = 2, start_now = 1, crashes = CASE WHEN $recent THEN crashes + 1 ELSE 1 END, crashed_at = $now, $idle")
         }
         // Somebody may have written since the turn looked. A reason to start that isn't a message stays.
-        .End { outcome, report } => (sql"phase IN ('new', 'running', 'waiting')", sql"active = 0, outcome = $outcome, report = ${clip(report, 20000)}, wake = CASE WHEN wake = 2 THEN 2 WHEN active = 1 AND EXISTS (SELECT 1 FROM messages WHERE task = tasks.id) THEN 1 ELSE 0 END, $idle"),
+        .End { outcome, report } => (sql"phase IN ('new', 'running', 'waiting')", sql"active = 0, pause_after = 0, state = CASE WHEN pause_after = 1 AND state = '' THEN 'paused' ELSE state END, outcome = $outcome, report = ${clip(report, 20000)}, wake = CASE WHEN wake = 2 THEN 2 WHEN active = 1 AND EXISTS (SELECT 1 FROM messages WHERE task = tasks.id) THEN 1 ELSE 0 END, $idle"),
         // With a turn at work, the outcome comes from End, once that is gone. What is over stays as it ended.
         .Stop => (sql"phase <> 'cancelled'", sql"state = 'paused', wake = 0, queued = '', outcome = CASE WHEN phase IN ('queued', 'starting') THEN 'stopped' ELSE outcome END"),
         .Cancel => (sql"phase <> 'cancelled'", sql"state = 'cancelled', wake = 0, queued = '', outcome = CASE active WHEN 1 THEN outcome ELSE 'cancelled' END"),
@@ -192,7 +195,7 @@ priv fn put_in(phase: str) needs { World } {
         "cancelled" => sql"state = 'cancelled', outcome = 'cancelled'",
         _ => sql"outcome = $phase",
     }
-    let blank = sql"active = 0, wake = 0, start_now = 0, queued = '', waiting = '', state = '', outcome = '', held_until = 0, holds = 0, crashes = 0, crashed_at = 0, running_call = ''"
+    let blank = sql"active = 0, wake = 0, start_now = 0, queued = '', waiting = '', state = '', outcome = '', held_until = 0, holds = 0, pause_after = 0, crashes = 0, crashed_at = 0, running_call = ''"
     let _ = change(sql"UPDATE tasks SET $blank WHERE id = 'c1'") ?? 0
     let _ = change(sql"UPDATE tasks SET $c WHERE id = 'c1'") ?? 0
 }
@@ -213,6 +216,7 @@ test "every move from every phase" {
             (.Ask { what: "x" }, "- - - waiting waiting - - - - -"),
             (.Answered, "- - - running running - - - - -"),
             (.Pause, "paused paused paused running waiting paused paused paused paused -"),
+            (.PauseAfter, "paused paused paused running waiting paused paused paused paused -"),
             (.Hold { until: 5, why: "limit" }, "- - - queued queued - - - - -"),
             (.Revive { now: 5 }, "- - - starting starting - - - - -"),
             (.Answer, "- - - running waiting - - - - -"),
@@ -231,7 +235,7 @@ test "every move from every phase" {
             }
         }
         // A turn that is told to pause, stop or cancel ends as that, whatever it reports itself.
-        for x in [(Move.Pause, "paused"), (Move.Stop, "paused"), (Move.Cancel, "cancelled")] {
+        for x in [(Move.Pause, "paused"), (Move.PauseAfter, "paused"), (Move.Stop, "paused"), (Move.Cancel, "cancelled")] {
             put_in("running")
             assert advance("c1", x.0)? && advance("c1", .End { outcome: "done", report: "" })? && meta_of("c1")?.phase == x.1
         }
@@ -244,6 +248,9 @@ test "every move from every phase" {
         assert advance("c1", .Revive { now: 20000000 })? && advance("c1", .Begin)? && advance("c1", .Pause)? && !advance("c1", .Revive { now: 40000000 })?
         put_in("done")
         assert advance("c1", .Compact)? && !advance("c1", .Revive { now: 60000000 })?
+        // It is to pause after its turn, and the user changes their mind.
+        put_in("running")
+        assert advance("c1", .PauseAfter)? && advance("c1", .Resume)? && advance("c1", .End { outcome: "done", report: "" })? && meta_of("c1")?.phase == "done"
         // It ends only once, and goes on if somebody wrote meanwhile.
         put_in("running")
         let _ = change(sql"INSERT INTO messages (id, task, text, sender, at) VALUES ('m1', 'c1', 'x', '', 1)")?

@@ -22,6 +22,8 @@ pub struct NewTask {
     values: std.json.Value = .Null,
     /// Locks it has to hold before it starts, such as deploy, db:shared or global:staging.
     locks: Vec<str> = [],
+    /// Limits (tokens, cost, minutes) that it doesn't take over from the project. Not for subtasks.
+    unlimited: Vec<str> = [],
     /// When one of them is busy: wait, skip (it isn't started) or fail (it ends at once). Empty: as the project says.
     on_busy: str = "",
 }
@@ -43,6 +45,10 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
     let beside = !parent.is_empty() && !ask.workspace.is_empty() && meta_of(parent)?.project == project.id
     let wanted = if !ask.worktree.is_empty() { find_worktree(project.id, ask.worktree)?.path } else if project.id.is_empty() || beside { ask.workspace.trim().clone() } else { project.folder.clone() }
     if !ask.profile.is_empty() { let _ = config.profile(ask.profile)? }
+    if ask.kind.is_empty() { ask.kind = config.usual_kind(project, origin, !parent.is_empty()) }
+    if ask.kind == NO_KIND { ask.kind = "" }
+    for u in ask.unlimited { if !one_of(u, ["tokens", "cost", "minutes"]) { fail Fault { message: "unlimited can be tokens, cost and minutes" } } }
+    if !parent.is_empty() && !ask.unlimited.is_empty() { fail Fault { message: "a subtask can't leave the project's limits; only the user can" } }
     if !ask.kind.is_empty() && config.kind(ask.kind).name.is_empty() { fail Fault { message: "there is no kind called ${ask.kind}" } }
     if ask.budget.cost < 0.0 { fail Fault { message: "a budget can't be negative" } }
     let workspace = if !wanted.is_empty() { wanted } else if !source_dir().is_empty() { source_dir() } else { env_or("HOME", "/") }
@@ -53,6 +59,9 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
     for s in ask.skills { if known.find_index({ k => k.name == s }).is_none() { fail Fault { message: "there is no skill called $s" } } }
     check_locks(project.id, ask.locks, ask.on_busy)?
     let own = project.budget
+    if ask.unlimited.contains("tokens") { own.tokens = 0 }
+    if ask.unlimited.contains("cost") { own.cost = 0.0 }
+    if ask.unlimited.contains("minutes") { own.minutes = 0 }
     let budget = Budget {
         tokens: if ask.budget.tokens > 0 { ask.budget.tokens } else { own.tokens },
         cost: if ask.budget.cost > 0.0 { ask.budget.cost } else { own.cost },
@@ -116,6 +125,12 @@ pub fn read_inbox(chat: str) -> Vec<(str, Message)> needs { sql.Db } fails { std
     rows<MessageRow>(sql"SELECT id, text, sender FROM messages WHERE task = $chat ORDER BY id")?.map({ m => (m.id.clone(), Message { text: m.text.clone(), from: m.sender.clone() }) })
 }
 
+/// Changes a message of the user's that the task hasn't read yet.
+pub fn edit_message(chat: str, id: str, text: str) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if text.trim().is_empty() { fail Fault { message: "the message is empty; take it back instead" } }
+    if change(sql"UPDATE messages SET text = $text WHERE id = $id AND task = $chat AND sender = ''")? == 0 { fail Fault { message: "the task has read this message already" } }
+}
+
 pub fn drop_message(id: str) needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"DELETE FROM messages WHERE id = $id")? }
 
 /// Whether the user has written something that waits.
@@ -126,7 +141,8 @@ pub fn take_messages(chat: str) -> str needs { World } fails { std.sys.IoError }
     let out = ""
     for m in read_inbox(chat)? {
         append_event(chat, Event { kind: "user", text: m.1.text.clone(), by: m.1.from.clone() })?
-        drop_message(m.0)?
+        // Changed by the user in this very moment, it stays, and is read once more as it is now.
+        let _ = change(sql"DELETE FROM messages WHERE id = ${m.0} AND text = ${m.1.text}")?
         out.push(message_text(m.1.text, m.1.from))
         out.push("\n")
     }
@@ -138,6 +154,9 @@ pub fn message_text(text: str, from: str) -> str { if from.is_empty() { text.clo
 
 // --- Starting ---
 
+/// A task that pleico started to repair a trigger or a service.
+fn is_repair(origin: str) -> bool { origin.starts_with("trigger-repair:") || origin.starts_with("service:") }
+
 /// Whether a task may start now; if not, why.
 fn why_wait(id: str, meta: Meta, config: Config) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     // For subtasks as well: they would run into it, too.
@@ -146,6 +165,7 @@ fn why_wait(id: str, meta: Meta, config: Config) -> str needs { World } fails { 
     if project.daily_cost > 0.0 && cost_today(project.id)? >= project.daily_cost { return "the project's budget for today is used up" }
     // A parent waits for its subtasks, so they must never wait for its place.
     if !meta.parent.is_empty() { return "" }
+    if is_repair(meta.origin) && number_of(sql"SELECT count(*) AS value FROM tasks WHERE project = ${meta.project} AND id <> $id AND parent IS NULL AND (${in_turn()} OR (phase IN ('queued', 'starting') AND held_until <= ${now_ms()} AND origin NOT LIKE 'trigger-repair:%' AND origin NOT LIKE 'service:%'))")? > 0 { return "a repair waits until nothing else goes on in the project" }
     if worktree_taken(meta, id)? { return "another task works alone in the worktree ${meta.worktree}" }
     let all = number_of(sql"SELECT count(*) AS value FROM tasks WHERE ${in_turn()} AND parent IS NULL")?.to_u64()
     let here = if meta.project.is_empty() { 0 } else { number_of(sql"SELECT count(*) AS value FROM tasks WHERE ${in_turn()} AND parent IS NULL AND project = ${meta.project}")?.to_u64() }

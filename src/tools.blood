@@ -16,24 +16,56 @@ const MANY_TOOLS: u64 = 30
 pub fn offered(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
     let out: Vec<ToolSpec> = []
     let more = false
-    for t in tools { if t.later { more = true } else { out.push(t.clone()) } }
+    for t in tools { if t.later { more = true } else { out.push(with_reason(t)) } }
     if !more { return out }
     out.push(ToolSpec {
         name: "mcp_find",
         description: "Look for tools of MCP servers that aren't in your list: words from their names or descriptions, all of which have to fit. Without words you get the servers. Gives each tool's name, what it does and its input.",
         schema: r#"{"type":"object","properties":{"words":{"type":"string"},"server":{"type":"string"}}}"#,
     })
-    out.push(ToolSpec {
+    out.push(with_reason(ToolSpec {
         name: "mcp_use",
         description: "Call a tool that mcp_find has shown you. input is what that tool takes.",
         schema: r#"{"type":"object","properties":{"tool":{"type":"string","description":"Its name, such as github__create_issue"},"input":{"type":"object"}},"required":["tool","input"]}"#,
-    })
+    }))
     out
 }
 
-/// The call that is meant: what `mcp_use` wraps is judged, run and logged like any other.
+/// The field in which the model says why it makes a call, for whoever has to approve that. No tool sees it.
+const REASON: str = "_reason"
+
+/// A tool as it is offered: with room for a reason, unless nobody ever has to approve it.
+fn with_reason(t: ToolSpec) -> ToolSpec {
+    if ALWAYS_FREE.to_vec().contains(t.name) || one_of(t.name, ["read_file", "list_files", "search"]) { return t.clone() }
+    let schema = try {
+        let bytes = std.bytes.of_str(t.schema)
+        let fields = if std.json.Cursor.new(bytes.view_of()).opt_field("properties")? is .Some(p) { std.text.from_utf8_lossy(p.raw()?) } else { "{}" }
+        patch(t.schema, "properties", patch(fields, REASON, r#"{"type":"string"}"#)?)?
+    } catch { _ => t.schema.clone() }
+    ToolSpec { schema, ..t.clone() }
+}
+
+/// Why the model makes a call, in its own words; empty if it doesn't say.
+pub fn reason_of(call: Call) -> str {
+    let bytes = std.bytes.of_str(call.input)
+    one_line(std.json.Cursor.new(bytes.view_of()).str_or(REASON, "") ?? "", 500)
+}
+
+/// The input without the reason.
+fn without_reason(input: str) -> str {
+    if !input.contains(REASON) { return input.clone() }
+    let out: Vec<str> = []
+    try {
+        let bytes = std.bytes.of_str(input)
+        let c = std.json.Cursor.new(bytes.view_of())
+        while c.next_field()? is .Some(f) { if !f.key_eq(REASON) { out.push("${js(f.key_str()?)}:${std.text.from_utf8_lossy(f.value.raw()?)}") } }
+    } catch { _ => return input.clone() }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// The call that is meant, without its reason: what `mcp_use` wraps is judged, run and logged like any other.
 pub fn meant(call: Call) -> Call {
-    if call.name != "mcp_use" { return call.clone() }
+    if call.name != "mcp_use" { return Call { id: call.id.clone(), name: call.name.clone(), input: without_reason(call.input) } }
     let bytes = std.bytes.of_str(call.input)
     let c = std.json.Cursor.new(bytes.view_of())
     let name = c.str_or("tool", "") catch { _ => return call.clone() }

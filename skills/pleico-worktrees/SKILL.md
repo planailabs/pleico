@@ -13,6 +13,7 @@ description: Git worktrees in pleico - a task's own worktree and branch, how it 
 4. The project decides who looks: a **review** task (default), the **user**, or nobody. Without a project it is the user.
 5. Merged: the worktree and its branch are gone, and the task is back in its folder. Sent back: the result says why. Change it, commit, and ask again.
 
+- **A review that sent the change back** says the same again, without a new review, as long as neither the branch nor the merge message has changed. If the reviewer is wrong, say why in the message: the next one sees the earlier review and your answer.
 - **Conflicts** are taken back and named. Merge the base into the branch, resolve them there, commit, ask again.
 - The project may want locks to be held while anything is merged. `worktree_merge` waits for them, up to an hour, or says who has them.
 - The checkout that has the base branch must have no uncommitted changes, or nothing is merged into it.

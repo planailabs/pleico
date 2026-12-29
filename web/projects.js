@@ -19,6 +19,7 @@ const fields = () => [
   { key: "name", label: "Name" },
   { key: "folder", label: "Folder", required: true },
   { key: "profile", label: "Model profile", type: "select", options: [["", "The default"], ...config.profiles.map((p) => p.name)] },
+  { key: "kind", label: "Kind of work of its tasks", type: "select", options: [["", "The usual one"], ...config.kinds.map((k) => k.name)] },
   { key: "devshell", label: "Nix dev shell", type: "select", options: [["auto", "If there is a flake.nix"], ["on", "Always"], ["off", "Never"]] },
   { key: "devshell_attr", label: "Name of the dev shell", hint: "Empty: the default one" },
   { key: "memory", label: "Memory", type: "select", options: [["central", "Kept by pleico"], ["repo", "In .pleico/memory, to commit"]] },
@@ -55,7 +56,7 @@ addPage("projects", async (box) => {
     { key: "id", label: "Id", required: true, hint: "Lowercase letters, digits and dashes. It stays" },
     { key: "name", label: "Name", hint: "Empty: as the id" },
     { key: "folder", label: "Folder", required: true },
-  ], { id: "", name: "", folder: "", profile: "", default_action: "auto", rules: await api("/starter-rules"), env: [], devshell: "auto", devshell_attr: "", memory: "central", merge: "review", worktrees: "central", checks: "refuse", approver_prompt: "", reviewer_prompt: "", budget: { tokens: 0, cost: 0, minutes: 0 }, daily_cost: 0, max_tasks: 0 }, async (out) => {
+  ], { id: "", name: "", folder: "", profile: "", kind: "", default_action: "auto", rules: await api("/starter-rules"), env: [], devshell: "auto", devshell_attr: "", memory: "central", merge: "review", worktrees: "central", checks: "refuse", approver_prompt: "", reviewer_prompt: "", budget: { tokens: 0, cost: 0, minutes: 0 }, daily_cost: 0, max_tasks: 0 }, async (out) => {
     if (projects.some((p) => p.id === out.id)) throw new Error(`There already is a project called ${out.id}.`);
     await api("/projects", out);
     await loadProjects();

@@ -166,6 +166,22 @@ test("the page", { concurrency: true, skip }, async (t) => {
       page.close();
     }),
 
+    t.test("a new task without a limit of its project, and of another kind than usual", async () => {
+      const s = await start({ ANTHROPIC_BASE_URL: (await fakeProvider(() => anthropic({ text: "ok" }))).url });
+      assert.equal((await s.post("/api/projects", { id: "p", folder: s.workspace, kind: "explore", budget: { tokens: 5000000, cost: 3, minutes: 0 } })).status, 200);
+      const page = await open(s.base);
+      await page.visit("project/p/new");
+      await page.until("the usual kind", `document.querySelector("#page [name=kind]")?.options[0].textContent === "The usual one (explore)"`);
+      await page.js(`document.querySelector("#page [name=kind]").value = "-"`);
+      await page.js(`[...document.querySelectorAll('[aria-label="Limit: Cost in $"] button')].find((b) => b.textContent === "No limit").click()`);
+      await page.type("#page [name=prompt]", "do it");
+      await page.click("Start");
+      await page.see("ok");
+      const [c] = await s.get("/api/chats");
+      assert.deepEqual([c.kind, (await s.get(`/api/chats/${c.id}/events/0`)).task.budget], ["", { tokens: 5000000, cost: 0, minutes: 0 }]);
+      page.close();
+    }),
+
     t.test("a question, a todo list, a message taken back, a budget, and a subtask in the list", async () => {
       const p = await fakeProvider((body) => {
         if (isReview(body)) return verdict("allow");
@@ -186,6 +202,14 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.type("#text", "never mind");
       await page.enter();
       await page.see("Not read yet: never mind");
+      await page.click("Edit");
+      await page.type("#edit-dialog [name=text]", "changed my mind");
+      await page.js(`document.querySelector("#edit-dialog button.main").click()`);
+      await page.see("Not read yet: changed my mind");
+      await page.click("Pause after this turn");
+      await page.see("and pauses after this turn");
+      await page.click("Don't pause after this turn");
+      await page.until("it to go on", `!document.querySelector("#facts").textContent.includes("pauses after")`);
       await page.click("Take back");
       await page.until("it to go", `!document.getElementById("unread").innerText.includes("never mind")`);
       await page.click("Blue");

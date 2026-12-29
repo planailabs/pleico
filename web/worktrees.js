@@ -1,5 +1,5 @@
 // The worktrees a project keeps: long-lived branches in folders of their own that tasks can start in.
-import { api, button, el, panel, section } from "./core.js";
+import { api, button, el, link, panel, section } from "./core.js";
 import { editItem } from "./settings.js";
 import { postDiff, showDiff } from "./diff.js";
 
@@ -20,9 +20,15 @@ async function draw() {
     const row = el("div", "item"), text = el("div");
     text.append(el("strong", "", w.name), el("div", "note", [`${w.branch}: ${w.standing}`, w.exclusive && "one task at a time", w.adopted && "adopted", w.merge, w.path].filter(Boolean).join(" · ")));
     const b = (label, f) => { const x = button(label, f); x.setAttribute("aria-label", `${label} worktree ${w.name}`); return x; };
+    if (w.tasks.length) {
+      const past = el("div", "note", "Tasks that worked here: ");
+      w.tasks.forEach((t, i) => past.append(i ? ", " : "", link(t.title, `task/${t.id}`)));
+      text.append(past);
+    }
     row.append(text,
       b("Changes", () => showDiff(`${w.branch}, compared with ${w.base}`, postDiff("/worktrees/diff", { project: project.id, name: w.name }))),
       b("Merge", () => merge(w)),
+      b(w.exclusive ? "Allow several tasks" : "One task at a time", () => attempt(async () => { await act("share", { name: w.name, exclusive: !w.exclusive }); await draw(); })),
       b("Remove", () => attempt(() => remove(w, row, false))));
     return row;
   }));

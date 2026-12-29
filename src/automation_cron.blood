@@ -50,7 +50,7 @@ fn check_work(project: Project, title: str, prompt: str, profile: str, kind: str
     if budget.cost < 0.0 { fail Fault { message: "a budget can't be negative" } }
     let config = read_config()?
     if !profile.is_empty() { let _ = config.profile(profile)? }
-    if !kind.is_empty() && config.kind(kind).name.is_empty() { fail Fault { message: "there is no kind called $kind" } }
+    if !one_of(kind, ["", NO_KIND]) && config.kind(kind).name.is_empty() { fail Fault { message: "there is no kind called $kind" } }
     if skills.is_empty() { return }
     let known = find_skills(project.folder, project)
     for s in skills { if known.find_index({ k => k.name == s }).is_none() { fail Fault { message: "there is no skill called $s" } } }

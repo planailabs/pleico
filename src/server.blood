@@ -10,6 +10,8 @@ namespace pleico
 @derive(std.Json) struct PostedAnswer { id: str, text: str }
 @derive(std.Json, std.JsonSchema) struct MessageId { id: str }
 @derive(std.Json, std.JsonSchema) struct JobInput { text: str = "", close: bool = false }
+@derive(std.Json, std.JsonSchema) struct PauseAfterTurn { off: bool = false }
+@derive(std.Json, std.JsonSchema) struct EditedMessage { id: str, text: str }
 @derive(std.Json, std.JsonSchema) struct WorktreeAction { project: str, name: str = "", path: str = "", branch: str = "", base: str = "", exclusive: bool = false, strategy: str = "merge", force: bool = false }
 @derive(std.Json, std.JsonSchema) struct Size { rows: u64, cols: u64 }
 
@@ -37,7 +39,7 @@ fn events_since(chat: str, after: i64) -> str needs { World } fails { std.sys.Io
     }
     let live = if running { mask_texts(hidden, text_of(sql"SELECT live AS value FROM tasks WHERE id = $chat")? ?? "") } else { "" }
     let thinking = if running { mask_texts(hidden, text_of(sql"SELECT live_thinking AS value FROM tasks WHERE id = $chat")? ?? "") } else { "" }
-    let task = "{\"state\":${js(state_of(m))},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"branch\":${js(m.branch)},\"base\":${js(m.base)},\"workspace\":${js(m.workspace)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
+    let task = "{\"state\":${js(state_of(m))},\"pause_after\":${m.pause_after},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"branch\":${js(m.branch)},\"base\":${js(m.base)},\"workspace\":${js(m.workspace)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
     "{\"running\":$running,\"task\":$task,\"next\":$next,\"live\":${js(live)},\"thinking\":${js(thinking)},\"events\":[${std.text.join(events, ",")}]}"
 }
 
@@ -208,6 +210,8 @@ pub fn all_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/chats/{id}/budget", 43)?
     b.add(.Post, "/api/chats/{id}/answer", 44)?
     b.add(.Post, "/api/chats/{id}/unsend", 45)?
+    b.add(.Post, "/api/chats/{id}/edit-message", 52)?
+    b.add(.Post, "/api/chats/{id}/pause-after", 53)?
     b.add(.Post, "/api/chats/{id}/title", 46)?
     b.add(.Get, "/api/chats/{id}/notes", 47)?
     b.add(.Get, "/api/chats/{id}/jobs", 48)?
@@ -220,6 +224,7 @@ pub fn all_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/worktrees/merge", 72)?
     b.add(.Post, "/api/worktrees/remove", 73)?
     b.add(.Post, "/api/worktrees/diff", 74)?
+    b.add(.Post, "/api/worktrees/share", 75)?
     automation_routes(mut b)?
     services_routes(mut b)?
     library_routes(mut b)?
@@ -395,6 +400,16 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
             decide_for_user(chat, a.id, a.text.trim())?
             json_response(200, "{}")
         }
+        52 => {
+            let e = body<EditedMessage>(req)?
+            edit_message(chat, e.id, e.text)?
+            json_response(200, "{}")
+        }
+        53 => {
+            // While a turn is at work, resuming only takes that back.
+            if !advance(chat, if body<PauseAfterTurn>(req)?.off { .Resume } else { .PauseAfter })? { fail Fault { message: "this task was cancelled" } }
+            json_response(200, "{}")
+        }
         45 => {
             let id = body<MessageId>(req)?.id
             if change(sql"DELETE FROM messages WHERE id = $id AND task = $chat AND sender = ''")? == 0 { fail Fault { message: "the task has read this message already" } }
@@ -453,6 +468,11 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         73 => {
             let a = body<WorktreeAction>(req)?
             remove_worktree(read_project(a.project)?, a.name, a.force)?
+            json_response(200, "{}")
+        }
+        75 => {
+            let a = body<WorktreeAction>(req)?
+            share_worktree(read_project(a.project)?, a.name, a.exclusive)?
             json_response(200, "{}")
         }
         74 => {

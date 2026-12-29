@@ -117,6 +117,12 @@ enum WorktreeCli {
         @cli.Command(help: "The branch it goes back to [default: the project folder's]") base: Option<str>,
         @cli.Command(help: "Only one task at a time may work in it") exclusive: bool,
     },
+    @cli.Command(help: "Say whether only one task at a time may work in it")
+    Share {
+        @cli.Command(positional: true, help: "Its name") name: str,
+        @cli.Command(help: "Its project") project: str,
+        @cli.Command(help: "Only one task at a time; without this, any number") exclusive: bool,
+    },
     @cli.Command(help: "Print what would be merged, and what isn't committed")
     Diff(NamedCli),
     @cli.Command(help: "Merge it into the branch it goes back to, and print the commit")
@@ -151,6 +157,7 @@ fn worktree_command(c: WorktreeCli) needs { World } fails { std.sys.IoError, std
             if path.is_empty() { fail Fault { message: "name the worktree's folder" } }
             add_worktree(own_project(project)?, Worktree { project: project.clone(), name: name.clone(), path: path.clone(), branch: "", base: base.clone() ?? "", exclusive })?
         }
+        .Share { name, project, exclusive } => share_worktree(own_project(project)?, name, exclusive)?,
         .Diff(n) => {
             let w = find_worktree(own_project(n.project)?.id, n.name)?
             put_line(change_of(w.path, w.base, false)?)?

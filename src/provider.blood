@@ -116,6 +116,13 @@ pub fn next_event(mut s: http.HttpStream, mut p: http.SseParser) -> Option<http.
     s.next_sse(mut p) catch { e => fail Fault { message: e.describe(), retry: true, fallback: true } }
 }
 
+/// A request with the profile's own fields. They come last, so they also win over what is set here by default.
+fn with_params(body: str, p: Profile) -> str fails { Fault, std.json.Bad } {
+    let out = body.clone()
+    for f in p.fields()? { out = patch(out, f.0, f.1)? }
+    out
+}
+
 // --- Anthropic ---
 
 /// One content block while it streams in.
@@ -281,7 +288,7 @@ fn anthropic_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs
     let model = ask.profile.model.clone()
     let base = if at.base_url.is_empty() { env_or("ANTHROPIC_BASE_URL", "https://api.anthropic.com") } else { at.base_url.clone() }
     let req = with_secret(http.ClientRequest.post("$base/v1/messages"), "x-api-key", key)?
-    req = with_secret(move req, "anthropic-version", "2026-10-21")?.with_json_body(anthropic_body(ctx, ask, model))
+    req = with_secret(move req, "anthropic-version", "2026-10-21")?.with_json_body(with_params(anthropic_body(ctx, ask, model), ask.profile)?)
     if has_server_fallback(model) { req = with_secret(move req, "anthropic-beta", "server-side-fallback-2026-07-01")? }
     let s = stream_open(move req)?
     defer http.HttpStream.close(move s)
@@ -414,7 +421,7 @@ fn openai_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs { 
 
 fn openai_try(ctx: Context, ask: Ask, at: Provider, key: str, summary: bool) -> Reply needs { World } fails { Fault, std.sys.IoError, std.json.Bad } {
     let base = if at.base_url.is_empty() { env_or("OPENAI_BASE_URL", "https://api.openai.com/v1") } else { at.base_url.clone() }
-    let req = with_secret(http.ClientRequest.post("$base/responses"), "Authorization", "Bearer $key")?.with_json_body(openai_body(ctx, ask, ask.profile.model, summary))
+    let req = with_secret(http.ClientRequest.post("$base/responses"), "Authorization", "Bearer $key")?.with_json_body(with_params(openai_body(ctx, ask, ask.profile.model, summary), ask.profile)?)
     let s = stream_open(move req)?
     defer http.HttpStream.close(move s)
     expect_ok(mut s)?
@@ -590,7 +597,7 @@ pub fn chat_body(ctx: Context, ask: Ask) -> str {
 }
 
 fn chat_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs { World } fails { Fault, std.sys.IoError, std.json.Bad } {
-    let req = http.ClientRequest.post("${at.base_url}/chat/completions").with_json_body(chat_body(ctx, ask))
+    let req = http.ClientRequest.post("${at.base_url}/chat/completions").with_json_body(with_params(chat_body(ctx, ask), ask.profile)?)
     // Local servers usually want no key.
     if !key.is_empty() { req = with_secret(move req, "Authorization", "Bearer $key")? }
     let s = stream_open(move req)?

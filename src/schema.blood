@@ -314,6 +314,18 @@ ALTER TABLE triggers ADD COLUMN phase TEXT GENERATED ALWAYS AS (CASE
     ELSE 'on' END) VIRTUAL;
 "#
 
+const HABITS: str = r#"
+-- The kind of work of a project's tasks that don't name one.
+ALTER TABLE projects ADD COLUMN kind TEXT NOT NULL DEFAULT '';
+-- The task pauses once its turn has come to its end.
+ALTER TABLE tasks ADD COLUMN pause_after INTEGER NOT NULL DEFAULT 0;
+-- What reviewers have said about a task's merge. asked: the commit and the merge message, as a hash.
+CREATE TABLE reviews (
+    task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, asked TEXT NOT NULL, head TEXT NOT NULL, decision TEXT NOT NULL, reason TEXT NOT NULL,
+    at INTEGER NOT NULL, PRIMARY KEY (task, asked)
+) STRICT;
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -331,6 +343,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 13, name: "phases", up: PHASES },
         sql.Migration { version: 14, name: "recovery", up: RECOVERY },
         sql.Migration { version: 15, name: "machines", up: MACHINES },
+        sql.Migration { version: 18, name: "habits", up: HABITS },
     ]
     let _ = sql.migrate(all.view_of()) catch {
         sql.Error.MigrationMismatch { version } => fail std.sys.IoError { kind: .Invalid, path: "pleico.db: migration $version is not the one that was applied" },

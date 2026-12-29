@@ -92,7 +92,7 @@ struct TaskStart {
     folder: Option<str>,
     @cli.Command(help: "A persistent worktree of the project")
     worktree: Option<str>,
-    @cli.Command(help: "A kind of work")
+    @cli.Command(help: "A kind of work; - for none [default: the usual one]")
     kind: Option<str>,
     @cli.Command(help: "A model profile")
     profile: Option<str>,
@@ -104,6 +104,8 @@ struct TaskStart {
     cost: f64,
     @cli.Command(help: "Limit: minutes", default: "0")
     minutes: u64,
+    @cli.Command(help: "A limit of the project that doesn't count for this task: tokens, cost or minutes; may be repeated")
+    unlimited: Vec<str>,
     @cli.Command(help: "Print JSON")
     json: bool,
 }
@@ -301,7 +303,7 @@ fn task_command(c: TaskCli) -> u8 needs { World } fails { std.sys.IoError, std.M
             let folder = s.folder.clone() ?? "."
             let id = create_task(NewTask {
                 prompt, project: s.project.clone() ?? "", workspace: folder, worktree: s.worktree.clone() ?? "", kind: s.kind.clone() ?? "",
-                template: s.template.clone() ?? "", values: values_of(s.value)?, skills: s.skill.clone(), locks: s.lock.clone(), on_busy: s.on_busy.clone() ?? "",
+                template: s.template.clone() ?? "", values: values_of(s.value)?, skills: s.skill.clone(), unlimited: s.unlimited.clone(), locks: s.lock.clone(), on_busy: s.on_busy.clone() ?? "",
                 profile: s.profile.clone() ?? "", title: s.title.clone() ?? "", budget: Budget { tokens: s.tokens, cost: s.cost, minutes: s.minutes },
             }, "cli", "")?
             started(id, s.json)?

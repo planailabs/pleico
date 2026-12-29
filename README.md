@@ -51,7 +51,7 @@ A project is a folder with its own rules, memory, environment, dev shell and mod
 Every chat is a task. You can write to it while it works, and it reads your message before its next step.
 
 - **Subtasks:** the agent can hand work to subtasks, which report back to it. The approver judges their calls by what *you* asked for.
-- **Queue:** limit how many tasks run at once, for everything or per project.
+- **Queue:** limit how many tasks run at once, for everything or per project. Tasks that repair something wait until their project is otherwise idle.
 - **Budgets:** tokens, dollars or minutes per task pause it when they are used up; a project can also have a price per day.
 - **Worktrees:** tasks make larger changes in a git worktree of their own. Per project, a reviewer, you, or nobody decides on the merge. A project can also keep long-lived worktrees that chats start in.
 - **Pause** lets running calls finish, **Stop** kills them, and **Cancel** ends the task and its subtasks for good.
@@ -102,7 +102,7 @@ Under **Settings** you define providers (Anthropic, OpenAI, a Claude subscriptio
 - **Fallback:** when a profile's provider fails or is out of credit, another profile takes over for the rest of the turn. A request the provider rejects as wrong is not sent elsewhere. When a limit on use is reached and there is no fallback, the task waits in the queue until the limit ends and goes on by itself; "Start now" tries at once.
 - **Escalation:** a chat moves to a stronger profile for good, when the model asks for it or after a number of failed tool calls in a row.
 - **Roles:** the approver and compaction can have profiles of their own.
-- **Kinds of work** give a chat instructions, a profile and a limited set of tools. `explore`, `review`, `code` and `research` are there from the start. The limit is on tools: a kind that has the shell can still change files with it.
+- **Kinds of work** give a chat instructions, a profile and a limited set of tools. `explore`, `review`, `code` and `research` are there from the start. The limit is on tools: a kind that has the shell can still change files with it. Which one a task gets that names none is in the settings, by where the task comes from, and in its project.
 
 API keys entered there are stored unencrypted in the state folder, readable only by you. Without one, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or the variable you name is used.
 
