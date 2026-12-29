@@ -168,6 +168,8 @@ test "a trigger comes back from its files as it was, whatever is in it" {
             let d = TriggerDef { description: text.clone(), mode: "watch", every: "5s", tz: text.clone(), script: "$text.", timeout: 7, devshell: false, title: text.clone(), prompt: text.clone(), profile: text.clone(), kind: text.clone(), budget: Budget { tokens: 18446744073709551615, cost: 0.1, minutes: 3 }, skills: ["a, b", "c"], overlap: "queue", locks: ["global:x:shared"], on_busy: "fail" }
             assert comes_back(d)?
         }
+        // Or every trigger that was allowed before there were locks would have to be allowed again.
+        assert !std.json.encode(TriggerDef {}).contains("locks") && !std.json.encode(TriggerDef {}).contains("on_busy")
         assert comes_back(TriggerDef { every: "5m", script: "true", title: "T", prompt: "P" })? && comes_back(TriggerDef { every: "5m", script: "true", budget: Budget { cost: 0.0000001 } })?
         std.sys.Fs.remove("/t/run")?
         assert comes_back(TriggerDef { mode: "webhook", title: "T", prompt: odd })?

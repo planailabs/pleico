@@ -619,7 +619,9 @@ fn run_now(t: TriggerRow) -> str needs { World } fails { Fault, std.sys.IoError 
     if t.waits { fail Fault { message: "${t.name} waits for the user to allow it, in the inbox" } }
     if trigger_def(t)?.mode == "webhook" { fail Fault { message: "a webhook runs when it is called" } }
     if open_runs("trigger", t.project, t.name)? > 0 { fail Fault { message: "${t.name} is running already" } }
-    add_run("trigger", t.project, t.name, "", trigger_def(t)?.mode == "watch")?
+    let watches = trigger_def(t)?.mode == "watch"
+    if watches && !t.enabled { fail Fault { message: "${t.name} is switched off; switched on, it runs all the time" } }
+    add_run("trigger", t.project, t.name, "", watches)?
 }
 
 fn trigger_json(t: TriggerRow) -> str {

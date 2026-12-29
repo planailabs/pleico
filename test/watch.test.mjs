@@ -109,8 +109,8 @@ test("a trigger that watches", { concurrency: true }, async (t) => {
       s.db("UPDATE triggers SET failures = 4, ends = 20, next_run = 1");
       const failed = await wait("the fifth", () => { const t = s.one("w"); return t.failures === 5 && t.repair && t; });
       assert.equal(failed.next_run - failed.last_run, 3600000);
-      const { events } = await s.get(`/api/chats/${failed.repair}/events/0`);
-      assert.match(events[0]?.text ?? (await s.state(failed.repair)).messages[0].text, /failed 5 times in a row[^]*oops/);
+      const first = await wait("its message", async () => (await s.get(`/api/chats/${failed.repair}/events/0`)).events.find((e) => e.kind === "user"));
+      assert.match(first.text, /failed 5 times in a row[^]*oops/);
       await s.save("w", { script: "head -c 1100000 /dev/zero; sleep 60" });
       await wait("the endless line", () => /line longer than 1 MB/.test(s.one("w").problem));
     }),
