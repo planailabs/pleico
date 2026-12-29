@@ -9,6 +9,7 @@ namespace pleico
 /// Waits until the user has decided something. Meanwhile the task counts as waiting.
 pub fn wait_for_user(chat: str, id: str, what: str) -> str needs { World } fails { std.sys.IoError } {
     set_task(chat, sql"waiting = $what")?
+    notify_waiting(chat, id, what)?
     while true {
         if text_of(sql"SELECT answer AS value FROM decisions WHERE id = $id AND task = $chat")? is .Some(answer) {
             set_task(chat, sql"waiting = ''")?
@@ -76,7 +77,9 @@ pub fn set_note(chat: str, name: str, value: str) needs { sql.Db } fails { std.s
 // --- Long results ---
 
 /// Shortens a result for the model and keeps all of it for `read_result`.
-pub fn keep_result(chat: str, text: str, max: u64) -> str needs { World } fails { std.sys.IoError } {
+pub fn keep_result(chat: str, whole: str, max: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
+    // Before it is cut: half a secret wouldn't be recognized.
+    let text = mask_for(chat, whole)?
     if text.len() <= max { return text.clone() }
     let id = new_id("r") catch { _ => return clip(text, max) }
     let _ = change(sql"INSERT INTO results (id, task, text) VALUES ($id, $chat, $text)")?

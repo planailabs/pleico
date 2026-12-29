@@ -29,16 +29,26 @@ fn list_chats() -> str needs { World } fails { std.sys.IoError } {
 
 /// What is new in the log after event `after`, plus the text being written right now.
 fn events_since(chat: str, after: i64) -> str needs { World } fails { std.sys.IoError, Fault } {
+    // In the order in which a message moves on: from the inbox to a turn, and from there to the log.
+    // Any other could miss a turn that starts in between, and call a task idle that has just begun.
+    let waiting = read_inbox(chat)?.map({ x => "{\"id\":${js(x.0)},\"text\":${js(x.1.text)},\"from\":${js(x.1.from)}}" })
     let running = is_running(chat)
     let next = after
     let events: Vec<str> = []
+    let m = meta_of(chat)?
+    // Without a readable key the values can't be known. The page still has to work, for one to enter
+    // them again.
+    let hidden = hidden_texts(m.project) catch { Fault { .. } => [], _ => ? }
     for e in events_after(chat, after)? {
         next = e.0
-        events.push(std.json.encode(e.1))
+        let shown = e.1.clone()
+        shown.text = mask_texts(hidden, shown.text)
+        shown.input = mask_texts(hidden, shown.input)
+        shown.raw = mask_texts(hidden, shown.raw)
+        for c in mut shown.calls { c.input = mask_texts(hidden, c.input) }
+        events.push(std.json.encode(shown))
     }
-    let m = meta_of(chat)?
-    let live = if running { text_of(sql"SELECT live AS value FROM tasks WHERE id = $chat")? ?? "" } else { "" }
-    let waiting = read_inbox(chat)?.map({ x => "{\"id\":${js(x.0)},\"text\":${js(x.1.text)},\"from\":${js(x.1.from)}}" })
+    let live = if running { mask_texts(hidden, text_of(sql"SELECT live AS value FROM tasks WHERE id = $chat")? ?? "") } else { "" }
     let task = "{\"state\":${js(state_of(chat, m))},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"branch\":${js(m.branch)},\"base\":${js(m.base)},\"workspace\":${js(m.workspace)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
     "{\"running\":$running,\"task\":$task,\"next\":$next,\"live\":${js(live)},\"events\":[${std.text.join(events, ",")}]}"
 }
@@ -47,7 +57,10 @@ fn body<T: std.Json>(req: http.Request) -> T fails { Fault } {
     std.json.decode_bytes<T>(req.body_bytes()) catch { b => fail Fault { message: "bad request body: ${b.format()}" } }
 }
 
-@derive(std.Json) struct NewServer { name: str, url: str, auth: str, token: str = "", client_id: str = "", client_secret: str = "", origin: str }
+@derive(std.Json) struct NewServer {
+    name: str, url: str = "", auth: str, token: str = "", client_id: str = "", client_secret: str = "", origin: str,
+    project: str = "", description: str = "", scopes: str = "", header: str = "", header_value: str = "", command: str = "", args: Vec<str> = [], env: Vec<Variable> = [],
+}
 @derive(std.Json) struct ServerAction { name: str, action: str, origin: str }
 
 /// Where a sign-in sends the browser back to: this server, as the page's address bar has it.
@@ -59,12 +72,12 @@ pub fn redirect_for(origin: str, host: str) -> str fails { Fault } {
 fn add_server(req: http.Request) needs { World } fails { Fault, std.sys.IoError } {
     let s = body<NewServer>(req)?
     let redirect = redirect_for(s.origin, req.header("host") ?? "")?
-    let _ = service_ask("/mcp/add", "{\"name\":${js(s.name)},\"url\":${js(s.url)},\"auth\":${js(s.auth)},\"token\":${js(s.token)},\"clientId\":${js(s.client_id)},\"clientSecret\":${js(s.client_secret)},\"redirect\":${js(redirect)}}")?
+    let _ = service_ask("/mcp/add", "{\"name\":${js(s.name)},\"url\":${js(s.url)},\"auth\":${js(s.auth)},\"token\":${js(s.token)},\"clientId\":${js(s.client_id)},\"clientSecret\":${js(s.client_secret)},\"project\":${js(s.project)},\"description\":${js(s.description)},\"scopes\":${js(s.scopes)},\"header\":${js(s.header)},\"headerValue\":${js(s.header_value)},\"command\":${js(s.command)},\"args\":${std.json.encode(s.args)},\"env\":${std.json.encode(s.env)},\"redirect\":${js(redirect)}}")?
 }
 
 fn act_on_server(req: http.Request) needs { World } fails { Fault, std.sys.IoError } {
     let a = body<ServerAction>(req)?
-    if !one_of(a.action, ["refresh", "remove", "sign-in"]) { fail Fault { message: "unknown action" } }
+    if !one_of(a.action, ["refresh", "remove", "sign-in", "enable", "disable"]) { fail Fault { message: "unknown action" } }
     let redirect = redirect_for(a.origin, req.header("host") ?? "")?
     let _ = service_ask("/mcp/${a.action}", "{\"name\":${js(a.name)},\"redirect\":${js(redirect)}}")?
 }
@@ -127,7 +140,7 @@ fn always_allow(chat: str, request: str) needs { World } fails { Fault, std.sys.
     let e = events.find({ e => e.kind == "approval_request" && e.id == request }) ?? fail Fault { message: "there is no such question" }
     let call = Call { id: "", name: e.name.clone(), input: e.input.clone() }
     let script = command_of(call)
-    let rules = rules_for_always(if script.is_empty() { call.name.clone() } else { "shell" }, script, target_of(meta.workspace, all_tools()?, call))
+    let rules = rules_for_always(if script.is_empty() { call.name.clone() } else { "shell" }, script, target_of(meta.workspace, all_tools(project.id)?, call))
     if rules.is_empty() || call.name == "worktree_drop" || needs_person(data_dir(), meta.workspace, call) { fail Fault { message: "no rule can say exactly this; allow it once instead" } }
     for r in project.rules { rules.push(r.clone()) }
     project.rules = rules
@@ -262,7 +275,7 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
     match id {
         0 => {
             asset("index.html")?
-                .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+                .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         }
         1 => http.Response.text(200, "ok ${std.sys.Process.self_path()?}\n"),
         2 => json_response(200, list_chats()?),
@@ -453,7 +466,7 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
                 let s = screen_of(id, j, 500)?
                 json_response(200, "{\"state\":${js(job_state(j))},\"name\":${js(j.name)},\"terminal\":true,\"rows\":${j.rows},\"cols\":${j.cols},\"text\":${js(s.text)},\"row\":${s.row},\"col\":${s.col}}")
             } else {
-                json_response(200, "{\"state\":${js(job_state(j))},\"name\":${js(j.name)},\"terminal\":false,\"script\":${js(j.script)},\"text\":${js(job_output(id, 200000)?)}}")
+                json_response(200, "{\"state\":${js(job_state(j))},\"name\":${js(j.name)},\"terminal\":false,\"script\":${js(mask(j.project, j.script)?)},\"text\":${js(job_output(id, j.project, 200000)?)}}")
             }
         }
         61 => {

@@ -163,6 +163,8 @@ fn sweep_read(id: str, pattern: str) -> str needs { World } fails { Fault, std.s
     }
     let text = ""
     for e in read_events(id)? { text.push(render_event(e)) }
+    // The tasks are of all projects, so it is each one's own secrets that must not show.
+    text = mask_for(id, text)?
     if pattern.trim().is_empty() { return "$out\n${clip(text, 24000)}" }
     let wanted = std.text.lower(pattern.trim())
     let hits = text.lines()

@@ -727,3 +727,29 @@ test("the other providers", { concurrency: true }, async (t) => {
     }),
   ]);
 });
+
+test("a task that is about to start never looks idle, and only one turn takes a message", async () => {
+  let asked = 0;
+  const p = await fakeProvider(() => { asked++; return anthropic({ text: "ok" }); });
+  const s = await start({ ANTHROPIC_BASE_URL: p.url });
+  // The server is gone, so that only the turns started here are at work.
+  const { DatabaseSync } = await import("node:sqlite");
+  const { spawn } = await import("node:child_process");
+  s.child.kill("SIGKILL");
+  await sleep(100);
+  const db = new DatabaseSync(path.join(s.root, "state/pleico.db"));
+  db.exec("PRAGMA busy_timeout = 5000");
+  const row = () => db.prepare("SELECT active, wake, outcome FROM tasks WHERE id = ?").get(s.id);
+  const turn = () => new Promise((r) => spawn(process.env.PLEICO_BIN, ["turn", s.id], { stdio: "ignore", env: { PATH: process.env.PATH, HOME: s.root, PLEICO_DATA: path.join(s.root, "state"), PLEICO_SHARE: path.resolve(import.meta.dirname, ".."), ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: p.url } }).on("exit", r));
+  db.prepare("INSERT INTO messages (id, task, text, sender, at) VALUES ('m1', ?, 'hello', '', 1)").run(s.id);
+  db.prepare("UPDATE tasks SET wake = 1 WHERE id = ?").run(s.id);
+  let idle = false, over = false;
+  const both = Promise.all([turn(), turn()]).then((codes) => { over = true; return codes; });
+  while (!over) { const r = row(); if (!r.active && !r.wake && !r.outcome) idle = true; await sleep(1); }
+  assert.deepEqual(await both, [0, 0]);
+  assert.deepEqual([idle, asked, { ...row() }], [false, 1, { active: 0, wake: 0, outcome: "done" }]);
+  db.prepare("UPDATE tasks SET wake = 1, state = 'paused' WHERE id = ?").run(s.id);
+  assert.equal(await turn(), 0);
+  assert.equal(asked, 1);
+  db.close();
+});

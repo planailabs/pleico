@@ -169,7 +169,7 @@ pub fn tend() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
         if wait.is_empty() { wait = locks_wait(t.id)? }
         if wait != meta.queued { set_task(t.id, sql"queued = $wait")? }
         if !wait.is_empty() { continue }
-        set_task(t.id, sql"wake = 0")?
+        // The turn takes back `wake` itself, so that the task counts as busy all the while.
         start_turn(t.id, false)?
     }
 }
@@ -195,14 +195,20 @@ pub fn start_turn(chat: str, compact_only: bool) needs { World } fails { std.sys
     for _ in 0..50 { if is_running(chat) && number_of(sql"SELECT active AS value FROM tasks WHERE id = $chat")? == 0 { std.sys.Clock.sleep(std.time.millis(10)) } }
 }
 
-/// The turn's own first and last steps.
-pub fn begin_turn(chat: str) needs { World } fails { std.sys.IoError } {
-    set_task(chat, sql"active = 1, waiting = '', live = '', started = CASE started WHEN 0 THEN ${now_ms()} ELSE started END, queued = '', start_now = 0, outcome = ''")?
+/// The turn's own first step. `wake` turns into `active` at once: a task that is about to start must
+/// never look idle, or its worktree could be merged away under it. False if there is nothing to do:
+/// another turn was faster, or the task was paused or cancelled meanwhile. Compacting needs no
+/// reason, and leaves that of a message that waits.
+pub fn begin_turn(chat: str, compact_only: bool) -> bool needs { World } fails { std.sys.IoError } {
+    let when = if compact_only { sql"1" } else { sql"wake > 0 AND state NOT IN ('paused', 'cancelled')" }
+    let wake = if compact_only { sql"wake" } else { sql"0" }
+    change(sql"UPDATE tasks SET active = 1, wake = $wake, waiting = '', live = '', started = CASE started WHEN 0 THEN ${now_ms()} ELSE started END, queued = '', start_now = 0, outcome = '' WHERE id = $chat AND $when")? > 0
 }
 
 /// Records how a turn ended, and tells the parent.
 pub fn end_task(chat: str, outcome: str, report: str) needs { World } fails { Fault, std.sys.IoError } {
     set_task(chat, sql"active = 0, waiting = '', live = '', outcome = $outcome, report = ${clip(report, 20000)}")?
+    notify_end(chat, outcome, report)?
     let m = meta_of(chat)?
     // A review's report is a decision about a merge, which takes it from here.
     if m.parent.is_empty() || m.origin == "review" { return }
@@ -288,6 +294,7 @@ pub fn must_stop(chat: str) -> bool needs { World } fails { std.sys.IoError, std
     if over.is_empty() { return false }
     append_event(chat, Event { kind: "notice", name: "budget", text: "Paused, because $over. Raise the budget to go on." })?
     set_task(chat, sql"state = 'paused'")?
+    notify_task(chat, "budget", "Over its budget: ${m.title}", "It is paused, because $over. Raise the budget to go on.")?
     true
 }
 

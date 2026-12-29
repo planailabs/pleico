@@ -115,10 +115,10 @@ pub fn approve_daemon(d: Daemon, digest: str) needs { sql.Db } fails { std.sys.I
 }
 
 /// The end of its output: of the newest run that printed anything.
-pub fn daemon_logs(d: Daemon, lines: u64) -> str needs { World } fails { std.sys.IoError } {
+pub fn daemon_logs(d: Daemon, lines: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
     for r in rows<IdRow>(sql"SELECT id FROM service_runs WHERE project = ${d.project} AND name = ${d.name} ORDER BY id DESC")? {
         if !exists(job_log(r.id)) { continue }
-        let text = job_output(r.id, 400000)?.trim_end().clone()
+        let text = job_output(r.id, d.project, 400000)?.trim_end().clone()
         if text.is_empty() { continue }
         let all = text.split("\n")
         return std.text.join(all.slice(if all.len() > lines { all.len() - lines } else { 0 }, all.len()), "\n")
@@ -217,6 +217,7 @@ pub fn tend_daemons() needs { World } fails { Fault, std.sys.IoError } {
         } else if !d.enabled {
             set_status(d, "stopped")?
         } else if d.approved != daemon_digest(d) {
+            if d.status != "approval" { notify("service", "The service ${d.name} waits for you", "Its script is new or has changed. Look at it under Services; it runs once you allow it.", "")? }
             set_status(d, "approval")?
         } else if d.next_start <= now_ms() {
             launch(d)?
@@ -278,6 +279,7 @@ fn repair_daemon(d: Daemon, how: str) needs { World } fails { std.sys.IoError } 
         let id = create_task(NewTask { project: d.project.clone(), title: "Repair the service ${d.name}" }, from, "")?
         post_message(id, "The service ${d.name} of this project has failed $REPAIR_AFTER times in a row. Find out why, and repair it so that it comes up and stays up.\n\nservice_list with its name shows its definition, its notes and its last error, service_logs its output, and service_restart starts it again at once. Changing its script or its health check needs the user's approval before it runs again, so say what you changed and why.", from)?
         set_daemon(d, sql"repair = $id")?
+        notify("service", "The service ${d.name} keeps failing", "$how. A task looks into it.", id)?
     } catch {
         Fault { message, .. } => set_daemon(d, sql"last_error = ${"$how. A task to repair it could not be started: $message"}")?,
         std.Malformed { .. } => set_daemon(d, sql"last_error = ${"$how. A task to repair it could not be started"}")?,
@@ -311,7 +313,7 @@ fn daemon_command(d: Daemon, project: Project, run: str, script: str, what: str)
         std.sys.write_text(file, script)?
         let _ = std.sys.Process.run_status(command("chmod", ["700", file.clone()]))?
     }
-    let cmd = project_shell(project, "", dir, if foreign { "exec \"$$PLEICO_SERVICE_SCRIPT\"" } else { script.clone() }, d.devshell)
+    let cmd = project_shell(project, "", dir, if foreign { "exec \"$$PLEICO_SERVICE_SCRIPT\"" } else { script.clone() }, d.devshell)?
     let env = cmd.env.clone() ?? []
     env.push("PLEICO_SERVICE=${d.name}")
     if foreign { env.push("PLEICO_SERVICE_SCRIPT=$file") }
@@ -352,7 +354,7 @@ fn check_health(d: Daemon, project: Project, run: str, digest: str) -> Option<st
         .Signal(n) => "signal $n",
         .Unknown => "no exit status",
     }
-    let said = clip(std.text.from_utf8_lossy(std.sys.Fs.read(out)?).trim(), 500)
+    let said = clip(mask(d.project, std.text.from_utf8_lossy(std.sys.Fs.read(out)?).trim())?, 500)
     .Some("its health check failed ($how)${if said.is_empty() { "" } else { ": $said" }}")
 }
 

@@ -1,1 +1,108 @@
-// Notifications, secrets, and MCP servers of single projects.
+// Notifications and secrets. The MCP servers of single projects are in mcp.js.
+import { api, button, el, place } from "./core.js";
+import { editItem } from "./settings.js";
+import { projects } from "./projects.js";
+
+const act = (label, name, f) => { const b = button(label, f); b.setAttribute("aria-label", `${label} ${name}`); return b; };
+const section = (title, ...content) => { const s = el("section"); s.append(el("h3", "", title), ...content); return s; };
+const row = (title, about, ...buttons) => {
+  const d = el("div", "item"), t = el("div");
+  t.append(el("strong", "", title), el("div", "note", about));
+  d.append(t, ...buttons);
+  return d;
+};
+
+// --- Notifications ---
+
+const canPush = window.isSecureContext && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+const KINDS = "Such as done, failed, waiting, budget, model, cron, trigger, service, secret. Empty: all";
+
+if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", (e) => { if (e.data?.open) location.hash = e.data.open; });
+
+async function subscription() { return (await navigator.serviceWorker.getRegistration("/"))?.pushManager.getSubscription(); }
+
+async function subscribe() {
+  if ((await Notification.requestPermission()) !== "granted") throw new Error("The browser doesn't allow notifications from this page. Allow them in its settings for this site.");
+  const { key } = await api("/notifications/key");
+  await navigator.serviceWorker.register("/sw.js");
+  const worker = await navigator.serviceWorker.ready;
+  // One made for other keys would be in the way.
+  await (await worker.pushManager.getSubscription())?.unsubscribe();
+  const s = (await worker.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key })).toJSON();
+  await api("/notifications/channel", { type: "push", name: `Browser on ${navigator.userAgentData?.platform || navigator.platform || "a device"}`, target: JSON.stringify({ endpoint: s.endpoint, keys: s.keys }) });
+}
+
+const news = place("Notifications", async (body) => {
+  const { channels, history, address } = await api("/notifications");
+  const own = canPush ? await subscription() : null, mine = own && channels.find((c) => c.endpoint === own.endpoint);
+  const change = (f) => () => news.attempt(async () => { await f(); await news.refresh(); });
+  const edit = (c) => editItem(c ? `Edit channel ${c.name}` : "New channel", [
+    { key: "name", label: "Name", required: true },
+    ...(c?.type === "push" ? [] : [{ key: "target", label: "URL for apprise", type: "password", required: !c, hint: c ? "Empty: as it is" : "Such as tgram://BOT_TOKEN/CHAT_ID or ntfy://TOPIC. Kept encrypted. Needs the apprise program" }]),
+    { key: "kinds", label: "Kinds of news, one per line", type: "lines", hint: KINDS },
+  ], { type: "apprise", target: "", name: "", kinds: [], ...c }, async (out) => { await api("/notifications/channel", { id: c?.id ?? "", type: out.type, name: out.name, target: out.target, kinds: out.kinds, enabled: c?.enabled ?? true }); await news.refresh(); });
+
+  const here = !canPush ? el("p", "note", "Web Push needs https, or localhost, and a browser that has it. Open pleico that way to get notifications on this device.")
+    : mine ? el("p", "note", "This browser gets notifications, also while the page is closed.")
+    : button("Notify this browser", change(subscribe), "main");
+  const link = el("form", "row-inline"), input = el("input");
+  input.value = address; input.placeholder = location.origin; input.setAttribute("aria-label", "Address for links");
+  link.append(input, el("button", "", "Save"));
+  link.onsubmit = (ev) => { ev.preventDefault(); change(() => api("/notifications/address", { address: input.value }))(); };
+
+  body.replaceChildren(
+    section("This browser", here),
+    section("Channels", ...channels.map((c) => row(c.name, [c.type === "push" ? "Web Push" : c.about, c.kinds.length ? c.kinds.join(", ") : "all kinds", !c.enabled && "off", c === mine && "this browser"].filter(Boolean).join(" · "),
+      act("Test", c.name, change(() => api("/notifications/test", { id: c.id }))),
+      act("Edit", c.name, () => edit(c)),
+      act(c.enabled ? "Turn off" : "Turn on", c.name, change(() => api("/notifications/channel", { id: c.id, type: c.type, name: c.name, kinds: c.kinds, enabled: !c.enabled }))),
+      act("Remove", c.name, change(async () => { if (c === mine) await own.unsubscribe(); await api("/notifications/remove", { id: c.id }); })))), button("Add an apprise channel", () => edit(null))),
+    section("Address of this page, for links in messages", link, el("p", "note", "As your devices reach it, such as https://pleico.example.org. Empty: messages through apprise have no link.")),
+    section("History", ...(history.length ? history.map((n) => {
+      const d = el("details");
+      d.append(el("summary", "", `${new Date(n.at).toLocaleString()} · ${n.title}`), el("pre", "", n.body));
+      for (const s of n.sent) d.append(el("div", s.state === "sent" ? "note" : "note bad", { sent: `Sent to ${s.name}`, failed: `Given up on ${s.name}: ${s.problem}`, waiting: s.tries ? `${s.name} failed ${s.tries} times and will be tried again: ${s.problem}` : `On its way to ${s.name}` }[s.state]));
+      if (n.task) d.append(button("Open the task", () => { news.dialog.close(); location.hash = n.task; }));
+      return d;
+    }) : [el("p", "note", "Nothing yet. You hear of tasks that are done, failed, over budget or wait for you.")])),
+  );
+});
+
+// --- Secrets ---
+
+const ownerName = (id) => (id ? projects.find((p) => p.id === id)?.name ?? id : "Every project");
+
+const vault = place("Secrets", async (body) => {
+  const all = await api("/secrets");
+  const edit = (s) => {
+    const fields = [
+      { key: "project", label: "For", type: "select", options: s ? [[s.project, ownerName(s.project)]] : [["", "Every project"], ...projects.map((p) => [p.id, p.name])] },
+      { key: "name", label: "Name", required: true, fixed: !!s, hint: "Commands get it as an environment variable, such as GITHUB_TOKEN" },
+      { key: "value", label: "Value", type: "textarea", required: true },
+    ];
+    editItem(s ? `Replace ${s.name}` : "New secret", fields, { project: "", name: "", ...s, value: "" }, async (out) => {
+      if (!s && all.some((x) => x.project === out.project && x.name === out.name)) throw new Error(`There already is a secret called ${out.name} there. Replace that one.`);
+      await api("/secrets", { project: out.project, name: out.name, value: out.value });
+      await vault.refresh();
+    });
+  };
+  body.replaceChildren(
+    el("p", "note", "Commands, jobs and terminals get these as environment variables, a project's own before every project's. In results their values show as ***. They are stored encrypted; the key is the file secret.key in pleico's state folder."),
+    ...all.map((s) => {
+      const name = `${s.name} of ${ownerName(s.project)}`, value = el("pre");
+      value.hidden = true;
+      const show = act("Show", name, () => vault.attempt(async () => {
+        if (value.hidden) value.textContent = (await api("/secrets/show", { project: s.project, name: s.name })).value; else value.textContent = "";
+        value.hidden = !value.hidden;
+        show.textContent = value.hidden ? "Show" : "Hide";
+      }));
+      const r = row(s.name, `${ownerName(s.project)} · changed ${new Date(s.updated).toLocaleString()}`, show, act("Replace", name, () => edit(s)),
+        act("Remove", name, () => vault.attempt(async () => { await api("/secrets/remove", { project: s.project, name: s.name }); await vault.refresh(); })));
+      r.firstChild.append(value);
+      return r;
+    }),
+    button("New secret", () => edit(null), "main"),
+  );
+});
+// A shown value doesn't stay in a closed dialog.
+vault.dialog.addEventListener("close", () => vault.body.replaceChildren());

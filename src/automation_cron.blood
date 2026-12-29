@@ -106,6 +106,7 @@ fn run_cron(c: CronRow) needs { World } fails { std.sys.IoError, std.Malformed }
         ""
     } catch { Fault { message, .. } => "It didn't start: $message", _ => ? }
     let _ = change(sql"UPDATE crons SET last_run = ${now_ms()}, queued = 0, problem = $problem WHERE id = ${c.id}")?
+    if !problem.is_empty() { notify("cron", "A cron entry didn't run", "${c.id} in ${c.project}: $problem", "")? }
 }
 
 fn cron_tick() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {

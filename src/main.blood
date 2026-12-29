@@ -245,6 +245,7 @@ fn with_database(verb: str, args: Vec<str>) -> u8 needs { std.sys.Host, http.Hos
     match verb {
         "up" => up()?,
         "serve" => serve(port()?, env_or("PLEICO_SUPERVISED", "") == "1")?,
+        "notify" => notify_main()?,
         "job" => {
             if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "job needs an id" } }
             job_main(args[1])?
@@ -277,7 +278,7 @@ pub fn main() -> u8 {
                 // These two must leave the database alone: `smoke` tries out a build that isn't live yet.
                 "claude-service" => claude_service()?,
                 "smoke" => smoke()?,
-                "up" | "serve" | "turn" | "job" | "plugin" | "service" | "automation" => {
+                "up" | "serve" | "turn" | "job" | "plugin" | "service" | "automation" | "notify" => {
                     open_data_dir()?
                     provide { Store(database_file()) } { with_database(verb, args)? }
                 }
