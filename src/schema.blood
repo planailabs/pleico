@@ -386,11 +386,20 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 13, name: "phases", up: PHASES },
         sql.Migration { version: 14, name: "recovery", up: RECOVERY },
         sql.Migration { version: 15, name: "machines", up: MACHINES },
-        sql.Migration { version: 16, name: "buttons", up: BUTTONS },
-        sql.Migration { version: 17, name: "decided", up: DECIDED },
         sql.Migration { version: 18, name: "habits", up: HABITS },
-        sql.Migration { version: 20, name: "tools", up: TOOLS },
+        sql.Migration { version: 19, name: "buttons", up: BUTTONS },
+        sql.Migration { version: 20, name: "decided", up: DECIDED },
+        sql.Migration { version: 21, name: "tools", up: TOOLS },
     ]
+    // One that comes before what was applied already could never run, and the driver doesn't say so.
+    if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'schema_migrations'")? > 0 {
+        let last = number_of(sql"SELECT coalesce(max(version), 0) AS value FROM schema_migrations")?
+        for m in all {
+            if m.version < last && number_of(sql"SELECT count(*) AS value FROM schema_migrations WHERE version = ${m.version}")? == 0 {
+                fail std.sys.IoError { kind: .Invalid, path: "pleico.db: migration ${m.version} (${m.name}) was never applied, but the later one $last was. This build and the one before it don't fit together; your data is unchanged" }
+            }
+        }
+    }
     let _ = sql.migrate(all.view_of()) catch {
         sql.Error.MigrationMismatch { version } => fail std.sys.IoError { kind: .Invalid, path: "pleico.db: migration $version is not the one that was applied" },
         e => fail std.sys.IoError { kind: .Invalid, path: "pleico.db: the migration failed: $e" },
@@ -426,5 +435,19 @@ test "the schema applies, twice without harm, and guards what belongs together" 
         set_setting("a", "1")?
         set_setting("a", "2")?
         assert get_setting("a")? == "2" && get_setting("b")? == ""
+    }
+}
+
+test "a migration that comes too late is named, and the others go on from where a database is" {
+    provide { std.sys.Host, Lite, Store(":memory:") } {
+        migrate()?
+        // Again, there is nothing to do.
+        migrate()?
+        let _ = change(sql"DELETE FROM schema_migrations WHERE version = 14")?
+        let said = try {
+            migrate()?
+            ""
+        } catch { std.sys.IoError { path, .. } => path }
+        assert said.contains("migration 14 (recovery) was never applied")
     }
 }

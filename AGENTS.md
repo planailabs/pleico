@@ -31,7 +31,7 @@ What is easiest to break:
 - Requests to a model only grow at the end.
 - Text that isn't the user's never gets an empty sender.
 - Command output goes through `mask` before a model, the log or the page gets it.
-- A committed migration never changes, and leaves the release before it working.
+- A committed migration never changes, and leaves the release before it working. A new one gets a higher number than all that were ever committed, also when a branch is merged: somebody may have run any commit.
 - Nothing slow in the server's tick or a route.
 - Live output leaves the server only through `piece_of` in `src/live.blood`, or a secret split between two pieces gets out.
 - Read a call's arguments with the function its tool uses (`path_of`, `history_scope`), so that what is judged is what runs.

@@ -27,7 +27,7 @@ Everything is in the state folder, `~/.local/state/pleico` or `PLEICO_DATA`.
 - **`pleico.db`**: SQLite in WAL mode, opened by every process for itself. `db.blood` is a small driver over the real libsqlite3 for Blood's `sql` package.
 - **Files**: `run/` (locks, process groups), `jobs/ID.log` (output), `memory/`, `plugins/`, `worktrees/`, `releases/`, `secret.key`.
 
-**Migrations** (`schema.blood`) are numbered in the order they were released; a number that was committed never changes. Only `up` and `serve` migrate; `smoke` never does, because it tries builds that aren't live. A migration must leave the release before it working: its turns are still running, and it may be gone back to.
+**Migrations** (`schema.blood`) are numbered in the order they were released; a number that was committed never changes, and none is added below the highest. Only `up` and `serve` migrate; `smoke` never does, because it tries builds that aren't live. A migration must leave the release before it working: its turns are still running, and it may be gone back to.
 
 Several processes write the same task, so a change names only its own columns (`set_task`), and whatever is decided and done has to be one statement.
 
