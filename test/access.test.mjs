@@ -299,7 +299,7 @@ test("an outside agent starts a task, decides what it asks, and reads how it wen
 
   // pleico's own source, as the tasks see it.
   assert.match((await call("source_list", { path: "src" })), /(^|\n)turn\.blood {2}\d+ bytes/);
-  assert.match((await call("source_read", { path: "AGENTS.md", limit: 1 })), /^1\t# pleico\n/);
+  assert.match((await call("source_read", { path: "README.md", limit: 1 })), /^1\t# pleico\n/);
   await assert.rejects(call("source_read", { path: "../secret" }), /pleico's source has no/);
   await call("task_cancel", { task });
 });

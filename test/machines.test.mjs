@@ -114,7 +114,7 @@ test("the user's instructions, rules and skills on the server go along; the mach
   put(path.join(mine, "rules/rare.md"), "---\ndescription: about releases\n---\nRARE");
   put(path.join(mine, "rules/twice.md"), "SERVER TWICE");
   skill(path.join(mine, "skills"), "tool", "SERVER TOOL");
-  put(path.join(mine, "skills/tool/bin/run"), "#!/usr/bin/env bash\necho it runs on $PWD\n", 0o755);
+  put(path.join(mine, "skills/tool/bin/run"), "#!/bin/sh\necho it runs on $PWD\n", 0o755);
   put(path.join(mine, "skills/tool/key.txt"), "key=hunter2-hunter2");
   put(path.join(s.root, "private"), "PRIVATE"); symlinkSync(path.join(s.root, "private"), path.join(mine, "skills/tool/link.txt"));
   skill(path.join(mine, "skills"), "both", "SERVER BOTH");

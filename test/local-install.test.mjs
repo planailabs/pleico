@@ -144,7 +144,7 @@ test("installed as a service, stopped and removed", { concurrency: true }, async
 test("the service has the login shell's PATH, comes back when it dies, and gives up when its token is refused", { concurrency: true }, async (t) => {
   await Promise.all(["Linux x86_64", "Darwin arm64"].map((system) => t.test(system, async () => {
     const s = await machine([["shell", { script: "echo \"at $PATH\"; command -v bash" }], "ok"], system), shell = path.join(s.fakes, "shell"), starts = () => readFileSync(path.join(s.fakes, "starts"), "utf8").length;
-    writeFileSync(shell, `#!/usr/bin/env bash\n[ "$1 $2" = "-l -c" ] || exit 9\necho Welcome\nexport PATH="/new tools:$PATH"\neval "$3"\n`); chmodSync(shell, 0o755);
+    writeFileSync(shell, `#!/bin/sh\n[ "$1 $2" = "-l -c" ] || exit 9\necho Welcome\nexport PATH="/new tools:$PATH"\neval "$3"\n`); chmodSync(shell, 0o755);
     await s.login();
     const r = await s.run(["install"]);
     assert.equal(r.code, 0, r.err);
