@@ -104,6 +104,14 @@ export function endAll(state) {
   for (const n of names) if (n.endsWith(".pid")) try { process.kill((n === "serve.pid" ? 1 : -1) * Number(readFileSync(path.join(state, "run", n), "utf8")), "SIGKILL"); } catch {}
 }
 
+/** Removes a test's folder. What was just starting has no .pid yet and still writes, so it is looked for again. */
+function clear(root, state) {
+  for (let i = 0; ; i++) {
+    endAll(state);
+    try { return rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 50 }); } catch (e) { if (i > 50) throw e; }
+  }
+}
+
 /** Starts `pleico serve` with its own state and workspace. `change` edits its configuration first. */
 export async function start(env, change, behindLogin = false) {
   const root = mkdtempSync(path.join(tmpdir(), "pleico-e2e-"));
@@ -116,7 +124,7 @@ export async function start(env, change, behindLogin = false) {
   });
   let said = "";
   child.stderr.on("data", (d) => { said = (said + d).slice(-4000); if (process.env.DEBUG) process.stderr.write(d); });
-  cleanups.push(() => { child.kill("SIGKILL"); endAll(state); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
+  cleanups.push(() => { child.kill("SIGKILL"); clear(root, state); });
   const base = `http://127.0.0.1:${port}`;
   // A bare "fetch failed" says nothing: name the reason, and how the server is.
   const request = async (p, options) => {
