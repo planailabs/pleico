@@ -186,6 +186,7 @@ fn act_on_trigger(a: TriggerAction) -> str needs { World } fails { Fault, std.sy
         }
         "repo" | "db" => move_trigger(read_project(t.project)?, t.name, a.action)?,
         "allow" => approve_trigger(t, a.hash)?,
+        "deny" => deny_trigger(t, a.hash)?,
         "remove" => remove_trigger(t)?,
         "secret" => return "{\"secret\":${js(t.secret)}}",
         "new-secret" => {

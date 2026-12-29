@@ -59,7 +59,10 @@ fn plain_address(ip: std.sys.IpAddr) -> str {
 /// The names that the user allows besides this machine's own: those in PLEICO_HOST, with commas or spaces between.
 pub fn host_names() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = []
-    for n in env_or("PLEICO_HOST", "").replace(",", " ").split(" ") { if !n.trim().is_empty() { out.push(std.text.lower(n.trim())) } }
+    for n in env_or("PLEICO_HOST", "").replace(",", " ").split(" ") {
+        if n.trim().is_empty() { continue }
+        out.push(if (try std.sys.Ipv6Addr.parse(n.trim())) is .Ok(a) { "[${a.text()}]" } else { std.text.lower(n.trim()) })
+    }
     // What it listens on is no name that anybody could point somewhere else.
     if (try listen_ip()) is .Ok(ip) && !is_any(ip) { out.push(in_url(ip)) }
     out
@@ -85,8 +88,8 @@ test "a host has to be one of the names, whatever its port" {
 }
 
 test "the addresses that can be listened on" {
-    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PLEICO_LISTEN", "[::]"), ("PLEICO_HOST", "a.lan, B.lan")])?) } {
-        assert is_any(listen_ip()?) && own_address(80)? == "http://[::1]:80" && host_names() == ["a.lan", "b.lan"].to_vec()
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PLEICO_LISTEN", "[::]"), ("PLEICO_HOST", "a.lan, B.lan FD00::7")])?) } {
+        assert is_any(listen_ip()?) && own_address(80)? == "http://[::1]:80" && host_names() == ["a.lan", "b.lan", "[fd00::7]"].to_vec()
     }
     provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PLEICO_LISTEN", "fd00::5")])?) } {
         assert !is_loopback(listen_ip()?) && own_address(80)? == "http://[fd00::5]:80" && host_names() == ["[fd00::5]"].to_vec()

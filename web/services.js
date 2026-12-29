@@ -47,7 +47,7 @@ function script(s) {
 export function askService({ service: s, digest }, change) {
   const ask = el("div", "ask"), about = `${s.name} in ${nameOf(s.project)}`;
   const decide = (label, action, cls) => act(label, about, () => change(() => api("/services/action", { project: s.project, name: s.name, action, digest })), cls);
-  ask.append(el("p", "", `Let ${s.name} run? This is all of it:`), script(s), decide("Allow this script", "approve", "main"), " ", decide("Don't run it", "stop"));
+  ask.append(el("p", "", `Let ${s.name} run? This is all of it:`), script(s), decide("Allow this script", "approve", "main"), " ", decide("Don't run it", "deny"));
   return ask;
 }
 
@@ -179,12 +179,13 @@ function closedRow(c) {
 function editSweeper(s) {
   editItem("The sweeper", [
     { key: "enabled", label: "Sweep by itself", type: "select", options: [["yes", "Yes"], ["no", "No"]] },
-    { key: "expr", label: "When", required: true, hint: "Minute, hour, day, month, weekday, in this machine's time zone. 0 9 * * 1 is Monday at 9" },
+    { key: "expr", label: "When", required: true, hint: "Minute, hour, day, month, weekday. 0 9 * * 1 is Monday at 9" },
+    { key: "tz", label: "In the time zone", hint: "Such as Europe/Vienna. Empty: this machine's" },
     { key: "close", label: "What it does with tasks that are superseded or no longer useful", type: "select", options: [["yes", "Close them, up to 10 a sweep"], ["no", "Only propose to close them"]], hint: "Closed ones are listed here and can be brought back; their worktrees stay" },
     { key: "older_than_days", label: "Tasks untouched for this many days", type: "number" },
     { key: "profile", label: "Model profile", type: "select", options: [["", "The default"], ...config.profiles.map((p) => p.name)] },
     { key: "prompt", label: "More instructions", type: "textarea" },
-  ], { ...s, enabled: s.enabled ? "yes" : "no", close: s.close ? "yes" : "no" }, async (out) => { await api("/sweeper", { ...out, enabled: out.enabled === "yes", close: out.close === "yes" }); await load(); });
+  ], { tz: "", ...s, enabled: s.enabled ? "yes" : "no", close: s.close ? "yes" : "no" }, async (out) => { await api("/sweeper", { ...out, enabled: out.enabled === "yes", close: out.close === "yes" }); await load(); });
 }
 
 /** A panel that follows what happens. It draws again only what is new, and not while somebody writes in it. */

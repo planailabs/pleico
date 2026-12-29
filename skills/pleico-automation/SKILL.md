@@ -32,7 +32,7 @@ The script prints one JSON object per line for each event:
 
 It has the project's environment and secrets, and `PLEICO_STATE` (a folder of its own), `PLEICO_LAST_RUN` (seconds), and `PLEICO_TASKS` (its open tasks as JSON).
 
-**A trigger runs only after the user has allowed exactly this version.** Any change needs that again. A failing one runs ever more rarely, and after five failures in a row a task tries to repair it.
+**A trigger runs only after the user has allowed exactly this version.** Any change needs that again. If the user says no, it is off and asks again only once it is another version. A failing one runs ever more rarely, and after five failures in a row a task tries to repair it.
 
 `locks` are held by the script while it runs (not by one that watches), and then by each task it starts. When one is busy, `on_busy` says what happens, usually `skip`: a poll looks again at its next time, and an event whose task was skipped may come again. With `wait` a webhook's call waits up to ten minutes.
 

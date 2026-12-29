@@ -101,6 +101,8 @@ fn indented(text: str) -> str { "    ${text.trim_end().replace("\n", "\n    ")}"
 enum WorktreeCli {
     @cli.Command(help: "List them, and how they stand to the branch they go back to")
     List(ListCli),
+    @cli.Command(help: "Show how one stands to the branch it goes back to, and the tasks that work or worked in it")
+    Status(ShowCli),
     @cli.Command(help: "Make one")
     Add {
         @cli.Command(positional: true, help: "Its name: lowercase letters, digits and dashes") name: str,
@@ -141,27 +143,47 @@ enum WorktreeCli {
     },
 }
 
+/// How the worktrees on other machines stand, by machine. Each is asked once, if it is there.
+fn standings_there(p: Project, all: Vec<Worktree>) -> Vec<(str, Vec<str>)> needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let far: Vec<(str, Vec<str>)> = []
+    for c in checkouts_of(p.id)? { if server_answers()? && is_here(c.machine)? && all.find_index({ w => w.machine == c.machine }).is_some() { far.push((c.machine.clone(), awaited(p.id, trees_there(p, c.machine)?)?.words.clone())) } }
+    far
+}
+
+fn worktree_line(w: Worktree, v: std.json.Value, all: Vec<Worktree>, far: Vec<(str, Vec<str>)>) -> str {
+    let how = event_text(v, "standing")
+    if !w.machine.is_empty() {
+        let nth = all.filter({ x => x.machine == w.machine }).find_index({ x => x.name == w.name }) ?? 0
+        how = if far.find({ f => f.0 == w.machine }) is .Some(f) && nth < f.1.len() { "${f.1[nth]}, on ${w.machine}" } else { "on ${w.machine}, which is away" }
+    }
+    "${w.name}  ${w.branch}  $how${if w.exclusive { ", one task at a time" } else { "" }}  ${w.path}"
+}
+
 fn worktree_command(c: WorktreeCli) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     match c {
         .List(l) => {
             let found = Found {}
             for p in chosen_projects(l.project)? {
                 let all = list_worktrees(p.id)?
-                // Each machine is asked once, if it is there.
-                let far: Vec<(str, Vec<str>)> = []
-                for c in checkouts_of(p.id)? { if server_answers()? && is_here(c.machine)? && all.find_index({ w => w.machine == c.machine }).is_some() { far.push((c.machine.clone(), awaited(p.id, trees_there(p, c.machine)?)?.words.clone())) } }
+                let far = standings_there(p, all)?
                 for w in all {
                     let j = worktree_json(w)?
-                    let how = event_text(parsed(j)?, "standing")
-                    if !w.machine.is_empty() {
-                        let nth = all.filter({ x => x.machine == w.machine }).find_index({ x => x.name == w.name }) ?? 0
-                        how = if far.find({ f => f.0 == w.machine }) is .Some(f) && nth < f.1.len() { "${f.1[nth]}, on ${w.machine}" } else { "on ${w.machine}, which is away" }
-                    }
-                    let line = "${w.name}  ${w.branch}  $how${if w.exclusive { ", one task at a time" } else { "" }}  ${w.path}${label(p, l.project)}"
-                    found.add(in_project(p, j), line)
+                    found.add(in_project(p, j), "${worktree_line(w, parsed(j)?, all, far)}${label(p, l.project)}")
                 }
             }
             put_found(found, l.json, "No worktrees.")?
+        }
+        .Status(s) => {
+            let p = own_project(s.project)?
+            let w = find_worktree(p.id, s.name)?
+            let j = worktree_json(w)?
+            if s.json { return put_line(in_project(p, j))? }
+            let all = list_worktrees(p.id)?
+            let v = parsed(j)?
+            put_line(worktree_line(w, v, all, standings_there(p, all.filter({ x => x.machine == w.machine }))?))?
+            put_line("It goes back to ${w.base}.${if event_text(v, "merge").is_empty() { "" } else { " ${event_text(v, "merge")}" }}")?
+            let tasks = v.get("tasks") ?? .Null
+            for i in 0..tasks.len() { if tasks.at_view(i) is .Some(t) { put_line("  ${event_text(t, "id")}  ${event_text(t, "state")}  ${event_text(t, "title")}")? } }
         }
         .Add { name, project, branch, base, exclusive, machine } => { let _ = awaited(project, add_worktree(own_project(project)?, Worktree { project: project.clone(), name: name.clone(), path: "", branch: branch.clone() ?? "", base: base.clone() ?? "", exclusive, machine: machine.clone() ?? "" })?)? }
         .Adopt { name, path, project, base, exclusive, machine } => {
@@ -304,20 +326,67 @@ fn cron_command(c: CronCli) needs { World } fails { std.sys.IoError, std.Malform
 // --- Triggers ---
 
 @derive(cli.Command)
+struct TriggerAdd {
+    @cli.Command(positional: true, help: "Its name: lowercase letters, digits and dashes") name: str,
+    @cli.Command(positional: true, help: "The file it is in; - is standard input, which is read if there are no options either") file: Option<str>,
+    @cli.Command(help: "Its project") project: str,
+    @cli.Command(help: "Replace the one with this name") replace: bool,
+    @cli.Command(help: "poll, watch or webhook") mode: Option<str>,
+    @cli.Command(help: "How often: 90s, 5m, 2h or 1d") every: Option<str>,
+    @cli.Command(help: "When, instead: five cron fields") cron: Option<str>,
+    @cli.Command(help: "The time zone of --cron, such as Europe/Vienna") tz: Option<str>,
+    @cli.Command(help: "The script") script: Option<str>,
+    @cli.Command(help: "The file with the script") script_file: Option<str>,
+    @cli.Command(help: "The title of its tasks, where {{key}} is the event's") title: Option<str>,
+    @cli.Command(help: "The prompt of its tasks") prompt: Option<str>,
+    @cli.Command(help: "The file with the prompt") prompt_file: Option<str>,
+    @cli.Command(help: "What it is for") description: Option<str>,
+    @cli.Command(help: "Seconds a run may take") timeout: Option<u64>,
+    @cli.Command(help: "Run the script outside the project's dev shell") no_devshell: bool,
+    @cli.Command(help: "A model profile for its tasks") profile: Option<str>,
+    @cli.Command(help: "The kind of work of its tasks") kind: Option<str>,
+    @cli.Command(help: "A skill its tasks load first; may be repeated") skill: Vec<str>,
+    @cli.Command(help: "When its last task still goes on: skip, queue or parallel") overlap: Option<str>,
+    @cli.Command(help: "A lock that the script and its tasks need; may be repeated") lock: Vec<str>,
+    @cli.Command(help: "When a lock is busy: wait, skip or fail") on_busy: Option<str>,
+}
+
+/// A text that is given as it is or as a file; `None` if neither is.
+fn text_or_file(text: Option<str>, file: Option<str>, option: str) -> Option<str> needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    if text.is_some() && file.is_some() { fail Fault { message: "give --$option or --$option-file, not both" } }
+    if file is .Some(f) { .Some(small_text(f)?) } else { text.clone() }
+}
+
+fn chosen(option: Option<str>, usual: str) -> str { (option ?? usual).clone() }
+
+fn TriggerAdd.definition(a: TriggerAdd) -> TriggerDef needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Fault } {
+    let script = text_or_file(a.script, a.script_file, "script")?
+    let prompt = text_or_file(a.prompt, a.prompt_file, "prompt")?
+    let texts = [a.mode.clone(), a.every.clone(), a.cron.clone(), a.tz.clone(), script.clone(), a.title.clone(), prompt.clone(), a.description.clone(), a.profile.clone(), a.kind.clone(), a.overlap.clone(), a.on_busy.clone()].to_vec()
+    let options = texts.find_index({ t => t.is_some() }).is_some() || a.timeout.is_some() || a.no_devshell || !a.skill.is_empty() || !a.lock.is_empty()
+    let d = if a.file.is_none() && options { TriggerDef {} } else { definition<TriggerDef>(a.file ?? "-")? }
+    // It can only have one of these.
+    if a.every.is_some() { d.cron = "" }
+    if a.cron.is_some() { d.every = "" }
+    TriggerDef {
+        mode: chosen(a.mode, d.mode), every: chosen(a.every, d.every), cron: chosen(a.cron, d.cron), tz: chosen(a.tz, d.tz), script: chosen(script, d.script), title: chosen(a.title, d.title), prompt: chosen(prompt, d.prompt),
+        description: chosen(a.description, d.description), timeout: a.timeout ?? d.timeout, devshell: d.devshell && !a.no_devshell, profile: chosen(a.profile, d.profile), kind: chosen(a.kind, d.kind),
+        skills: if a.skill.is_empty() { d.skills.clone() } else { a.skill.clone() }, overlap: chosen(a.overlap, d.overlap), locks: if a.lock.is_empty() { d.locks.clone() } else { a.lock.clone() }, on_busy: chosen(a.on_busy, d.on_busy), ..d.clone()
+    }
+}
+
+@derive(cli.Command)
 enum TriggerCli {
     @cli.Command(help: "List them and how they are doing")
     List(ListCli),
     @cli.Command(help: "Show one: its settings, prompt and script, and its last run")
     Show(ShowCli),
-    @cli.Command(help: "Add a trigger. It is JSON with title and prompt; mode (poll or webhook), every or cron with tz, script; and if you like description, timeout, devshell, profile, kind, skills, budget and overlap. What you add is allowed by that")
-    Add {
-        @cli.Command(positional: true, help: "Its name: lowercase letters, digits and dashes") name: str,
-        @cli.Command(positional: true, help: "The file it is in; - is standard input", default: "-") file: str,
-        @cli.Command(help: "Its project") project: str,
-        @cli.Command(help: "Replace the one with this name") replace: bool,
-    },
+    @cli.Command(help: "Add a trigger, by options or from a file, or a file and options that go before what it says. The file is JSON with title and prompt; mode (poll or webhook), every or cron with tz, script; and if you like description, timeout, devshell, profile, kind, skills, budget and overlap. What you add is allowed by that")
+    Add(TriggerAdd),
     @cli.Command(help: "Show what one would run, and allow exactly that. Exit status 3: not allowed")
     Allow(AllowCli),
+    @cli.Command(help: "Say no to one that waits for you. It asks again once it is changed")
+    Deny(NamedCli),
     @cli.Command(help: "Run one now, wait and print what it printed and did. Exit status 4: it failed")
     Run(NamedCli),
     @cli.Command(help: "Switch one on")
@@ -369,11 +438,12 @@ fn trigger_command(c: TriggerCli) -> u8 needs { World } fails { std.sys.IoError,
                 }
             }
         }
-        .Add { name, file, project, replace } => {
-            let p = own_project(project)?
+        .Add(a) => {
+            let name = a.name.clone()
+            let p = own_project(a.project)?
             look_in_repo(p)?
-            if !replace && find_trigger(p.id, name)?.is_some() { fail Fault { message: "there already is a trigger called $name; --replace changes it" } }
-            save_trigger(p, name, definition<TriggerDef>(file)?, "")?
+            if !a.replace && find_trigger(p.id, name)?.is_some() { fail Fault { message: "there already is a trigger called $name; --replace changes it" } }
+            save_trigger(p, name, a.definition()?, "")?
             mention_server()?
         }
         .Allow(a) => {
@@ -387,6 +457,10 @@ fn trigger_command(c: TriggerCli) -> u8 needs { World } fails { std.sys.IoError,
             // It may have changed while the user read.
             approve_trigger(read_trigger(a.project, a.name)?, hash_of(t.def))?
             mention_server()?
+        }
+        .Deny(n) => {
+            let t = known_trigger(n.project, n.name)?
+            deny_trigger(t, hash_of(t.def))?
         }
         .Run(n) => {
             let t = known_trigger(n.project, n.name)?
@@ -428,19 +502,44 @@ fn known_trigger(project: str, name: str) -> TriggerRow needs { World } fails { 
 // --- Services ---
 
 @derive(cli.Command)
+struct ServiceAdd {
+    @cli.Command(positional: true, help: "The file it is in; - is standard input, which is read if there is no --name either") file: Option<str>,
+    @cli.Command(help: "Its project") project: str,
+    @cli.Command(help: "Replace the one with this name") replace: bool,
+    @cli.Command(help: "Its name: lowercase letters, digits and dashes") name: Option<str>,
+    @cli.Command(help: "The script, which runs in the foreground") script: Option<str>,
+    @cli.Command(help: "The file with the script") script_file: Option<str>,
+    @cli.Command(help: "A command that succeeds while it is healthy") health: Option<str>,
+    @cli.Command(help: "Seconds between two checks") interval: Option<u64>,
+    @cli.Command(help: "Seconds it may take to come up") ready_timeout: Option<u64>,
+    @cli.Command(help: "Seconds it may take to stop") stop_timeout: Option<u64>,
+    @cli.Command(help: "A persistent worktree of the project to run in") worktree: Option<str>,
+    @cli.Command(help: "Run it outside the project's dev shell") no_devshell: bool,
+    @cli.Command(help: "What it is for") description: Option<str>,
+    @cli.Command(help: "For whoever repairs it") notes: Option<str>,
+}
+
+fn ServiceAdd.definition(a: ServiceAdd) -> NewDaemon needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Fault } {
+    let script = text_or_file(a.script, a.script_file, "script")?
+    let d = if a.file.is_none() && a.name.is_some() { NewDaemon { name: "", script: "" } } else { definition<NewDaemon>(a.file ?? "-")? }
+    NewDaemon {
+        name: chosen(a.name, d.name), script: chosen(script, d.script), health: chosen(a.health, d.health), interval: a.interval ?? d.interval, ready_timeout: a.ready_timeout ?? d.ready_timeout, stop_timeout: a.stop_timeout ?? d.stop_timeout,
+        worktree: chosen(a.worktree, d.worktree), devshell: d.devshell && !a.no_devshell, description: chosen(a.description, d.description), notes: chosen(a.notes, d.notes),
+    }
+}
+
+@derive(cli.Command)
 enum ServiceCli {
     @cli.Command(help: "List them and how they are")
     List(ListCli),
     @cli.Command(help: "Show one: its script, health check, notes and last error")
     Show(ShowCli),
-    @cli.Command(help: "Add a service. It is JSON with name and script, and if you like health, interval, ready_timeout, stop_timeout (in seconds), worktree, devshell, description and notes. What you add is allowed by that")
-    Add {
-        @cli.Command(positional: true, help: "The file it is in; - is standard input", default: "-") file: str,
-        @cli.Command(help: "Its project") project: str,
-        @cli.Command(help: "Replace the one with this name") replace: bool,
-    },
+    @cli.Command(help: "Add a service, by options or from a file, or a file and options that go before what it says. The file is JSON with name and script, and if you like health, interval, ready_timeout, stop_timeout (in seconds), worktree, devshell, description and notes. What you add is allowed by that")
+    Add(ServiceAdd),
     @cli.Command(help: "Show what one would run, allow exactly that, and switch it on. Exit status 3: not allowed")
     Allow(AllowCli),
+    @cli.Command(help: "Say no to one that waits for you. It asks again once it is changed")
+    Deny(NamedCli),
     @cli.Command(help: "Switch one on")
     Start(NamedCli),
     @cli.Command(help: "Switch one off, until it is started again")
@@ -489,11 +588,11 @@ fn service_command(c: ServiceCli) -> u8 needs { World } fails { std.sys.IoError,
             let d = known_daemon(s.project, s.name)?
             put_line(if s.json { daemon_json(d) } else { daemon_about(d) })?
         }
-        .Add { file, project, replace } => {
-            let p = own_project(project)?
+        .Add(a) => {
+            let p = own_project(a.project)?
             look_in_repo(p)?
-            let d = definition<NewDaemon>(file)?
-            if !replace && daemons_of(p.id)?.find_index({ o => o.name == d.name }).is_some() { fail Fault { message: "there already is a service called ${d.name}; --replace changes it" } }
+            let d = a.definition()?
+            if !a.replace && daemons_of(p.id)?.find_index({ o => o.name == d.name }).is_some() { fail Fault { message: "there already is a service called ${d.name}; --replace changes it" } }
             save_daemon(p, d, "")?
             mention_server()?
         }
@@ -508,6 +607,10 @@ fn service_command(c: ServiceCli) -> u8 needs { World } fails { std.sys.IoError,
             // It may have changed while the user read.
             approve_daemon(find_daemon(a.project, a.name)?, daemon_digest(d))?
             mention_server()?
+        }
+        .Deny(n) => {
+            let d = known_daemon(n.project, n.name)?
+            deny_daemon(d, daemon_digest(d))?
         }
         .Start(n) => switch_on(known_daemon(n.project, n.name)?, false)?,
         .Restart(n) => switch_on(known_daemon(n.project, n.name)?, true)?,

@@ -39,6 +39,11 @@ enum Cli {
     Trigger(TriggerCli),
     @cli.Command(help: "Commands that should always run")
     Service(ServiceCli),
+    @cli.Command(help: "End commands, background jobs and terminals at once. Tasks go on and are told. Services have `service stop`")
+    Kill {
+        @cli.Command(positional: true, help: "Their ids, as `pleico api job_list` has them") jobs: Vec<str>,
+        @cli.Command(help: "All there are, of every task") all: bool,
+    },
     @cli.Command(help: "Named locks")
     Lock(LockCli),
     @cli.Command(help: "What tasks remember")
@@ -222,7 +227,7 @@ enum ProjectCli {
 }
 
 /// `runs_pleico` knows a task's attempt to use the command line by these.
-pub const CLI_VERBS: [str; 27] = ["graph", "api", "tui", "passwd", "token", "task", "project", "config", "status", "search", "worktree", "sync", "cron", "trigger", "service", "lock", "memory", "template", "machine", "idea", "component", "state-machine", "speech", "plugin", "secret", "mcp", "notify"]
+pub const CLI_VERBS: [str; 28] = ["graph", "api", "tui", "passwd", "token", "task", "project", "config", "status", "search", "worktree", "sync", "cron", "trigger", "service", "kill", "lock", "memory", "template", "machine", "idea", "component", "state-machine", "speech", "plugin", "secret", "mcp", "notify"]
 
 /// Text that others wrote, with everything visible that a terminal would act on, or that would hide
 /// or reorder what stands there. What the user allows must be what they saw.
@@ -626,6 +631,12 @@ pub fn cli_main(args: Vec<str>) -> u8 needs { World, FullScreen } fails { std.sy
         .Cron(c) => cron_command(c)?,
         .Trigger(t) => return trigger_command(t)?,
         .Service(s) => return service_command(s)?,
+        .Kill { jobs, all } => {
+            if jobs.is_empty() != all { return cli.report(cli.refuse("name the jobs, or give --all")) }
+            let ids = if all { rows<IdRow>(sql"SELECT id FROM jobs WHERE ended = '' UNION ALL SELECT id FROM machine_jobs WHERE ended = ''")?.map({ r => r.id.clone() }) } else { jobs.clone() }
+            for id in ids { kill_job(id)? }
+            tell("Ended ${ids.len()} command${if ids.len() == 1 { "" } else { "s" }}.")
+        }
         .Lock(l) => lock_command(l)?,
         .Memory(m) => memory_command(m)?,
         .Template(t) => template_command(t)?,

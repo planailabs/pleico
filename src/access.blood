@@ -201,7 +201,7 @@ pub fn refuse(req: http.Request) -> Option<http.Response> needs { World } fails 
     let id = req.route_id()
     for r in OPEN { if r == id { return .None } }
     if !has_password()? || has_session(req)? { return .None }
-    if id == 0 { return .Some(page("login.html")?) }
+    if id == 0 { return .Some(page("login.html", req)?) }
     if id == 18 {
         let file = req.param(0) ?? ""
         for f in LOGIN_FILES { if file == f { return .None } }

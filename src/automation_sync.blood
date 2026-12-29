@@ -189,9 +189,11 @@ fn advance_sync(project: str, place: str, m: SyncMove) -> bool needs { sql.Db, s
     change(sql"UPDATE syncs SET told = 1 WHERE project = $project AND place = $place AND (told = 0 OR status = 'stuck')")? > 0
 }
 
+fn sync_title(project: str, place: str) -> str needs { sql.Db } fails { std.sys.IoError } { "${text_of(sql"SELECT name AS value FROM projects WHERE id = $project")? ?? project}${if place.is_empty() { "" } else { ", $place" }}" }
+
 /// Makes a move that means trouble, and tells the user if it is news. `task` is one to look at.
 fn sync_trouble(project: str, place: str, m: SyncMove, task: str) needs { World } fails { std.sys.IoError } {
-    let what = "${text_of(sql"SELECT name AS value FROM projects WHERE id = $project")? ?? project}${if place.is_empty() { "" } else { ", $place" }}"
+    let what = sync_title(project, place)?
     let (title, why) = match m {
         .GiveUp { why } => ("Sync is stuck: $what", why.clone()),
         .Fail { why } | .Unstarted { why } => ("Sync failed: $what", why.clone()),
@@ -236,6 +238,7 @@ fn run_sync(r: AutomationRun) needs { World } fails { Fault, std.sys.IoError, st
     try {
         let id = start_from(NewTask { project: project.id.clone(), worktree: s.place.clone(), kind, title: "Sync ${if s.place.is_empty() { project.name.clone() } else { s.place.clone() }} with its remote" }, "git-sync:${project.id}/${s.place}", messages)?
         let _ = advance_sync(s.project, s.place, .Fix { task: id.clone(), why: "Task $id sorts it out. ${needs_task.0}" })?
+        write_news(s.project, "sync", "A sync needs work: ${sync_title(s.project, s.place)?}", "Task $id sorts it out: ${if result is .Conflict { .. } { "both sides changed the same lines." } else { "there are uncommitted changes in the way." }}", id, "", [])?
         end_run(r, "", "started task $id")?
     } catch {
         Fault { message, .. } => {

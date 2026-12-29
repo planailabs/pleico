@@ -38,7 +38,7 @@ addPage("inbox", async (box) => {
     for (const { project, trigger } of inbox.triggers) waits.append(about("Trigger", trigger.name, project, "triggers"), askTrigger(project, trigger, change));
     for (const s of inbox.services) {
       waits.append(about("Service", s.service.name, s.service.project, "services"));
-      waits.append(s.service.status === "approval" ? askService(s, change) : el("p", "bad", `It failed ${s.service.failures} times in a row: ${s.service.last_error}`));
+      waits.append(s.service.status === "approval" ? askService(s, change) : el("p", "bad", `${s.service.failures > 1 ? `It failed ${s.service.failures} times in a row` : "It failed"}, and is started again by itself: ${s.service.last_error}`));
     }
     for (const m of inbox.state_machines) {
       const p = el("p");

@@ -496,6 +496,17 @@ test("with a token an agent can do what the page can", async () => {
   assert.equal((await fetch(`${s.base}/mcp`, { method: "POST", headers: { authorization: `Bearer ${other}` }, body: "{}" })).status, 401);
 });
 
+test("a client that sends every argument as text is understood", async () => {
+  const s = await start({});
+  const { call } = await connect(s, "texts");
+  await s.post("/api/chats", { workspace: s.workspace });
+  assert.equal((await call("task_list", { limit: "1" })).length, 1);
+  await call("project_save", { id: "p", folder: s.workspace, daily_cost: "2.5", budget: { cost: "1" }, env: '[{"name":"A","value":"5"}]' });
+  const [p] = await s.get("/api/projects");
+  assert.deepEqual([p.daily_cost, p.budget.cost, p.env], [2.5, 1, [{ name: "A", value: "5" }]]);
+  await assert.rejects(call("task_list", { limit: "many" }), /limit|bad arguments/);
+});
+
 test("a project with tasks that go on stays, whoever wants to remove it", async () => {
   // It answers once it is told to.
   let go;

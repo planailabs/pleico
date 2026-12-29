@@ -28,6 +28,21 @@ WantedBy=default.target
 
 Start it with `systemctl --user enable --now pleico`; `loginctl enable-linger` keeps it running while you are logged out. Tasks and commands go on while pleico restarts. If the computer goes down, tasks go on when pleico is back, and hear which of their commands were interrupted.
 
+On NixOS, `nixosModules.default` of this flake does all of that for a server: a user of its own, the service, and the programs that tasks find.
+
+```nix
+# modules = [ pleico.nixosModules.default ... ], with inputs.pleico in the flake
+services.pleico = {
+  enable = true;
+  address = "::";                      # without this, only the machine itself reaches it
+  openFirewall = true;
+  hostNames = [ "pleico.example" ];
+  path = [ pkgs.gcc pkgs.python3 ];    # what else tasks need
+};
+```
+
+With such an address it starts once there is a password, so run `pleico passwd` there as root. [skills/pleico-deploy](skills/pleico-deploy/SKILL.md) goes through all the steps, also for a container. `nix/module.nix` has the other options.
+
 ## Going back
 
 A new release that doesn't start is replaced by the one before, and that one works with the database as it is by then. Only for going further back, or if an upgrade damaged something, you need a copy: before a new version changes the structure of the database, pleico copies it to `backups/before-NUMBER.db` in its state folder and keeps the last three. Without room for a copy it doesn't start, and changes nothing. `pleico status` lists the copies. To use one, with the version of pleico from that time:
@@ -99,7 +114,7 @@ Every chat is a task. You can write to it while it works, and it reads your mess
 
 - **Locks** are names for what must not happen twice at a time, such as a deploy. Tasks, cron entries, triggers, syncs and merges can need some, and wait, skip or fail when one is busy. Under Locks in the project you say which there are, what is usual here, and which are held while a branch is merged.
 
-Scripts that a task wrote or that came with a repository run only after you have allowed exactly that version. Triggers and services move into the repository (`.agents/triggers`, `.agents/services`) and back with a button or `pleico trigger move`; your approval goes along.
+Scripts that a task wrote or that came with a repository run only after you have allowed exactly that version. The notification shows how a script begins. If you say no, it is asked again only once it is another version. Triggers and services move into the repository (`.agents/triggers`, `.agents/services`) and back with a button or `pleico trigger move`; your approval goes along.
 
 ## Library
 
@@ -117,7 +132,9 @@ pleico never writes audio to the disk or a log. Browsers give the microphone onl
 
 ## Notifications and secrets
 
-The inbox has what is new. To hear of it elsewhere, subscribe a browser in the settings (needs https or localhost), or add [Apprise](https://github.com/caronc/apprise) URLs (needs `apprise` on `PATH`). Each channel gets the kinds of news you choose.
+The inbox has what is new. A service is there from its first failure on. To hear of it elsewhere, subscribe a browser in the settings (needs https or localhost), or add [Apprise](https://github.com/caronc/apprise) URLs (needs `apprise` on `PATH`). Each channel gets the kinds of news you choose.
+
+A report goes through Apprise as markdown, everything else as plain text. In a browser, what comes later about a task takes the place of what was said before.
 
 In a browser, a notification that waits for you has buttons, if the system supports them: "Allow once" and "Deny", the first two options of a question, or "Merge". They work without a login, once, for a day, and only while the task waits for exactly that. A call that is too long to be shown whole can only be denied there; click on the notification to see all of it.
 
@@ -125,7 +142,7 @@ In a browser, a notification that waits for you has buttons, if the system suppo
 
 ## From elsewhere
 
-Set a password with `pleico passwd`. Then `PLEICO_LISTEN` names the address to listen on: one of this machine's, `0.0.0.0` for every IPv4 one, or `::` for every one, IPv6 and IPv4. `PLEICO_HOST` has the names by which you open the page, such as `pleico.example, box.lan`; under any other pleico refuses to answer, because a foreign web page could have pointed that name here. `PLEICO_PROXY` is the address of your reverse proxy, so that login tries are counted per visitor. Use TLS: pleico itself speaks plain HTTP.
+Set a password with `pleico passwd`. Then `PLEICO_LISTEN` names the address to listen on: one of this machine's, `0.0.0.0` for every IPv4 one, or `::` for every one, IPv6 and IPv4. `PLEICO_HOST` has the names by which you open the page, such as `pleico.example, box.lan`, or the IP address if you use that; under any other pleico refuses to answer, because a foreign web page could have pointed that name here. `PLEICO_PROXY` is the address of your reverse proxy, so that login tries are counted per visitor. Use TLS: pleico itself speaks plain HTTP.
 
 `pleico token add NAME` makes a token for another agent of yours, which then uses `https://HOST/mcp`. It can do everything the page can, so give it only to an agent you would let use the page: it can change rules and read secrets, and what it writes counts as your words.
 
@@ -148,7 +165,7 @@ Under **Settings** you define providers (Anthropic, OpenAI, a Claude subscriptio
 - **Thinking** is shown folded above each answer, as far as the provider gives it out, and goes back to the same model as it wants it.
 - **Fallback:** when a profile's provider fails or is out of credit, another profile takes over for the rest of the turn. A request the provider rejects as wrong is not sent elsewhere. When a limit on use is reached and there is no fallback, the task waits in the queue until the limit ends and goes on by itself; "Start now" tries at once.
 - **Escalation:** a chat moves to a stronger profile for good, when the model asks for it or after a number of failed tool calls in a row.
-- **Roles:** the approver and compaction can have profiles of their own.
+- **Roles:** the approver, compaction and the designer of prompts can have profiles of their own.
 - **Kinds of work** give a chat instructions, a profile and a limited set of tools. `explore`, `review`, `code` and `research` are there from the start. The limit is on tools: a kind that has the shell can still change files with it. Which one a task gets that names none is in the settings, by where the task comes from, and in its project.
 
 API keys entered there are stored unencrypted in the state folder, readable only by you. Without one, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or the variable you name is used.
@@ -166,7 +183,10 @@ Add MCP servers on the **MCP** page, for every project or for one: remote ones (
 | `PLEICO_SOURCE` | The checkout to deploy from; set by itself when started inside one |
 | `PLEICO_CLAUDE_BIN` | Path of `claude` if it isn't on `PATH` |
 | `PLEICO_LISTEN`, `PLEICO_HOST`, `PLEICO_PROXY` | The IP address to listen on (default `127.0.0.1`), the host names to accept, with commas between them, and the address of a reverse proxy. The first two need a password, unless the address is this machine's own. `PLEICO_LISTEN_ALL=1` is the same as `PLEICO_LISTEN=0.0.0.0` |
+| `PLEICO_LOG`, `PLEICO_LOG_JSON=1` | What it says on standard error: `error`, `warn`, `info` (the default) or `debug`, which has every request; and as JSON, one object in a line |
 | `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | Other endpoints |
+
+They can also stand in the file `.env` in the state folder, one `NAME=VALUE` in a line (not `PLEICO_DATA`, of course). What the environment has already goes first. `pleico up` reads it when it starts, and each command by itself. The commands of tasks see these variables too, except those with a provider's key; for other tokens use secrets.
 
 Blood and its TLS are pre-alpha and unaudited. API keys for Anthropic and OpenAI travel over that TLS.
 

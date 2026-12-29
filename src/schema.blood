@@ -603,6 +603,13 @@ const TERMINALS: str = r#"
 CREATE TABLE terminals (name TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0) STRICT;
 "#
 
+const DENIED: str = r#"
+-- The version of a trigger's definition or a service's text that the user has said no to. It is switched off
+-- by that, and asks again once it is another one.
+ALTER TABLE triggers ADD COLUMN denied TEXT NOT NULL DEFAULT '';
+ALTER TABLE services ADD COLUMN denied TEXT NOT NULL DEFAULT '';
+"#
+
 fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -633,6 +640,7 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 33, name: "far jobs", up: FAR_JOBS },
         sql.Migration { version: 34, name: "terminals", up: TERMINALS },
         sql.Migration { version: 35, name: "graph", up: GRAPH },
+        sql.Migration { version: 36, name: "denied", up: DENIED },
     ]
 }
 

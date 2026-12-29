@@ -250,6 +250,51 @@ pub fn project_line(p: Project) -> str { "{\"id\":${js(p.id)},\"name\":${js(p.na
 
 // --- The protocol ---
 
+/// The arguments of a call, where `"5"` and `"true"` are a number and a yes if the tool's schema wants these:
+/// some clients send everything as text.
+fn as_typed(tool: str, input: str) -> str {
+    let given = std.json.Value.parse(input) catch { _ => return input.clone() }
+    let t = mcp_tools().find({ t => t.name == tool }) ?? return input.clone()
+    let schema = std.json.Value.parse(t.schema) catch { _ => return input.clone() }
+    typed(schema, given)
+}
+
+fn typed(schema: std.json.Value, v: std.json.Value) -> str {
+    if v.as_str() is .Some(text) {
+        let types = json_types(schema)
+        if types.is_empty() || types.contains("string") { return v.encode() }
+        let read = std.json.Value.parse(text.trim()) catch { _ => return v.encode() }
+        let kind = if read.is_bool() { "boolean" } else if read.is_number() { "number" } else if read.is_array() { "array" } else if read.is_object() { "object" } else { "" }
+        return if types.contains(kind) || (kind == "number" && types.contains("integer")) { typed(schema, read) } else { v.encode() }
+    }
+    let out: Vec<str> = []
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { out.push("${js(keys[i])}:${if json_part(schema, "properties", keys[i]) is .Some(s) { typed(s, values[i]) } else { values[i].encode() }}") }
+        return "{${std.text.join(out, ",")}}"
+    }
+    if v.is_array() && schema.get_view("items") is .Some(items) {
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(typed(items, x)) } }
+        return "[${std.text.join(out, ",")}]"
+    }
+    v.encode()
+}
+
+fn json_part(schema: std.json.Value, what: str, key: str) -> Option<std.json.Value> {
+    let all = schema.get(what) catch { _ => return .None }
+    .Some(all.get(key) catch { _ => return .None })
+}
+
+/// Which types a schema allows, also as alternatives.
+fn json_types(schema: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if schema.get_view("type") is .Some(t) {
+        if t.as_str() is .Some(one) { out.push(one.clone()) }
+        if t.is_array() { for i in 0..t.len() { if t.at_view(i) is .Some(x) && x.as_str() is .Some(one) { out.push(one.clone()) } } }
+    }
+    for k in ["anyOf", "oneOf"] { if schema.get_view(k) is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(x) { for t in json_types(x) { out.push(t.clone()) } } } } }
+    out
+}
+
 @derive(std.Json) struct McpMethod { method: str = "" }
 
 fn mcp_session() -> mcp.Session fails { mcp.Error } {
@@ -270,7 +315,7 @@ fn mcp_answer(from: http.Request, token: str, version: mcp.Version, message: [u8
     }
     if s.feed(message) is .Some(event) && event is .CallTool(call) {
         let result = try {
-            match run_mcp_tool(from, token, call.name, call.arguments_raw, may_wait)? {
+            match run_mcp_tool(from, token, call.name, as_typed(call.name, call.arguments_raw), may_wait)? {
                 .Now(text) => mcp.Tool.Result.text(text),
                 .Later(seconds) => return .Later(seconds),
             }
@@ -453,4 +498,13 @@ test "the tools' schemas are valid, and a handshake is answered with the client'
         let bad = mcp_answer(req, "t", mcp.Version.latest_handshake(), std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"task_get\",\"arguments\":{\"task\":\"../x\"}}}").view_of(), true)?
         assert bad is .Now(text) && text.contains("there is no task") && text.contains("isError")
     }
+}
+
+test "text becomes what the schema wants, and nothing else does" {
+    let s = std.json.Value.parse(r#"{"type":"object","properties":{"n":{"type":"integer"},"yes":{"type":["boolean","null"]},"name":{"type":"string"},"list":{"type":"array","items":{"type":"object","properties":{"cost":{"anyOf":[{"type":"number"},{"type":"null"}]}}}},"any":{}}}"#)?
+    for (given, want) in [
+        (r#"{"n":"5","yes":"true","name":"5","any":"7","new":"1"}"#, r#"{"n":5,"yes":true,"name":"5","any":"7","new":"1"}"#),
+        (r#"{"list":[{"cost":"1.5"},{"cost":2}],"n":"soon","yes":"1"}"#, r#"{"list":[{"cost":1.5},{"cost":2}],"n":"soon","yes":"1"}"#),
+        (r#"{"list":"[{\"cost\":\"3\"}]"}"#, r#"{"list":[{"cost":3}]}"#),
+    ] { assert typed(s, std.json.Value.parse(given)?) == want }
 }

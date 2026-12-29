@@ -9,6 +9,8 @@ Without a password pleico only listens on its own machine, and refuses to start 
 
 Behind a reverse proxy with TLS, set `PLEICO_HOST` to the host name people use, or several with commas between them; under any other name pleico doesn't answer. Set `PLEICO_PROXY` to the proxy's address, so that login tries are counted for each visitor and not for the proxy.
 
+`.env` in the state folder has settings for pleico, one `NAME=VALUE` in a line. What the environment has already goes first, and `pleico up` reads it when it starts. Tasks' commands get these variables as well, except those with a provider's key; for other tokens use secrets.
+
 # API tokens and the MCP API
 
 `pleico token add NAME`, or the settings page, makes a token for another agent of the user's. It is shown once. The agent connects to `/mcp` (Streamable HTTP) with it as a bearer token, and can do everything the page can: start, follow, answer and stop tasks, and change projects, rules, scripts, secrets and settings.
@@ -24,8 +26,10 @@ It is for the user: in a task's shell it refuses to work, so tell them the comma
 
 - `task start` (also with `--template NAME --value FIELD=TEXT`, `--skill`, `--lock`), `design`, `proposal` (`--make all` or `1,3` creates it), `list`, `show`, `transcript`, `message`, `answer`, `allow`, `deny`, `stop`, `cancel`, `wait`; `search TEXT`
 - `project list|show|add|set|remove`; `set` takes `NAME=VALUE` as `show` prints them, such as `merge=approve` or `budget.cost=5`
-- `worktree list|add|adopt|diff|merge|remove`, `sync list|set|run`, `lock list|release`
-- `cron list|add|run|on|off|remove`, `trigger list|show|add|allow|run|on|off|secret|remove`, `service list|show|add|allow|start|stop|restart|logs|remove`
+- `worktree list|status|add|adopt|diff|merge|remove`, `sync list|set|run`, `lock list|release`
+- `cron list|add|run|on|off|remove`, `trigger list|show|add|allow|deny|run|on|off|secret|remove`, `service list|show|add|allow|deny|start|stop|restart|logs|remove`
+- `trigger add` and `service add` take options (`--script-file`, `--prompt-file` and so on) or a JSON file
+- `kill JOB` or `kill --all` ends commands and terminals at once; tasks go on
 - `memory list|read|write|remove`, `template list|show`, `plugin list|add|update|remove`
 - `secret set|list|get|remove`, `mcp list|add|enable|disable|refresh|sign-in|remove`, `notify list|test`
 - `token add|list|revoke`, `passwd`, `config`, `status`

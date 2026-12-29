@@ -132,7 +132,7 @@ export function askTrigger(project, t, change) {
     el("pre", "", script || "(no script: each call of the webhook starts a task)"), el("p", "note", "Prompt"), el("pre", "", prompt),
     el("p", "note", "Settings"), el("pre", "", Object.entries(rest).filter(([, v]) => v !== "" && !(Array.isArray(v) && !v.length)).map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`).join("\n")));
   const act = (action, more) => () => change(() => api("/triggers/action", { project, name: t.name, action, ...more }));
-  ask.append(button("Allow exactly this", act("allow", { hash: t.hash }), "main"), " ", button("Don't run it", act("off")));
+  ask.append(button("Allow exactly this", act("allow", { hash: t.hash }), "main"), " ", button("Don't run it", act("deny", { hash: t.hash })));
   return ask;
 }
 

@@ -66,7 +66,7 @@ test("the service worker shows buttons, presses them, and says what came of it",
   const w = serviceWorker(async (to, options) => { calls.push({ to, ...options }); return answer(); });
   const asks = { id: 7, title: "Work waits", body: "shell\nls", task: "c1", buttons: [{ title: "Allow once", token: "aa" }, { title: "Deny", token: "bb" }] };
   const n = await w.push(asks);
-  assert.equal(JSON.stringify([n.title, n.body, n.tag, n.actions]), JSON.stringify(["Work waits", "shell\nls", "pleico-7", [{ action: "button-0", title: "Allow once" }, { action: "button-1", title: "Deny" }]]));
+  assert.equal(JSON.stringify([n.title, n.body, n.tag, n.actions]), JSON.stringify(["Work waits", "shell\nls", "pleico-task-c1", [{ action: "button-0", title: "Allow once" }, { action: "button-1", title: "Deny" }]]));
   const done = await w.click(n, "button-1");
   assert.deepEqual([calls[0].to, calls[0].method, calls[0].credentials, calls[0].headers["x-pleico"], JSON.parse(calls[0].body)], ["/api/notifications/press", "POST", "omit", "1", { token: "bb" }]);
   // What it shows takes the first one's place, and has no tokens.

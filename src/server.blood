@@ -101,9 +101,9 @@ fn tend_now() needs { World } {
         outreach_tick()?
         access_tick()?
     } catch {
-        Fault { message, .. } => std.sys.Stdio.eprintln("pleico: $message"),
-        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("pleico: ${kind.message()}: $path"),
-        std.Malformed { .. } => std.sys.Stdio.eprintln("pleico: a state file is not valid UTF-8"),
+        Fault { message, .. } => log(.Error, message),
+        std.sys.IoError { kind, path } => log(.Error, "${kind.message()}: $path"),
+        std.Malformed { .. } => log(.Error, "a state file is not valid UTF-8"),
     }
 }
 
@@ -251,33 +251,50 @@ pub layer Web: http.App needs { World, Caller } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { all_routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer }
-        // The one route for other machines: any host name, no header, no session. The trigger's secret lets a call in.
-        if req.route_id() == HOOK_ROUTE { return hook(req) }
-        let trusted = is_trusted(req.header("host") ?? "", host_names(), (req.method() is .Get && req.route_id() != LIVE) || is_for_programs(req.route_id()), req.header("x-pleico") ?? "")
-        if !trusted { return error_response(403, "This server only answers its own page. Set PLEICO_HOST to allow other host names.") }
-        try {
-            if refuse(req)? is .Some(answer) { answer } else { route(req)? }
-        } catch {
-            Fault { message, .. } => error_response(400, message),
-            std.sys.IoError { kind, path } => error_response(500, "${kind.message()}: $path"),
-            std.Malformed { .. } => error_response(500, "a file is not valid UTF-8"),
-            std.json.Bad { .. } => error_response(500, "a state file is damaged"),
-        }
+        if !is_logged(.Debug) { return answer_to(mut req) }
+        // Without the query, which may have the code of a sign-in.
+        let what = "${method_name(req.method())} ${std.text.from_utf8_lossy(req.path())}"
+        let from = now_ms()
+        let answer = answer_to(mut req)
+        log(.Debug, "$what: ${answer.status} after ${now_ms() - from} ms")
+        answer
     }
 }
 
-/// A file of the page. `no-cache` makes browsers ask each time, so a deploy shows at once.
-fn asset(file: str) -> http.Response needs { World } fails { std.sys.IoError, std.Malformed } {
+fn method_name(m: http.Method) -> str { match m { .Get => "GET", .Post => "POST", _ => "OTHER" } }
+
+fn answer_to(mut req: http.Request) -> http.Response needs { World, Caller } {
+    if http.unmatched_response(req) is .Some(answer) { return answer }
+    // The one route for other machines: any host name, no header, no session. The trigger's secret lets a call in.
+    if req.route_id() == HOOK_ROUTE { return hook(req) }
+    let trusted = is_trusted(req.header("host") ?? "", host_names(), (req.method() is .Get && req.route_id() != LIVE) || is_for_programs(req.route_id()), req.header("x-pleico") ?? "")
+    if !trusted { return error_response(403, "This server only answers its own page. Set PLEICO_HOST to allow other host names.") }
+    try {
+        if refuse(req)? is .Some(answer) { answer } else { route(req)? }
+    } catch {
+        Fault { message, .. } => error_response(400, message),
+        std.sys.IoError { kind, path } => error_response(500, "${kind.message()}: $path"),
+        std.Malformed { .. } => error_response(500, "a file is not valid UTF-8"),
+        std.json.Bad { .. } => error_response(500, "a state file is damaged"),
+    }
+}
+
+/// A file of the page. `no-cache` makes browsers ask each time, so a deploy shows at once; what they have
+/// already isn't sent again. The folder is part of the tag because all files in the Nix store have the same date.
+fn asset(file: str, has: str) -> http.Response needs { World } fails { std.sys.IoError, std.Malformed } {
     let kind = if file.ends_with(".js") { "text/javascript" } else if file.ends_with(".css") { "text/css" } else if file.ends_with(".html") { "text/html" } else { "" }
     let path = std.path.join(env_or("PLEICO_SHARE", "."), "web/$file")
     if kind.is_empty() || file.contains("/") || file.contains("..") || !std.sys.Fs.exists(path)? { return error_response(404, "not found") }
-    http.Response.text(200, std.sys.Fs.read_text(path)?).with_content_type("$kind; charset=utf-8").with_header("Cache-Control", "no-cache").with_header("X-Content-Type-Options", "nosniff")
+    let s = std.sys.Fs.stat(path)?
+    let tag = "\"${hash_of("${std.sys.Fs.resolve(path)?} ${s.len} ${s.modified.ns}")[0..32]}\""
+    let known = has.split(",").find_index({ t => t.trim() == tag || t.trim() == "W/$tag" }).is_some()
+    let r = if known { http.Response.empty(304) } else { http.Response.text(200, std.sys.Fs.read_text(path)?).with_content_type("$kind; charset=utf-8") }
+    r.with_header("Cache-Control", "no-cache").with_header("ETag", tag).with_header("X-Content-Type-Options", "nosniff")
 }
 
 /// A page as a whole, which may load nothing from elsewhere.
-fn page(file: str) -> http.Response needs { World } fails { std.sys.IoError, std.Malformed } {
-    asset(file)?.with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+fn page(file: str, req: http.Request) -> http.Response needs { World } fails { std.sys.IoError, std.Malformed } {
+    asset(file, req.header("if-none-match") ?? "")?.with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 }
 
 fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -299,7 +316,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
     if id >= 190 && id < 220 { return outreach_route(req)? }
     if id >= 220 && id < 250 { return access_route(req)? }
     match id {
-        0 => page("index.html")?,
+        0 => page("index.html", req)?,
         1 => http.Response.text(200, if has_password()? { "ok\n" } else { "ok ${std.sys.Process.self_path()?}\n" }),
         2 => json_response(200, list_chats()?),
         3 => {
@@ -538,7 +555,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
             json_response(200, "{}")
         }
         65 | 66 => live_route(req)?,
-        18 => asset(req.param(0) ?? "")?,
+        18 => asset(req.param(0) ?? "", req.header("if-none-match") ?? "")?,
         _ => error_response(404, "not found"),
     }
 }

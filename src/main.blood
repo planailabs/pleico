@@ -15,13 +15,14 @@ const USAGE: str = r#"usage: pleico COMMAND
                   stop, cancel, wait
   search          look through every task's conversation
   project         list, show, add, set, remove
-  worktree        a project's lasting worktrees: list, add, adopt, share, diff, merge, remove
+  worktree        a project's lasting worktrees: list, status, add, adopt, share, diff, merge, remove
   sync            git sync: list, set, run
   cron            list, add, run, on, off, remove
-  trigger         scripts that watch, and webhooks: list, show, add, allow, run, on, off,
-                  secret, move, remove
-  service         commands that always run: list, show, add, allow, start, stop, restart,
-                  logs, move, remove
+  trigger         scripts that watch, and webhooks: list, show, add, allow, deny, run, on,
+                  off, secret, move, remove
+  service         commands that always run: list, show, add, allow, deny, start, stop,
+                  restart, logs, move, remove
+  kill            end commands and terminals of tasks, some or all
   lock            list, release
   memory          list, read, write, remove
   template        list, show
@@ -69,7 +70,7 @@ fn serve(p: u16, honor_restart: bool) -> u8 needs { World, std.sys.Signals, std.
     let options = http.ServerConfig { port: p, tick_ms: .Some(500), drain_ms: 2000, config: http.Config { max_body: 8 * 1024 * 1024 } }
     let (server, handle) = open_server(listen_ip()?, p, options)?
     handle.release()
-    std.sys.Stdio.eprintln("pleico: $address")
+    log(.Info, address)
     let last = std.sync.Shared.new_atomic<i32>(-1)
     defer std.sync.Shared.release<std.sync.Atomic<i32>>(move last)
     let watching = std.sync.Shared.new_atomic<i32>(0)
@@ -141,7 +142,7 @@ fn spawn_self(exe: str, move args: Vec<str>, extra_env: Vec<str>) -> std.sys.IoC
 fn claude_service() -> u8 needs { Machine } fails { std.sys.IoError } {
     let dir = std.path.join(env_or("PLEICO_SHARE", "."), "claude-service")
     if !std.sys.Fs.exists(std.path.join(dir, "node_modules"))? {
-        std.sys.Stdio.eprintln("pleico: no Claude service in $dir, so the Claude subscription is unavailable. Start pleico from its checkout after `npm ci --omit=optional` in claude-service, or use `nix run . -- up`.")
+        log(.Warn, "no Claude service in $dir, so the Claude subscription is unavailable. Start pleico from its checkout after `npm ci --omit=optional` in claude-service, or use `nix run . -- up`.")
         return UNAVAILABLE
     }
     // Same process group, so a signal from `up` reaches Node directly.
@@ -265,7 +266,7 @@ fn run_release(signals: std.sys.SignalWatcher, p: u16, mut s: Supervision) -> bo
         let service_gone = service.wait_within(0) catch { _ => .None }
         if service_gone is .Some(e) && e is .Code(c) && c == UNAVAILABLE { service_off = true }
         if !service_off && service_gone.is_some() && now_ms() - service_started > 3000 {
-            std.sys.Stdio.eprintln("pleico: the Claude service stopped; starting it again")
+            log(.Warn, "the Claude service stopped; starting it again")
             let _ = service.close_exit() ?? std.sys.Exit.Unknown
             service = spawn_self(exe, ["claude-service"], service_env) catch { e => {
                 server.abort()
@@ -299,7 +300,7 @@ fn run_release(signals: std.sys.SignalWatcher, p: u16, mut s: Supervision) -> bo
     match next {
         .Again => {}
         .Later { ms } => {
-            std.sys.Stdio.eprintln("pleico: ${if healthy { "the server stopped unexpectedly" } else { "the server did not start" }}; starting it again")
+            log(.Error, "${if healthy { "the server stopped unexpectedly" } else { "the server did not start" }}; starting it again")
             // Told to quit meanwhile, it does.
             for _ in 0..ms / 100 {
                 if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { return false }
@@ -307,7 +308,7 @@ fn run_release(signals: std.sys.SignalWatcher, p: u16, mut s: Supervision) -> bo
             }
         }
         .RollBack => {
-            std.sys.Stdio.eprintln("pleico: the new release is not healthy; rolling back")
+            log(.Error, "the new release is not healthy; rolling back")
             if !roll_back()? { fail Fault { message: "the server does not start, and there is no release to go back to" } }
         }
         .GiveUp => fail Fault { message: "the server does not start; is port $p in use?" },
@@ -325,7 +326,7 @@ fn check_unit() needs { World } {
     if place.contains("/user@") { args.push("--user") }
     let r = std.sys.Process.run_status(command("systemctl", args)) catch { _ => return }
     let mode = r.stdout.trim()
-    if !mode.is_empty() && mode != "process" { std.sys.Stdio.eprintln("pleico: $unit has KillMode=$mode, so restarting it ends all running tasks and commands. Set KillMode=process") }
+    if !mode.is_empty() && mode != "process" { log(.Warn, "$unit has KillMode=$mode, so restarting it ends all running tasks and commands. Set KillMode=process") }
 }
 
 fn up() -> u8 needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } {
@@ -382,6 +383,9 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let verb = if args.is_empty() { "" } else { args[0].clone() }
         try {
+            // On another machine that is the one of its own state folder.
+            if verb == "local" && env_or("PLEICO_LOCAL", "") != "1" { enter_local(args)? }
+            enter_env(args)?
             // Those for people are listed once, in CLI_VERBS.
             match if CLI_VERBS.to_vec().contains(verb) { "command" } else { verb.clone() } {
                 // These two must leave the database alone: `smoke` tries out a build that isn't live yet.
@@ -392,7 +396,6 @@ pub fn main() -> u8 {
                     0
                 }
                 "up" | "serve" | "turn" | "job" | "fetch" | "attend" | "automation" | "send" | "command" | "local" | "feed" => {
-                    if verb == "local" && env_or("PLEICO_LOCAL", "") != "1" { enter_local(args)? }
                     open_data_dir()?
                     provide { Store(database_file()) } { with_database(verb, args)? }
                 }
@@ -403,11 +406,11 @@ pub fn main() -> u8 {
             }
         } catch {
             Fault { message, .. } => {
-                std.sys.Stdio.eprintln("pleico: $message")
+                log(.Error, message)
                 1
             }
             std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("pleico: ${kind.message()}: $path")
+                log(.Error, "${kind.message()}: $path")
                 1
             }
             _ => 1,

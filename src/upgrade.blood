@@ -39,7 +39,7 @@ fn copy_database(version: i64) needs { World } fails { std.sys.IoError, Fault } 
         std.sys.Fs.remove(part) ?? ()
         fail Fault { message: "this version changes the structure of the database, and the copy to go back to could not be made in $dir (${kind.message()}: $path). Nothing was changed, and pleico doesn't start without that copy. It needs about $size MB there; if the disk is full, make room, and start pleico again" }
     } }
-    std.sys.Stdio.eprintln("pleico: the database is copied to $copy before its structure changes")
+    log(.Info, "the database is copied to $copy before its structure changes")
     let all = database_copies()?
     for i in COPIES_KEPT..all.len() { std.sys.Fs.remove(all[i].path)? }
 }
