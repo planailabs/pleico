@@ -2,12 +2,13 @@
 import { api, button, el, link, panel, section } from "./core.js";
 import { config, editItem } from "./settings.js";
 import { BUSY, knownLocks } from "./services.js";
+import { loadMachines, placesOf } from "./machines.js";
 
 const YES_NO = [["yes", "Yes"], ["no", "No"]];
 const OVERLAP = [["skip", "Skip the new one"], ["queue", "Let the new one wait"], ["parallel", "Run both"]];
 
 /** Fields that say what a task does. A project's cron entries and triggers have them in common. */
-const work = (project) => [
+const work = (project, def) => [
   { key: "title", label: "Title of the task", required: true },
   { key: "profile", label: "Model profile", type: "select", options: [["", "The usual one"], ...config.profiles.map((p) => p.name)] },
   { key: "kind", label: "Kind of work", type: "select", options: [["", "The usual one"], ["-", "Any"], ...config.kinds.map((k) => k.name)] },
@@ -19,8 +20,9 @@ const work = (project) => [
   { key: "skills", label: "Skills, one per line", type: "lines" },
   { key: "locks", label: "Locks its tasks need, one per line", type: "lines", hint: knownLocks(project.id) },
   { key: "on_busy", label: "When one of them is busy", type: "select", options: BUSY },
+  ...(placesOf(project.id).length || def.machine ? [{ key: "machine", label: "Its tasks work on", type: "select", options: [["", "The machine where pleico runs"], ...placesOf(project.id)] }] : []),
 ];
-const blankWork = () => ({ title: "", prompt: "", profile: "", kind: "", state_json: null, overlap: "skip", budget: { tokens: 0, cost: 0, minutes: 0 }, skills: [], locks: [], on_busy: "" });
+const blankWork = () => ({ title: "", prompt: "", profile: "", kind: "", state_json: null, overlap: "skip", budget: { tokens: 0, cost: 0, minutes: 0 }, skills: [], locks: [], on_busy: "", machine: "" });
 const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 // The form knows no checkboxes, so yes and no are a choice.
@@ -33,7 +35,7 @@ export function editCron(project, c, draft, keep) {
   editItem(c ? `Edit ${def.title}` : `New cron entry in ${project.name}`, [
     { key: "expr", label: "When", required: true, hint: "Minute, hour, day, month, weekday: 0 7 * * 1-5 is 7:00 from Monday to Friday" },
     { key: "tz", label: "Time zone", required: true },
-    ...work(project),
+    ...work(project, def),
     { key: "catch_up", label: "Make up for a run missed while pleico was down", type: "select", options: YES_NO },
     { key: "prompt", label: "Prompt", type: "textarea", rows: 8, hint: "It counts as your own words when calls of the task are judged" },
   ], withWords(def, "catch_up"), async (out) => {
@@ -55,7 +57,7 @@ export function editTrigger(project, t, draft, keep) {
     { key: "tz", label: "Time zone", required: true },
     { key: "timeout", label: "Longest run, seconds", type: "number" },
     { key: "devshell", label: "In the project's dev shell", type: "select", options: YES_NO },
-    ...work(project),
+    ...work(project, def),
     { key: "script", label: "Script", type: "textarea", rows: 10, hint: 'Bash, or anything with a #! line. For each event it prints a line such as {"key":"812","vars":{"url":"…"}}; a key is taken once. An event may have a state_json of its own. A webhook\'s script gets {headers, body} on its standard input; without a script the body is the event' },
     { key: "prompt", label: "Prompt", type: "textarea", rows: 6, hint: "{{key}}, {{message}} and {{vars.url}} stand for what the event says. The prompt counts as your own words when calls of the task are judged, what the event says doesn't" },
   ], { ...withWords(def, "devshell"), name: t?.name ?? draft?.name ?? "" }, async (out) => {
@@ -167,7 +169,7 @@ function drawSync(project, { settings: s, branch, problem, running }) {
 }
 
 const part = (title, about, add, items) => panel(async (body, project) => {
-  const p = (await api("/automation")).find((p) => p.id === project.id), s = section(title, ...add(project));
+  const [all] = await Promise.all([api("/automation"), loadMachines()]), p = all.find((p) => p.id === project.id), s = section(title, ...add(project));
   s.append(...p.problems.map((x) => el("p", "bad", x)), ...items(p));
   if (s.childNodes.length === 1) s.append(el("p", "note", about));
   body.replaceChildren(s);

@@ -76,7 +76,7 @@ async function xterm() {
 }
 
 /** What a server says of a job, in its title. */
-const heading = (job, note) => `${job.name}: ${note ?? job.state}`;
+const heading = (job, note) => `${job.name}: ${note ?? (job.away ? `${job.state}, but ${job.away} is away` : job.state)}`;
 
 export function showTerminal(box, id, { attempt, title, ended }) {
   let over = false, stop = () => {};
@@ -251,7 +251,10 @@ export function showLog(box, id, { attempt, title, ended }) {
   const earlier = button("Show earlier lines", () => attempt(async () => {
     earlier.disabled = true;
     try {
-      const before = from, more = await api(`/jobs/${id}/before/${before}`);
+      const before = from;
+      let more;
+      // Of a job on another machine it may have to come from there first.
+      while ((more = await api(`/jobs/${id}/before/${before}`)).wait) { await sleep(150); if (!box.isConnected || from !== before) return; }
       if (from !== before) return;
       const block = painter()(more.text), height = log.scrollHeight;
       log.prepend(block);

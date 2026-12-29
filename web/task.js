@@ -265,8 +265,8 @@ function draw() {
   part("glyph").replaceChildren(glyph(task.state));
   part("title").textContent = task.title;
   Object.assign(part("project"), { textContent: t.project ? nameOf(t.project) : "", href: `#/project/${t.project}`, hidden: !t.project });
-  part("facts").textContent = [WORDS[task.state] + (task.why ? `: ${task.why}` : "") + (task.pause_after ? ", and pauses after this turn" : ""), t.kind, used && `${count(used)} tokens used`, money(cost), state && `in the state ${state}, context ${at}`, seen, `${ago(t.created)} old`, t.origin && `from ${t.origin}`].filter(Boolean).join(" · ");
-  part("where").replaceChildren(`In ${task.workspace}${task.branch ? `, on ${task.branch}, for ${task.base}` : ""}`);
+  part("facts").textContent = [WORDS[task.state] + (task.why ? `: ${task.why}` : "") + (task.away ? `: waits for ${task.machine}, which is away` : "") + (task.pause_after ? ", and pauses after this turn" : ""), t.kind, used && `${count(used)} tokens used`, money(cost), state && `in the state ${state}, context ${at}`, seen, `${ago(t.created)} old`, t.origin && `from ${t.origin}`].filter(Boolean).join(" · ");
+  part("where").replaceChildren(`In ${task.workspace}${task.machine ? ` on ${task.machine}` : ""}${task.branch ? `, on ${task.branch}, for ${task.base}` : ""}`);
   if (task.parent) part("where").append(" · subtask of ", link(tasks.find((x) => x.id === task.parent)?.title ?? task.parent, `task/${task.parent}`));
 
   const busy = ["running", "waiting"].includes(task.state), over = budgetLines().some((b) => b.over), actions = [];

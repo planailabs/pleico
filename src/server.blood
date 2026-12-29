@@ -39,7 +39,7 @@ fn events_since(chat: str, after: i64) -> str needs { World } fails { std.sys.Io
     }
     let live = if running { mask_texts(hidden, text_of(sql"SELECT live AS value FROM tasks WHERE id = $chat")? ?? "") } else { "" }
     let thinking = if running { mask_texts(hidden, text_of(sql"SELECT live_thinking AS value FROM tasks WHERE id = $chat")? ?? "") } else { "" }
-    let task = "{\"state\":${js(state_of(m))},\"pause_after\":${m.pause_after},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"branch\":${js(m.branch)},\"base\":${js(m.base)},\"workspace\":${js(m.workspace)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
+    let task = "{\"state\":${js(state_of(m))},\"pause_after\":${m.pause_after},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"branch\":${js(m.branch)},\"base\":${js(m.base)},\"workspace\":${js(m.workspace)},\"machine\":${js(m.machine)},\"away\":${!m.machine.is_empty() && held_up()?.contains(chat)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
     "{\"running\":$running,\"task\":$task,\"next\":$next,\"live\":${js(live)},\"thinking\":${js(thinking)},\"events\":[${std.text.join(events, ",")}]}"
 }
 

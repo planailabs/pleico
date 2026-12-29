@@ -9,6 +9,7 @@ import { locks, services } from "./services.js";
 import { templatePanel } from "./library.js";
 import { vault } from "./outreach.js";
 import { mcp } from "./mcp.js";
+import { folders } from "./machines.js";
 
 export let projects = [];
 export async function loadProjects() { projects = await api("/projects"); }
@@ -88,6 +89,7 @@ const TABS = {
   new: ["New task", (box, p) => newTask(box, { fixed: p.id })],
   templates: ["Templates", (box, p) => templatePanel.show(box, p.id)],
   worktrees: ["Worktrees", (box, p) => worktrees.show(box, p)],
+  machines: ["Machines", (box, p) => folders.show(box, p)],
   sync: ["Sync", (box, p) => syncs.show(box, p)],
   cron: ["Cron", (box, p) => crons.show(box, p)],
   triggers: ["Triggers", (box, p) => triggers.show(box, p)],

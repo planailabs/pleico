@@ -58,6 +58,11 @@ fn advance_call(id: str, m: CallMove) -> bool needs { sql.Db } fails { std.sys.I
 
 @derive(sql.Row) struct CallAnswer { state: str, ok: bool, answer: str }
 
+/// Tasks that can't go on because their machine is away.
+fn held_up() -> Vec<str> needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
+    rows<IdRow>(sql"SELECT DISTINCT c.task AS id FROM machine_calls c JOIN machines m ON m.name = c.machine WHERE c.state IN ('waiting', 'taken') AND c.op IN ('tool', 'facts', 'context') AND m.seen <= ${now_ms().to_i64() - AWAY_MS.to_i64()}")?.map({ r => r.id.clone() })
+}
+
 /// Has a task's machine do something and waits for the answer. With a `key` it is the same call each time,
 /// also for a turn that takes over; without one it only looks at something and is asked anew.
 fn on_machine(chat: str, op: str, input: str, key: str) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {

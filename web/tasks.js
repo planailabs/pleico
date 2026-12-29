@@ -30,9 +30,10 @@ export function taskRow(t, { depth = 0, project = false } = {}) {
   const a = el("a", "task-row");
   a.href = `#/task/${t.id}`;
   a.style.paddingLeft = `${8 + depth * 20}px`;
-  const why = t.state === "waiting" ? `waits for ${t.waiting}` : t.state === "queued" ? t.why : ["failed", "paused", "stopped"].includes(t.state) ? WORDS[t.state] : "";
+  const why = t.away ? `waits for ${t.machine}, which is away` : t.state === "waiting" ? `waits for ${t.waiting}` : t.state === "queued" ? t.why : ["failed", "paused", "stopped"].includes(t.state) ? WORDS[t.state] : "";
   a.append(glyph(t.state), el("span", "title", t.title));
   if (project) a.append(el("span", "note", t.project ? nameOf(t.project) : t.workspace));
+  if (t.machine) a.append(el("span", "note", `on ${t.machine}`));
   if (why) a.append(el("span", "why", why));
   a.append(el("span", "note used", [t.tokens && `${count(t.tokens)} tokens`, money(t.cost), ago(t.last)].filter(Boolean).join(" · ")));
   return a;
