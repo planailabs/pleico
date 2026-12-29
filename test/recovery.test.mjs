@@ -1,7 +1,8 @@
 // What happens to a task's calls and commands when its turn, their runners, or all of pleico dies.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { sdkClient } from "../claude-service/fakes.mjs";
@@ -23,8 +24,14 @@ async function setup(script, review = () => verdict("allow"), service = {}, chan
   const db = (sql, ...values) => { const d = new DatabaseSync(path.join(state, "pleico.db"), { timeout: 5000 }); try { return d.prepare(sql).all(...values); } finally { d.close(); } };
   const group = (id) => { try { process.kill(-Number(readFileSync(path.join(state, "run", `${id}.pid`), "utf8")), "SIGKILL"); } catch {} };
   const jobs = (id) => db("SELECT id, background, ended FROM jobs WHERE task = ?", id);
-  /** The runner of a job, by its command line. */
-  const runner = async (job) => { const { execFileSync } = await import("node:child_process"); process.kill(Number(execFileSync("pgrep", ["-f", `job ${job}$`], { encoding: "utf8" }).trim().split("\n")[0]), "SIGKILL"); };
+  /** Kills the runner of a job, found by its command line. pgrep isn't everywhere, and neither is /proc. */
+  const runner = (job) => {
+    const pids = existsSync("/proc/self/cmdline")
+      ? readdirSync("/proc").filter((d) => { try { return /^\d+$/.test(d) && readFileSync(`/proc/${d}/cmdline`, "utf8").endsWith(`\0job\0${job}\0`); } catch { return false; } })
+      : execFileSync("pgrep", ["-f", `job ${job}$`], { encoding: "utf8" }).trim().split("\n");
+    assert.ok(pids.length, `no runner of ${job}`);
+    for (const pid of pids) try { process.kill(Number(pid), "SIGKILL"); } catch {}
+  };
   const down = async () => { const gone = new Promise((r) => s.child.once("exit", r)); s.child.kill("SIGKILL"); await gone; };
   const up = async () => { s = await start({ ...env, PLEICO_DATA: state }); };
   const go = async () => (await s.post("/api/chats", { workspace, prompt: "go" })).id;
@@ -44,7 +51,7 @@ test("a task goes on where its turn died", { concurrency: true }, async (t) => {
       await s.down();
       s.group(id);
       await sleep(200);
-      (await import("node:fs")).writeFileSync(s.file("go"), "");
+      writeFileSync(s.file("go"), "");
       await s.wait("its end", () => s.jobs(id)[0].ended);
       await s.up();
       const r = await s.until(id, "done");
@@ -61,7 +68,7 @@ test("a task goes on where its turn died", { concurrency: true }, async (t) => {
       const jobs = s.jobs(id);
       assert.equal(jobs.length, 2);
       s.group(id);
-      for (const j of jobs) { await s.runner(j.id); s.group(j.id); }
+      for (const j of jobs) { s.runner(j.id); s.group(j.id); }
       // Nothing counts as just starting any more.
       s.db("UPDATE jobs SET created = created - 60000");
       await s.up();
