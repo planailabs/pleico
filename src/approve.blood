@@ -351,7 +351,7 @@ fn other_machine(chat: str, call: Call) -> str needs { World } fails { std.sys.I
 fn ask_model(chat: str, asks: Vec<str>, task: str, workspace: str, work: Ask, call: Call, why: str) -> Decision needs { World } {
     let question = approval_question(asks, task, on_which(chat, workspace), really_outside(chat, workspace, call) ?? "", work.tools, call, why)
     // A clipped call can hide its worst part in the middle.
-    if call.input.len() > 20000 && !one_of(call.name, ["write_file", "edit_file"]) { return Decision { verdict: .Ask, reason: "The call is too long to review automatically." } }
+    if call.input.len() > 20000 { return Decision { verdict: .Ask, reason: "The call is too long to review automatically." } }
     try {
         let by = if work.config.approver_profile.is_empty() { work.profile.clone() } else { work.config.profile(work.config.approver_profile)? }
         let answer = ask_once(work.config, by, [], "/", "$APPROVER_SYSTEM${user_adds(work.config.approver_prompt, work.project.approver_prompt)}", question, [])?

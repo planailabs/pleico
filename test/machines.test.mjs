@@ -170,7 +170,7 @@ test("what the machine keeps closed by a pattern can't be read, written, found o
   const [search, found, list, example] = s.results.slice(refused.length + 1);
   assert.match(search, /\.env\.example:1:KEY=PRIVATE example/); assert.match(search, /open\.txt:1:/); assert.match(search, /\[2 matches\]/);
   assert.match(found, /\.env\.example\n/); assert.match(found, /\[2 files\]/);
-  assert.equal(list, ".env.example\ndeep/\nopen.txt\n[2 more that this machine keeps closed]");
+  assert.equal(list.replace(/ {2}\d+ bytes/g, ""), ".env.example\ndeep/\nopen.txt\n[2 more that this machine keeps closed]");
   assert.match(example, /PRIVATE example/);
   assert.equal(readFileSync(path.join(s.folder, ".env"), "utf8"), "KEY=PRIVATE\n");
   assert.ok(!existsSync(path.join(s.folder, "deep/.env")));

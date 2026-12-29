@@ -475,6 +475,20 @@ test("tasks", { concurrency: true }, async (t) => {
       assert.equal(events.filter((e) => e.kind === "user" && e.text.includes("SUB-REPORT")).length, 1);
     }),
 
+    t.test("a write that nobody could judge whole comes to the user, unless it needs no judging", async () => {
+      const long = "x".repeat(21000), p = await fakeProvider((body) => {
+        if (isReview(body)) return verdict("allow");
+        const n = body.messages.filter((m) => m.role === "assistant").length;
+        return n < 2 ? anthropic({ tool: { id: `w${n}`, name: "write_file", input: { path: ["plain.txt", ".envrc"][n], content: long } } }) : anthropic({ text: "end" });
+      });
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      await s.say("go");
+      const asked = (await s.until("the question", (r) => r.events.at(-1).kind === "approval_request")).at(-1);
+      assert.match(asked.text, /too long to review automatically/);
+      assert.equal(readFileSync(path.join(s.workspace, "plain.txt"), "utf8"), long);
+      assert.ok(!existsSync(path.join(s.workspace, ".envrc")) && !p.requests.some((r) => isReview(r.body)));
+    }),
+
     t.test("the queue: limits hold, order is kept, and one can jump it", async () => {
       const p = await fakeProvider((body) => (isReview(body) ? verdict("allow") : last(body).type === "tool_result" ? anthropic({ text: "end" }) : slow("sleep 1.2")));
       const s = await start({ ANTHROPIC_BASE_URL: p.url }, (c) => { c.max_tasks = 1; });
