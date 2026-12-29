@@ -69,3 +69,4 @@ nav .chat .state { color: var(--accent); }
 .places button { font-size: 13.5px; padding: 4px 9px; }
 dialog label.check { margin: 0; }
 dialog section > header select { width: auto; margin: 0; }
+dialog section > header h3 { flex: 1; }
