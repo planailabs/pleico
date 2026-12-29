@@ -12,7 +12,8 @@ blood check && blood test
 blood build pleico.main -o /tmp/pleico && PLEICO_BIN=/tmp/pleico node --test test/*.test.mjs   # needs `npm ci --omit=optional` in claude-service
 (cd claude-service && node --test)
 nix build          # all of the above but the browser tests, in the sandbox; this is what a deploy runs
-nix flake check    # the browser tests as well; run it before you deploy a change to web/
+nix flake check    # the browser tests and the files for other machines as well; run it before you deploy a change to web/
+nix build .#downloads   # only those files; run it after a change to nix/static.nix, Blood or vendor/
 ```
 
 `test/*browser.test.mjs` drive the page in Chromium through `test/cdp.mjs`. They take `PLEICO_CHROMIUM` or a browser on `PATH`, and are skipped without one.

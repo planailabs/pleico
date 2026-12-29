@@ -32,7 +32,8 @@ This page is the plan. What is built moves to DESIGN.md.
 
 ## Order
 
-- [ ] Static builds for Linux, a build for macOS, and the server offering them for download
+- [x] Static builds for Linux and a build for macOS (`nix build .#downloads`)
+- [ ] The server offering them for download
 - [ ] The mailbox, tokens, `pleico local login|add|remove|list|status|serve`, the machine's limits
 - [ ] File tools, search and the context (AGENTS.md, rules, skills) there; approval by the machine's real paths
 - [ ] Commands, background jobs and terminals there, also across a lost connection

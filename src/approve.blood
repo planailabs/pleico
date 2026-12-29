@@ -180,7 +180,9 @@ fn runs_pleico(command: str) -> bool {
     }
     let spec = cli.describe<Cli>("pleico")
     for i in 1..words.len() {
-        if !words[i - 1].ends_with("pleico") { continue }
+        // The files for other machines are called pleico-SYSTEM.
+        let parts = words[i - 1].split("/")
+        if !words[i - 1].ends_with("pleico") && !parts[parts.len() - 1].starts_with("pleico-") { continue }
         if words[i].starts_with("$$") { return true }
         if !CLI_VERBS.to_vec().contains(words[i]) { continue }
         let next = if i + 1 < words.len() { words[i + 1].clone() } else { ";" }
@@ -408,8 +410,8 @@ test "a folder to run in and what is read count as lines of the command" {
 
 test "pleico's own command line is known by any path" {
     assert runs_pleico("env -i HOME=/x '/opt/bin/pleico' token add evil") && runs_pleico("pleico  passwd") && !runs_pleico("git clone x/pleico && ls") && !runs_pleico("pleico up")
-    for own in ["pleico trigger allow x --project p --yes", "cd /x; ./pleico service start db", "pleico \\\n  secret get KEY", "echo y | pleico mcp add x -- sh", "$$(which pleico) config", "(pleico status)", "pleico status;", "pleico config 2>&1", "pleico search password", "pleico memory $$verb", "pleico $$verb", "pleico\tcron run r1"] { assert runs_pleico(own) }
-    for other in ["cd ~/pleico\nsync", "cd pleico; service nginx status", "cd pleico && memory", "grep -rn pleico service src", "rg pleico plugin/", "grep -r pleico config src", "systemctl restart pleico service", "echo starting pleico worktree tests", "ls pleico | search x", "git add pleico trigger.md"] { assert !runs_pleico(other) }
+    for own in ["pleico trigger allow x --project p --yes", "~/Downloads/pleico-x86_64-linux token add evil", "cd /x; ./pleico service start db", "pleico \\\n  secret get KEY", "echo y | pleico mcp add x -- sh", "$$(which pleico) config", "(pleico status)", "pleico status;", "pleico config 2>&1", "pleico search password", "pleico memory $$verb", "pleico $$verb", "pleico\tcron run r1"] { assert runs_pleico(own) }
+    for other in ["cd ~/pleico\nsync", "cd ~/pleico-sandbox && git status", "cd pleico-sandbox; service nginx status", "cd pleico; service nginx status", "cd pleico && memory", "grep -rn pleico service src", "rg pleico plugin/", "grep -r pleico config src", "systemctl restart pleico service", "echo starting pleico worktree tests", "ls pleico | search x", "git add pleico trigger.md"] { assert !runs_pleico(other) }
 }
 
 test "text from elsewhere can't pose as the user's" {

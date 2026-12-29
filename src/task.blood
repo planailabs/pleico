@@ -275,6 +275,12 @@ fn kill_turn(chat: str) -> bool needs { World } fails { std.sys.IoError, std.Mal
     if !is_running(chat) { return false }
     // First the turn: once it is gone, nothing new can start.
     kill_noted(run_file(chat, "pid"))?
+    // The signal is only sent by now. Until the turn is gone it may still log the result of a call,
+    // which would then have two.
+    for _ in 0..100 {
+        if !is_running(chat) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
     kill_noted(run_file(chat, "child"))?
     kill_jobs_of(chat, false)?
     close_calls(chat)?
