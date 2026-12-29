@@ -69,5 +69,6 @@ test "lines that fit, with what is around them" {
     let end: u64 = 100
     assert numbered(lines, "", 2, mut end, 0, 1000)?.starts_with("2\tb\n3\tc\n") && numbered(lines, "^[bc]$", 1, mut end, 0, 1000)? == "2\tb\n3\tc\n8\tb\n"
     assert numbered(lines, "a|c|g", 1, mut end, 1, 1000)? == "1\ta\n2\tb\n3\tc\n4\td\n--\n6\tf\n7\tg\n8\tb\n" && numbered(lines, "d", 4, mut end, 2, 1000)? == "4\td\n5\te\n6\tf\n"
+    assert numbered(lines, "", 50, mut end, 0, 9)? == "" && numbered(lines, "a", 18446744073709551615, mut end, 3, 9)? == ""
     assert end == 100 && numbered(lines, "", 1, mut end, 0, 5)? == "1\ta\n2\tb\n" && end == 2
 }

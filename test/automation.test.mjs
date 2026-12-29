@@ -495,7 +495,9 @@ test("git sync", { concurrency: true }, async (t) => {
       await x.set({});
       await wait("the first round", async () => (await x.sync()).status === "ok");
       writeFileSync(path.join(x.s.workspace, "junk"), "x");
-      const { fixer } = await x.round("fixing");
+      await x.round("fixing");
+      // Not from the sync: that has forgotten its task already if it ended before anybody looked.
+      const [{ id: fixer }] = await x.tasks("git-sync:");
       assert.match((await x.ended(fixer))[1].text, /uncommitted changes[^]*junk/);
       assert.match((await wait("stuck", async () => { const s = await x.sync(); return s.status === "stuck" && s; })).message, /still isn't clean/);
       await sleep(1100);

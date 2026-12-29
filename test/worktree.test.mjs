@@ -155,7 +155,7 @@ test("a task's own worktree", { concurrency: true }, async (t) => {
       const bin = mkdtempSync(path.join(tmpdir(), "pleico-nix-"));
       cleanups.push(() => rmSync(bin, { recursive: true, force: true }));
       // Stands in for nix: says whose shell it was asked for, and runs the command.
-      writeFileSync(path.join(bin, "nix"), '#!/usr/bin/env bash\nwhile [ "$1" != develop ]; do shift; done\necho "SHELL $2"\nwhile [ "$1" != --command ]; do shift; done\nshift\nexec "$@"\n'); chmodSync(path.join(bin, "nix"), 0o755);
+      writeFileSync(path.join(bin, "nix"), '#!/bin/sh\nwhile [ "$1" != develop ]; do shift; done\necho "SHELL $2"\nwhile [ "$1" != --command ]; do shift; done\nshift\nexec "$@"\n'); chmodSync(path.join(bin, "nix"), 0o755);
       const w = await setup((repo) => ({
         go: [["shell", { script: "echo here" }], ["worktree_start"], ["shell", { script: "pwd", cwd: "sub" }], ["shell", { script: "git rm -q flake.nix" }], ["shell", { script: "true" }], ["shell", { script: "true", cwd: path.join(repo, "..", "other") }], ["shell", { script: "true", devshell: false }], "ok", "ok"],
       }), { env: { PATH: `${bin}:${process.env.PATH}` }, project: { devshell: "auto" } });
