@@ -9,7 +9,7 @@ The user sets these up under Settings.
 
 **Provider:** where a model is reached. It speaks one of four protocols: `anthropic` (Messages API), `openai` (Responses API), `chat` (Chat Completions, for nearly everyone else: DeepSeek, OpenRouter, Ollama, vLLM), or `claude` (the user's subscription, through the Node service). Its key is stored in pleico or comes from an environment variable. Tools and tasks never see it.
 
-**Profile:** a model at a provider, with effort, context window, longest reply and prices. A chat uses its own choice, else its kind's, its project's, or the default. The user can change it at any time in the chat's header.
+**Profile:** a model at a provider, with effort, context window, longest reply and prices. A chat uses its own choice, else its kind's, its project's, or the default. The user can change it at any time on the task's page. "Set as default" at a provider or profile in the settings chooses what is used without a choice; a project can have its own.
 
 - **Fallback:** if the provider fails or is out of credit, another profile takes over for the rest of the turn. A request that the provider calls wrong is not sent elsewhere.
 - **Escalation:** a stuck chat moves to a stronger profile for good, after a number of failed calls in a row or when the model calls `escalate`.
