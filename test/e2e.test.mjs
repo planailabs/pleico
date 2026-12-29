@@ -452,6 +452,29 @@ test("tasks", { concurrency: true }, async (t) => {
       assert.match(events.findLast((e) => e.kind === "tool_result").text, /done[^]*SUB-REPORT/);
     }),
 
+    t.test("a subtask has not ended before its report is with the parent", async () => {
+      const p = await fakeProvider((body) => {
+        if (isReview(body)) return verdict("allow");
+        const all = texts(body).join("\n");
+        if (!all.includes("parent")) return anthropic({ text: "SUB-REPORT" });
+        if (all.includes("SUB-REPORT")) return anthropic({ text: "got it" });
+        return last(body).type === "tool_result" ? anthropic({ text: "I wait" }) : anthropic({ tool: { name: "task_spawn", input: { title: "x", prompt: "SUB-PROMPT" } } });
+      });
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      const db = new DatabaseSync(path.join(s.state, "pleico.db"));
+      db.exec("PRAGMA busy_timeout = 5000; CREATE TRIGGER no_news BEFORE INSERT ON messages WHEN new.text LIKE 'Subtask %' BEGIN SELECT RAISE(ABORT, 'not now'); END");
+      await s.say("parent");
+      const sub = () => db.prepare("SELECT id, phase, outcome FROM tasks WHERE parent <> ''").get();
+      const said = () => db.prepare("SELECT count(*) AS n FROM events WHERE task = ? AND kind = 'assistant' AND text = 'SUB-REPORT'").get(sub()?.id ?? "").n;
+      for (let i = 0; i < 300 && !said(); i++) await sleep(30);
+      assert.ok(said());
+      // It can't tell anybody, so it isn't done either, and is taken up again.
+      for (let i = 0; i < 20; i++) { assert.notEqual(sub().outcome, "done"); await sleep(20); }
+      db.exec("DROP TRIGGER no_news"); db.close();
+      const events = await s.until("the report", (r) => !r.running && r.events.at(-1).text === "got it");
+      assert.equal(events.filter((e) => e.kind === "user" && e.text.includes("SUB-REPORT")).length, 1);
+    }),
+
     t.test("the queue: limits hold, order is kept, and one can jump it", async () => {
       const p = await fakeProvider((body) => (isReview(body) ? verdict("allow") : last(body).type === "tool_result" ? anthropic({ text: "end" }) : slow("sleep 1.2")));
       const s = await start({ ANTHROPIC_BASE_URL: p.url }, (c) => { c.max_tasks = 1; });

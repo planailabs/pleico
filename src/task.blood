@@ -231,11 +231,10 @@ pub fn tend() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
             continue
         }
         let why = "The turn ended unexpectedly."
-        if !advance(t.id, .End { outcome: "failed", report: why.clone() })? { continue }
+        if !end_with_news(t.id, .End { outcome: "failed", report: why.clone() }, "failed", why)? { continue }
         kill_jobs_of(t.id, false)?
         cancel_reviews(t.id)?
         append_event(t.id, Event { kind: "error", text: why.clone(), error: true })?
-        tell_end(t.id, "failed", why)?
     }
     let config: Option<Config> = .None
     for t in rows<IdRow>(sql"SELECT id FROM tasks WHERE phase IN ('queued', 'starting') ORDER BY created, id")? {
@@ -278,18 +277,14 @@ pub fn start_turn(chat: str, compact_only: bool) needs { World } fails { std.sys
 /// Records how a turn ended, and tells the parent. Only the first word counts: a turn that is being
 /// stopped may just have ended by itself.
 pub fn end_task(chat: str, outcome: str, report: str) needs { World } fails { Fault, std.sys.IoError } {
-    if advance(chat, .End { outcome: outcome.clone(), report: report.clone() })? { tell_end(chat, outcome, report)? }
+    let _ = end_with_news(chat, .End { outcome: outcome.clone(), report: report.clone() }, outcome, report)?
 }
 
-fn tell_end(chat: str, outcome: str, report: str) needs { World } fails { Fault, std.sys.IoError } {
+/// Makes the move that ends a task, and tells the user and the parent. False if there was nothing to end.
+fn end_with_news(chat: str, how: Move, outcome: str, report: str) -> bool needs { World } fails { Fault, std.sys.IoError } {
     // A planner whose workers are at work goes on when they report, so it is no news that its turn is over.
-    if outcome == "done" && plan_goes_on(chat)? { return }
-    notify_end(chat, outcome, report)?
+    let quiet = outcome == "done" && plan_goes_on(chat)?
     let m = meta_of(chat)?
-    // The report of a review or a verifier is a decision, and whoever waits for it takes it from here.
-    if m.parent.is_empty() || one_of(m.origin, ["review", "verify", CRITIC.clone()]) { return }
-    let up = meta_of(m.parent) catch { _ => return }
-    if up.phase == "cancelled" { return }
     let said = match outcome {
         "done" => "is done. Its report:",
         "failed" => "failed:",
@@ -297,7 +292,23 @@ fn tell_end(chat: str, outcome: str, report: str) needs { World } fails { Fault,
         _ => "was stopped by the user.",
     }
     // It may have worked in another project, whose secrets the parent doesn't know.
-    post_message(m.parent, "Subtask \"${m.title}\" ($chat) $said\n\n${mask_for(chat, report)?}", "task:$chat")?
+    let news = "Subtask \"${m.title}\" ($chat) $said\n\n${mask_for(chat, report)?}"
+    // The report of a review or a verifier is a decision, and whoever waits for it takes it from here.
+    let tells = !quiet && !m.parent.is_empty() && !one_of(m.origin, ["review", "verify", CRITIC.clone()])
+    // As one step: a parent in task_wait that sees the end takes the message away, so it must be there by then,
+    // or the report comes twice.
+    let ended = sql.tx_write({ mut tx =>
+        let _ = tx
+        if !advance(chat, how)? { return false }
+        if tells && number_of(sql"SELECT count(*) AS value FROM tasks WHERE id = ${m.parent} AND phase <> 'cancelled'")? > 0 { post_message(m.parent, news, "task:$chat")? }
+        true
+    }) catch {
+        Fault { message, .. } => fail Fault { message },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        e => fail as_io(e),
+    }
+    if ended && !quiet { notify_end(chat, outcome, report)? }
+    ended
 }
 
 // --- Stopping ---
@@ -341,15 +352,12 @@ pub fn close_task(chat: str, quiet_since: u64, report: str) -> bool needs { Worl
 
 fn end_by_hand(chat: str, how: Move, outcome: str, said: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     let was = meta_of(chat)?.phase
-    if !advance(chat, how)? { return }
+    // One that hasn't begun ends with this move, a turn at work once it is gone. What had ended was told already.
+    let moved = if one_of(was, ["queued", "starting"]) { end_with_news(chat, how, outcome, "")? } else { advance(chat, how)? }
+    if !moved { return }
     if kill_turn(chat)? { append_event(chat, Event { kind: "notice", text: said.clone() })? }
     cancel_reviews(chat)?
-    match was {
-        "running" | "waiting" => end_task(chat, outcome, "")?,
-        "queued" | "starting" => tell_end(chat, outcome, "")?,
-        // Its parent has heard of it already.
-        _ => {}
-    }
+    if one_of(was, ["running", "waiting"]) { end_task(chat, outcome, "")? }
 }
 
 pub fn children_of(chat: str) -> Vec<str> needs { sql.Db } fails { std.sys.IoError } { rows<IdRow>(sql"SELECT id FROM tasks WHERE parent = $chat")?.map({ r => r.id.clone() }) }

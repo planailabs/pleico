@@ -53,7 +53,7 @@ Every chat is a task (`task.blood`). Its log, `events`, is append-only, and ever
   - For anything else the model hears "Command interrupted" and has to look itself. An interrupted `secret_set` is never run again, because the log doesn't have the value.
 - **If a job's runner dies,** as when the computer goes down, `lost_jobs` notices in the same way. A background job's task gets a message; a call that waits gets "Command interrupted".
 - **Why there is no daemon for commands:** each has a runner of its own (`pleico job`), which survives everything that a daemon would, and takes only its own command along when it dies.
-- **Subtasks** report to their parent with a message. They never wait for a free place, or a parent waiting for them would block it.
+- **Subtasks** report to their parent with a message. The move that ends one and that message are one transaction, so a parent that waits for it never gets the report twice. They never wait for a free place, or a parent waiting for them would block it.
 
 ## State machines
 
