@@ -448,6 +448,82 @@ ALTER TABLE tasks ADD COLUMN machine TEXT NOT NULL DEFAULT '';
 ALTER TABLE worktrees ADD COLUMN machine TEXT NOT NULL DEFAULT '';
 "#
 
+const GRAPH: str = r#"
+-- The map of a project's system. Whatever changes it is one write, and every row knows its last one.
+-- made_by: empty for the user, else task:ID or api:TOKEN. about: what kind of write it was, if not an ordinary one.
+CREATE TABLE graph_writes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    made_by TEXT NOT NULL, about TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX graph_writes_project ON graph_writes (project, id);
+-- What a project's types have differently from those in the code: a JSON merge patch.
+CREATE TABLE graph_types (
+    project TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE, what TEXT NOT NULL CHECK (what IN ('node', 'edge')), name TEXT NOT NULL,
+    def TEXT NOT NULL, PRIMARY KEY (project, what, name)
+) STRICT;
+-- fields: a JSON object. sources: a JSON list of files, maybe with lines. A parent may come later in the same write.
+CREATE TABLE graph_nodes (
+    project TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE, key TEXT NOT NULL, type TEXT NOT NULL, title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '', fields TEXT NOT NULL DEFAULT '{}', parent TEXT, sources TEXT NOT NULL DEFAULT '[]',
+    write INTEGER NOT NULL REFERENCES graph_writes (id) DEFERRABLE INITIALLY DEFERRED,
+    PRIMARY KEY (project, key), FOREIGN KEY (project, parent) REFERENCES graph_nodes (project, key) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+CREATE INDEX graph_nodes_parent ON graph_nodes (project, parent);
+CREATE INDEX graph_nodes_write ON graph_nodes (write);
+CREATE TABLE graph_edges (
+    project TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE, source TEXT NOT NULL, type TEXT NOT NULL, target TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '', fields TEXT NOT NULL DEFAULT '{}', write INTEGER NOT NULL REFERENCES graph_writes (id) DEFERRABLE INITIALLY DEFERRED,
+    PRIMARY KEY (project, source, type, target),
+    FOREIGN KEY (project, source) REFERENCES graph_nodes (project, key) DEFERRABLE INITIALLY DEFERRED,
+    FOREIGN KEY (project, target) REFERENCES graph_nodes (project, key) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+CREATE INDEX graph_edges_target ON graph_edges (project, target);
+CREATE INDEX graph_edges_write ON graph_edges (write);
+-- What an entry, an edge ("source type target") or a type ("node NAME") was before a write; empty: it was not there.
+-- Triggers write it, so that nothing can change without. The write is always the project's newest.
+CREATE TABLE graph_changes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    write INTEGER NOT NULL REFERENCES graph_writes (id) ON DELETE CASCADE,
+    what TEXT NOT NULL CHECK (what IN ('node', 'edge', 'type')), key TEXT NOT NULL, was TEXT NOT NULL
+) STRICT;
+CREATE INDEX graph_changes_write ON graph_changes (write);
+CREATE INDEX graph_changes_key ON graph_changes (project, what, key, id);
+CREATE TRIGGER graph_nodes_insert AFTER INSERT ON graph_nodes BEGIN
+    INSERT INTO graph_changes (project, write, what, key, was) VALUES (new.project, (SELECT max(id) FROM graph_writes WHERE project = new.project), 'node', new.key, '');
+END;
+CREATE TRIGGER graph_nodes_update AFTER UPDATE ON graph_nodes BEGIN
+    INSERT INTO graph_changes (project, write, what, key, was) VALUES (old.project, (SELECT max(id) FROM graph_writes WHERE project = old.project), 'node', old.key, json_object('key', old.key, 'type', old.type, 'title', old.title, 'description', old.description, 'fields', json(old.fields), 'parent', coalesce(old.parent, ''), 'sources', json(old.sources)));
+END;
+CREATE TRIGGER graph_nodes_delete AFTER DELETE ON graph_nodes WHEN EXISTS (SELECT 1 FROM projects WHERE id = old.project) BEGIN
+    INSERT INTO graph_changes (project, write, what, key, was) VALUES (old.project, (SELECT max(id) FROM graph_writes WHERE project = old.project), 'node', old.key, json_object('key', old.key, 'type', old.type, 'title', old.title, 'description', old.description, 'fields', json(old.fields), 'parent', coalesce(old.parent, ''), 'sources', json(old.sources)));
+END;
+CREATE TRIGGER graph_edges_insert AFTER INSERT ON graph_edges BEGIN
+    INSERT INTO graph_changes (project, write, what, key, was) VALUES (new.project, (SELECT max(id) FROM graph_writes WHERE project = new.project), 'edge', new.source || ' ' || new.type || ' ' || new.target, '');
+END;
+CREATE TRIGGER graph_edges_update AFTER UPDATE ON graph_edges BEGIN
+    INSERT INTO graph_changes (project, write, what, key, was) VALUES (old.project, (SELECT max(id) FROM graph_writes WHERE project = old.project), 'edge', old.source || ' ' || old.type || ' ' || old.target, json_object('from', old.source, 'type', old.type, 'to', old.target, 'label', old.label, 'fields', json(old.fields)));
+END;
+CREATE TRIGGER graph_edges_delete AFTER DELETE ON graph_edges WHEN EXISTS (SELECT 1 FROM projects WHERE id = old.project) BEGIN
+    INSERT INTO graph_changes (project, write, what, key, was) VALUES (old.project, (SELECT max(id) FROM graph_writes WHERE project = old.project), 'edge', old.source || ' ' || old.type || ' ' || old.target, json_object('from', old.source, 'type', old.type, 'to', old.target, 'label', old.label, 'fields', json(old.fields)));
+END;
+CREATE TRIGGER graph_types_insert AFTER INSERT ON graph_types BEGIN
+    INSERT INTO graph_changes (project, write, what, key, was) VALUES (new.project, (SELECT max(id) FROM graph_writes WHERE project = new.project), 'type', new.what || ' ' || new.name, '');
+END;
+CREATE TRIGGER graph_types_update AFTER UPDATE ON graph_types BEGIN
+    INSERT INTO graph_changes (project, write, what, key, was) VALUES (old.project, (SELECT max(id) FROM graph_writes WHERE project = old.project), 'type', old.what || ' ' || old.name, old.def);
+END;
+CREATE TRIGGER graph_types_delete AFTER DELETE ON graph_types WHEN EXISTS (SELECT 1 FROM projects WHERE id = old.project) BEGIN
+    INSERT INTO graph_changes (project, write, what, key, was) VALUES (old.project, (SELECT max(id) FROM graph_writes WHERE project = old.project), 'type', old.what || ' ' || old.name, old.def);
+END;
+-- Kinds of work that may search may read and correct the map as well.
+UPDATE settings SET value = json_set(value, '$.kinds', json((
+    SELECT json_group_array(json(CASE
+        WHEN EXISTS (SELECT 1 FROM json_each(k.value, '$.tools') t WHERE t.value = 'search') AND NOT EXISTS (SELECT 1 FROM json_each(k.value, '$.tools') t WHERE t.value LIKE 'graph_%')
+        THEN json_insert(k.value, '$.tools[#]', 'graph_*') ELSE k.value END))
+    FROM json_each(settings.value, '$.kinds') k)))
+WHERE name = 'config' AND json_valid(value) AND json_type(value, '$.kinds') = 'array';
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -472,6 +548,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 22, name: "states", up: STATES },
         sql.Migration { version: 23, name: "goals", up: GOALS },
         sql.Migration { version: 24, name: "computers", up: COMPUTERS },
+        sql.Migration { version: 30, name: "graph", up: GRAPH },
     ]
     // One that comes before what was applied already could never run, and the driver doesn't say so.
     if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'schema_migrations'")? > 0 {

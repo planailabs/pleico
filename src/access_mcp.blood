@@ -39,6 +39,7 @@ fn mcp_tools() -> Vec<McpTool> {
         McpTool { name: "job_list", description: "The commands, background jobs and terminals of a task.", reads: true, schema: r#"{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}"# },
         McpTool { name: "job_output", description: "The end of a job's output, or a terminal's screen. For what came earlier in a job, call it with before = from of the last answer.", reads: true, schema: r#"{"type":"object","properties":{"job":{"type":"string"},"bytes":{"type":"integer","minimum":1,"maximum":200000,"description":"Default 20000"},"before":{"type":"integer","minimum":0,"description":"Only what is before this place in the output"}},"required":["job"]}"# },
     ]
+    for t in graph_tools(true) { all.push(McpTool { name: t.name.clone(), description: t.description.clone(), schema: t.schema.clone(), reads: t.name == "graph_read" }) }
     for t in page_tools() { all.push(McpTool { name: t.name.clone(), description: t.about.clone(), schema: t.schema(), reads: t.reads }) }
     all
 }
@@ -234,6 +235,7 @@ fn run_mcp_tool(from: http.Request, token: str, name: str, input: str, may_wait:
             let (from, out) = earlier_output(j, a.before ?? std.u64.MAX, most, most)?
             "{\"state\":${js(job_state(j))},\"from\":$from,\"output\":${js(out)}}"
         }
+        "graph_read" | "graph_types" | "graph_write" => graph_call(own_graph(arg_str(input, "project")?)?.id, if token == "terminal" { "" } else { "api:$token" }, name, input)?,
         _ => run_page_tool(from, name, input)? ?? fail Fault { message: "there is no tool $name" },
     }
     .Now(text)

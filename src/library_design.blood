@@ -22,7 +22,7 @@ Items of the types cron and trigger need a project. kind, profile and skills onl
 
 /// What a design task may do, and its instructions.
 pub fn design_kind() -> Kind {
-    Kind { name: "design", prompt: DESIGNER, tools: ["read_file", "list_files", "find_files", "search", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_list", "task_title", "template_list", "source_*"] }
+    Kind { name: "design", prompt: DESIGNER, tools: ["read_file", "list_files", "find_files", "search", "graph_read", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_list", "task_title", "template_list", "source_*"] }
 }
 
 pub fn start_design(goal: str, project: str, workspace: str, profile: str, parent: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {

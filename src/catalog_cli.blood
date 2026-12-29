@@ -1,0 +1,130 @@
+/// `pleico graph`: the map of a project's system; see catalog.blood.
+namespace pleico
+
+@derive(cli.Command)
+enum GraphCli {
+    @cli.Command(help: "Show the outer levels of the map, or one entry with its edges and what is in it")
+    Show {
+        @cli.Command(positional: true, help: "The project's id") project: str,
+        @cli.Command(positional: true, help: "The key of an entry, such as api.auth") node: Option<str>,
+        @cli.Command(help: "How many levels [default: 2, for an entry 1]") depth: Option<u64>,
+        @cli.Command(help: "Which page of a long answer", default: "1") page: u64,
+        @cli.Command(help: "Print JSON") json: bool,
+    },
+    @cli.Command(help: "Find entries that have all of the words")
+    Search {
+        @cli.Command(positional: true, help: "The project's id") project: str,
+        @cli.Command(positional: true, help: "Words, in any case") words: Vec<str>,
+        @cli.Command(help: "Only entries of this type") type: Option<str>,
+        @cli.Command(help: "Only what is in this entry") below: Option<str>,
+        @cli.Command(help: "Print JSON") json: bool,
+    },
+    @cli.Command(help: "Print a diagram of the map, or of one entry's part, for Mermaid")
+    Mermaid {
+        @cli.Command(positional: true, help: "The project's id") project: str,
+        @cli.Command(positional: true, help: "The key of an entry") node: Option<str>,
+        @cli.Command(help: "How many levels", default: "2") depth: u64,
+        @cli.Command(help: "How many edges away from the entry", default: "1") around: u64,
+        @cli.Command(help: "Only edges of this type; may be repeated") edges: Vec<str>,
+        @cli.Command(help: "At most so many entries", default: "400") most: u64,
+    },
+    @cli.Command(help: "Print the whole map as JSON")
+    Export { @cli.Command(positional: true, help: "The project's id") project: str },
+    @cli.Command(help: "Add an exported map to a project's, and change what is there already")
+    Import {
+        @cli.Command(positional: true, help: "The project's id") project: str,
+        @cli.Command(positional: true, help: "A file from `graph export`; - reads it from standard input") file: str,
+        @cli.Command(help: "Remove what isn't in the file") replace: bool,
+    },
+    @cli.Command(help: "Start a task that maps the system, or brings one part up to date. Prints its id")
+    Map {
+        @cli.Command(positional: true, help: "The project's id") project: str,
+        @cli.Command(positional: true, help: "What to look at above all; - reads it from standard input") what: Option<str>,
+        @cli.Command(help: "Only this entry and what is in it") part: Option<str>,
+        @cli.Command(help: "A model profile") profile: Option<str>,
+        @cli.Command(help: "One of your other machines that has the project [default: this one]") machine: Option<str>,
+        @cli.Command(help: "Print JSON") json: bool,
+    },
+    @cli.Command(help: "Show the types of entries and edges, or change them for this project")
+    Types {
+        @cli.Command(positional: true, help: "The project's id") project: str,
+        @cli.Command(help: "A file with the change, {\"nodes\": {NAME: {...}}, \"edges\": {...}}; - reads it from standard input. null takes a type or a field away") set: Option<str>,
+        @cli.Command(help: "Print JSON") json: bool,
+    },
+    @cli.Command(help: "Show the latest writes to the map, or all changes of one entry")
+    History {
+        @cli.Command(positional: true, help: "The project's id") project: str,
+        @cli.Command(positional: true, help: "The key of an entry") node: Option<str>,
+        @cli.Command(help: "Print JSON") json: bool,
+    },
+    @cli.Command(help: "Take back a write, or with --change one change of an entry, by the numbers that `graph history` prints")
+    Undo {
+        @cli.Command(positional: true, help: "The project's id") project: str,
+        @cli.Command(positional: true, help: "Its number") id: u64,
+        @cli.Command(help: "The number is that of a single change") change: bool,
+    },
+}
+
+/// The arguments of a tool: those that were given.
+fn graph_args(texts: Vec<(str, Option<str>)>, numbers: Vec<(str, Option<u64>)>) -> str {
+    let out: Vec<str> = []
+    for t in texts { if t.1 is .Some(x) { out.push("${js(t.0)}:${js(x)}") } }
+    for n in numbers { if n.1 is .Some(x) { out.push("${js(n.0)}:$x") } }
+    "{${std.text.join(out, ",")}}"
+}
+
+fn graph_file(path: str) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Fault } {
+    let text = if path == "-" { stdin_text(50000000)? } else { std.sys.Fs.read_text(path) catch { _ => fail Fault { message: "$path can't be read" } } }
+    std.json.Value.parse(text) catch { b => fail Fault { message: "this is no JSON: ${b.format()}" } }
+}
+
+fn graph_command(c: GraphCli) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    match c {
+        .Show { project, node, depth, page, json } => {
+            let p = own_graph(project)?.id
+            if json { return put_line(if node is .Some(k) { entry_json(p, k)? } else { outline_json(p)? })? }
+            put_line(graph_call(p, "", "graph_read", graph_args([("node", node.clone())], [("depth", depth), ("page", .Some(page))]))?)?
+        }
+        .Search { project, words, type, below, json } => {
+            let p = own_graph(project)?.id
+            if words.is_empty() && type.is_none() { fail Fault { message: "say what to look for" } }
+            let found = Found {}
+            for n in search_graph(view_graph(p)?, std.text.join(words, " "), type.clone() ?? "", below.clone() ?? "")? { found.add(node_json(n), node_line(n)) }
+            put_found(found, json, "Nothing fits.")?
+        }
+        .Mermaid { project, node, depth, around, edges, most } => {
+            let p = own_graph(project)?.id
+            let d = draw_graph(view_graph(p)?, types_of(p)?, GraphAsk { root: node.clone() ?? "", depth: std.num.min(depth, 50), around: std.num.min(around, 10), only: edges.clone(), most: std.num.max(most, 1) })?
+            std.sys.Stdio.write_out(d.text)?
+            if !d.note.is_empty() { tell(d.note) }
+        }
+        .Export { project } => std.sys.Stdio.write_out(export_graph(own_graph(project)?.id)?)?,
+        .Import { project, file, replace } => put_line(import_graph(own_graph(project)?.id, "", graph_file(file)?, replace)?.say())?,
+        .Map { project, what, part, profile, machine, json } => {
+            started(start_map(GraphMapForm { project: project.clone(), part: part.clone() ?? "", what: text_or_stdin(what.clone() ?? "")?, profile: profile.clone() ?? "", machine: machine.clone() ?? "" }, "cli")?, json)?
+        }
+        .Types { project, set, json } => {
+            let p = own_graph(project)?.id
+            if set is .Some(file) { let _ = write_graph_types(p, "", graph_file(file)?)? }
+            put_line(if json { types_json(types_of(p)?) } else { types_text(types_of(p)?) })?
+        }
+        .History { project, node, json } => {
+            let p = own_graph(project)?.id
+            let text = graph_history(p, node.clone() ?? "", 0, 0)?
+            if json { return put_line(text)? }
+            let list = elements(std.json.Value.parse(text) ?? .Null)
+            if list.is_empty() { tell("Nothing was written yet.") }
+            for h in list {
+                let when = "${show_time(((h.get("at") ?? .Null).as_u64() ?? 0) / 1000 * 1000)}  ${written_by(word(h, "made_by"))}${if word(h, "about").is_empty() { "" } else { "  (${word(h, "about")})" }}"
+                if node.is_none() { put_line("${(h.get("id") ?? .Null).encode()}  $when  ${(h.get("changes") ?? .Null).encode()} changes")? } else {
+                    let how = if (h.get("was") ?? .Null).is_null() { "added" } else if (h.get("now") ?? .Null).is_null() { "removed" } else { "changed" }
+                    put_line("${(h.get("id") ?? .Null).encode()}  $when  ${word(h, "what")} ${word(h, "key")} $how\n    before: ${(h.get("was") ?? .Null).encode()}")?
+                }
+            }
+        }
+        .Undo { project, id, change } => {
+            let p = own_graph(project)?.id
+            put_line(undo_graph(p, "", if change { 0 } else { id.to_i64() }, if change { id.to_i64() } else { 0 })?.say())?
+        }
+    }
+}

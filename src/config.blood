@@ -103,8 +103,8 @@ pub fn Config.usual_kind(c: Config, project: Project, origin: str, subtask: bool
 }
 
 fn default_config() -> Config {
-    let look: Vec<str> = ["read_file", "list_files", "find_files", "search", "shell", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_title"]
-    let research: Vec<str> = ["read_file", "list_files", "find_files", "search", "*__*", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_title"]
+    let look: Vec<str> = ["read_file", "list_files", "find_files", "search", "graph_*", "shell", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_title"]
+    let research: Vec<str> = ["read_file", "list_files", "find_files", "search", "graph_*", "*__*", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_title"]
     Config {
         providers: [
             Provider { name: "anthropic", kind: "anthropic" },
@@ -123,7 +123,7 @@ fn default_config() -> Config {
             Kind { name: "explore", description: "Find and read; change nothing", tools: look.clone(), prompt: "You explore. Find and read the code, configuration and history that answer the question, and answer with file:line references. Don't change any file." },
             Kind { name: "review", description: "Check a change or a claim", tools: look, prompt: "You review. Check the change or claim you were given, run the tests that bear on it, and report what you find, worst first, with evidence. Fix nothing." },
             Kind { name: "code", description: "Make a change with its tests", prompt: "You implement. Make the change completely, with its tests, following the conventions of the code around it." },
-            Kind { name: "planner", description: "Set goals, have them worked on, and prove them", planner: true, tools: ["read_file", "list_files", "find_files", "search", "load_skill", "memory_*", "ask", "todo", "note_*", "read_result", "search_history", "task_wait", "task_list", "task_message", "task_cancel", "task_title", "worktree_status", "worktree_diff", "worktree_merge", "plan_*", "goal_*", "finding_*"] },
+            Kind { name: "planner", description: "Set goals, have them worked on, and prove them", planner: true, tools: ["read_file", "list_files", "find_files", "search", "graph_*", "load_skill", "memory_*", "ask", "todo", "note_*", "read_result", "search_history", "task_wait", "task_list", "task_message", "task_cancel", "task_title", "worktree_status", "worktree_diff", "worktree_merge", "plan_*", "goal_*", "finding_*"] },
             Kind { name: "research", description: "Look things up with the MCP servers", tools: research, prompt: "You research. Look things up with the MCP servers you have, compare sources, and cite where each fact comes from." },
         ],
         default_profile: "anthropic",
@@ -150,7 +150,16 @@ pub fn Config.provider(c: Config, name: str) -> Provider fails { Fault } {
 }
 
 /// A chat's kind; an unknown or empty name is no kind at all.
-pub fn Config.kind(c: Config, name: str) -> Kind { c.kinds.find({ k => k.name == name }) ?? Kind { name: "" } }
+pub fn Config.kind(c: Config, name: str) -> Kind {
+    let own = c.kinds.find({ k => k.name == name })
+    // This one is always there, and gets better with pleico; one of the user's adds to it.
+    if name == MAP_KIND {
+        let k = map_kind()
+        if own is .Some(o) { return Kind { prompt: "${k.prompt}\n\n${o.prompt}".trim().clone(), tools: if o.tools.is_empty() { k.tools.clone() } else { o.tools.clone() }, ..o.clone() } }
+        return k
+    }
+    own ?? Kind { name: "" }
+}
 
 /// The profile a chat works with: its own choice, else its kind's, its project's, or the default.
 pub fn Config.profile_for(c: Config, meta: Meta, project: Project) -> Profile fails { Fault } {

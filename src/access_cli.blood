@@ -47,6 +47,8 @@ enum Cli {
     Machine(MachineCli),
     @cli.Command(help: "Functions that decide how the tasks of a kind of work go on")
     StateMachine(StateMachineCli),
+    @cli.Command(help: "The map of a project's system: what it is made of, and how the parts are connected")
+    Graph(GraphCli),
     @cli.Command(help: "Git repositories with skills, rules and templates for every task")
     Plugin(PluginCli),
     @cli.Command(help: "Tokens and keys that commands get as environment variables")
@@ -207,7 +209,7 @@ enum ProjectCli {
 }
 
 /// `runs_pleico` knows a task's attempt to use the command line by these.
-pub const CLI_VERBS: [str; 22] = ["api", "passwd", "token", "task", "project", "config", "status", "search", "worktree", "sync", "cron", "trigger", "service", "lock", "memory", "template", "machine", "state-machine", "plugin", "secret", "mcp", "notify"]
+pub const CLI_VERBS: [str; 23] = ["graph", "api", "passwd", "token", "task", "project", "config", "status", "search", "worktree", "sync", "cron", "trigger", "service", "lock", "memory", "template", "machine", "state-machine", "plugin", "secret", "mcp", "notify"]
 
 /// Text that others wrote, with everything visible that a terminal would act on, or that would hide
 /// or reorder what stands there. What the user allows must be what they saw.
@@ -611,6 +613,7 @@ pub fn cli_main(args: Vec<str>) -> u8 needs { World, std.sys.Tty } fails { std.s
         .Template(t) => template_command(t)?,
         .Machine(m) => machine_command(m)?,
         .StateMachine(m) => return state_machine_command(m)?,
+        .Graph(g) => graph_command(g)?,
         .Plugin(p) => plugin_command(p)?,
         .Secret(s) => secret_command(s)?,
         .Mcp(m) => return mcp_command(m)?,
