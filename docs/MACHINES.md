@@ -2,7 +2,7 @@
 
 A project's tasks can work on another of the user's machines, such as a laptop, instead of where pleico runs. The model, the policy, the approver, memory and the database stay on the server. Files, commands, terminals and git are the machine's. reagent has this as `reagent-local`; its DESIGN.md, "Machines", describes the behaviour in full, and holds here unless this page says otherwise.
 
-The user has decided: the machine connects out to pleico; it runs on Linux with Nix, other Linux (x86-64 and ARM, as one static file) and macOS; it has the terminal interface, persistent worktrees and self-update. Triggers, services, cron entries and git sync stay on the server.
+The user has decided: the machine connects out to pleico; it runs on Linux with Nix, other Linux (x86-64 and ARM, as one static file) and macOS; it has the terminal interface, persistent worktrees and self-update. Services and git sync stay on the server, and so do the clock of cron entries and the scripts of triggers; the tasks that these start may work on a machine.
 
 This page is the plan. What is built moves to DESIGN.md.
 
@@ -20,7 +20,7 @@ This page is the plan. What is built moves to DESIGN.md.
 - A machine's token only lets it take its calls and answer them. It is no API token and no session. It is shown once, kept as a hash, and can be revoked, which also ends what is waiting.
 - `~/.config/pleico-local/` belongs to the machine; the server can't change it. It names the folders that may be used, the paths that file tools may never touch (`~/.ssh`, `~/.gnupg`, `~/.aws` and itself, from the start) and commands that are never run. They are checked there, before anything is done.
 - The project's secrets go along only if its checkout says so, which it doesn't at first. What comes back is masked on the server like everything else.
-- Starting a subtask on another machine than one's own always asks the user.
+- Starting a subtask on another machine than one's own always asks the user, and so does a cron entry or trigger that a task makes for a machine.
 - The terminal interface acts as the user, with a token for that device that only serves it. The file tools can't read it, and commands that name its folder aren't run.
 
 ## Data
@@ -33,12 +33,13 @@ This page is the plan. What is built moves to DESIGN.md.
 ## Order
 
 - [x] Static builds for Linux and a build for macOS (`nix build .#downloads`)
-- [ ] The server offering them for download
+- [x] The server offering them for download
 - [x] The mailbox, tokens, `pleico local login|add|remove|list|status|serve`, the machine's limits
 - [x] File tools, search and the context (AGENTS.md, rules, skills) there; approval by the machine's real paths
 - [x] Commands, background jobs and terminals there, also across a lost connection
-- [ ] Their terminals and job logs live on the page
+- [x] Their terminals and job logs live on the page
+- [x] Cron entries, triggers and templates that name a machine for their tasks
 - [ ] A task's worktree, merge reviews and persistent worktrees there
-- [ ] The page: machines, checkouts, where a task works, a machine that is away
-- [ ] `install`, `uninstall`, `stop` and `update`
+- [x] The page: machines, checkouts, where a task works, a machine that is away
+- [x] `install`, `uninstall`, `stop` and `update`
 - [ ] The terminal interface

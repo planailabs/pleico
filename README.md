@@ -53,7 +53,7 @@ Every chat is a task. You can write to it while it works, and it reads your mess
 
 - **Subtasks:** the agent can hand work to subtasks, which report back to it. The approver judges their calls by what *you* asked for.
 - **Planner:** for larger work. It splits what you want into goals with checks, you agree, and workers reach them in branches of their own. pleico runs the checks itself, before the work and after it, and only they make a goal proven. The report begins with what was not reached.
-- **Other machines:** a task can work on your laptop or another server instead of where pleico runs. `pleico local` there connects out to pleico, takes calls, and has limits of its own that nobody can change from outside.
+- **Other machines:** a task can work on your laptop or another server instead of where pleico runs. `pleico local` there connects out to pleico, takes calls, and has limits of its own that nobody can change from outside. Add one under **Settings**, Other machines, which shows the commands to run there; each project lists its folders under Machines. Their jobs and terminals show live, and if the machine is away, its tasks wait for it. Cron entries and triggers can start tasks there, too.
 - **State machines:** a kind of work can go by a JavaScript function of yours. Before every request it looks at the conversation and decides which instructions, context, tools and model come next, for example fix, review and repeat until the reviewer agrees. It can keep JSON, ask the internet, run commands, start subtasks and ask you. You write it on the page **State machines**, try it there on the conversation of an earlier task, and choose it for a kind of work in the settings. A task that goes by one shows its states, and each of its contexts by itself.
 - **Queue:** limit how many tasks run at once, for everything or per project. Tasks that repair something wait until their project is otherwise idle.
 - **Earlier conversations:** a task can search those of its own project. For another project's, the approver or you are asked, and that project's secrets stay hidden.
@@ -130,6 +130,6 @@ Add MCP servers on the **MCP** page, for every project or for one: remote ones (
 
 Blood and its TLS are pre-alpha and unaudited. API keys for Anthropic and OpenAI travel over that TLS.
 
-`nix build .#downloads`, on x86-64 Linux, makes `pleico` as single files that run without Nix, with their SHA-256 sums: for Linux on x86-64 (from about 2009) and ARM, static, and for macOS 15 or newer on Apple silicon. They need `bash`, and for most work `git` and `rg`. Call the file `pleico` where you put it: pleico recognises its own command line by that name when a task tries to use it.
+`nix build .#downloads`, on x86-64 Linux, makes `pleico` as single files that run without Nix, with their SHA-256 sums: for Linux on x86-64 (from about 2009) and ARM, static, and for macOS 15 or newer on Apple silicon. Other machines get them from pleico itself, once you have had them built in the settings or with `pleico machine build`. They need `bash`, and for most work `git` and `rg`. Call the file `pleico` where you put it: pleico recognises its own command line by that name when a task tries to use it.
 
 `nix develop` gives you Blood, Clang 19, lld and Node. See [DESIGN.md](DESIGN.md) for how it works, and [AGENTS.md](AGENTS.md) for the checks.

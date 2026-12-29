@@ -290,7 +290,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
     if id >= 130 && id < 160 { return services_route(req)? }
     if id >= 160 && id < 190 { return library_route(req)? }
     if id >= 240 && id < 250 { return states_route(req)? }
-    if id >= 250 && id < 270 { return machines_route(req)? }
+    if id >= 250 && id < 260 || id >= 280 && id < 290 { return machines_route(req)? }
     if id >= 190 && id < 220 { return outreach_route(req)? }
     if id >= 220 && id < 250 { return access_route(req)? }
     match id {

@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
-import { anthropic, bin, cleanups, fakeProvider, isReview, pleico, sleep, start, verdict } from "./helpers.mjs";
+import { anthropic, bin, cleanups, endAll, fakeProvider, isReview, pleico, sleep, start, verdict } from "./helpers.mjs";
 import { answers, use } from "./services-setup.mjs";
 
 const lastResult = (b) => b.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : [])).filter((c) => c.type === "tool_result").at(-1)?.content ?? "";
@@ -38,7 +38,7 @@ export async function laptop(steps, { judge = () => "allow", project = {}, env: 
     return { said: () => said, code: () => mine.exitCode };
   };
   const down = () => new Promise((r) => { if (!child || child.exitCode !== null) return r(); child.once("exit", r); child.kill("SIGKILL"); });
-  cleanups.push(() => { child?.kill("SIGKILL"); });
+  cleanups.push(() => { child?.kill("SIGKILL"); endAll(far); });
   const db = (sql, ...args) => { const d = new DatabaseSync(path.join(far, "pleico.db")); try { d.exec("PRAGMA busy_timeout = 10000"); return d.prepare(sql).all(...args); } finally { d.close(); } };
   const serverDb = (sql, ...args) => { const d = new DatabaseSync(path.join(s.state, "pleico.db")); try { d.exec("PRAGMA busy_timeout = 10000"); return d.prepare(sql).all(...args); } finally { d.close(); } };
   const login = async () => {

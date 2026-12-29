@@ -92,7 +92,7 @@ A kind of work with `planner` (`goals.blood`) sets goals and has others reach th
 
 ## Other machines
 
-A task with `machine` works with the files and commands of another machine (`machines.blood` on the server, `local.blood` there). [docs/MACHINES.md](docs/MACHINES.md) has what is still to come.
+A task with `machine` works with the files and commands of another machine (`machines*.blood` on the server, `local*.blood` there). [docs/MACHINES.md](docs/MACHINES.md) has what is still to come.
 
 - **The same program runs there,** as `pleico local`, with a state folder and database of its own. A call is done by `run_tool` like here, for a stand-in of the task and the project (`accept_call`). So a tool needs nothing extra to work there; `THERE` lists those that do. Whatever else a tool does (memory, notes, subtasks) stays on the server.
 - **A mailbox, not a socket:** a call is a row in `machine_calls`. The machine asks for calls with a request that `Site` holds open, and says which it `have`s; it is given all others that are open, so a lost response loses nothing. Answers go with a request of their own. While calls come one after the other, the server looks every 20 ms.
@@ -100,8 +100,14 @@ A task with `machine` works with the files and commands of another machine (`mac
 - **Away is not an error.** `on_machine` waits, however long, and tells the user after a minute. The server itself never waits for a machine; only turns do.
 - **Facts come from where the files are** (`facts_there`): whether a path is in the workspace, where a link leads, what only a person may allow. The decision is made here, with the machine named to the approver.
 - **The machine's limits** (`beyond_limits`) are asked again before each call is done, whoever allowed it. They are in its own settings, and a command that names these isn't run.
-- **A machine's token** is good for `/machine/next` and `/machine/answer`, for its own calls and tasks. What it reports unasked is never in the user's name.
+- **A machine's token** is good for `/machine/next`, `/machine/answer` and `/machine/output`, for its own calls, tasks and jobs, and for `/download/`. What it reports unasked is never in the user's name.
 - **Secrets** are sent only if the checkout says so, and are encrypted there as here. What comes back is masked on the server.
+- **Jobs and terminals on the page** (`machines_jobs.blood`, `local_jobs.blood`): `machine_jobs` has what the machine last said about its jobs, and `far/MACHINE/ID.log` in the state folder a copy of a part of the output. So whoever shows a job reads a file here, as for any other job, and `piece_of` masks it. Output is sent only while somebody watches: a process there (`pleico local watch`) sends pieces, and each answer says whether to go on and from where. The copy grows at both ends; earlier output is fetched when somebody scrolls there, and a flood is skipped. What is typed is a row in `machine_inputs`, and goes in order, once, with the answer to the held question.
+- **Cron entries, triggers and templates** may name a machine. The clock and a trigger's script stay on the server, and only the task works there. If it is away, the task starts and waits. A task that wants to create an entry or trigger for a machine always asks the user (`other_machine`), because what starts later is watched by nobody.
+- **A folder that is taken back** is refused by the machine from that moment. The server hears of it at once if it can be reached, else with the machine's next question.
+- **As a service** (`local_install.blood`) it is a systemd user unit or a launchd agent. Both end only its own process, so commands go on through a restart.
+- **An update** takes the server's file if its SHA-256 is the one in the server's list, has it try itself in a state folder of its own (`smoke`), and only then puts it in place. The old one stays beside it until the new one has reached the server, and comes back if that doesn't happen. A pleico from the Nix store is updated there.
+- **Versions:** `nix/version.nix` makes a digest of all that is compiled, so server and machine have the same version exactly if they do the same. The page says when they differ; nothing is refused for it.
 
 ## State machines of the user's
 
@@ -235,6 +241,8 @@ SQLite is linked into the binary. The linker must not see the shared library, or
 - **Nothing may touch the file afterwards**, or its signature is void; and Nix refuses it if a path of the Nix store is in it.
 - **What such a file expects of its machine:** `bash` (3.2 will do), `chmod`, for most work `git` and `rg`. Root certificates come from the usual places under `/etc` on Linux, and from the keychain on macOS; `SSL_CERT_FILE` isn't read. Without any, each HTTPS request fails and says so. Names are looked up by musl on Linux: `/etc/hosts` and the servers in `/etc/resolv.conf`, but no plugins of `nsswitch.conf`, so usually no `.local` names.
 - The page and the skills are not in the file; only `serve` needs them (`PLEICO_SHARE`).
+
+The server offers them under `/download/` (`machines_files.blood`), to sessions and to machines' tokens. A deploy doesn't build them, because they take minutes: the user starts that on the page or with `pleico machine build`, in a process that outlives the server, from the source that this pleico brought along. `VERSION` beside them says which version they are, as the next deploy leaves them as they are. The page's command to install one checks the SHA-256 that the page itself was given.
 
 While it builds, each Linux file runs `smoke` in an emulator of an old processor, which any newer instruction would end. Nothing here can run the one for macOS. `nix flake check` builds them all, which takes some minutes.
 

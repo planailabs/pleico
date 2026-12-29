@@ -368,6 +368,8 @@ pub fn local_main(args: Vec<str>) -> u8 needs { World, std.sys.Tty } fails { Fau
             if now.folders.find_index({ f => f.project == project }).is_none() { fail Fault { message: "the project $project has no folder here" } }
             now.folders.retain({ f => f.project != project })
             save_local(now)?
+            // From now on nothing works there, whether the server hears of it at once or with the next question.
+            let _ = ask_server(now, false) catch { Fault { .. } => { tell("The server can't be reached; it hears of this later. Nothing works in the folder any more."); MachineGets {} }, _ => ? }
         }
         .List => {
             let now = read_local()?

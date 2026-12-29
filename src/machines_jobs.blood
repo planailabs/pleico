@@ -8,7 +8,7 @@
 /// machine's held question.
 namespace pleico
 
-const MACHINE_OUTPUT: u32 = 260
+const MACHINE_OUTPUT: u32 = 280
 
 /// Somebody watches if he has looked in this time.
 const WATCHED_MS: u64 = 6000

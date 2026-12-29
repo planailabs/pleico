@@ -76,7 +76,7 @@ fn download(req: http.Request) -> http.Response needs { World } fails { Fault, s
     if has_password()? && !has_session(req)? && computer_of(req)?.is_none() { return error_response(401, "Log in first, or send a machine's token.") }
     let name = req.param(0) ?? ""
     let path = std.path.join(downloads_dir(), name)
-    if (name != SUMS && PROGRAMS.to_vec().find_index({ p => p.0 == name }).is_none()) || !exists(path) { return error_response(404, "This pleico has no such file for other machines. Its page, Settings, Machines, says how to make them.") }
+    if (name != SUMS && PROGRAMS.to_vec().find_index({ p => p.0 == name }).is_none()) || !exists(path) { return error_response(404, "This pleico has no such file for other machines. Its page says under Settings, Other machines, how to make them.") }
     let bytes = std.sys.Fs.read_regular_bounded(path, 100000000)?
     http.Response.bytes(200, std.bytes.Bytes.into_vec(move bytes)).with_content_type("application/octet-stream").with_header("X-Content-Type-Options", "nosniff").with_header("Cache-Control", "no-cache")
 }
