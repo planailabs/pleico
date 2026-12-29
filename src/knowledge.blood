@@ -194,7 +194,9 @@ fn memory_scope(project: Project, scope: str) -> str needs { std.sys.Env, std.sy
 
 fn check_memory_file(dir: str, file: str) -> str needs { std.sys.Fs } fails { Fault } {
     let path = full_path(dir, file)
-    let ok = file.ends_with(".md") && file != "INDEX.md" && !file.starts_with("/") && !file.starts_with("projects/") && !file.contains("..") && !has_any(file, "\n[]()") && is_inside(dir, path)
+    // As it is, so that ./projects/ is no way around: the projects' own memories are below the global one.
+    let plain = std.path.normalize("/$file") == "/$file"
+    let ok = file.ends_with(".md") && file != "INDEX.md" && plain && !std.text.lower(file).starts_with("projects/") && !file.contains("..") && !has_any(file, "\n[]()") && is_inside(dir, path) && !is_inside(std.path.join(dir, "projects"), path)
     if !ok { fail Fault { message: "a memory file is a relative path that ends in .md, such as topics/build.md" } }
     path
 }
@@ -251,6 +253,24 @@ pub fn memory_read(project: Project, scope: str, file: str) -> str needs { std.s
     let path = check_memory_file(dir, file)?
     if !(std.sys.Fs.exists(path) ?? false) { fail Fault { message: "there is no $file in the $scope memory" } }
     read_or_empty(path)
+}
+
+/// Lines that fit a pattern, in the global memory and the project's own, or in one of them. Each says which
+/// one it is from, as the other tools take it.
+fn memory_search(chat: str, project: Project, pattern: str, scope: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    if pattern.is_empty() { fail Fault { message: "the pattern is empty" } }
+    let scopes: Vec<str> = if !scope.is_empty() { [scope.clone()] } else if project.id.is_empty() { ["global"] } else { ["global", "project"] }
+    let found: Vec<str> = []
+    for s in scopes {
+        let dir = memory_scope(project, s)?
+        if !exists(dir) { continue }
+        let args: Vec<str> = ["--line-number", "--no-heading", "--with-filename", "--no-ignore", "--sort=path", "--ignore-case", "--max-columns=300", "--max-columns-preview", "--glob=*.md"]
+        // The memories of all projects are below the global one.
+        if s == "global" { args.push("--glob=!/projects") }
+        for a in ["-e", pattern.clone(), "--", "./"] { args.push(a.clone()) }
+        for line in ripgrep(chat, dir, args)?.lines() { if line.starts_with("./") { found.push("$s: ${line[2..line.len()].clone().replace("\0", ":")}") } }
+    }
+    if found.is_empty() { "Nothing found." } else { keep_result(chat, "${std.text.join(found, "\n")}\n[${found.len()} lines]", MAX_OUTPUT)? }
 }
 
 /// Changes to one memory happen one after the other: several chats may write to it.
@@ -310,7 +330,7 @@ fn parts_for(chat: str, events: Vec<Event>, workspace: str, project: Project) ->
     let machine = machine_of_task(chat)?
     if machine.is_empty() { return context_parts(events, workspace, project, scratch_dir(chat)) }
     let out = parts_there(chat, workspace, touched_paths(events, workspace))?
-    for p in kept_parts(events, "", Project { folder: "", ..project.clone() }) { out.push(p.clone()) }
+    for p in kept_parts(events, project.folder, project) { out.push(p.clone()) }
     out.push(Part { name: "The machine", text: "You work on the user's machine $machine: files and commands are there. pleico itself, its memory and your subtasks' reports are not." })
     out
 }
@@ -403,7 +423,7 @@ test "memory keeps its index, and files stay inside" {
         assert memory_read(p, "global", "")?.contains("## Other\n\n- [me](me.md) — about the user")
         memory_change(p, "project", "topics/build.md", .Some("ninja"), "")?
         assert memory_read(p, "project", "INDEX.md")?.contains("how to build") && memory_read(p, "project", "topics/build.md")? == "ninja"
-        for bad in ["../x.md", "/etc/x.md", "x.txt", "INDEX.md", "projects/p/x.md"] {
+        for bad in ["../x.md", "/etc/x.md", "x.txt", "INDEX.md", "projects/p/x.md", "./projects/p/x.md", "a/./b.md", "a//b.md", "Projects/p/x.md"] {
             let r: Option<()> = try memory_change(p, "global", bad, .Some("x"), "x")
             assert r.is_none()
         }

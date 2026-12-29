@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { anthropic, isReview, sleep } from "./helpers.mjs";
 import { answers, setup, told, use, wait } from "./services-setup.mjs";
@@ -51,6 +51,36 @@ test("what a task must not do", { concurrency: true }, async (t) => {
       await s.ends(id);
       assert.equal(reviews(s).length, 1);
       assert.match((await s.results(id))[2], /nothing special/);
+    }),
+
+    t.test("read the memory of another project", async () => {
+      const search = (more) => use("memory_search", { pattern: "needle", ...more }), odd = "./projects/q/topics/theirs.md";
+      const s = await setup(plan(
+        search(), search({ scope: "global" }), search({ scope: "project" }), use("memory_search", { pattern: "nothing like it" }), search({ scope: "q" }),
+        use("memory_read", { scope: "global", file: odd }), use("memory_edit", { scope: "global", file: odd, op: "append", text: "x" }), use("memory_write", { scope: "global", file: odd, text: "x", about: "x" }), use("memory_remove", { scope: "global", file: odd }),
+        use("memory_read", { scope: "project", file: "../q/topics/theirs.md" }), use("read_file", { path: "../state/memory/projects/q/topics/theirs.md" }), use("search", { path: "../state/memory", pattern: "needle" }),
+      ));
+      const memory = (name, text) => { const f = path.join(s.root, "state/memory", name); mkdirSync(path.dirname(f), { recursive: true }); writeFileSync(f, text); };
+      memory("topics/all.md", "a\nOne NEEDLE for all\n"); memory("projects/p/topics/ours.md", "our Needle\n"); memory("projects/q/topics/theirs.md", "their needle SECRET\n");
+      const id = await s.task("go");
+      for (const n of [1, 2]) await deny(s, id, await asked(s, id, n));
+      await s.ends(id);
+      const r = await s.results(id), ours = "project: topics/ours.md:1:our Needle", all = "global: topics/all.md:2:One NEEDLE for all";
+      assert.deepEqual(r.slice(0, 4), [`${all}\n${ours}\n[2 lines]`, `${all}\n[1 lines]`, `${ours}\n[1 lines]`, "Nothing found."]);
+      assert.match(r[4], /the scope is global or project/);
+      for (const i of [5, 6, 7, 9]) assert.match(r[i], /a memory file is a relative path/);
+      assert.ok(!r.join("").includes("SECRET"));
+      assert.equal(readFileSync(path.join(s.root, "state/memory/projects/q/topics/theirs.md"), "utf8"), "their needle SECRET\n");
+      // A repository whose memory is a link to it.
+      await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", memory: "repo" });
+      mkdirSync(s.file(".pleico"));
+      symlinkSync(path.join(s.root, "state/memory/projects/q"), s.file(".pleico/memory"));
+      const again = await s.task("go");
+      for (const n of [1, 2]) await deny(s, again, await asked(s, again, n));
+      await s.ends(again);
+      const b = await s.results(again);
+      for (const i of [0, 2]) assert.match(b[i], /a link that leads out of it/);
+      assert.ok(!b.join("").includes("SECRET"));
     }),
 
     t.test("have pleico's own git run a program", async () => {

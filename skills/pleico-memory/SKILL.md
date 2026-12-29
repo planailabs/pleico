@@ -12,7 +12,7 @@ Markdown files that outlive a chat. There is a **global** memory for every chat 
 - `tasks/ID.md`: written by pleico when a task of a project is compacted.
 - `INDEX.md`: one line for each file. pleico writes it; the text comes from `about`.
 
-Tools: `memory_read` (without a file: the index), `memory_search` (a regular expression over both), `memory_write`, `memory_edit` (replace, insert, append or delete, as `edit_file`), `memory_remove`. `scope` is `global` or `project`. The user reads and edits it under Projects, Knowledge.
+Tools: `memory_read` (without a file: the index), `memory_search` (a regular expression, in any case, over both or the one that `scope` names; never over another project's), `memory_write`, `memory_edit` (replace, insert, append or delete, as `edit_file`), `memory_remove`. `scope` is `global` or `project`. The user reads and edits it under Projects, Knowledge.
 
 ## What belongs in it
 

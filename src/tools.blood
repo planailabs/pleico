@@ -210,8 +210,8 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "memory_search",
-            description: "Search the global memory and the project's with a regular expression.",
-            schema: r#"{"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}"#,
+            description: "Search the global memory and this project's, or only the one that scope names, with a regular expression in any case. Each line found says which memory and file it is in.",
+            schema: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},$scope},\"required\":[\"pattern\"]}",
         },
         ToolSpec {
             name: "memory_write",
@@ -657,12 +657,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 memory_change(ask.project, arg_str(call.input, "scope")?, arg_str(call.input, "file")?, .None, "")?
                 (true, "removed")
             }
-            "memory_search" => {
-                let args: Vec<str> = ["--line-number", "--no-heading", "--no-config", "--max-columns=300", "--glob=*.md", "-e", arg_str(call.input, "pattern")?, "--", memory_dir(Project { id: "" })]
-                if !ask.project.id.is_empty() && ask.project.memory == "repo" { args.push(memory_dir(ask.project)) }
-                let r = run_logged(chat, command("rg", args), 30)?
-                (true, r.1)
-            }
+            "memory_search" => (true, memory_search(chat, ask.project, arg_str(call.input, "pattern")?, opt_arg(call.input, "scope")? ?? "")?),
             _ => {
                 if automation_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
                 if services_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
