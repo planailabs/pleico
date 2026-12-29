@@ -2,7 +2,7 @@
 // is sent back over the open stream, and pleico answers it on /tool-result.
 //
 //   POST /turn         {model, effort, system, cwd, session, prompt, noCalls, tools} -> SSE:
-//                      session {id} | text {text} | usage {tokens} | tool_call {id,name,input} | done {} | failed {message}
+//                      session {id} | text {text} | usage {tokens} | tool_call {id,name,input} | done {cut?} | failed {message, kind: "" | limit | full, until}
 //   POST /tool-result  {id, text, error}
 //
 // It also looks after the MCP servers, for every provider; see mcp.mjs. Those are POST /mcp/*.
@@ -125,16 +125,19 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
       if (ask.session) options.resume = ask.session;
       if (ask.session && ask.noCalls) options.forkSession = true;
 
-      let failure = "Claude ended without a result.", thought = false;
+      let failure = "Claude ended without a result.", thought = false, kind = "", until = 0, cut = false;
       for await (const m of query({ prompt: ask.prompt, options })) {
         if (m.type === "system" && m.subtype === "init") send("session", { id: m.session_id });
         else if (m.type === "stream_event" && m.event.type === "content_block_delta" && m.event.delta.type === "text_delta") send("text", { text: m.event.delta.text });
         else if (m.type === "stream_event" && m.event.type === "content_block_start" && m.event.content_block.type === "thinking") { if (thought) send("thinking", { text: "\n\n" }); }
         else if (m.type === "stream_event" && m.event.type === "content_block_delta" && m.event.delta.type === "thinking_delta") { if (m.event.delta.thinking) { thought = true; send("thinking", { text: m.event.delta.thinking }); } }
+        else if (m.type === "rate_limit_event") { if (m.rate_limit_info.status === "rejected") { kind = "limit"; until = (m.rate_limit_info.resetsAt ?? 0) * 1000; } else if (kind === "limit") { kind = ""; until = 0; } }
+        else if (m.type === "assistant" && m.error) { if (m.error === "max_output_tokens") cut = true; else if (["rate_limit", "overloaded"].includes(m.error)) kind = "limit"; }
         else if (m.type === "assistant" && m.message.usage) send("usage", { tokens: contextTokens(m.message.usage) });
-        else if (m.type === "result") failure = m.subtype === "success" && !m.is_error ? "" : (m.result ?? m.errors?.join("; ") ?? m.subtype);
+        else if (m.type === "result") { if (m.terminal_reason === "prompt_too_long") kind = "full"; failure = m.subtype === "success" && !m.is_error ? "" : (m.result ?? m.errors?.join("; ") ?? m.subtype); }
       }
-      if (failure) send("failed", { message: failure });
+      if (cut) send("done", { cut });
+      else if (failure) send("failed", { message: failure, kind, until });
       else send("done", {});
     } catch (e) {
       if (!res.destroyed) send("failed", { message: String(e?.message ?? e) });

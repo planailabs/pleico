@@ -1,9 +1,9 @@
 /// Tasks: every chat is one. This is their life cycle: creating, starting (or waiting in the queue),
 /// messages, budgets, pausing, ending, and telling the parent.
 ///
-/// Messages go through the `messages` table, whether a turn runs or not. `wake` asks the server to
-/// look at a task; `active` says that a turn is at work, so that one that died without a word is
-/// noticed: its lock is free.
+/// Messages go through the `messages` table, whether a turn runs or not. What a task is doing, and
+/// what may come next, is in lifecycle.blood. A turn that died without a word is noticed because its
+/// lock is free.
 namespace pleico
 
 /// 0: no limit.
@@ -29,9 +29,6 @@ pub struct NewTask {
 pub struct Message { text: str, from: str = "" }
 
 const DEEPEST: u64 = 4
-
-/// Asks the server to look at a task.
-pub fn wake(chat: str) needs { sql.Db } fails { std.sys.IoError } { set_task(chat, sql"wake = max(wake, 1)")? }
 
 // --- Creating ---
 
@@ -104,13 +101,12 @@ pub fn queue_message(chat: str, text: str, from: str) needs { World } fails { Fa
 /// Queues a message. `from` is empty for the user, else who it is from, such as `task:ID`.
 pub fn post_message(chat: str, text: str, from: str) needs { World } fails { Fault, std.sys.IoError } {
     if text.trim().is_empty() { fail Fault { message: "the message is empty" } }
-    if meta_of(chat)?.state == "cancelled" { fail Fault { message: "this task was cancelled; clone it to go on" } }
+    if meta_of(chat)?.phase == "cancelled" { fail Fault { message: "this task was cancelled; clone it to go on" } }
     let id = new_id("m")?
     let _ = change(sql"INSERT INTO messages (id, task, text, sender, at) VALUES ($id, $chat, $text, $from, ${now_ms()})")?
     let title = one_line(text, 60)
-    // The user's word gets a paused task going again; nobody else's does.
-    let state = if from.is_empty() { sql"''" } else { sql"state" }
-    set_task(chat, sql"title = CASE title WHEN 'New task' THEN $title ELSE title END, state = $state, wake = max(wake, 1)")?
+    set_task(chat, sql"title = CASE title WHEN 'New task' THEN $title ELSE title END")?
+    let _ = advance(chat, .Message { by_user: from.is_empty() })?
 }
 
 @derive(sql.Row) struct MessageRow { id: str, text: str, sender: str }
@@ -142,15 +138,17 @@ pub fn message_text(text: str, from: str) -> str { if from.is_empty() { text.clo
 
 // --- Starting ---
 
-/// Whether there is room to start a task now; if not, why.
+/// Whether a task may start now; if not, why.
 fn why_wait(id: str, meta: Meta, config: Config) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    // For subtasks as well: they would run into it, too.
+    if meta.held_until > now_ms() { return meta.queued.clone() }
     let project = read_project(meta.project) catch { Fault { .. } => return "", _ => ? }
     if project.daily_cost > 0.0 && cost_today(project.id)? >= project.daily_cost { return "the project's budget for today is used up" }
     // A parent waits for its subtasks, so they must never wait for its place.
     if !meta.parent.is_empty() { return "" }
     if worktree_taken(meta, id)? { return "another task works alone in the worktree ${meta.worktree}" }
-    let all = number_of(sql"SELECT count(*) AS value FROM tasks WHERE active = 1 AND parent IS NULL")?.to_u64()
-    let here = if meta.project.is_empty() { 0 } else { number_of(sql"SELECT count(*) AS value FROM tasks WHERE active = 1 AND parent IS NULL AND project = ${meta.project}")?.to_u64() }
+    let all = number_of(sql"SELECT count(*) AS value FROM tasks WHERE ${in_turn()} AND parent IS NULL")?.to_u64()
+    let here = if meta.project.is_empty() { 0 } else { number_of(sql"SELECT count(*) AS value FROM tasks WHERE ${in_turn()} AND parent IS NULL AND project = ${meta.project}")?.to_u64() }
     if config.max_tasks > 0 && all >= config.max_tasks { return "${config.max_tasks} tasks are running" }
     if project.max_tasks > 0 && here >= project.max_tasks { return "${project.max_tasks} tasks are running in this project" }
     ""
@@ -160,42 +158,37 @@ fn why_wait(id: str, meta: Meta, config: Config) -> str needs { World } fails { 
 
 /// Starts what can start and notices turns that died. The server calls it all the time.
 pub fn tend() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
-    for t in rows<IdRow>(sql"SELECT id FROM tasks WHERE active = 1")? {
+    for t in rows<IdRow>(sql"SELECT id FROM tasks WHERE ${in_turn()}")? {
         if is_running(t.id) { continue }
         // It may be about to say itself that it ended.
         std.sys.Clock.sleep(std.time.millis(30))
-        if is_running(t.id) || !meta_of(t.id)?.active { continue }
+        let why = "The turn ended unexpectedly."
+        if is_running(t.id) || !advance(t.id, .End { outcome: "failed", report: why.clone() })? { continue }
         kill_jobs_of(t.id, false)?
         cancel_reviews(t.id)?
-        append_event(t.id, Event { kind: "error", text: "The turn ended unexpectedly.", error: true })?
-        end_task(t.id, "failed", "The turn ended unexpectedly.")?
+        append_event(t.id, Event { kind: "error", text: why.clone(), error: true })?
+        tell_end(t.id, "failed", why)?
     }
     let config: Option<Config> = .None
-    for t in rows<IdRow>(sql"SELECT id FROM tasks WHERE wake > 0 ORDER BY created, id")? {
+    for t in rows<IdRow>(sql"SELECT id FROM tasks WHERE phase IN ('queued', 'starting') ORDER BY created, id")? {
         // A running turn takes its messages itself; look again when it is done.
         if is_running(t.id) { continue }
         let meta = meta_of(t.id)?
-        if one_of(meta.state, ["paused", "cancelled"]) {
-            set_task(t.id, sql"wake = 0")?
-            continue
-        }
-        // Looking and forgetting in one statement: a message may be coming in this very moment.
-        if meta.wake < 2 && read_inbox(t.id)?.is_empty() && change(sql"UPDATE tasks SET wake = 0 WHERE id = ${t.id} AND wake = 1 AND NOT EXISTS (SELECT 1 FROM messages WHERE task = ${t.id})")? > 0 { continue }
+        if advance(t.id, .Settle)? { continue }
         if config is .None { config = .Some(read_config()?) }
         let wait = if meta.start_now { "" } else { why_wait(t.id, meta, config ?? read_config()?)? }
         // Last, because it takes the locks if they are free. Not even the user's "start now" passes a busy one.
         if wait.is_empty() { wait = locks_wait(t.id)? }
-        if wait != meta.queued { set_task(t.id, sql"queued = $wait")? }
+        if wait != meta.queued { let _ = advance(t.id, .Queue { why: wait.clone() })? }
         if !wait.is_empty() { continue }
-        // The turn takes back `wake` itself, so that the task counts as busy all the while.
+        // The turn itself says that it has begun, so that the task counts as busy all the while.
         start_turn(t.id, false)?
     }
 }
 
 /// Starts a turn without a new message: after a failure, a pause, or when the queue is skipped.
 pub fn resume_task(chat: str) needs { World } fails { Fault, std.sys.IoError } {
-    if meta_of(chat)?.state == "cancelled" { fail Fault { message: "this task was cancelled; clone it to go on" } }
-    set_task(chat, sql"state = '', start_now = 1, wake = 2")?
+    if !advance(chat, .Resume)? { fail Fault { message: "this task was cancelled; clone it to go on" } }
 }
 
 /// Starts `pleico turn` in a session of its own, so that it outlives this server. A short-lived
@@ -210,28 +203,22 @@ pub fn start_turn(chat: str, compact_only: bool) needs { World } fails { std.sys
     // Wait for the turn to take its lock, so that the page sees it running from the start.
     for _ in 0..50 { if !is_running(chat) { std.sys.Clock.sleep(std.time.millis(10)) } }
     // And to say that it works, or the next one in the queue would not see it.
-    for _ in 0..50 { if is_running(chat) && number_of(sql"SELECT active AS value FROM tasks WHERE id = $chat")? == 0 { std.sys.Clock.sleep(std.time.millis(10)) } }
+    for _ in 0..50 { if is_running(chat) && number_of(sql"SELECT count(*) AS value FROM tasks WHERE id = $chat AND ${in_turn()}")? == 0 { std.sys.Clock.sleep(std.time.millis(10)) } }
 }
 
-/// The turn's own first step. `wake` turns into `active` at once: a task that is about to start must
-/// never look idle, or its worktree could be merged away under it. False if there is nothing to do:
-/// another turn was faster, or the task was paused or cancelled meanwhile. Compacting needs no
-/// reason, and leaves that of a message that waits.
-pub fn begin_turn(chat: str, compact_only: bool) -> bool needs { World } fails { std.sys.IoError } {
-    let when = if compact_only { sql"1" } else { sql"wake > 0 AND state NOT IN ('paused', 'cancelled')" }
-    let wake = if compact_only { sql"wake" } else { sql"0" }
-    change(sql"UPDATE tasks SET active = 1, wake = $wake, waiting = '', live = '', live_thinking = '', started = CASE started WHEN 0 THEN ${now_ms()} ELSE started END, queued = '', start_now = 0, outcome = '' WHERE id = $chat AND $when")? > 0
-}
-
-/// Records how a turn ended, and tells the parent.
+/// Records how a turn ended, and tells the parent. Only the first word counts: a turn that is being
+/// stopped may just have ended by itself.
 pub fn end_task(chat: str, outcome: str, report: str) needs { World } fails { Fault, std.sys.IoError } {
-    set_task(chat, sql"active = 0, waiting = '', live = '', live_thinking = '', outcome = $outcome, report = ${clip(report, 20000)}")?
+    if advance(chat, .End { outcome: outcome.clone(), report: report.clone() })? { tell_end(chat, outcome, report)? }
+}
+
+fn tell_end(chat: str, outcome: str, report: str) needs { World } fails { Fault, std.sys.IoError } {
     notify_end(chat, outcome, report)?
     let m = meta_of(chat)?
     // A review's report is a decision about a merge, which takes it from here.
     if m.parent.is_empty() || m.origin == "review" { return }
     let up = meta_of(m.parent) catch { _ => return }
-    if up.state == "cancelled" { return }
+    if up.phase == "cancelled" { return }
     let said = match outcome {
         "done" => "is done. Its report:",
         "failed" => "failed:",
@@ -251,27 +238,35 @@ pub fn kill_noted(path: str) needs { World } fails { std.sys.IoError } {
     forget(path)?
 }
 
-/// Kills the turn first: once it is gone, nothing new can start.
-pub fn stop_turn(chat: str, state: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
-    // One that was about to start isn't any more, and must not count as busy.
-    set_task(chat, sql"state = $state, wake = 0")?
+/// Ends the turn, and what the task was about to do. Only the user gets it going again.
+pub fn stop_task(chat: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } { end_by_hand(chat, .Stop, "stopped", "Stopped.")? }
+
+fn end_by_hand(chat: str, how: Move, outcome: str, said: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let was = meta_of(chat)?.phase
+    if !advance(chat, how)? { return }
+    // Kills the turn first: once it is gone, nothing new can start.
     if is_running(chat) {
         kill_noted(run_file(chat, "pid"))?
         kill_noted(run_file(chat, "child"))?
         kill_jobs_of(chat, false)?
         close_calls(chat)?
-        append_event(chat, Event { kind: "notice", text: if state == "cancelled" { "Cancelled." } else { "Stopped." } })?
+        append_event(chat, Event { kind: "notice", text: said.clone() })?
     }
     cancel_reviews(chat)?
-    end_task(chat, if state == "cancelled" { "cancelled" } else { "stopped" }, "")?
+    match was {
+        "running" | "waiting" => end_task(chat, outcome, "")?,
+        "queued" | "starting" => tell_end(chat, outcome, "")?,
+        // Its parent has heard of it already.
+        _ => {}
+    }
 }
 
 pub fn children_of(chat: str) -> Vec<str> needs { sql.Db } fails { std.sys.IoError } { rows<IdRow>(sql"SELECT id FROM tasks WHERE parent = $chat")?.map({ r => r.id.clone() }) }
 
 /// Ends a task for good, with everything under it.
 pub fn cancel_task(chat: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
-    if meta_of(chat)?.state == "cancelled" { return }
-    stop_turn(chat, "cancelled")?
+    if meta_of(chat)?.phase == "cancelled" { return }
+    end_by_hand(chat, .Cancel, "cancelled", "Cancelled.")?
     kill_jobs_of(chat, true)?
     for c in children_of(chat)? { cancel_task(c)? }
     release_worktree(chat)?
@@ -313,20 +308,9 @@ pub fn must_stop(chat: str) -> bool needs { World } fails { std.sys.IoError, std
     let over = over_budget(spent(read_events(chat)?, m.started, now_ms()), m.budget)
     if over.is_empty() { return false }
     append_event(chat, Event { kind: "notice", name: "budget", text: "Paused, because $over. Raise the budget to go on." })?
-    set_task(chat, sql"state = 'paused'")?
+    let _ = advance(chat, .Pause)?
     notify_task(chat, "budget", "Over its budget: ${m.title}", "It is paused, because $over. Raise the budget to go on.")?
     true
-}
-
-// --- State, for the page and for other tasks ---
-
-pub fn state_of(chat: str, m: Meta) -> str needs { sql.Db } {
-    if m.active { return if m.waiting.is_empty() { "running" } else { "waiting" } }
-    if !m.state.is_empty() { return m.state.clone() }
-    if !m.queued.is_empty() { return "queued" }
-    // About to start: woken for a reason that is still there.
-    if m.wake == 2 || (m.wake == 1 && !(read_inbox(chat) ?? []).is_empty()) { return "running" }
-    if m.outcome.is_empty() { "new" } else { m.outcome.clone() }
 }
 
 /// The user's own words that stand behind a task: its messages, and those of the tasks above it.
@@ -366,13 +350,13 @@ fn is_under(chat: str, top: str) -> bool needs { World } {
     false
 }
 
-fn describe(chat: str, m: Meta) -> str needs { World } { "$chat  ${state_of(chat, m)}  ${m.title}${if m.project.is_empty() { "" } else { "  [${m.project}]" }}" }
+fn describe(chat: str, m: Meta) -> str needs { World } { "$chat  ${state_of(m)}  ${m.title}${if m.project.is_empty() { "" } else { "  [${m.project}]" }}" }
 
 /// Fails if a task may not have another subtask now.
 pub fn room_below(chat: str) needs { World } fails { Fault, std.sys.IoError } {
     if depth_of(chat) + 1 >= DEEPEST { fail Fault { message: "subtasks can't go deeper than $DEEPEST levels; do this part yourself" } }
     let live: u64 = 0
-    for c in tasks_where(sql"parent = $chat")? { if one_of(state_of(c.0, c.1), ["running", "waiting", "queued"]) { live += 1 } }
+    for c in tasks_where(sql"parent = $chat")? { if one_of(state_of(c.1), ["running", "waiting", "queued"]) { live += 1 } }
     if live >= 12 { fail Fault { message: "12 subtasks are at work already; wait for some of them" } }
 }
 
@@ -401,7 +385,7 @@ pub fn task_wait(chat: str, id: str, timeout_s: u64) -> str needs { World } fail
     let end = now_ms() + std.num.clamp(timeout_s, 1, 86400) * 1000
     while now_ms() < end {
         let m = meta_of(id)?
-        let state = state_of(id, m)
+        let state = state_of(m)
         if !one_of(state, ["running", "waiting", "queued"]) {
             // Its report is here now, so it needn't come as a message as well.
             for x in read_inbox(chat)? { if x.1.from == "task:$id" { drop_message(x.0)? } }

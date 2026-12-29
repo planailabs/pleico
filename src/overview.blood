@@ -10,7 +10,7 @@ pub fn list_chats() -> str needs { World } fails { std.sys.IoError } {
     let all = tasks_where(sql"1 = 1")?.map({ t =>
         let m = t.1
         let u = used.get(t.0) ?? UsedRow { task: "", tokens: 0, cost: 0.0, last: m.created }
-        "{\"id\":${js(t.0)},\"title\":${js(m.title)},\"workspace\":${js(m.workspace)},\"profile\":${js(m.profile)},\"kind\":${js(m.kind)},\"project\":${js(m.project)},\"parent\":${js(m.parent)},\"origin\":${js(m.origin)},\"state\":${js(state_of(t.0, m))},\"waiting\":${js(m.waiting)},\"why\":${js(m.queued)},\"created\":${m.created},\"last\":${u.last},\"tokens\":${u.tokens},\"cost\":${u.cost}}"
+        "{\"id\":${js(t.0)},\"title\":${js(m.title)},\"workspace\":${js(m.workspace)},\"profile\":${js(m.profile)},\"kind\":${js(m.kind)},\"project\":${js(m.project)},\"parent\":${js(m.parent)},\"origin\":${js(m.origin)},\"state\":${js(state_of(m))},\"waiting\":${js(m.waiting)},\"why\":${js(m.queued)},\"created\":${m.created},\"last\":${u.last},\"tokens\":${u.tokens},\"cost\":${u.cost}}"
     })
     "[${std.text.join(all, ",")}]"
 }
@@ -24,7 +24,7 @@ pub fn inbox_json() -> str needs { World } fails { Fault, std.sys.IoError } {
     let services = rows<Daemon>(sql"SELECT * FROM services WHERE enabled = 1 AND (status = 'approval' OR failures >= $REPAIR_AFTER) ORDER BY project, name")?.map({ d => "{\"digest\":${js(daemon_digest(d))},\"service\":${std.json.encode(d)}}" })
     let news = rows<News>(sql"SELECT id, kind, title, body, task, at FROM notifications WHERE seen = 0 ORDER BY id DESC LIMIT 100")?
     let sweep = number_of(sql"SELECT count(*) AS value FROM sweep_items WHERE decided = ''")?
-    let tasks = number_of(sql"SELECT count(*) AS value FROM tasks WHERE (active = 1 AND waiting <> '') OR (active = 0 AND wake = 0 AND state = '' AND outcome = 'failed' AND parent IS NULL)")?
+    let tasks = number_of(sql"SELECT count(*) AS value FROM tasks WHERE phase = 'waiting' OR (phase = 'failed' AND parent IS NULL)")?
     let count = tasks + sweep + triggers.len().to_i64() + services.len().to_i64()
     "{\"count\":$count,\"sweep\":$sweep,\"triggers\":[${std.text.join(triggers, ",")}],\"services\":[${std.text.join(services, ",")}],\"news\":${std.json.encode(news)}}"
 }
@@ -75,5 +75,5 @@ pub fn search_all(w: Wanted) -> str needs { World } fails { Fault, std.sys.IoErr
 
 fn found_in(task: str, count: u64, hits: Vec<FoundLine>) -> str needs { sql.Db } fails { Fault, std.sys.IoError } {
     let m = meta_of(task)?
-    "{\"id\":${js(task)},\"title\":${js(m.title)},\"project\":${js(m.project)},\"state\":${js(state_of(task, m))},\"count\":$count,\"hits\":${std.json.encode(hits)}}"
+    "{\"id\":${js(task)},\"title\":${js(m.title)},\"project\":${js(m.project)},\"state\":${js(state_of(m))},\"count\":$count,\"hits\":${std.json.encode(hits)}}"
 }

@@ -27,6 +27,7 @@ nix flake check    # the browser tests as well; run it before you deploy a chang
 
 What is easiest to break:
 
+- What a task is doing changes only through `advance` in `src/lifecycle.blood`. A new case gets a move or a step there, and a row in its test.
 - Requests to a model only grow at the end.
 - Text that isn't the user's never gets an empty sender.
 - Command output goes through `mask` before a model, the log or the page gets it.

@@ -12,7 +12,8 @@ pub struct Reply {
     calls: Vec<Call>,
     usage: Usage,
     /// Set when the reply ended early, in words for the user.
-    cut_short: str = "",
+    /// Why the reply is not whole, if it isn't; `full` if that is because the context window is.
+    cut_short: str = "", full: bool = false,
 }
 
 /// What to ask for besides the conversation.
@@ -85,12 +86,30 @@ pub fn stream_open(move req: http.ClientRequest) -> http.HttpStream from {} need
     http.HttpStream.open(req.with_timeout(timeout), config) catch { e => fail Fault { message: e.describe(), retry: true, fallback: true } }
 }
 
+/// Whether an error says that the conversation is too long. The providers have no common code for it.
+pub fn says_too_long(status: u16, text: str) -> bool {
+    if status == 413 { return true }
+    let t = std.text.lower(text)
+    for said in ["prompt is too long", "context_length_exceeded", "maximum context length", "context window", "exceed_context_size", "exceeds the available context size", "request_too_large"] { if t.contains(said) { return true } }
+    false
+}
+
+/// Whether waiting helps: not if the money or a cap that somebody has set is used up.
+pub fn says_limit(status: u16, text: str) -> bool { (status == 429 || status == 503 || status == 529) && !text.contains("insufficient_quota") && !text.contains("enforced_spend_limit_reached") }
+
 /// Fails with the server's own words unless the status is 2xx.
 pub fn expect_ok(mut s: http.HttpStream) needs { World } fails { Fault } {
     if s.is_ok() { return }
     let status = s.status()
     let body = s.read_all_text() ?? ""
-    fail Fault { message: "HTTP $status: ${clip(body, 2000)}", retry: status == 429 || status == 408 || status >= 500, fallback: !(status == 400 || status == 413 || status == 422) }
+    let full = (status == 400 || status == 413) && says_too_long(status, body)
+    let limit = says_limit(status, body)
+    // Seconds; the form with a date is left to our own guess.
+    let wait = std.num.parse_u64((s.header("retry-after") ?? "").trim()) ?? 0
+    fail Fault {
+        message: "HTTP $status: ${clip(body, 2000)}", retry: if status == 429 { limit } else { status == 408 || status >= 500 }, fallback: !(status == 400 || status == 413 || status == 422),
+        limit, until: if wait > 0 { now_ms() + wait * 1000 } else { 0 }, full,
+    }
 }
 
 pub fn next_event(mut s: http.HttpStream, mut p: http.SseParser) -> Option<http.SseEvent> needs { World } fails { Fault } {
@@ -155,7 +174,8 @@ pub fn AnthropicStream.feed(mut a: AnthropicStream, data: str) -> str fails { st
         }
         "error" => {
             let e = c.field("error")?
-            fail Fault { message: "${e.str_or("type", "error")?}: ${e.str_or("message", "")?}", retry: true }
+            let type = e.str_or("type", "error")?
+            fail Fault { message: "$type: ${e.str_or("message", "")?}", retry: true, fallback: true, limit: one_of(type, ["overloaded_error", "rate_limit_error"]) }
         }
         _ => "",
     }
@@ -174,7 +194,8 @@ pub fn AnthropicStream.finish(a: AnthropicStream) -> Reply fails { std.json.Bad,
                 text.push(b.text)
                 raw.push(patch(b.start, "text", js(b.text))?)
             }
-            "thinking" => raw.push(patch(patch(b.start, "thinking", js(b.text))?, "signature", js(b.signature))?),
+            // A thought that was cut off has no signature, and would be refused.
+            "thinking" => if !b.signature.is_empty() { raw.push(patch(patch(b.start, "thinking", js(b.text))?, "signature", js(b.signature))?) },
             "tool_use" => {
                 // Streamed input isn't checked by the API. Broken input must not run: `input` stays
                 // empty, and the turn answers the call with an error.
@@ -191,10 +212,10 @@ pub fn AnthropicStream.finish(a: AnthropicStream) -> Reply fails { std.json.Bad,
     if a.stop == "refusal" { fail Fault { message: "the model declined this request" } }
     let cut_short = match a.stop {
         "max_tokens" => "The reply hit the output limit.",
-        "model_context_window_exceeded" => "The context window is full. Compact the chat and try again.",
+        "model_context_window_exceeded" => "The context window is full.",
         _ => "",
     }
-    Reply { text, thinking: a.thought.trim().clone(), raw: "[${std.text.join(raw, ",")}]", calls, usage: a.usage, cut_short }
+    Reply { text, thinking: a.thought.trim().clone(), raw: "[${std.text.join(raw, ",")}]", calls, usage: a.usage, cut_short, full: a.stop == "model_context_window_exceeded" }
 }
 
 /// The `messages` array. Tool results in a row share one user message.
@@ -315,7 +336,9 @@ pub fn OpenAIStream.feed(mut o: OpenAIStream, data: str) -> str fails { std.json
             } }
             o.done = true
             if r.str_or("status", "")? == "incomplete" {
-                o.cut_short = "The reply was cut short by the provider."
+                let why = if r.opt_field("incomplete_details")? is .Some(d) { d.str_or("reason", "")? } else { "" }
+                if why == "content_filter" { fail Fault { message: "the provider's filter cut the reply short" } }
+                o.cut_short = "The reply hit the output limit."
                 // A call in an unfinished reply may be missing arguments.
                 for call in mut o.calls { call.input = "" }
             }
@@ -323,7 +346,9 @@ pub fn OpenAIStream.feed(mut o: OpenAIStream, data: str) -> str fails { std.json
         }
         "response.failed" => {
             let e = c.field("response")?.field("error")?
-            fail Fault { message: "${e.str_or("code", "error")?}: ${e.str_or("message", "")?}", retry: true }
+            let code = e.str_or("code", "error")?
+            let full = code == "context_length_exceeded"
+            fail Fault { message: "$code: ${e.str_or("message", "")?}", retry: !full && code != "insufficient_quota", fallback: !full, limit: one_of(code, ["rate_limit_exceeded", "server_is_overloaded"]), full }
         }
         "error" => fail Fault { message: c.str_or("message", "the stream reported an error")?, retry: true },
         _ => "",
@@ -378,8 +403,8 @@ fn openai_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs { 
     if !ask.live { return openai_try(ctx, ask, at, key, false)? }
     openai_try(ctx, ask, at, key, true) catch {
         // Only verified organizations get summaries, and not every model has them. The work can go on without.
-        Fault { message, retry, fallback } => {
-            if retry || !std.text.lower(message).contains("summar") { fail Fault { message, retry, fallback } }
+        Fault { message, retry, fallback, limit, until, full } => {
+            if retry || !std.text.lower(message).contains("summar") { fail Fault { message, retry, fallback, limit, until, full } }
             openai_try(ctx, ask, at, key, false)?
         }
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
@@ -516,11 +541,8 @@ pub fn ChatStream.finish_reply(s: ChatStream) -> Reply fails { std.json.Bad, Fau
     if !raw_calls.is_empty() { raw.push(",\"tool_calls\":[${std.text.join(raw_calls, ",")}]") }
     raw.push("}]")
     if s.text.is_empty() && calls.is_empty() { raw = "[]" }
-    let cut_short = match s.finish {
-        "length" => "The reply hit the output limit.",
-        "content_filter" => "The provider's filter cut the reply short.",
-        _ => "",
-    }
+    if s.finish == "content_filter" { fail Fault { message: "the provider's filter cut the reply short" } }
+    let cut_short = if s.finish == "length" { "The reply hit the output limit." } else { "" }
     Reply { text: s.text.clone(), thinking: s.thinking.trim().clone(), raw, calls, usage: s.usage, cut_short }
 }
 
@@ -602,10 +624,12 @@ pub fn step(raw: Context, ask: Ask) -> Reply needs { World } fails { Fault, std.
                 _ => anthropic_step(ctx, ask, at, key)?,
             }
         } catch {
-            Fault { message, retry, fallback } => {
-                if !retry || attempt >= 4 { fail Fault { message, fallback } }
+            Fault { message, retry, fallback, limit, until, full } => {
+                let pause: u64 = if until > 0 { until - std.num.min(until, now_ms()) } else if attempt < 4 { [2000u64, 4000, 8000, 16000][attempt] } else { 0 }
+                // A longer wait is not for a process that holds a place in the queue.
+                if !retry || attempt >= 4 || pause > 60000 { fail Fault { message, fallback, limit, until, full } }
                 std.sys.Stdio.eprintln("retrying after: $message")
-                std.sys.Clock.sleep(std.time.millis([2000i64, 4000, 8000, 16000][attempt]))
+                std.sys.Clock.sleep(std.time.millis(pause.to_i64()))
                 continue(attempt + 1)
             }
             std.json.Bad { .. } => fail Fault { message: "the provider sent JSON this app can't read", fallback: true },

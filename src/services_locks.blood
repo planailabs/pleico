@@ -186,8 +186,6 @@ pub fn locks_wait(chat: str) -> str needs { World } fails { std.sys.IoError } {
     let holder = top_task(chat)?
     if take_locks(holder, wanted)? {
         stop_waiting(chat)?
-        // How its last turn ended no longer counts, or the locks would be freed before this one begins.
-        set_task(chat, sql"outcome = ''")?
         return ""
     }
     start_waiting(chat, holder, wanted)?
@@ -310,7 +308,7 @@ pub fn lock_list(project: str) -> str needs { World } fails { std.sys.IoError } 
 
 /// Whether nothing in a tree of tasks is at work, about to start, or paused.
 fn tree_over(top: str) -> bool needs { World } fails { std.sys.IoError } {
-    for t in rows<TreeTask>(sql"WITH RECURSIVE tree (id) AS (SELECT $top UNION SELECT t.id FROM tasks t JOIN tree ON t.parent = tree.id) SELECT t.id, (t.state <> 'cancelled' AND (t.active = 1 OR t.wake > 0 OR t.state = 'paused' OR t.outcome = '')) AS live FROM tasks t JOIN tree ON t.id = tree.id")? {
+    for t in rows<TreeTask>(sql"WITH RECURSIVE tree (id) AS (SELECT $top UNION SELECT t.id FROM tasks t JOIN tree ON t.parent = tree.id) SELECT t.id, t.phase NOT IN ('done', 'failed', 'stopped', 'cancelled') AS live FROM tasks t JOIN tree ON t.id = tree.id")? {
         if t.live || is_running(t.id) { return false }
     }
     true
@@ -318,7 +316,7 @@ fn tree_over(top: str) -> bool needs { World } fails { std.sys.IoError } {
 
 /// Frees the locks of trees that are over, and forgets waits whose task was stopped.
 pub fn tidy_locks() needs { World } fails { std.sys.IoError } {
-    let _ = change(sql"DELETE FROM lock_waits WHERE task IN (SELECT id FROM tasks WHERE active = 0 AND (wake = 0 OR state <> ''))")?
+    let _ = change(sql"DELETE FROM lock_waits WHERE task IN (SELECT id FROM tasks WHERE NOT ${at_work()})")?
     for h in rows<IdRow>(sql"SELECT DISTINCT holder AS id FROM locks")? { if tree_over(h.id)? { let _ = change(sql"DELETE FROM locks WHERE holder = ${h.id}")? } }
     // A run whose process died is ended by `collect_runs`.
     let _ = change(sql"DELETE FROM run_locks WHERE holder NOT IN (SELECT id FROM automation_runs WHERE ended = 0 AND started > 0)")?

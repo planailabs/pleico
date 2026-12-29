@@ -78,7 +78,7 @@ pub fn sweep_now() -> str needs { World } fails { Fault, std.sys.IoError, std.Ma
 fn old_tasks(days: u64) -> Vec<(str, Meta)> needs { World } fails { std.sys.IoError } {
     let age = days * 86400000
     let before = if now_ms() > age { now_ms() - age } else { 0 }
-    let found = tasks_where(sql"parent IS NULL AND origin <> $SWEEPER AND created < $before AND CASE active WHEN 1 THEN waiting <> '' ELSE state = 'paused' OR wake > 0 OR outcome IN ('failed', 'stopped') OR branch <> '' END AND coalesce((SELECT at FROM events WHERE task = tasks.id ORDER BY id DESC LIMIT 1), 0) < $before AND NOT EXISTS (SELECT 1 FROM messages WHERE task = tasks.id AND at >= $before)")?
+    let found = tasks_where(sql"parent IS NULL AND origin <> $SWEEPER AND created < $before AND phase <> 'running' AND (phase IN ('waiting', 'paused', 'queued', 'starting', 'failed', 'stopped') OR branch <> '') AND coalesce((SELECT at FROM events WHERE task = tasks.id ORDER BY id DESC LIMIT 1), 0) < $before AND NOT EXISTS (SELECT 1 FROM messages WHERE task = tasks.id AND at >= $before)")?
     let out: Vec<(str, Meta)> = []
     for i in 0..std.num.min(found.len(), MAX_OLD) { out.push(found[found.len() - 1 - i].clone()) }
     out
@@ -94,7 +94,7 @@ fn days_ago(at: u64) -> str needs { std.sys.Clock } { "${(now_ms() - std.num.min
 
 fn start_sweep() -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     let s = read_sweeper()?
-    for t in tasks_where(sql"origin = $SWEEPER")? { if one_of(state_of(t.0, t.1), ["running", "waiting", "queued"]) { fail Fault { message: "a sweep is going on already" } } }
+    for t in tasks_where(sql"origin = $SWEEPER")? { if one_of(state_of(t.1), ["running", "waiting", "queued"]) { fail Fault { message: "a sweep is going on already" } } }
     let old = old_tasks(s.older_than_days)?
     if old.is_empty() { fail Fault { message: "there was nothing to sweep: no unfinished task is older than ${s.older_than_days} days" } }
     let list = ""
@@ -104,7 +104,7 @@ fn start_sweep() -> str needs { World } fails { Fault, std.sys.IoError, std.Malf
         let m = t.1
         ids.push(t.0.clone())
         projects.push(m.project.clone())
-        let state = state_of(t.0, m)
+        let state = state_of(m)
         list.push("- ${t.0} \"${m.title}\"${if m.project.is_empty() { "" } else { " in ${m.project}" }}, started ${days_ago(m.created)}: $state${if m.waiting.is_empty() { "" } else { " for ${m.waiting}" }}${if m.branch.is_empty() { "" } else { ", and it still has a worktree on ${m.branch}" }}\n")
         if open_question(t.0)? is .Some(q) { list.push("  its question: ${clip(q.text, 300)}\n") }
         let first = text_of(sql"SELECT text AS value FROM events WHERE task = ${t.0} AND kind = 'user' ORDER BY id LIMIT 1")? ?? ""
@@ -116,7 +116,7 @@ fn start_sweep() -> str needs { World } fails { Fault, std.sys.IoError, std.Malf
     for t in tasks_where(sql"parent IS NULL AND origin <> $SWEEPER AND created >= ${old[0].1.created}")? {
         if ids.contains(t.0) || !projects.contains(t.1.project) || shown == 60 { continue }
         shown += 1
-        newer.push("- ${t.0} \"${t.1.title}\"${if t.1.project.is_empty() { "" } else { " in ${t.1.project}" }}, started ${days_ago(t.1.created)}: ${state_of(t.0, t.1)}\n")
+        newer.push("- ${t.0} \"${t.1.title}\"${if t.1.project.is_empty() { "" } else { " in ${t.1.project}" }}, started ${days_ago(t.1.created)}: ${state_of(t.1)}\n")
     }
     let dir = std.path.join(data_dir(), SWEEPER)
     std.sys.Fs.make_dir_all(dir)?
@@ -150,7 +150,7 @@ pub fn sweep_tools(m: Meta, tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
 
 fn sweep_read(id: str, pattern: str) -> str needs { World } fails { Fault, std.sys.IoError } {
     let m = meta_of(id)?
-    let out = "\"${m.title}\", ${state_of(id, m)}, in ${m.workspace}\n"
+    let out = "\"${m.title}\", ${state_of(m)}, in ${m.workspace}\n"
     if !m.branch.is_empty() {
         let how = try {
             let s = standing(m.workspace, m.base)?
@@ -175,7 +175,7 @@ fn sweep_read(id: str, pattern: str) -> str needs { World } fails { Fault, std.s
 /// Fails if something can't be done with a task as it is now.
 fn check_proposed(p: Proposed) needs { World } fails { Fault, std.sys.IoError } {
     let m = meta_of(p.task)?
-    let state = state_of(p.task, m)
+    let state = state_of(m)
     let name = "\"${m.title}\" (${p.task})"
     if state == "running" { fail Fault { message: "$name is at work again" } }
     if state == "cancelled" && p.action != "drop_worktree" { fail Fault { message: "$name was cancelled" } }
@@ -248,7 +248,7 @@ pub fn sweeper_json() -> str needs { World } fails { Fault, std.sys.IoError } {
     let items: Vec<str> = []
     for i in rows<ItemRow>(sql"SELECT id, sweep, task, action, message, why FROM sweep_items WHERE decided = '' ORDER BY id")? {
         let m = meta_of(i.task)?
-        items.push("{\"id\":${i.id},\"sweep\":${js(i.sweep)},\"task\":${js(i.task)},\"title\":${js(m.title)},\"project\":${js(m.project)},\"state\":${js(state_of(i.task, m))},\"action\":${js(i.action)},\"message\":${js(i.message)},\"why\":${js(i.why)}}")
+        items.push("{\"id\":${i.id},\"sweep\":${js(i.sweep)},\"task\":${js(i.task)},\"title\":${js(m.title)},\"project\":${js(m.project)},\"state\":${js(state_of(m))},\"action\":${js(i.action)},\"message\":${js(i.message)},\"why\":${js(i.why)}}")
     }
     let last = get_setting("sweeper_last")?
     let next = get_setting("sweeper_next")?

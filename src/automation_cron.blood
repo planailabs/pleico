@@ -77,7 +77,7 @@ fn cron_def(c: CronRow) -> CronDef fails { Fault } { std.json.decode<CronDef>(c.
 
 /// The tasks something started that aren't over yet, the newest first. A paused one will go on.
 fn still_going(origin: str) -> Vec<str> needs { sql.Db } fails { std.sys.IoError } {
-    rows<IdRow>(sql"SELECT id FROM tasks WHERE origin = $origin AND state <> 'cancelled' AND (active = 1 OR wake > 0 OR state = 'paused') ORDER BY created DESC, id DESC")?.map({ r => r.id.clone() })
+    rows<IdRow>(sql"SELECT id FROM tasks WHERE origin = $origin AND ${unfinished()} ORDER BY created DESC, id DESC")?.map({ r => r.id.clone() })
 }
 
 /// Makes a task from messages that keep their senders: only what the user wrote may count as the
@@ -91,7 +91,7 @@ fn start_from(move ask: NewTask, origin: str, messages: Vec<Message>) -> str nee
     for s in ask.skills { all.push(Message { text: load_skill(m.workspace, read_project(m.project)?, s)?, from: "pleico" }) }
     for x in messages { all.push(Message { text: x.text.clone(), from: x.from.clone() }) }
     for x in all { queue_message(id, x.text, x.from)? }
-    if refused.is_empty() { wake(id)? } else { refuse_task(id, refused)? }
+    if refused.is_empty() { let _ = advance(id, .Message { by_user: false })? } else { refuse_task(id, refused)? }
     id
 }
 

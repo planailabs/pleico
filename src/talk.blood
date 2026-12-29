@@ -8,11 +8,11 @@ namespace pleico
 
 /// Waits until the user has decided something. Meanwhile the task counts as waiting.
 pub fn wait_for_user(chat: str, id: str, what: str) -> str needs { World } fails { std.sys.IoError } {
-    set_task(chat, sql"waiting = $what")?
+    let _ = advance(chat, .Ask { what: what.clone() })?
     notify_waiting(chat, id, what)?
     while true {
         if text_of(sql"SELECT answer AS value FROM decisions WHERE id = $id AND task = $chat")? is .Some(answer) {
-            set_task(chat, sql"waiting = ''")?
+            let _ = advance(chat, .Answered)?
             return answer
         }
         std.sys.Clock.sleep(std.time.millis(250))

@@ -37,7 +37,7 @@ fn events_since(chat: str, after: i64) -> str needs { World } fails { std.sys.Io
     }
     let live = if running { mask_texts(hidden, text_of(sql"SELECT live AS value FROM tasks WHERE id = $chat")? ?? "") } else { "" }
     let thinking = if running { mask_texts(hidden, text_of(sql"SELECT live_thinking AS value FROM tasks WHERE id = $chat")? ?? "") } else { "" }
-    let task = "{\"state\":${js(state_of(chat, m))},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"branch\":${js(m.branch)},\"base\":${js(m.base)},\"workspace\":${js(m.workspace)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
+    let task = "{\"state\":${js(state_of(m))},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"branch\":${js(m.branch)},\"base\":${js(m.base)},\"workspace\":${js(m.workspace)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
     "{\"running\":$running,\"task\":$task,\"next\":$next,\"live\":${js(live)},\"thinking\":${js(thinking)},\"events\":[${std.text.join(events, ",")}]}"
 }
 
@@ -297,7 +297,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
             json_response(202, "{}")
         }
         7 => {
-            stop_turn(chat, "paused")?
+            stop_task(chat)?
             json_response(200, "{}")
         }
         8 => {
@@ -370,7 +370,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         29 => json_response(200, search_all(body<Wanted>(req)?)?),
         40 => {
             // Running calls finish; the turn looks before its next step.
-            set_task(chat, sql"state = 'paused'")?
+            pause_task(chat)?
             json_response(200, "{}")
         }
         41 => {

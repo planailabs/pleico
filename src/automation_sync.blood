@@ -150,7 +150,7 @@ fn set_sync(s: Sync, status: str, message: str, fixer: str) needs { World } fail
     let _ = change(sql"UPDATE syncs SET status = $status, message = ${clip(message, 3000)}, fixer = $fixer, last_run = ${now_ms()}, last_ok = CASE $status WHEN 'ok' THEN ${now_ms()} ELSE last_ok END WHERE project = ${s.project} AND place = ${s.place}")?
 }
 
-fn is_over(task: str) -> bool needs { sql.Db } fails { std.sys.IoError } { number_of(sql"SELECT count(*) AS value FROM tasks WHERE id = $task AND state <> 'cancelled' AND (active = 1 OR wake > 0 OR state = 'paused')")? == 0 }
+fn is_over(task: str) -> bool needs { sql.Db } fails { std.sys.IoError } { number_of(sql"SELECT count(*) AS value FROM tasks WHERE id = $task AND ${unfinished()}")? == 0 }
 
 /// `pleico automation ID` for a sync.
 fn run_sync(r: AutomationRun) needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
@@ -158,7 +158,7 @@ fn run_sync(r: AutomationRun) needs { World } fails { Fault, std.sys.IoError, st
     let s = find_sync(r.project, r.name)?
     let dir = sync_folder(project, s.place)?
     let file = apply_sync_file(mut s, dir)
-    let at_work = number_of(sql"SELECT count(*) AS value FROM tasks WHERE workspace = $dir AND parent IS NULL AND state <> 'cancelled' AND (active = 1 OR wake > 0 OR state = 'paused')")?
+    let at_work = number_of(sql"SELECT count(*) AS value FROM tasks WHERE workspace = $dir AND parent IS NULL AND ${unfinished()}")?
     if at_work > 0 {
         set_sync(s, "skipped", "$at_work tasks work there or are paused; the next round tries again.", "")?
         return end_run(r, "", "skipped")?

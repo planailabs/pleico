@@ -133,6 +133,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.see("Read: Memory of this project");
       await page.click("Always allow this");
       await page.see("Finished.");
+      await page.until("the whole reply", `!!document.querySelector("#log .assistant") && !document.querySelector("#log [aria-live]")`);
       await page.until("its thinking", `document.querySelector(".thoughts:not([open]) .md")?.textContent.trim() === "I <b>wonder</b>"`);
       // Markdown becomes elements; markup, odd links and pictures stay text.
       assert.deepEqual(await page.js(`((a) => [a.querySelectorAll("li").length, a.querySelector("strong").textContent, [...a.querySelectorAll("a")].map((x) => [x.href, x.rel]), a.querySelector("pre code").textContent, a.querySelectorAll("img, i").length])(document.querySelector("#log .assistant"))`),

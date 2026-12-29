@@ -84,7 +84,7 @@ Under **Settings** you define providers (Anthropic, OpenAI, a Claude subscriptio
 
 - **Default:** "Set as default" at a provider or profile in the settings, or in a project's settings for that project alone.
 - **Thinking** is shown folded above each answer, as far as the provider gives it out, and goes back to the same model as it wants it.
-- **Fallback:** when a profile's provider fails or is out of credit, another profile takes over for the rest of the turn. A request the provider rejects as wrong is not sent elsewhere.
+- **Fallback:** when a profile's provider fails or is out of credit, another profile takes over for the rest of the turn. A request the provider rejects as wrong is not sent elsewhere. When a limit on use is reached and there is no fallback, the task waits in the queue until the limit ends and goes on by itself; "Start now" tries at once.
 - **Escalation:** a chat moves to a stronger profile for good, when the model asks for it or after a number of failed tool calls in a row.
 - **Roles:** the approver and compaction can have profiles of their own.
 - **Kinds of work** give a chat instructions, a profile and a limited set of tools. `explore`, `review`, `code` and `research` are there from the start. The limit is on tools: a kind that has the shell can still change files with it.

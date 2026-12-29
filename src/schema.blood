@@ -273,6 +273,22 @@ CREATE VIEW lock_holders AS
     UNION ALL SELECT project, name, holder, shared, since, title, 0 FROM run_locks;
 "#
 
+const PHASES: str = r#"
+-- When a task that waits for a provider's limit goes on, and how often in a row it has waited.
+ALTER TABLE tasks ADD COLUMN held_until INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN holds INTEGER NOT NULL DEFAULT 0;
+-- The one definition of what a task is doing. See lifecycle.blood.
+ALTER TABLE tasks ADD COLUMN phase TEXT GENERATED ALWAYS AS (CASE
+    WHEN active = 1 AND waiting <> '' THEN 'waiting'
+    WHEN active = 1 THEN 'running'
+    WHEN state <> '' THEN state
+    WHEN wake > 0 AND queued <> '' THEN 'queued'
+    WHEN wake > 0 THEN 'starting'
+    WHEN outcome = '' THEN 'new'
+    ELSE outcome END) VIRTUAL;
+CREATE INDEX tasks_phase ON tasks (phase);
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -287,6 +303,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 10, name: "instructions", up: INSTRUCTIONS },
         sql.Migration { version: 11, name: "mcp offer", up: MCP_OFFER },
         sql.Migration { version: 12, name: "locking", up: LOCKING },
+        sql.Migration { version: 13, name: "phases", up: PHASES },
     ]
     let _ = sql.migrate(all.view_of()) catch {
         sql.Error.MigrationMismatch { version } => fail std.sys.IoError { kind: .Invalid, path: "pleico.db: migration $version is not the one that was applied" },

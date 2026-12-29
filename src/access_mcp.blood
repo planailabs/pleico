@@ -65,7 +65,7 @@ pub fn open_requests(id: str) -> Vec<OpenRequest> needs { sql.Db } fails { std.s
     found.map({ r => OpenRequest { id: r.ref.clone(), kind: if r.kind == "question" { "question" } else if r.kind == "merge_request" { "merge" } else { "approval" }, name: r.name.clone(), text: r.text.clone(), input: clip(r.input, 60000) } })
 }
 
-fn task_line(id: str, m: Meta) -> TaskLine needs { sql.Db } { TaskLine { id: id.clone(), title: m.title.clone(), state: state_of(id, m), project: m.project.clone(), parent: m.parent.clone(), origin: m.origin.clone(), created: m.created } }
+fn task_line(id: str, m: Meta) -> TaskLine needs { sql.Db } { TaskLine { id: id.clone(), title: m.title.clone(), state: state_of(m), project: m.project.clone(), parent: m.parent.clone(), origin: m.origin.clone(), created: m.created } }
 
 /// Everything under a task.
 fn subtasks_of(id: str) -> Vec<TaskLine> needs { sql.Db } fails { std.sys.IoError } {
@@ -81,14 +81,14 @@ pub fn view_task(id: str) -> TaskView needs { World } fails { std.sys.IoError, F
         r.input = mask_texts(hidden, r.input)
     }
     TaskView {
-        id: id.clone(), title: m.title.clone(), state: state_of(id, m), project: m.project.clone(), workspace: m.workspace.clone(), profile: m.profile.clone(), kind: m.kind.clone(), origin: m.origin.clone(), parent: m.parent.clone(),
+        id: id.clone(), title: m.title.clone(), state: state_of(m), project: m.project.clone(), workspace: m.workspace.clone(), profile: m.profile.clone(), kind: m.kind.clone(), origin: m.origin.clone(), parent: m.parent.clone(),
         why: m.queued.clone(), requests, subtasks: subtasks_of(id)?, budget: m.budget, used: spent(read_events(id)?, m.started, now_ms()), report: mask_texts(hidden, m.report),
     }
 }
 
 /// Whether there is nothing to wait for: the task has ended, or somebody has to decide something.
 pub fn is_settled(id: str) -> bool needs { World } fails { std.sys.IoError, Fault } {
-    let state = state_of(id, meta_of(id)?)
+    let state = state_of(meta_of(id)?)
     // A decision was made and the task is about to go on.
     if state == "waiting" { return !open_requests(id)?.is_empty() }
     if !one_of(state, ["running", "queued"]) { return true }
@@ -195,7 +195,7 @@ fn run_mcp_tool(from: http.Request, token: str, name: str, input: str, may_wait:
             "{\"decided\":${js(a.decision)}}"
         }
         "task_stop" => {
-            stop_turn(known_task(mcp_args<McpTaskArgs>(input)?.task)?, "paused")?
+            stop_task(known_task(mcp_args<McpTaskArgs>(input)?.task)?)?
             "{\"stopped\":true}"
         }
         "task_resume" => {

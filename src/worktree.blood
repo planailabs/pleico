@@ -116,7 +116,7 @@ pub fn worktree_start(chat: str, project: Project, branch: str) -> str needs { W
 /// Fails if another task needs this one's worktree: a subtask at work in it, or one whose own
 /// worktree goes back into it.
 fn nobody_inside(chat: str, m: Meta) needs { World } fails { std.sys.IoError, Fault } {
-    for t in tasks_where(sql"id <> $chat AND ((workspace = ${m.workspace} AND (active = 1 OR wake > 0)) OR (home = ${m.workspace} AND state <> 'cancelled'))")? {
+    for t in tasks_where(sql"id <> $chat AND ((workspace = ${m.workspace} AND ${at_work()}) OR (home = ${m.workspace} AND phase <> 'cancelled'))")? {
         let why = if t.1.home == m.workspace { "has a worktree of its own that goes back into this one; it has to merge or drop that first" } else { "is still at work in this worktree; wait for it or cancel it" }
         fail Fault { message: "task \"${t.1.title}\" (${t.0}) $why" }
     }
@@ -271,7 +271,7 @@ fn review_merge(chat: str, m: Meta, message: str) -> Decision needs { World } fa
     append_event(chat, Event { kind: "notice", text: "A reviewer looks at the change." })?
     while true {
         let r = meta_of(id)?
-        let state = state_of(id, r)
+        let state = state_of(r)
         // Subtasks only ever queue for the project's budget, and that may take until tomorrow.
         if state == "queued" { cancel_task(id)? }
         if !one_of(state, ["running", "waiting"]) {
@@ -295,7 +295,7 @@ fn verdict_of(report: str) -> Decision {
 
 /// Ends the reviews a task was waiting for when its turn was stopped or died.
 pub fn cancel_reviews(chat: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
-    for t in tasks_where(sql"parent = $chat AND origin = 'review' AND state = '' AND outcome = ''")? { cancel_task(t.0)? }
+    for t in tasks_where(sql"parent = $chat AND origin = 'review' AND ${at_work()}")? { cancel_task(t.0)? }
 }
 
 /// Removes a task's worktree and branch and takes it back to where it came from. Whether anything is
@@ -442,7 +442,7 @@ pub fn add_worktree(project: Project, move w: Worktree) needs { World } fails { 
 
 /// The title of a task that is at work in a persistent worktree, or paused in it; empty if none is.
 fn who_is_in(w: Worktree) -> str needs { sql.Db } fails { std.sys.IoError } {
-    text_of(sql"SELECT title AS value FROM tasks WHERE ((project = ${w.project} AND worktree = ${w.name}) OR workspace = ${w.path}) AND (active = 1 OR wake > 0 OR state = 'paused') LIMIT 1")? ?? ""
+    text_of(sql"SELECT title AS value FROM tasks WHERE ((project = ${w.project} AND worktree = ${w.name}) OR workspace = ${w.path}) AND ${unfinished()} ORDER BY ${in_turn()} DESC, created LIMIT 1")? ?? ""
 }
 
 /// Fails if a worktree can't be merged as it is.
@@ -536,7 +536,7 @@ pub fn worktree_taken(m: Meta, chat: str) -> bool needs { sql.Db } fails { std.s
     if m.worktree.is_empty() || !m.parent.is_empty() { return false }
     let w = row<Worktree>(sql"SELECT * FROM worktrees WHERE project = ${m.project} AND name = ${m.worktree}")? ?? return false
     // A paused task's changes are still lying there, and a subtask may outlast its parent's turn.
-    w.exclusive && number_of(sql"SELECT count(*) AS value FROM tasks WHERE id <> $chat AND ((project = ${m.project} AND worktree = ${m.worktree} AND parent IS NULL AND (active = 1 OR state = 'paused')) OR (workspace = ${w.path} AND parent <> $chat AND active = 1))")? > 0
+    w.exclusive && number_of(sql"SELECT count(*) AS value FROM tasks WHERE id <> $chat AND ((project = ${m.project} AND worktree = ${m.worktree} AND parent IS NULL AND phase IN ('running', 'waiting', 'paused')) OR (workspace = ${w.path} AND parent <> $chat AND ${in_turn()}))")? > 0
 }
 
 test "a review's decision is its last line" {

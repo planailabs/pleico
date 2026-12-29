@@ -358,7 +358,7 @@ fn task_command(c: TaskCli) -> u8 needs { World } fails { std.sys.IoError, std.M
             post_message(known_task(task)?, text_or_stdin(text)?, "")?
             mention_server()?
         }
-        .Stop { task } => stop_turn(known_task(task)?, "paused")?,
+        .Stop { task } => stop_task(known_task(task)?)?,
         .Cancel { task } => cancel_task(known_task(task)?)?,
         .Wait { task, timeout, json } => return wait_task(known_task(task)?, timeout, json)?,
     }
@@ -492,7 +492,7 @@ fn show_status(json: bool) -> u8 needs { World } fails { std.sys.IoError, Fault 
     let up = probe(p, "/healthz").is_some()
     let counts: Map<str, u64> = Map.new()
     for t in tasks_where(sql"1 = 1")? {
-        let state = state_of(t.0, t.1)
+        let state = state_of(t.1)
         counts.insert(state.clone(), (counts.get(state) ?? 0) + 1)
     }
     if json {

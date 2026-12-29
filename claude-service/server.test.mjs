@@ -84,3 +84,22 @@ test("an SDK error is reported, not swallowed", async () => {
   assert.match(await res.text(), /event: failed\ndata: {"message":"Not logged in"}/);
   server.close();
 });
+
+test("limits, a full context and a cut reply are told apart", async () => {
+  const failed = { type: "result", subtype: "success", is_error: true, result: "no" };
+  const limit = (status, resetsAt) => ({ type: "rate_limit_event", rate_limit_info: { status, resetsAt } });
+  const cases = [
+    [[limit("rejected", 1700000000), failed], "failed", { message: "no", kind: "limit", until: 1700000000000 }],
+    // A warning, or a limit that was lifted, is none.
+    [[limit("rejected", 5), limit("allowed_warning", 5), failed], "failed", { message: "no", kind: "", until: 0 }],
+    [[{ type: "assistant", error: "overloaded", message: {} }, failed], "failed", { message: "no", kind: "limit", until: 0 }],
+    [[{ ...failed, terminal_reason: "prompt_too_long" }], "failed", { message: "no", kind: "full", until: 0 }],
+    [[{ type: "assistant", error: "max_output_tokens", message: {} }, failed], "done", { cut: true }],
+  ];
+  for (const [messages, event, data] of cases) {
+    const { server, post } = await start(async function* () { yield* messages; });
+    const text = await (await post("/turn", { model: "m", effort: "low", system: "s", cwd: "/", session: "", prompt: "p", noCalls: false, tools })).text();
+    assert.deepEqual(JSON.parse(new RegExp(`event: ${event}\ndata: (.*)`).exec(text)?.[1] ?? "null"), data);
+    server.close();
+  }
+});

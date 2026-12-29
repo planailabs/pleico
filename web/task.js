@@ -10,7 +10,7 @@ import { ago, count, glyph, loadTasks, money, nameOf, tasks, treeRows, WORDS } f
 
 // The task that is shown, or was shown last: its page is kept, so that a draft and the place in it are
 // still there when one comes back.
-let view = null, id = "", next = 0, running = false, live = null, generation = 0, cost = 0, task = {}, todo = [], used = 0, context = "", drawn = "", listed = 0, reports = [];
+let view = null, id = "", next = 0, running = false, live = null, generation = 0, cost = 0, task = {}, todo = [], used = 0, context = "", drawn = "", listed = 0, reports = [], cut = false;
 const open = new Map(); // request id -> {box, slot}: asked on top, with a place in the log
 
 function pretty(input) {
@@ -146,7 +146,12 @@ async function poll(mine) {
         if (e.kind === "todo") todo = JSON.parse(e.input);
         if (e.kind === "assistant") used += e.tokens ?? 0;
         // The last words of a turn are its report.
-        if (e.kind === "assistant" && e.text && !e.calls?.length) reports.push(e);
+        if (e.kind === "user") cut = e.name === "cut";
+        if (e.kind === "assistant" && e.text && !e.calls?.length) {
+          // One that was cut off at the output limit goes on in the next.
+          if (cut && reports.length) reports.push({ ...e, text: reports.pop().text + e.text }); else reports.push(e);
+          cut = false;
+        }
         cost += e.cost ?? 0;
         if (node) log.append(node);
         if (e.kind === "assistant" && e.tokens) context = `${Math.round(e.tokens / 1000)}k of ${Math.round(windowOf() / 1000)}k tokens in view`;
@@ -297,7 +302,7 @@ async function drawNotes(box) {
 // --- The page ---
 
 function fresh(wanted) {
-  id = wanted; next = 0; running = false; live = null; cost = 0; todo = []; used = 0; task = {}; context = ""; drawn = ""; reports = []; open.clear();
+  id = wanted; next = 0; running = false; live = null; cost = 0; todo = []; used = 0; task = {}; context = ""; drawn = ""; reports = []; cut = false; open.clear();
   view = el("div");
   view.append($("task-view").content.cloneNode(true));
   part("send").onsubmit = async (ev) => {

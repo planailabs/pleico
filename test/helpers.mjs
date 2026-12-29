@@ -52,7 +52,7 @@ export async function fakeProvider(script) {
     const body = JSON.parse(raw);
     requests.push({ url: req.url, headers: req.headers, body });
     const answer = script(body, requests.length);
-    if (answer.status) return res.writeHead(answer.status).end(JSON.stringify(answer.error ?? {}));
+    if (answer.status) return res.writeHead(answer.status, answer.headers).end(JSON.stringify(answer.error ?? {}));
     res.writeHead(200, { "content-type": "text/event-stream" });
     for (const e of answer) res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
     res.end();
@@ -62,7 +62,8 @@ export async function fakeProvider(script) {
   return { url: `http://127.0.0.1:${port}`, requests };
 }
 
-export function anthropic({ thinking, text, tool, tokens = 100, stop }) {
+/** `unsigned`: the reply was cut off in the middle of its thought. */
+export function anthropic({ thinking, unsigned, text, tool, tokens = 100, stop }) {
   const out = [{ type: "message_start", message: { usage: { input_tokens: tokens, cache_read_input_tokens: 0 } } }];
   let index = 0;
   const block = (start, ...deltas) => {
@@ -70,7 +71,7 @@ export function anthropic({ thinking, text, tool, tokens = 100, stop }) {
     for (const delta of deltas) out.push({ type: "content_block_delta", index, delta });
     out.push({ type: "content_block_stop", index: index++ });
   };
-  if (thinking) block({ type: "thinking", thinking: "", signature: "" }, { type: "thinking_delta", thinking }, { type: "signature_delta", signature: "SIG" });
+  if (thinking) block({ type: "thinking", thinking: "", signature: "" }, { type: "thinking_delta", thinking }, ...(unsigned ? [] : [{ type: "signature_delta", signature: "SIG" }]));
   if (text) block({ type: "text", text: "" }, ...[...text].map((t) => ({ type: "text_delta", text: t })));
   if (tool) {
     const json = typeof tool.input === "string" ? tool.input : JSON.stringify(tool.input);

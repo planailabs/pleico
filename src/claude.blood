@@ -93,7 +93,7 @@ pub fn claude_input(ctx: Context, extra: str) -> (str, str) {
     (session, prompt)
 }
 
-pub struct ClaudeEnd { text: str, tokens: u64, over_limit: bool = false, moved: bool = false }
+pub struct ClaudeEnd { text: str, tokens: u64, step: Step = .Answered }
 
 /// Runs the SDK until it is done, or until the context passes `limit` tokens (0: no limit).
 /// With a `chat`, everything that happens goes into its log.
@@ -140,31 +140,38 @@ pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, limit: u64
                 "usage" => tokens = c.u64_or("tokens", 0)?,
                 "tool_call" => {
                     let call = Call { id: c.str_or("id", "")?, name: c.str_or("name", "")?, input: std.text.from_utf8_lossy(c.field("input")?.raw()?) }
+                    let _ = advance(chat, .Answer)?
                     append_event(chat, Event { kind: "assistant", by: key.clone(), text: std.mem.take(mut text), thinking: std.mem.take(mut thought).trim().clone(), calls: [without_value(call)], tokens })?
                     if ask.live { set_task(chat, sql"live = '', live_thinking = ''")? }
                     let r = handle_call(chat, meta_of(chat)?.workspace, ask, call)?
-                    if r.moved { return ClaudeEnd { text: all, tokens, moved: true } }
-                    if limit > 0 && tokens + r.text.len() / 3 > limit { return ClaudeEnd { text: all, tokens, over_limit: true } }
+                    if r.moved { return ClaudeEnd { text: all, tokens, step: .Moved } }
+                    if limit > 0 && tokens + r.text.len() / 3 > limit { return ClaudeEnd { text: all, tokens, step: .More } }
                     // The SDK asks nobody between its steps, so messages travel with a result.
                     let more = take_messages(chat)?
                     if !more.is_empty() { r.text.push("\n\n$more") }
-                    if must_stop(chat)? { return ClaudeEnd { text: all, tokens, over_limit: true } }
+                    if must_stop(chat)? { return ClaudeEnd { text: all, tokens, step: .More } }
                     let answer = "{\"id\":${js(call.id)},\"error\":${!r.ok},\"text\":${js(r.text)}}"
                     let a = stream_open(service_request(at, "/tool-result", answer)?)?
                     defer http.HttpStream.close(move a)
                     expect_ok(mut a)?
                 }
-                "failed" => fail Fault { message: c.str_or("message", "the Claude service failed")?, fallback: true },
+                "failed" => {
+                    let kind = c.str_or("kind", "")?
+                    fail Fault { message: c.str_or("message", "the Claude service failed")?, fallback: kind != "full", limit: kind == "limit", until: c.u64_or("until", 0)?, full: kind == "full" }
+                }
                 "done" => {
-                    if !chat.is_empty() { append_event(chat, Event { kind: "assistant", by: key.clone(), text, thinking: thought.trim().clone(), tokens })? }
-                    return ClaudeEnd { text: all, tokens }
+                    if !chat.is_empty() {
+                        let _ = advance(chat, .Answer)?
+                        append_event(chat, Event { kind: "assistant", by: key.clone(), text, thinking: thought.trim().clone(), tokens })?
+                    }
+                    return ClaudeEnd { text: all, tokens, step: if c.bool_or("cut", false)? { .Cut } else { .Answered } }
                 }
                 _ => {}
             }
         }
         fail Fault { message: "the Claude service closed the connection", fallback: true }
     } catch {
-        Fault { message, fallback, .. } => fail Fault { message, fallback },
+        Fault { message, fallback, limit, until, full, .. } => fail Fault { message, fallback, limit, until, full },
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
         std.json.Bad { .. } => fail Fault { message: "the Claude service sent JSON this app can't read" },
         std.Malformed { .. } => fail Fault { message: "the chat log is not valid UTF-8" },

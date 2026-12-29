@@ -9,6 +9,10 @@ pub struct Fault {
     retry: bool = false,
     /// The provider's trouble, not ours: another one may do better.
     fallback: bool = false,
+    /// A limit on use is reached, or the provider is overloaded. It passes, at `until` if that is known.
+    limit: bool = false, until: u64 = 0,
+    /// The conversation is longer than the model can take.
+    full: bool = false,
 }
 
 /// One entry of a task's log, which only ever grows. Unused fields are left out of the JSON.
@@ -55,10 +59,13 @@ pub struct Meta {
     origin: str = "",
     parent: str = "",
     budget: Budget = Budget {},
+    /// What it is doing; see lifecycle.blood, also for the columns behind it.
+    phase: str = "new",
     /// What the user or a budget did to it: empty, paused or cancelled.
     state: str = "",
     /// Why it waits in the queue; empty: it doesn't.
     queued: str = "",
+    held_until: u64 = 0, holds: u64 = 0,
     /// Skip the queue once.
     start_now: bool = false,
     /// How the last turn ended: done, failed, stopped or cancelled.
@@ -81,6 +88,7 @@ pub struct Meta {
 struct TaskRow {
     id: str, title: str, workspace: str, created: u64, profile: str, kind: str, project: str, origin: str, parent: Option<str>,
     budget_tokens: u64, budget_cost: f64, budget_minutes: u64, state: str, queued: str, start_now: bool, outcome: str, report: str,
+    held_until: u64, holds: u64, phase: str,
     started: u64, wake: u64, active: bool, waiting: str, home: str, branch: str, base: str, reminded: str, worktree: str,
 }
 
@@ -88,7 +96,7 @@ fn to_meta(r: TaskRow) -> Meta {
     Meta {
         title: r.title.clone(), workspace: r.workspace.clone(), created: r.created, profile: r.profile.clone(), kind: r.kind.clone(), project: r.project.clone(),
         origin: r.origin.clone(), parent: r.parent.clone() ?? "", budget: Budget { tokens: r.budget_tokens, cost: r.budget_cost, minutes: r.budget_minutes },
-        state: r.state.clone(), queued: r.queued.clone(), start_now: r.start_now, outcome: r.outcome.clone(), report: r.report.clone(),
+        phase: r.phase.clone(), held_until: r.held_until, holds: r.holds, state: r.state.clone(), queued: r.queued.clone(), start_now: r.start_now, outcome: r.outcome.clone(), report: r.report.clone(),
         started: r.started, wake: r.wake, active: r.active, waiting: r.waiting.clone(), home: r.home.clone(), branch: r.branch.clone(), base: r.base.clone(), reminded: r.reminded.clone(), worktree: r.worktree.clone(),
     }
 }
@@ -145,7 +153,7 @@ pub fn meta_of(id: str) -> Meta needs { sql.Db } fails { std.sys.IoError, Fault 
     to_meta(r)
 }
 
-/// Changes columns of a task: `set_task(id, sql"title = $title")`.
+/// Changes columns of a task: `set_task(id, sql"title = $title")`. What it is doing changes only through `advance`.
 pub fn set_task(id: str, columns: sql.Query) needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"UPDATE tasks SET $columns WHERE id = $id")? }
 
 /// The tasks that `where` holds for, the newest first.

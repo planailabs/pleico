@@ -273,7 +273,7 @@ fn backoff_ms(failures: u64) -> u64 {
 fn repair_daemon(d: Daemon, how: str) needs { World } fails { std.sys.IoError } {
     if !d.repair.is_empty() && task_exists(d.repair)? {
         let old = meta_of(d.repair) catch { Fault { .. } => return, _ => ? }
-        if one_of(state_of(d.repair, old), ["running", "waiting", "queued", "paused"]) { return }
+        if one_of(state_of(old), ["running", "waiting", "queued", "paused"]) { return }
     }
     try {
         let from = "service:${d.name}"

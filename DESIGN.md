@@ -36,8 +36,16 @@ Several processes write the same task, so a change names only its own columns (`
 Every chat is a task (`task.blood`). Its log, `events`, is append-only, and everything a model gets to see is computed from it.
 
 - **Messages** go through the `messages` table, from whomever they are. `sender` is empty only for the user's own words.
-- **Starting:** a message sets `wake`. The tick starts a turn if there is room (`why_wait`, then locks). The turn itself turns `wake` into `active`, in one statement, so that a task never looks idle in between. Whoever asks whether a task is busy looks at both.
-- **A turn** (`turn.blood`) takes the messages, asks the model, runs the calls, and starts over until there is neither a call nor a message. If it dies, the tick notices, because `active` is set and nobody holds the lock.
+- **What a task is doing** is its `phase`, a generated column: new, queued, starting, running, waiting, paused, done, failed, stopped or cancelled. `lifecycle.blood` has the one table of what may follow what. `advance` makes a move in a single statement that names the phases it is allowed from, and says whether it happened; nothing else writes the columns behind the phase, and a test looks for that. Ask for `phase`, or `at_work()`, `in_turn()` and `unfinished()`, never for the columns.
+- **Starting:** a message or "start" makes a task `starting`. The tick starts its turn if there is room (`why_wait`, then locks), else it is `queued` with a reason. The turn itself says that it has begun, so a task never looks idle in between.
+- **Ending:** the first `End` counts. A turn that is being stopped may just have ended by itself, and its parent must hear of it once.
+- **A turn** (`turn.blood`) takes the messages, asks the model, runs the calls, and starts over. How a request went is a `Step` or a `Fault`; `after_step` and `after_fault` say what is `Next`, without touching anything, so every case is tested:
+  - The model has answered: finish, unless somebody wrote or work isn't merged.
+  - The reply was cut off at the output limit: let the model go on, three times at most. The report joins the parts.
+  - It doesn't fit into the context window: compact from a part that fits for sure, once; if it still doesn't fit, fail.
+  - The provider fails: the fallback profile takes over for the rest of the turn.
+  - A limit on use, and no fallback: the turn ends and the task is queued until the limit ends (`held_until`), so it holds no place meanwhile. The provider says when that is, or the pauses grow to an hour. A balance or a cap that is used up is no such limit.
+- **If a turn dies,** the tick notices, because the task is `running` and nobody holds the lock.
 - **Subtasks** report to their parent with a message. They never wait for a free place, or a parent waiting for them would block it.
 
 ## What the model sees
@@ -54,7 +62,7 @@ Every chat is a task (`task.blood`). Its log, `events`, is append-only, and ever
 
 A profile (`config.blood`) names a provider and a model; a provider speaks the Messages API, the Responses API, Chat Completions, or is a Claude subscription (`provider.blood`, `claude.blood`). The default provider is that of the default profile, for everything or for a project.
 
-`Fault.fallback` marks errors that are the provider's trouble; only those move a turn to the fallback profile. Questions beside the conversation (approver, compaction) go through `ask_once`.
+`Fault.fallback` marks errors that are the provider's trouble; only those move a turn to the fallback profile. `limit` marks those that pass with time, and `full` a conversation that is too long. The providers have no common code for the last one, so `says_too_long` goes by their words. Short waits happen in `step`, after `retry-after` if there is one; a wait of more than a minute is the task's. Questions beside the conversation (approver, compaction) go through `ask_once`.
 
 With a subscription the Agent SDK runs the loop, but its tools call back into pleico, so approval and logging are the same. Its sessions resume only from the folder in their `session` event.
 

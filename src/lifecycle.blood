@@ -1,0 +1,259 @@
+/// The state machine of a task. The database works out the phase from a few columns (`phase` in
+/// `tasks`, migration 13), and `advance` is the only thing that writes those: active, waiting, wake,
+/// start_now, queued, held_until, holds, state and outcome. A test looks for others.
+///
+///   new        made, and nothing to do yet
+///   queued     has to do something, but there is no room, a lock is busy, or a provider's limit is reached
+///   starting   the server starts its turn within a moment
+///   running    a turn is at work
+///   waiting    a turn waits for the user
+///   paused     by the user or a budget; a message from the user or "start" lets it go on
+///   done, failed, stopped: how the last turn ended; any message lets it go on
+///   cancelled  over for good
+///
+/// A turn that is to pause or was cancelled counts as running until it has really ended.
+namespace pleico
+
+pub enum Move {
+    /// Somebody wrote. Only the user's word gets a paused task going again.
+    Message { by_user: bool },
+    /// The user, or a parent that raised the budget, wants it to go on now, with or without a message.
+    Resume,
+    /// There is no room yet, and why.
+    Queue { why: str },
+    /// There is nothing to do after all.
+    Settle,
+    /// The turn's own first step.
+    Begin,
+    /// A turn that only compacts. It needs no reason, and leaves that of one that is about to start.
+    Compact,
+    /// The turn waits for the user, and for what; or no longer.
+    Ask { what: str },
+    Answered,
+    /// Nobody but the user gets it going again. Running calls finish, and the turn ends before its next step.
+    Pause,
+    /// The provider's limit is reached. The turn ends, and another one starts at `until`.
+    Hold { until: u64, why: str },
+    /// The model answered, so whatever limit there was is over.
+    Answer,
+    /// The turn is over: done, failed or paused. Also for a task that is refused before it began.
+    End { outcome: str, report: str },
+    /// Like Pause, but a turn doesn't get to finish its calls.
+    Stop,
+    Cancel,
+}
+
+/// Has something to do, or is at it.
+pub fn at_work() -> sql.Query { sql"phase IN ('queued', 'starting', 'running', 'waiting')" }
+
+/// The same, or will go on once the user says so.
+pub fn unfinished() -> sql.Query { sql"phase IN ('queued', 'starting', 'running', 'waiting', 'paused')" }
+
+/// A turn exists.
+pub fn in_turn() -> sql.Query { sql"phase IN ('running', 'waiting')" }
+
+/// Makes a move, if the task is in a phase that allows it; in one statement, so that nobody can come
+/// in between. False: it isn't, and nothing has changed.
+pub fn advance(chat: str, m: Move) -> bool needs { World } fails { std.sys.IoError } {
+    let idle = sql"live = '', live_thinking = '', waiting = ''"
+    let (from, columns) = match m {
+        .Message { by_user } => (sql"phase <> 'cancelled'", if by_user { sql"state = '', wake = max(wake, 1)" } else { sql"wake = max(wake, 1)" }),
+        // One that is about to pause goes on, or starts anew if it is too late for that.
+        .Resume => (sql"phase <> 'cancelled'", sql"wake = CASE WHEN active = 1 AND state = '' THEN wake ELSE 2 END, start_now = 1, held_until = 0, state = ''"),
+        .Queue { why } => (sql"phase IN ('queued', 'starting')", sql"queued = $why"),
+        .Settle => (sql"phase IN ('queued', 'starting') AND wake = 1 AND NOT EXISTS (SELECT 1 FROM messages WHERE task = tasks.id)", sql"wake = 0, queued = ''"),
+        .Begin => (sql"phase IN ('queued', 'starting')", sql"active = 1, wake = 0, queued = '', start_now = 0, outcome = '', started = CASE started WHEN 0 THEN ${now_ms()} ELSE started END, $idle"),
+        .Compact => (sql"phase NOT IN ('running', 'waiting', 'cancelled')", sql"active = 1, outcome = '', started = CASE started WHEN 0 THEN ${now_ms()} ELSE started END, $idle"),
+        .Ask { what } => (in_turn(), sql"waiting = $what"),
+        .Answered => (in_turn(), sql"waiting = ''"),
+        .Pause => (sql"phase <> 'cancelled'", sql"state = 'paused'"),
+        .Hold { until, why } => (in_turn(), sql"active = 0, wake = 2, start_now = 0, queued = $why, held_until = $until, holds = holds + 1, $idle"),
+        .Answer => (in_turn(), sql"holds = 0, held_until = 0"),
+        // Somebody may have written since the turn looked. A reason to start that isn't a message stays.
+        .End { outcome, report } => (sql"phase IN ('new', 'running', 'waiting')", sql"active = 0, outcome = $outcome, report = ${clip(report, 20000)}, wake = CASE WHEN wake = 2 THEN 2 WHEN active = 1 AND EXISTS (SELECT 1 FROM messages WHERE task = tasks.id) THEN 1 ELSE 0 END, $idle"),
+        // With a turn at work, the outcome comes from End, once that is gone. What is over stays as it ended.
+        .Stop => (sql"phase <> 'cancelled'", sql"state = 'paused', wake = 0, queued = '', outcome = CASE WHEN phase IN ('queued', 'starting') THEN 'stopped' ELSE outcome END"),
+        .Cancel => (sql"phase <> 'cancelled'", sql"state = 'cancelled', wake = 0, queued = '', outcome = CASE active WHEN 1 THEN outcome ELSE 'cancelled' END"),
+    }
+    change(sql"UPDATE tasks SET $columns WHERE id = $chat AND ($from)")? > 0
+}
+
+/// The phase as people and other tasks know it.
+pub fn state_of(m: Meta) -> str { if m.phase == "starting" { "running" } else { m.phase.clone() } }
+
+pub fn pause_task(chat: str) needs { World } fails { Fault, std.sys.IoError } {
+    if !advance(chat, .Pause)? { fail Fault { message: "this task was cancelled" } }
+}
+
+// --- What a turn does next ---
+
+/// How one request to a model went, with the calls it led to.
+pub enum Step {
+    /// There are results the model hasn't seen, or there was a reason to begin a new request.
+    More,
+    Answered,
+    /// The reply ended at the output limit, with no call in it.
+    Cut,
+    /// Nothing more fits into the context window.
+    Full { why: str },
+    /// The chat has another profile now.
+    Moved,
+}
+
+/// What a turn remembers of its troubles.
+pub struct Tries {
+    /// A profile that took over from a failing one, for the rest of this turn.
+    stand_in: str = "",
+    failed: Vec<str> = [],
+    cuts: u64 = 0,
+    /// It was compacted because it didn't fit, and no reply has come since.
+    squeezed: bool = false,
+}
+
+pub enum Next {
+    Go,
+    /// Let the model finish what it was writing.
+    Continue,
+    /// Compact, with what fits.
+    Squeeze,
+    StandIn { name: str },
+    Hold { until: u64 },
+    /// The model has said all it had to.
+    Finish,
+    Fail { why: str },
+}
+
+const MOST_CUTS: u64 = 3
+
+pub fn after_step(mut t: Tries, s: Step) -> Next {
+    match s {
+        .Full { why } => return no_room(mut t, why),
+        .Cut => {
+            t.squeezed = false
+            t.cuts += 1
+            return if t.cuts > MOST_CUTS { .Fail { why: "The reply hit the output limit ${t.cuts} times in a row. Raise the profile's output limit, or ask for less at once." } } else { .Continue }
+        }
+        _ => {}
+    }
+    t.cuts = 0
+    t.squeezed = false
+    match s {
+        .Answered => .Finish,
+        .Moved => {
+            t.stand_in = ""
+            .Go
+        }
+        _ => .Go,
+    }
+}
+
+fn no_room(mut t: Tries, why: str) -> Next {
+    if t.squeezed { return .Fail { why: "It doesn't fit into the context window, not even compacted. $why" } }
+    t.squeezed = true
+    .Squeeze
+}
+
+/// How long a task waits for a limit when the provider doesn't say when it ends.
+const HOLD_MINUTES: [u64; 5] = [1, 5, 15, 30, 60]
+const LONGEST_HOLD_MS: u64 = 21600000
+const MOST_HOLDS: u64 = 60
+
+/// A request failed for good, after its own retries. `holds`: how often in a row this task has waited for a limit.
+pub fn after_fault(mut t: Tries, f: Fault, p: Profile, holds: u64, now: u64) -> Next {
+    if f.full { return no_room(mut t, f.message) }
+    t.failed.push(p.name.clone())
+    if f.fallback && !p.fallback.is_empty() && !t.failed.contains(p.fallback) {
+        t.stand_in = p.fallback.clone()
+        return .StandIn { name: p.fallback.clone() }
+    }
+    if !f.limit || holds >= MOST_HOLDS { return .Fail { why: f.message.clone() } }
+    let guess = now + HOLD_MINUTES[std.num.min(holds, HOLD_MINUTES.len() - 1)] * 60000
+    // It may be lifted early, and a clock may be wrong.
+    .Hold { until: if f.until > now { std.num.min(f.until + 5000, now + LONGEST_HOLD_MS) } else { guess } }
+}
+
+priv fn put_in(phase: str) needs { World } {
+    let c = match phase {
+        "new" => sql"state = ''",
+        "queued" => sql"wake = 2, queued = 'full'",
+        "starting" => sql"wake = 2",
+        "running" => sql"active = 1",
+        "waiting" => sql"active = 1, waiting = 'x'",
+        "paused" => sql"state = 'paused', outcome = 'paused'",
+        "cancelled" => sql"state = 'cancelled', outcome = 'cancelled'",
+        _ => sql"outcome = $phase",
+    }
+    let blank = sql"active = 0, wake = 0, start_now = 0, queued = '', waiting = '', state = '', outcome = '', held_until = 0, holds = 0"
+    let _ = change(sql"UPDATE tasks SET $blank WHERE id = 'c1'") ?? 0
+    let _ = change(sql"UPDATE tasks SET $c WHERE id = 'c1'") ?? 0
+}
+
+test "every move from every phase" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+        migrate()?
+        let _ = change(sql"INSERT INTO tasks (id, title, workspace, created) VALUES ('c1', 'T', '/', 1)")?
+        let phases = ["new", "queued", "starting", "running", "waiting", "paused", "done", "failed", "stopped", "cancelled"]
+        // The phase after the move, in the order above. "-": not allowed.
+        let table: Vec<(Move, str)> = [
+            (.Message { by_user: true }, "starting queued starting running waiting starting starting starting starting -"),
+            (.Message { by_user: false }, "starting queued starting running waiting paused starting starting starting -"),
+            (.Resume, "starting queued starting running waiting starting starting starting starting -"),
+            (.Queue { why: "full" }, "- queued queued - - - - - - -"),
+            (.Begin, "- running running - - - - - - -"),
+            (.Compact, "running running running - - running running running running -"),
+            (.Ask { what: "x" }, "- - - waiting waiting - - - - -"),
+            (.Answered, "- - - running running - - - - -"),
+            (.Pause, "paused paused paused running waiting paused paused paused paused -"),
+            (.Hold { until: 5, why: "limit" }, "- - - queued queued - - - - -"),
+            (.Answer, "- - - running waiting - - - - -"),
+            (.End { outcome: "done", report: "" }, "done - - done done - - - - -"),
+            (.Stop, "paused paused paused running waiting paused paused paused paused -"),
+            (.Cancel, "cancelled cancelled cancelled running waiting cancelled cancelled cancelled cancelled -"),
+        ]
+        for (m, row) in table {
+            let want = row.split(" ")
+            assert want.len() == phases.len()
+            for i in 0..phases.len() {
+                put_in(phases[i])
+                assert meta_of("c1")?.phase == phases[i]
+                let moved = advance("c1", m)?
+                assert moved == (want[i] != "-") && meta_of("c1")?.phase == (if moved { want[i].clone() } else { phases[i].clone() })
+            }
+        }
+        // A turn that is told to pause, stop or cancel ends as that, whatever it reports itself.
+        for x in [(Move.Pause, "paused"), (Move.Stop, "paused"), (Move.Cancel, "cancelled")] {
+            put_in("running")
+            assert advance("c1", x.0)? && advance("c1", .End { outcome: "done", report: "" })? && meta_of("c1")?.phase == x.1
+        }
+        // It ends only once, and goes on if somebody wrote meanwhile.
+        put_in("running")
+        let _ = change(sql"INSERT INTO messages (id, task, text, sender, at) VALUES ('m1', 'c1', 'x', '', 1)")?
+        assert advance("c1", .End { outcome: "done", report: "" })? && meta_of("c1")?.phase == "starting" && !advance("c1", .Settle)?
+        let _ = change(sql"DELETE FROM messages")?
+        assert advance("c1", .Queue { why: "full" })? && advance("c1", .Settle)? && meta_of("c1")?.phase == "done"
+        // Resumed before the turn noticed that it should pause.
+        put_in("running")
+        assert advance("c1", .Pause)? && advance("c1", .Resume)? && advance("c1", .End { outcome: "done", report: "" })? && meta_of("c1")?.phase == "starting"
+    }
+}
+
+test "what a turn does next" {
+    let t = Tries {}
+    let p = Profile { name: "a", provider: "x", model: "m", fallback: "b" }
+    let is_go = after_step(mut t, .More) is .Go
+    assert is_go && after_step(mut t, .Answered) is .Finish
+    for _ in 0..3 { assert after_step(mut t, .Cut) is .Continue }
+    assert after_step(mut t, .Cut) is .Fail { .. }
+    assert after_step(mut t, .More) is .Go && after_step(mut t, .Cut) is .Continue
+    assert after_step(mut t, .Full { why: "" }) is .Squeeze && after_step(mut t, .Full { why: "" }) is .Fail { .. }
+    assert after_step(mut t, .More) is .Go && after_fault(mut t, Fault { message: "", full: true }, p, 0, 0) is .Squeeze
+    // Another profile first, then waiting; and only for a limit.
+    let limit = Fault { message: "limit", fallback: true, limit: true }
+    assert after_fault(mut t, limit, p, 0, 1000) is .StandIn { name } && name == "b" && t.stand_in == "b"
+    let b = Profile { name: "b", provider: "x", model: "m", fallback: "a" }
+    assert after_fault(mut t, limit, b, 0, 1000) is .Hold { until } && until == 61000
+    assert after_fault(mut t, limit, b, 9, 1000) is .Hold { until } && until == 3601000
+    assert after_fault(mut t, Fault { until: 90000, ..limit.clone() }, b, 0, 1000) is .Hold { until } && until == 95000
+    assert after_fault(mut t, limit, b, 60, 1000) is .Fail { .. } && after_fault(mut t, Fault { message: "no", fallback: true }, b, 0, 0) is .Fail { .. }
+    assert after_step(mut t, .Moved) is .Go && t.stand_in == ""
+}
