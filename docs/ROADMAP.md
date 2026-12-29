@@ -52,7 +52,7 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 
 ## 6. Other machines
 
-- [ ] Tasks on the user's other machines, with a program there that connects out: [MACHINES.md](MACHINES.md) has the plan. Worktrees there and the terminal interface are left
+- [x] Tasks on the user's other machines, with a program there that connects out, worktrees there and a terminal interface: [MACHINES.md](MACHINES.md)
 
 ## 7. Agent systems
 
