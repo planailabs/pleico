@@ -398,6 +398,13 @@ fn twice_in(c: std.json.Cursor, depth: u64) -> str fails { std.json.Bad } {
     ""
 }
 
+/// A number that has to be there.
+pub fn arg_i64(input: str, key: str) -> i64 fails { Fault } {
+    let n = opt_number(input, key)? ?? fail Fault { message: "$key is missing" }
+    if n > 9000000000000000 { fail Fault { message: "$key is too large" } }
+    n.to_i64()
+}
+
 pub fn arg_u64(input: str, key: str, fallback: u64) -> u64 fails { Fault } {
     let bytes = std.bytes.of_str(input)
     let c = std.json.Cursor.new(bytes.view_of())
@@ -592,7 +599,10 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 (true, quiet_screen(id, arg_u64(call.input, "quiet_ms", 300)?)?)
             }
             "deploy" => deploy(chat)?,
-            "ask" => (true, ask_user(chat, call.input)?),
+            "ask" => {
+                let enough = asked_enough(chat)?
+                if enough.is_empty() { (true, ask_user(chat, call.input)?) } else { (false, enough) }
+            }
             "todo" => (true, set_todo(chat, call.input)?),
             "note_get" => (true, notes_text(chat)?),
             "note_set" => {
@@ -655,6 +665,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 if automation_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
                 if services_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
                 if library_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
+                if ideas_run(chat, call)? is .Some(r) { return r.clone() }
                 if goals_run(chat, ask, call)? is .Some(r) { return r.clone() }
                 if states_run(chat, ask, call)? is .Some(r) { return r.clone() }
                 if outreach_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }

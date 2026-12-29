@@ -24,6 +24,8 @@ const USAGE: str = r#"usage: pleico COMMAND
   lock            list, release
   memory          list, read, write, remove
   template        list, show
+  idea            what you have in mind: add, list, show, remove
+  component       pieces of work from ideas: list, show, done, start, split, remove
   machine         other machines for tasks: list, add, renew, remove, secrets
   local           on such a machine: login, logout, add, remove, list, status, serve
   state-machine   functions that steer tasks: list, show, save, allow, try, remove

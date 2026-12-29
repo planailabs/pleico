@@ -18,6 +18,7 @@ pleico runs coding agents for one user, on their own machine, through a web page
 | Skills, rules, templates, plugins | Instructions that are loaded, applied, or started from | `pleico-skills` |
 | MCP servers | Tools of outside services | `pleico-mcp` |
 | Models | Providers, profiles, kinds of work, costs | `pleico-models` |
+| Ideas and components | What you have in mind, and the pieces of work that come out of it | `pleico-ideas` |
 | Other machines | Tasks that work on a laptop or another server of yours | `pleico-machines` |
 | State machines | A function that decides before every request how a task goes on | `pleico-state-machines` |
 | Planner | Goals with checks, reached by workers and proven by pleico | `pleico-planner` |

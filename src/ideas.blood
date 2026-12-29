@@ -1,0 +1,464 @@
+/// Ideas and components. An idea is what the user said, written down properly; a component is a piece of
+/// work that came out of ideas. The collector is a task that turns the first into both: it looks for what is
+/// there already, clears up what doesn't fit together, asks little, and splits what is too large.
+///
+/// A component is not a task: that is an agent's run, which the user starts on a component.
+namespace pleico
+
+pub const COLLECTOR: str = "ideas"
+/// So often a collector may ask the user. After that it decides by itself and writes down what it assumed.
+const MOST_QUESTIONS: i64 = 3
+const PRIORITIES: [str; 3] = ["High", "Medium", "Low"]
+
+const COLLECTING: str = r#"You are the collector of ideas. The user has said something, mostly by voice, and does something else by now. Turn it into ideas and components, so that nothing of it is lost and everything has its place.
+
+An **idea** is what the user wants, in their sense: a short title and a text in markdown that says what it is, why, and what they said about how. A **component** is a piece of work that comes out of ideas, one that can be done and finished by itself.
+
+1. The text was transcribed, so words may be wrong. Go by the sense, and by names that you find in the lists.
+2. There may be several ideas in it, or only an addition to an old one. Look with `idea_search` and `component_search` for what is there, by different words, and read what is close with `idea_read`.
+   - The same idea: add to it with `idea_save` and its id. Keep what still holds.
+   - Two that are one: `idea_merge`.
+   - Something new: `idea_save` without an id.
+3. Look for what doesn't fit together: with itself, with older ideas, or with components that are done or being worked on. What the user says now usually counts more than what they said before; then change the old text and say in it what was decided. Ask only if it isn't clear which of the two they want.
+4. Ask with `ask` only if the answer changes what will be built and you can't find it out or sensibly assume it. One question, with everything needed to answer it, because the user sees it later and somewhere else: name the idea, say what the choice is about, and offer two to four real answers. No questions about details, wording or priorities. You have three at most; mostly none is right. Write what you assumed into the idea.
+5. Then the components. Change or add to those there are before you make new ones. Each needs a title that says what will be there, a description with which somebody who hasn't heard any of this can begin, a priority, the ideas it comes from, the repositories it touches (`repo_list`), and in `needs` only what really has to be done first.
+6. Split what is too large to be done and checked in one go: make the parts, let the whole need them, or replace it if nothing is left of it. Don't split what is small.
+
+End with one or two sentences: what you have written down, and what you assumed. No JSON and no lists of everything."#
+
+const SPLITTING: str = r#"You split a component, a piece of work that is too large, into smaller ones. Read it and its ideas, and the code that it touches as far as that helps. Make components with `component_save` that can each be done and checked by themselves, in an order that `needs` shows, each with a description with which somebody can begin who knows nothing else. Then let the large one need its parts. If it is small enough as it is, say so and change nothing. Ask only if you can't go on otherwise. End with a sentence or two on what you did."#
+
+/// The tools of a collector that others have as well.
+const READING: [str; 13] = ["read_file", "list_files", "find_files", "search", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_get", "note_set", "read_result", "task_title"]
+
+pub fn collector_kind(splits: bool) -> Kind { Kind { name: "ideas", prompt: if splits { SPLITTING } else { COLLECTING }, tools: READING.to_vec() } }
+
+// --- What there is ---
+
+@derive(sql.Row, std.Json)
+pub struct Idea { id: i64, title: str, content: str, source: str, merged_into: i64, created: u64, updated: u64 }
+
+@derive(sql.Row)
+struct ComponentRow { id: i64, title: str, description: str, done: bool, priority: str, kv: str, repos: str, source: str, created: u64, updated: u64 }
+
+/// A repository that a component touches: a project of pleico's, a git address, or both.
+@derive(std.Json, std.JsonSchema)
+pub struct Repo { project: str = "", git: str = "", note: str = "" }
+
+@derive(sql.Row) struct NumberRow { id: i64 }
+@derive(sql.Row, std.Json) pub struct RunOn { component: i64, task: str, title: str, phase: str, created: u64 }
+
+fn numbers(q: sql.Query) -> Vec<i64> needs { sql.Db } fails { std.sys.IoError } { rows<NumberRow>(q)?.map({ n => n.id }) }
+
+fn read_idea(id: i64) -> Idea needs { sql.Db } fails { std.sys.IoError, Fault } { row<Idea>(sql"SELECT * FROM ideas WHERE id = $id")? ?? fail Fault { message: "there is no idea $id" } }
+
+fn read_component(id: i64) -> ComponentRow needs { sql.Db } fails { std.sys.IoError, Fault } { row<ComponentRow>(sql"SELECT * FROM components WHERE id = $id")? ?? fail Fault { message: "there is no component $id" } }
+
+fn component_needs(id: i64) -> Vec<i64> needs { sql.Db } fails { std.sys.IoError } { numbers(sql"SELECT needs AS id FROM component_needs WHERE component = $id ORDER BY needs")? }
+
+fn repos_in(text: str) -> Map<str, Repo> { std.json.decode<Map<str, Repo>>(text) catch { _ => Map.new() } }
+
+/// The runs on components that are still going.
+fn runs_on(where_: sql.Query) -> Vec<RunOn> needs { sql.Db } fails { std.sys.IoError } {
+    rows<RunOn>(sql"SELECT r.component AS component, r.task AS task, t.title AS title, t.phase AS phase, t.created AS created FROM component_tasks r JOIN tasks t ON t.id = r.task WHERE $where_ ORDER BY t.created DESC")?
+}
+
+fn component_json(c: ComponentRow) -> str needs { sql.Db } fails { std.sys.IoError } {
+    let runs = runs_on(sql"r.component = ${c.id}")?
+    "{\"id\":${c.id},\"title\":${js(c.title)},\"description\":${js(c.description)},\"done\":${c.done},\"priority\":${js(c.priority)},\"kv\":${c.kv},\"repos\":${c.repos},\"needs\":${std.json.encode(component_needs(c.id)?)},\"ideas\":${std.json.encode(numbers(sql"SELECT idea AS id FROM component_ideas WHERE component = ${c.id} ORDER BY idea")?)},\"runs\":${std.json.encode(runs)},\"source\":${js(c.source)},\"created\":${c.created},\"updated\":${c.updated}}"
+}
+
+/// Everything, for the page: ideas, components, and the collectors that are at work or wait for an answer.
+pub fn ideas_json() -> str needs { sql.Db } fails { std.sys.IoError } {
+    let ideas = rows<Idea>(sql"SELECT * FROM ideas ORDER BY updated DESC")?.map({ i => std.json.encode(i) })
+    let components: Vec<str> = []
+    for c in rows<ComponentRow>(sql"SELECT * FROM components ORDER BY done, CASE priority WHEN 'High' THEN 0 WHEN 'Medium' THEN 1 ELSE 2 END, updated DESC")? { components.push(component_json(c)?) }
+    let at_it = rows<RunOn>(sql"SELECT 0 AS component, id AS task, title, phase, created FROM tasks WHERE origin = $COLLECTOR AND ${unfinished()} ORDER BY created DESC")?
+    "{\"ideas\":[${std.text.join(ideas, ",")}],\"components\":[${std.text.join(components, ",")}],\"collecting\":${std.json.encode(at_it)}}"
+}
+
+// --- Changing it ---
+
+@derive(std.Json, std.JsonSchema) struct IdeaForm { id: i64 = 0, title: str, content: str }
+
+/// Keeps an idea; `id` 0 makes a new one. What was there before is kept by the database.
+fn save_idea(i: IdeaForm, source: str) -> i64 needs { sql.Db, std.sys.Clock } fails { std.sys.IoError, Fault } {
+    let title = one_line(i.title, 200)
+    if title.is_empty() || i.content.trim().is_empty() { fail Fault { message: "an idea needs a title and a text" } }
+    let now = now_ms()
+    if i.id == 0 { return number_of(sql"INSERT INTO ideas (title, content, source, created, updated) VALUES ($title, ${i.content.trim()}, $source, $now, $now) RETURNING id AS value")? }
+    let old = read_idea(i.id)?
+    if old.merged_into != 0 { fail Fault { message: "idea ${i.id} is a part of idea ${old.merged_into} now; change that" } }
+    let _ = change(sql"UPDATE ideas SET title = $title, content = ${i.content.trim()}, updated = $now WHERE id = ${i.id}")?
+    i.id
+}
+
+/// Makes one idea a part of another, whose text has to have what counts of both. Its components move along.
+fn merge_ideas(from: i64, into: i64) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError, Fault } {
+    if from == into { fail Fault { message: "these are the same idea" } }
+    if read_idea(from)?.merged_into != 0 || read_idea(into)?.merged_into != 0 { fail Fault { message: "one of them is a part of another idea already" } }
+    let _ = change(sql"UPDATE ideas SET merged_into = $into, updated = ${now_ms()} WHERE id = $from")?
+    let _ = change(sql"UPDATE ideas SET merged_into = $into WHERE merged_into = $from")?
+    let _ = change(sql"INSERT OR IGNORE INTO component_ideas (component, idea) SELECT component, $into FROM component_ideas WHERE idea = $from")?
+    let _ = change(sql"DELETE FROM component_ideas WHERE idea = $from")?
+}
+
+/// What is left out stays as it is.
+@derive(std.Json, std.JsonSchema)
+struct ComponentForm {
+    id: i64 = 0, title: Option<str> = .None, description: Option<str> = .None, done: Option<bool> = .None, priority: Option<str> = .None,
+    needs: Option<Vec<i64>> = .None, ideas: Option<Vec<i64>> = .None, kv: Option<Map<str, str>> = .None, repos: Option<Map<str, Repo>> = .None,
+}
+
+/// Whether `from` needs `to`, directly or through others.
+fn needs_deep(from: i64, to: i64) -> bool needs { sql.Db } fails { std.sys.IoError } {
+    number_of(sql"WITH RECURSIVE below (id) AS (SELECT needs FROM component_needs WHERE component = $from UNION SELECT n.needs FROM component_needs n JOIN below b ON n.component = b.id) SELECT count(*) AS value FROM below WHERE id = $to")? > 0
+}
+
+fn save_component(f: ComponentForm, source: str) -> i64 needs { sql.Db, std.sys.Clock } fails { std.sys.IoError, Fault } {
+    // All is looked at before anything is written.
+    if f.priority is .Some(p) { if !PRIORITIES.to_vec().contains(p) { fail Fault { message: "the priority is High, Medium or Low" } } }
+    if f.title is .Some(t) { if t.trim().is_empty() { fail Fault { message: "a component needs a title" } } } else if f.id == 0 { fail Fault { message: "a component needs a title" } }
+    if f.repos is .Some(all) {
+        for r in all.entries() {
+            if r.1.project.is_empty() && r.1.git.is_empty() { fail Fault { message: "the repository ${r.0} needs a project or a git address" } }
+            if !r.1.project.is_empty() && number_of(sql"SELECT count(*) AS value FROM projects WHERE id = ${r.1.project}")? == 0 { fail Fault { message: "there is no project ${r.1.project}; repo_list shows them. For any other repository give its git address" } }
+        }
+    }
+    if f.ideas is .Some(all) { for i in all { let _ = read_idea(i)? } }
+    if f.needs is .Some(all) {
+        for n in all {
+            let _ = read_component(n)?
+            if f.id != 0 && (n == f.id || needs_deep(n, f.id)?) { fail Fault { message: "component $n needs component ${f.id} already, so it can't be the other way round as well" } }
+        }
+    }
+    let now = now_ms()
+    let id = if f.id == 0 { number_of(sql"INSERT INTO components (title, source, created, updated) VALUES ('', $source, $now, $now) RETURNING id AS value")? } else { read_component(f.id)?.id }
+    if f.title is .Some(t) { let _ = change(sql"UPDATE components SET title = ${one_line(t, 200)} WHERE id = $id")? }
+    if f.description is .Some(d) { let _ = change(sql"UPDATE components SET description = ${d.trim()} WHERE id = $id")? }
+    if f.done is .Some(d) { let _ = change(sql"UPDATE components SET done = $d WHERE id = $id")? }
+    if f.priority is .Some(p) { let _ = change(sql"UPDATE components SET priority = $p WHERE id = $id")? }
+    if f.kv is .Some(kv) { let _ = change(sql"UPDATE components SET kv = ${std.json.encode(kv)} WHERE id = $id")? }
+    if f.repos is .Some(r) { let _ = change(sql"UPDATE components SET repos = ${std.json.encode(r)} WHERE id = $id")? }
+    if f.needs is .Some(all) {
+        let _ = change(sql"DELETE FROM component_needs WHERE component = $id")?
+        for n in all { let _ = change(sql"INSERT OR IGNORE INTO component_needs (component, needs) VALUES ($id, $n)")? }
+    }
+    if f.ideas is .Some(all) {
+        let _ = change(sql"DELETE FROM component_ideas WHERE component = $id")?
+        for i in all {
+            // One that became a part of another stands for that.
+            let whole = read_idea(i)?.merged_into
+            let _ = change(sql"INSERT OR IGNORE INTO component_ideas (component, idea) VALUES ($id, ${if whole == 0 { i } else { whole }})")?
+        }
+    }
+    let _ = change(sql"UPDATE components SET updated = $now WHERE id = $id")?
+    id
+}
+
+// --- Agents ---
+
+/// Has a collector work on what the user said.
+pub fn collect_idea(text: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    if text.trim().is_empty() { fail Fault { message: "there is nothing to collect" } }
+    create_task(NewTask { title: "Idea: ${one_line(text, 60)}", prompt: text.trim().clone(), kind: NO_KIND.clone(), workspace: home() }, COLLECTOR, "")?
+}
+
+fn component_text(c: ComponentRow) -> str needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let out = "# ${c.title}\n\n${c.description}\n"
+    for r in repos_in(c.repos).entries() { out.push("\nRepository ${r.0}:${if r.1.project.is_empty() { "" } else { " project ${r.1.project}" }}${if r.1.git.is_empty() { "" } else { " ${r.1.git}" }}${if r.1.note.is_empty() { "" } else { ". ${r.1.note}" }}\n") }
+    if c.kv != "{}" { out.push("\nMore about it: ${c.kv}\n") }
+    for n in component_needs(c.id)? {
+        let other = read_component(n)?
+        out.push("\nIt needs component $n, \"${other.title}\", which is ${if other.done { "done" } else { "NOT done" }}.\n")
+    }
+    for i in numbers(sql"SELECT idea AS id FROM component_ideas WHERE component = ${c.id} ORDER BY idea")? {
+        let idea = read_idea(i)?
+        out.push("\n## The idea behind it: ${idea.title}\n\n${clip(idea.content, 8000)}\n")
+    }
+    out
+}
+
+/// Has a component split by an agent.
+pub fn split_component(id: i64) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let c = read_component(id)?
+    create_task(NewTask { title: "Split: ${c.title}", prompt: "Split component $id.\n\n${component_text(c)?}", kind: NO_KIND.clone(), workspace: home() }, COLLECTOR, "")?
+}
+
+@derive(std.Json, std.JsonSchema)
+struct ComponentStart {
+    id: i64, kind: str = "", profile: str = "", machine: str = "",
+    /// Which of its projects to work in, if it has several.
+    project: str = "",
+    /// Although it needs others that aren't done.
+    anyway: bool = false,
+}
+
+/// Starts an agent on a component. That it ends well doesn't make the component done: the user says so.
+pub fn start_component(s: ComponentStart) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let c = read_component(s.id)?
+    if c.done { fail Fault { message: "\"${c.title}\" is done already" } }
+    let going = runs_on(sql"r.component = ${s.id} AND t.phase IN ('new', 'queued', 'starting', 'running', 'waiting', 'paused')")?
+    if !going.is_empty() { fail Fault { message: "\"${going[0].title}\" is at it already" } }
+    if !s.anyway { for n in component_needs(s.id)? { let o = read_component(n)?; if !o.done { fail Fault { message: "it needs \"${o.title}\", which isn't done yet" } } } }
+    let places: Vec<str> = []
+    for r in repos_in(c.repos).entries() { if !r.1.project.is_empty() { places.push(r.1.project.clone()) } }
+    let project = if !s.project.is_empty() { s.project.clone() } else if places.len() == 1 { places[0].clone() } else { fail Fault { message: if places.is_empty() { "it names no project to work in; choose one" } else { "it touches several projects; choose the one to work in: ${std.text.join(places, ", ")}" } } }
+    let id = create_task(NewTask { title: c.title.clone(), project, kind: s.kind.clone(), profile: s.profile.clone(), machine: s.machine.clone() }, "", "")?
+    let _ = change(sql"INSERT INTO component_tasks (component, task) VALUES (${s.id}, $id)")?
+    // An agent wrote it, from what the user said, so it doesn't come as the user's own words.
+    queue_message(id, component_text(c)?, "task:component-${s.id}")?
+    post_message(id, "Do what the component above says, completely.", "")?
+    id
+}
+
+// --- Tools ---
+
+/// What a collector has besides reading. The same for all of a task's life.
+pub fn ideas_tools() -> Vec<ToolSpec> {
+    let whole = r#"{"type":"integer"}"#
+    let list = r#"{"type":"array","items":{"type":"integer"}}"#
+    let words = r#"{"type":"object","properties":{"words":{"type":"string","description":"Words that may stand in it; more of them bring more"}},"required":["words"]}"#
+    [
+        ToolSpec { name: "idea_search", description: "Find ideas by words from their titles and texts, the closest first.", schema: words.clone() },
+        ToolSpec { name: "idea_read", description: "Read an idea, and the components that came out of it.", schema: "{\"type\":\"object\",\"properties\":{\"id\":$whole},\"required\":[\"id\"]}" },
+        ToolSpec { name: "idea_save", description: "Write an idea down, or with an id change one: the text replaces the old one, so it has to have all that still holds.", schema: "{\"type\":\"object\",\"properties\":{\"id\":$whole,\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\",\"description\":\"Markdown\"}},\"required\":[\"title\",\"content\"]}" },
+        ToolSpec { name: "idea_merge", description: "Make an idea a part of another one. First write into the other what counts of both.", schema: "{\"type\":\"object\",\"properties\":{\"from\":$whole,\"into\":$whole},\"required\":[\"from\",\"into\"]}" },
+        ToolSpec { name: "component_search", description: "Find components by words, the closest first, with whether they are done or being worked on.", schema: words },
+        ToolSpec { name: "component_read", description: "Read a component with its ideas and what it needs.", schema: "{\"type\":\"object\",\"properties\":{\"id\":$whole},\"required\":[\"id\"]}" },
+        ToolSpec {
+            name: "component_save",
+            description: "Add a component, or with an id change one; what you leave out stays as it is.",
+            schema: "{\"type\":\"object\",\"properties\":{\"id\":$whole,\"title\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"priority\":{\"type\":\"string\",\"enum\":[\"High\",\"Medium\",\"Low\"]},\"needs\":$list,\"ideas\":$list,\"kv\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"},\"description\":\"Anything else worth knowing, by name\"},\"repos\":{\"type\":\"object\",\"description\":\"By a short name\",\"additionalProperties\":{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\",\"description\":\"The id of a project, from repo_list\"},\"git\":{\"type\":\"string\",\"description\":\"Its git address\"},\"note\":{\"type\":\"string\",\"description\":\"What has to change there\"}}}}}}",
+        },
+        ToolSpec { name: "repo_list", description: "The projects that pleico knows, with their folders and git addresses.", schema: r#"{"type":"object","properties":{}}"# },
+    ]
+}
+
+/// How many of some words stand in a text.
+fn words_in(words: Vec<str>, text: str) -> u64 {
+    let low = std.text.lower(text)
+    let n: u64 = 0
+    for w in words { if low.contains(w) { n += 1 } }
+    n
+}
+
+fn search_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in std.text.lower(text).replace(",", " ").replace("\n", " ").split(" ") { if w.len() >= 3 && !out.contains(w) { out.push(w.clone()) } }
+    out
+}
+
+/// The entries that fit best, each with a number of how well.
+fn best(move found: Vec<(u64, str)>) -> str {
+    found.sort_by_key({ f => 1000000 - f.0 })
+    if found.is_empty() { return "Nothing found." }
+    std.text.join(found.slice(0, std.num.min(found.len(), 25)).map({ f => f.1.clone() }), "\n")
+}
+
+/// Runs one of them; `None` if the call isn't for this part.
+pub fn ideas_run(chat: str, call: Call) -> Option<(bool, str)> needs { World } fails { Fault, std.sys.IoError } {
+    match call.name {
+        "idea_search" => {
+            let words = search_words(arg_str(call.input, "words")?)
+            let found: Vec<(u64, str)> = []
+            for i in rows<Idea>(sql"SELECT * FROM ideas WHERE merged_into = 0")? {
+                // A word in the title says more.
+                let n = words_in(words, i.title) * 3 + words_in(words, i.content)
+                if n > 0 { found.push((n, "${i.id}: ${i.title} — ${one_line(i.content, 160)}")) }
+            }
+            .Some((true, best(move found)))
+        }
+        "idea_read" => {
+            let i = read_idea(arg_i64(call.input, "id")?)?
+            let from = numbers(sql"SELECT component AS id FROM component_ideas WHERE idea = ${i.id} ORDER BY component")?
+            .Some((true, "${if i.merged_into == 0 { "" } else { "It is a part of idea ${i.merged_into} now.\n" }}# ${i.title}\n\n${i.content}\n\nComponents: ${if from.is_empty() { "none" } else { std.text.join(from.map({ n => "$n" }), ", ") }}"))
+        }
+        "idea_save" => .Some((true, "Kept as idea ${save_idea(goal_input<IdeaForm>(call.input)?, chat)?}.")),
+        "idea_merge" => {
+            merge_ideas(arg_i64(call.input, "from")?, arg_i64(call.input, "into")?)?
+            .Some((true, "merged"))
+        }
+        "component_search" => {
+            let words = search_words(arg_str(call.input, "words")?)
+            let found: Vec<(u64, str)> = []
+            for c in rows<ComponentRow>(sql"SELECT * FROM components")? {
+                let n = words_in(words, c.title) * 3 + words_in(words, c.description)
+                if n > 0 { found.push((n, "${c.id}: ${c.title} [${c.priority}${if c.done { ", done" } else if !runs_on(sql"r.component = ${c.id} AND ${sql"t.phase IN ('queued', 'starting', 'running', 'waiting', 'paused')"}")?.is_empty() { ", being worked on" } else { "" }}] — ${one_line(c.description, 160)}")) }
+            }
+            .Some((true, best(move found)))
+        }
+        "component_read" => {
+            let c = read_component(arg_i64(call.input, "id")?)?
+            .Some((true, "Component ${c.id}, ${c.priority}${if c.done { ", done" } else { "" }}\n\n${component_text(c)?}"))
+        }
+        "component_save" => {
+            let f = goal_input<ComponentForm>(call.input)?
+            // That something is done is for the user to say.
+            if f.done.is_some() { fail Fault { message: "whether a component is done is for the user to say" } }
+            .Some((true, "Kept as component ${save_component(f, chat)?}."))
+        }
+        "repo_list" => {
+            let out = ""
+            for p in read_projects()? {
+                let remote = git(p.folder, ["remote", "get-url", "origin"]) ?? Ran { ok: false, out: "", err: "" }
+                out.push("${p.id}: ${p.name}, in ${p.folder}${if remote.ok { ", ${without_login(remote.out)}" } else { "" }}\n")
+            }
+            .Some((true, if out.is_empty() { "pleico has no projects yet." } else { out }))
+        }
+        _ => .None,
+    }
+}
+
+/// A git address may have a password in it, which is no part of what it names.
+fn without_login(url: str) -> str {
+    let from = (url.find("://") catch { _ => return url.clone() }) + 3
+    let end = url.find_from("/", from) ?? url.len()
+    let at = url[from..end].rfind("@") catch { _ => return url.clone() }
+    "${url[0..from]}${url[from + at + 1..url.len()]}"
+}
+
+/// Why a collector can't ask again; empty if it can.
+pub fn asked_enough(chat: str) -> str needs { sql.Db } fails { std.sys.IoError } {
+    if (text_of(sql"SELECT origin AS value FROM tasks WHERE id = $chat")? ?? "") != COLLECTOR { return "" }
+    if number_of(sql"SELECT count(*) AS value FROM events WHERE task = $chat AND kind = 'question'")? < MOST_QUESTIONS { return "" }
+    "You have asked $MOST_QUESTIONS times. Decide the rest yourself, and write into the idea what you assumed."
+}
+
+// --- The page and the command line ---
+
+@derive(std.Json, std.JsonSchema) struct SaidIdea { text: str }
+@derive(std.Json, std.JsonSchema) struct NumberForm { id: i64 }
+
+pub fn ideas_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/ideas", 260)?
+    b.add(.Post, "/api/ideas/collect", 261)?
+    b.add(.Post, "/api/ideas/save", 262)?
+    b.add(.Post, "/api/ideas/remove", 263)?
+    b.add(.Post, "/api/components/save", 264)?
+    b.add(.Post, "/api/components/remove", 265)?
+    b.add(.Post, "/api/components/start", 266)?
+    b.add(.Post, "/api/components/split", 267)?
+}
+
+pub fn ideas_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let started: str = match req.route_id() {
+        260 => return json_response(200, ideas_json()?),
+        261 => collect_idea(body<SaidIdea>(req)?.text)?,
+        262 => return json_response(200, "{\"id\":${save_idea(body<IdeaForm>(req)?, "")?}}"),
+        263 => {
+            if change(sql"DELETE FROM ideas WHERE id = ${body<NumberForm>(req)?.id}")? == 0 { fail Fault { message: "this idea is gone" } }
+            return json_response(200, "{}")
+        }
+        264 => return json_response(200, "{\"id\":${save_component(body<ComponentForm>(req)?, "")?}}"),
+        265 => {
+            if change(sql"DELETE FROM components WHERE id = ${body<NumberForm>(req)?.id}")? == 0 { fail Fault { message: "this component is gone" } }
+            return json_response(200, "{}")
+        }
+        266 => start_component(body<ComponentStart>(req)?)?,
+        267 => split_component(body<NumberForm>(req)?.id)?,
+        _ => return error_response(404, "not found"),
+    }
+    tend_now()
+    json_response(201, "{\"id\":${js(started)}}")
+}
+
+@derive(cli.Command)
+enum IdeaCli {
+    @cli.Command(help: "Say an idea. An agent writes it down, finds what is like it, and makes components of it; it may ask you something in the inbox")
+    Add { @cli.Command(positional: true, help: "What you have in mind; - reads it from standard input") text: str, @cli.Command(help: "Print JSON") json: bool },
+    @cli.Command(help: "List the ideas")
+    List { @cli.Command(help: "Print JSON, with the components") json: bool },
+    @cli.Command(help: "Show one")
+    Show { @cli.Command(positional: true, help: "Its number") id: i64 },
+    @cli.Command(help: "Remove one. Its components stay")
+    Remove { @cli.Command(positional: true, help: "Its number") id: i64 },
+}
+
+@derive(cli.Command)
+enum ComponentCli {
+    @cli.Command(help: "List the components that aren't done, by priority")
+    List { @cli.Command(help: "Those that are done as well") all: bool },
+    @cli.Command(help: "Show one with its ideas and what it needs")
+    Show { @cli.Command(positional: true, help: "Its number") id: i64 },
+    @cli.Command(help: "Say that one is done")
+    Done { @cli.Command(positional: true, help: "Its number") id: i64, @cli.Command(help: "It isn't, after all") undo: bool },
+    @cli.Command(help: "Start a task on one, and print the task's id")
+    Start {
+        @cli.Command(positional: true, help: "Its number") id: i64,
+        @cli.Command(help: "The project to work in, if it touches several") project: Option<str>,
+        @cli.Command(help: "A kind of work, such as planner") kind: Option<str>,
+        @cli.Command(help: "One of your other machines") machine: Option<str>,
+        @cli.Command(help: "Although it needs others that aren't done") anyway: bool,
+    },
+    @cli.Command(help: "Have an agent split one into smaller ones, and print the task's id")
+    Split { @cli.Command(positional: true, help: "Its number") id: i64 },
+    @cli.Command(help: "Remove one")
+    Remove { @cli.Command(positional: true, help: "Its number") id: i64 },
+}
+
+fn idea_command(c: IdeaCli) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    match c {
+        .Add { text, json } => started(collect_idea(text_or_stdin(text)?)?, json)?,
+        .List { json } => {
+            if json { return put_line(ideas_json()?)? }
+            for i in rows<Idea>(sql"SELECT * FROM ideas WHERE merged_into = 0 ORDER BY updated DESC")? { put_line("${i.id}  ${i.title}")? }
+        }
+        .Show { id } => {
+            let i = read_idea(id)?
+            put_line("# ${i.title}\n\n${i.content}")?
+        }
+        .Remove { id } => if change(sql"DELETE FROM ideas WHERE id = $id")? == 0 { fail Fault { message: "there is no idea $id" } },
+    }
+}
+
+fn component_command(c: ComponentCli) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    match c {
+        .List { all } => for c in rows<ComponentRow>(sql"SELECT * FROM components WHERE done = 0 OR $all ORDER BY done, CASE priority WHEN 'High' THEN 0 WHEN 'Medium' THEN 1 ELSE 2 END, id")? {
+            let going = runs_on(sql"r.component = ${c.id} AND t.phase IN ('queued', 'starting', 'running', 'waiting', 'paused')")?
+            put_line("${c.id}  ${c.priority}  ${c.title}${if c.done { "  done" } else if going.is_empty() { "" } else { "  worked on by ${going[0].task}" }}")?
+        },
+        .Show { id } => put_line(component_text(read_component(id)?)?.trim().clone())?,
+        .Done { id, undo } => {
+            let _ = read_component(id)?
+            let _ = save_component(ComponentForm { id, done: .Some(!undo) }, "")?
+        }
+        .Start { id, project, kind, machine, anyway } => started(start_component(ComponentStart { id, project: project.clone() ?? "", kind: kind.clone() ?? "", machine: machine.clone() ?? "", anyway })?, false)?,
+        .Split { id } => started(split_component(id)?, false)?,
+        .Remove { id } => if change(sql"DELETE FROM components WHERE id = $id")? == 0 { fail Fault { message: "there is no component $id" } },
+    }
+}
+
+priv fn one_repo(r: Repo) -> Map<str, Repo> {
+    let m: Map<str, Repo> = Map.new()
+    m.insert("x", r.clone())
+    m
+}
+
+test "components can't need each other in a circle, and ideas become one with their components" {
+    provide { std.sys.Host, Lite, Store(":memory:") } {
+        migrate()?
+        let i = save_idea(IdeaForm { title: "A", content: "a" }, "")?
+        let j = save_idea(IdeaForm { title: "B", content: "b" }, "")?
+        let a = save_component(ComponentForm { title: .Some("a"), ideas: .Some([i]), repos: .Some(one_repo(Repo { git: "https://example.com/x" })) }, "")?
+        let b = save_component(ComponentForm { title: .Some("b"), needs: .Some([a]), ideas: .Some([i, j]) }, "")?
+        let c = save_component(ComponentForm { title: .Some("c"), needs: .Some([b]) }, "")?
+        for bad in [ComponentForm { id: a, needs: .Some([c]) }, ComponentForm { id: a, needs: .Some([a]) }, ComponentForm { id: a, needs: .Some([99]) }, ComponentForm { id: a, priority: .Some("high") }, ComponentForm {}, ComponentForm { id: a, repos: .Some(one_repo(Repo {})) }, ComponentForm { id: a, repos: .Some(one_repo(Repo { project: "none" })) }] {
+            let r: Option<i64> = try save_component(bad, "")
+            assert r.is_none()
+        }
+        // What is left out stays.
+        let _ = save_component(ComponentForm { id: b, priority: .Some("High") }, "")?
+        assert component_needs(b)?.len() == 1 && read_component(b)?.priority == "High" && read_component(b)?.title == "b"
+        merge_ideas(i, j)?
+        assert numbers(sql"SELECT idea AS id FROM component_ideas WHERE component = $a")? == [j] && numbers(sql"SELECT idea AS id FROM component_ideas WHERE component = $b")? == [j]
+        let late = save_component(ComponentForm { title: .Some("d"), ideas: .Some([i]) }, "")?
+        assert numbers(sql"SELECT idea AS id FROM component_ideas WHERE component = $late")? == [j]
+        let again: Option<()> = try merge_ideas(i, j)
+        assert again.is_none()
+        // What an idea said before is kept.
+        let _ = save_idea(IdeaForm { id: j, title: "B", content: "b2" }, "")?
+        assert text_of(sql"SELECT content AS value FROM idea_versions WHERE idea = $j")? == .Some("b")
+        assert without_login("https://me:pw@example.com/a@b.git") == "https://example.com/a@b.git" && without_login("git@example.com:a/b.git") == "git@example.com:a/b.git"
+    }
+}

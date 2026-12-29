@@ -90,6 +90,17 @@ A kind of work with `planner` (`goals.blood`) sets goals and has others reach th
 - **The planner's turn ends while workers work,** and their reports start it again. That is no news to anybody (`plan_goes_on`). If it ends with the plan open, it is told once (`goals_left`).
 - Checks run in the planner's turn. If it dies, `goal_check` runs again, a command left behind is killed first, and a question to the user still stands (`ask_or_wait`).
 
+## Ideas and components
+
+`ideas.blood`. An idea is what the user said, written down; a component is a piece of work that came out of ideas. "Task" stays the word for an agent's run, and `component_tasks` says which were started on which component.
+
+- **The collector** is a task with origin `ideas`. It has the tools for ideas and components and else only some for reading, so what is said to it can't do more than write things down. No other task has these tools.
+- **Whose words:** what the user said is theirs. What the collector makes of it is an agent's text, so a task that is started on a component gets it with a sender, and only a fixed sentence as the user's word.
+- **Few questions** is a limit, not only a wish in the prompt: `asked_enough` refuses the fourth.
+- **Only the user says that something is done.** A task that ended well may still have missed the point.
+- An idea's earlier texts are kept by the database (`idea_versions`), whoever changes it. Components can't need each other in a circle (`needs_deep`); a mistake in one of a component's fields changes nothing.
+- Collectors run side by side: one that waits for an answer would hold up everything that is said after it.
+
 ## Other machines
 
 A task with `machine` works with the files and commands of another machine (`machines.blood` on the server, `local.blood` there). [docs/MACHINES.md](docs/MACHINES.md) has what is still to come.

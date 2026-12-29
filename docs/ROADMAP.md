@@ -67,11 +67,26 @@ After section 6. A **component** is a piece of work that came out of ideas; a ta
 
 - [ ] Speech to text in the Node service, with a choice of engine: `whisper-server` of whisper.cpp, which pleico starts itself, or DeepSeek. Neither takes a live stream (DeepSeek: whole files of 120 seconds and 8 MB at most, WAV or Ogg Opus), so the page cuts the recording at pauses and shows the text piece by piece
 - [ ] A microphone in the text box for prompts
-- [ ] Ideas (title, markdown, the task that collected them) and components (title, description, dependencies, done, priority, other fields, repositories as projects or git URLs, ideas)
-- [ ] The collector: finds similar ideas, clears up what contradicts, asks little and only in the inbox, makes components and splits them
+- [x] Ideas (title, markdown, the task that collected them) and components (title, description, dependencies, done, priority, other fields, repositories as projects or git URLs, ideas)
+- [x] The collector: finds similar ideas, clears up what contradicts, asks little and only in the inbox, makes components and splits them
 - [ ] The recorder, a page of its own: a large round microphone, the text as it is spoken, and a button to send it
-- [ ] Starting a task or a planner on a component; the user does
+- [x] Starting a task or a planner on a component; the user does
 - [ ] Last of all: a page for ideas and components, with what there is and what is being worked on right now
+
+## 9. A map of the system
+
+- [ ] A graph for each project, with types and fields: a starter set that a project can extend, against which entries are checked; hierarchies; edges with types
+- [ ] A kind of work that maps the system on demand, architecture and important code, and updates what is there
+- [ ] Tools for every agent, and over `/mcp`: search, read, change
+- [ ] Mermaid diagrams of the whole or a part, on the page and as text
+
+## 10. Critics
+
+- [ ] A critic: an agent that looks at a result with another model than its author's. It sees what was asked for and what came out, not the author's reasons
+- [ ] A review profile for a task, chosen when it starts, for its critics and its merge review
+- [ ] The author answers each finding, fixed or rejected with a reason; serious ones that were rejected are in the report
+- [ ] Critics as a step of a state machine, and asked for on a task's page
+- [ ] A skill that says when one is worth it, when several, and on which models
 
 ## Different on purpose
 

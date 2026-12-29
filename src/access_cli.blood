@@ -43,6 +43,10 @@ enum Cli {
     Memory(MemoryCli),
     @cli.Command(help: "Prompt templates")
     Template(TemplateCli),
+    @cli.Command(help: "Ideas: what you have in mind, written down by an agent")
+    Idea(IdeaCli),
+    @cli.Command(help: "Components: the pieces of work that came out of ideas")
+    Component(ComponentCli),
     @cli.Command(help: "Your other machines that tasks can work on")
     Machine(MachineCli),
     @cli.Command(help: "Functions that decide how the tasks of a kind of work go on")
@@ -207,7 +211,7 @@ enum ProjectCli {
 }
 
 /// `runs_pleico` knows a task's attempt to use the command line by these.
-pub const CLI_VERBS: [str; 22] = ["api", "passwd", "token", "task", "project", "config", "status", "search", "worktree", "sync", "cron", "trigger", "service", "lock", "memory", "template", "machine", "state-machine", "plugin", "secret", "mcp", "notify"]
+pub const CLI_VERBS: [str; 24] = ["api", "passwd", "token", "task", "project", "config", "status", "search", "worktree", "sync", "cron", "trigger", "service", "lock", "memory", "template", "machine", "idea", "component", "state-machine", "plugin", "secret", "mcp", "notify"]
 
 /// Text that others wrote, with everything visible that a terminal would act on, or that would hide
 /// or reorder what stands there. What the user allows must be what they saw.
@@ -609,6 +613,8 @@ pub fn cli_main(args: Vec<str>) -> u8 needs { World, std.sys.Tty } fails { std.s
         .Lock(l) => lock_command(l)?,
         .Memory(m) => memory_command(m)?,
         .Template(t) => template_command(t)?,
+        .Idea(i) => idea_command(i)?,
+        .Component(c) => component_command(c)?,
         .Machine(m) => machine_command(m)?,
         .StateMachine(m) => return state_machine_command(m)?,
         .Plugin(p) => plugin_command(p)?,
