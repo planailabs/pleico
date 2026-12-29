@@ -294,7 +294,7 @@ pub fn key_states(c: Config) -> str needs { sql.Db, std.sys.Env } fails { std.sy
 
 /// Variables that hold keys; tools must not see them.
 pub fn key_variables() -> Vec<str> needs { sql.Db } {
-    let out: Vec<str> = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "PLEICO_CLAUDE_TOKEN"]
+    let out: Vec<str> = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "PLEICO_CLAUDE_TOKEN"]
     let c = read_config() catch { _ => return out }
     for p in c.providers { if !p.key_env.is_empty() { out.push(p.key_env.clone()) } }
     out

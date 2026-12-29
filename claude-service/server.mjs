@@ -6,7 +6,8 @@
 //   POST /tool-result  {id, text, error}
 //
 // It also looks after the MCP servers, for every provider; see mcp.mjs. Those are POST /mcp/*.
-// It sends Web Push messages, POST /push/*; see push.mjs. And it runs state machines, POST /states/*; see states.mjs.
+// It sends Web Push messages, POST /push/*; see push.mjs. It runs state machines, POST /states/*; see states.mjs.
+// And it turns speech into text, POST /speech/*; see speech.mjs.
 import http from "node:http";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { accessSync, constants, realpathSync } from "node:fs";
@@ -18,6 +19,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { createMcp, McpError } from "./mcp.mjs";
 import { createPush } from "./push.mjs";
+import { createSpeech } from "./speech.mjs";
 import { stateRoutes } from "./states.mjs";
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -83,7 +85,7 @@ export function follow(state, m) {
   return state;
 }
 
-export function createService({ token, query = sdkQuery, claudePath = findClaude, mcp, push }) {
+export function createService({ token, query = sdkQuery, claudePath = findClaude, mcp, push, speech }) {
   const pending = new Map();
   let open = 0;
   let onIdle = null;
@@ -178,6 +180,10 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
     "/mcp/call": (b) => mcp.call(b),
     "/push/key": () => push.key(),
     "/push/send": (b) => push.send(b),
+    "/speech/status": () => speech.status(),
+    "/speech/model": (b) => speech.act(b),
+    "/speech/transcribe": (b) => speech.transcribe(b),
+    "/speech/result": (b) => speech.result(b),
   };
 
   const server = http.createServer(async (req, res) => {
@@ -223,11 +229,14 @@ if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.me
     console.error("PLEICO_CLAUDE_PORT and PLEICO_CLAUDE_TOKEN must be set");
     process.exit(2);
   }
-  const mcp = createMcp(dataDir);
-  const server = createService({ token: PLEICO_CLAUDE_TOKEN, mcp, push: createPush(dataDir) });
+  const mcp = createMcp(dataDir), speech = createSpeech(dataDir);
+  const server = createService({ token: PLEICO_CLAUDE_TOKEN, mcp, push: createPush(dataDir), speech });
   server.listen(Number(PLEICO_CLAUDE_PORT), "127.0.0.1");
   // Finish open turns first: one of them may have asked for the deploy that is stopping us.
-  const stop = () => server.retire().then(() => mcp.close()).then(() => process.exit(0));
+  const stop = () => {
+    speech.close();
+    server.retire().then(() => mcp.close()).then(() => process.exit(0));
+  };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
 }

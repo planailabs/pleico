@@ -524,6 +524,38 @@ UPDATE settings SET value = json_set(value, '$.kinds', json((
 WHERE name = 'config' AND json_valid(value) AND json_type(value, '$.kinds') = 'array';
 "#
 
+const IDEAS: str = r#"
+-- source: the task that wrote it down; empty for the user. merged_into: the idea that it became a part of.
+CREATE TABLE ideas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, content TEXT NOT NULL, source TEXT NOT NULL DEFAULT '',
+    merged_into INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, updated INTEGER NOT NULL
+) STRICT;
+-- What an idea said before it was changed, mostly by an agent.
+CREATE TABLE idea_versions (idea INTEGER NOT NULL REFERENCES ideas (id) ON DELETE CASCADE, title TEXT NOT NULL, content TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
+CREATE INDEX idea_versions_idea ON idea_versions (idea, at);
+CREATE TRIGGER idea_changed AFTER UPDATE OF title, content ON ideas WHEN old.title <> new.title OR old.content <> new.content
+BEGIN INSERT INTO idea_versions (idea, title, content, at) VALUES (old.id, old.title, old.content, old.updated); END;
+-- A piece of work that came out of ideas. kv: anything else, {name: text}. repos: {name: {project, git, note}}.
+CREATE TABLE components (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0,
+    priority TEXT NOT NULL DEFAULT 'Medium' CHECK (priority IN ('High', 'Medium', 'Low')),
+    kv TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(kv)), repos TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(repos)),
+    source TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL
+) STRICT;
+CREATE TABLE component_needs (
+    component INTEGER NOT NULL REFERENCES components (id) ON DELETE CASCADE, needs INTEGER NOT NULL REFERENCES components (id) ON DELETE CASCADE,
+    PRIMARY KEY (component, needs), CHECK (component <> needs)
+) STRICT;
+CREATE TABLE component_ideas (
+    component INTEGER NOT NULL REFERENCES components (id) ON DELETE CASCADE, idea INTEGER NOT NULL REFERENCES ideas (id) ON DELETE CASCADE, PRIMARY KEY (component, idea)
+) STRICT;
+CREATE INDEX component_ideas_idea ON component_ideas (idea);
+-- The tasks that were started on a component.
+CREATE TABLE component_tasks (
+    component INTEGER NOT NULL REFERENCES components (id) ON DELETE CASCADE, task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, PRIMARY KEY (component, task)
+) STRICT;
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -548,6 +580,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 22, name: "states", up: STATES },
         sql.Migration { version: 23, name: "goals", up: GOALS },
         sql.Migration { version: 24, name: "computers", up: COMPUTERS },
+        sql.Migration { version: 29, name: "ideas", up: IDEAS },
         sql.Migration { version: 30, name: "graph", up: GRAPH },
     ]
     // One that comes before what was applied already could never run, and the driver doesn't say so.

@@ -24,7 +24,7 @@ async function laptop(steps, { judge = () => "allow", project = {} } = {}) {
   const s = await start({ ANTHROPIC_BASE_URL: p.url });
   assert.equal((await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", ...project })).status, 200);
   const home = path.join(s.root, "far home"), folder = path.join(home, "code/x"), env = { HOME: home, XDG_CONFIG_HOME: "", XDG_STATE_HOME: "", PLEICO_DATA: "", TMPDIR: path.join(home, "tmp") };
-  for (const d of [folder, path.join(home, "tmp"), path.join(home, ".ssh")]) mkdirSync(d, { recursive: true });
+  for (const d of [folder, path.join(home, "code/other"), path.join(home, "tmp"), path.join(home, ".ssh")]) mkdirSync(d, { recursive: true });
   const local = (args, input = "") => pleico(s.state, ["local", ...args], { input, env });
   const added = await pleico(s.state, ["machine", "add", "laptop"]);
   assert.equal(added.code, 0, added.err);
@@ -132,7 +132,7 @@ test("secrets go there only if the user says so, and stay hidden", async () => {
 });
 
 test("the machine's own limits", async () => {
-  const s = await laptop([["shell", { script: "git push origin" }], ["shell", { script: "cat ~/.config/pleico-local/config.json" }], ["read_file", { path: "/etc/hostname" }], ["shell", { script: "true", cwd: "/usr" }], "ok"], { project: { default_action: "allow" } });
+  const s = await laptop([["shell", { script: "git push origin" }], ["shell", { script: "cat ~/.config/pleico-local/config.json" }], ["read_file", { path: "/etc/hostname" }], ["shell", { script: "true", cwd: "../other" }], "ok"], { project: { default_action: "allow" } });
   await s.login();
   const c = JSON.parse(readFileSync(s.config, "utf8"));
   writeFileSync(s.config, JSON.stringify({ ...c, never: ["git push*"] }));

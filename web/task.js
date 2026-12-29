@@ -3,6 +3,7 @@ import { $, addPage, api, button, el, fill, go, keep, link, pretty, sleep, tabs 
 import { config, editItem } from "./settings.js";
 import { drawGoals, isPlanner } from "./goals.js";
 import { showJobs } from "./jobs.js";
+import { dictation } from "./dictate.js";
 import { diffView } from "./diff.js";
 import { markdown } from "./markdown.js";
 import { projects } from "./projects.js";
@@ -405,6 +406,9 @@ function fresh(wanted) {
     part("go").disabled = false;
   };
   part("text").onkeydown = (ev) => { if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); part("send").requestSubmit(); } };
+  const { button: speak, status } = dictation(part("text"));
+  part("dictate").replaceWith(speak);
+  part("dictation").replaceWith(status);
   part("profile").onchange = () => attempt(async () => { await api(`/chats/${id}/profile`, { profile: part("profile").value }); await loadTasks(); });
   part("compact").onclick = () => attempt(() => api(`/chats/${id}/compact`, {}));
   part("pinned-fold").onclick = (ev) => {

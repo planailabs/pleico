@@ -15,12 +15,12 @@ struct PageTool {
 fn input_of<T: std.JsonSchema>() -> std.json.Value { T.json_schema() }
 
 /// Routes without a tool here, and why.
-const NOT_TOOLS: [(u32, str); 34] = [
+const NOT_TOOLS: [(u32, str); 36] = [
     (290, "graph_read"), (291, "graph_read"), (292, "graph_read"), (293, "graph_write"), (294, "graph_types"),
     (MACHINE_NEXT, "for the user's other machines, with a token of their own"), (MACHINE_ANSWER, "the same"),
     (0, "the page"), (1, "health"), (18, "the page's files"), (190, "the page's service worker"), (195, "for a browser that subscribes"),
     (15, "where a sign-in comes back to"), (HOOK_ROUTE, "for webhooks, with a secret of its own"), (LOGIN, "a token is the login"), (221, "a token has no session"), (PRESS, "for the buttons of notifications, with tokens of their own"), (MCP, "this API"),
-    (134, "inbox has it"),
+    (134, "inbox has it"), (PIECE_IN, "audio from the page's microphone"), (PIECE_OUT, "its text"),
     (2, "task_list"), (3, "task_start"), (4, "task_transcript"), (5, "task_message"), (7, "task_stop"), (8, "task_decide"), (11, "task_resume"), (17, "task_profile"),
     (41, "task_cancel"), (43, "task_budget"), (44, "task_answer"), (48, "job_list"), (60, "job_output"), (LIVE, "a stream for the page; job_output has it"), (EARLIER, "job_output"),
 ]
@@ -89,6 +89,14 @@ fn page_tools() -> Vec<PageTool> {
         PageTool { route: 160, name: "template_list", about: "The prompt templates a project can use; id is the project.", input: input_of<ProjectName>(), reads: true },
         PageTool { route: 161, name: "template_save", about: "Keep a prompt template; id 0 makes a new one.", input: input_of<TemplateForm>() },
         PageTool { route: 162, name: "template_remove", about: "Remove a kept prompt template.", input: input_of<TemplateForm>() },
+        PageTool { route: 260, name: "idea_list", about: "All ideas and components, with what is being worked on.", reads: true },
+        PageTool { route: 261, name: "idea_collect", about: "Hand over what the user has in mind; an agent writes it down as ideas and components, and may ask them something in the inbox.", input: input_of<SaidIdea>() },
+        PageTool { route: 262, name: "idea_save", about: "Add an idea as it is (id 0) or change one.", input: input_of<IdeaForm>() },
+        PageTool { route: 263, name: "idea_remove", about: "Remove an idea. Its components stay.", input: input_of<NumberForm>() },
+        PageTool { route: 264, name: "component_save", about: "Add a component (id 0) or change one; what is left out stays.", input: input_of<ComponentForm>() },
+        PageTool { route: 265, name: "component_remove", about: "Remove a component.", input: input_of<NumberForm>() },
+        PageTool { route: 266, name: "component_start", about: "Start a task on a component.", input: input_of<ComponentStart>() },
+        PageTool { route: 267, name: "component_split", about: "Have an agent split a component into smaller ones.", input: input_of<NumberForm>() },
         PageTool { route: 252, name: "machine_list", about: "The user's other machines, whether they are connected, and the projects' folders there.", reads: true },
         PageTool { route: 253, name: "machine_add", about: "Add a machine; gives the token that `pleico local login` on it asks for, only this once.", input: input_of<ComputerForm>() },
         PageTool { route: 254, name: "machine_renew", about: "Give a machine a new token.", input: input_of<ComputerForm>() },
@@ -98,6 +106,9 @@ fn page_tools() -> Vec<PageTool> {
         PageTool { route: 241, name: "state_machine_save", about: "Add or replace a state machine. Its script is allowed by this.", input: input_of<MachineForm>() },
         PageTool { route: 242, name: "state_machine_action", about: "allow a state machine, with the hash of the script you read, or remove it.", input: input_of<MachineAction>() },
         PageTool { route: 243, name: "state_machine_try", about: "Which states a script, or a kept machine by its name, would have gone through in a task's conversation. Nothing is done.", input: input_of<MachineTrial>() },
+        PageTool { route: 270, name: "speech_get", about: "Speech to text for the page's microphones: the engine, whether it is ready or why not, and whisper's models.", reads: true },
+        PageTool { route: 271, name: "speech_save", about: "Choose the engine for speech to text: whisper with a model of speech_get's, server with the url of a whisper-server or an OpenAI-compatible one, deepseek, or empty for none. An empty key leaves the engine's as it is, - forgets it.", input: input_of<SpeechForm>() },
+        PageTool { route: 272, name: "speech_model", about: "Do something with a model for whisper: download, cancel or remove. speech_get says how far a download is.", input: input_of<SpeechModelAction>() },
         PageTool { route: 163, name: "plugin_list", about: "The plugins and what each brings.", reads: true },
         PageTool { route: 164, name: "plugin_add", about: "Add a plugin: a git repository whose skills, rules and templates every task gets.", input: input_of<PluginForm>() },
         PageTool { route: 165, name: "plugin_update", about: "Fetch a plugin again; without an id, all of them.", input: input_of<PluginForm>() },

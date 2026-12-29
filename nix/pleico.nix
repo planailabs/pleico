@@ -44,8 +44,8 @@ let
     checkPhase = "node --test";
     installPhase = ''
       mkdir -p $out
-      # fakes.mjs is for the end-to-end tests, which run against this package.
-      cp -r server.mjs mcp.mjs push.mjs secrets.mjs states.mjs states-child.mjs states-net.mjs fakes.mjs package.json node_modules $out/
+      # The fakes are for the end-to-end tests, which run against this package.
+      cp -r server.mjs mcp.mjs push.mjs secrets.mjs speech.mjs states.mjs states-child.mjs states-net.mjs fakes.mjs speech-fakes.mjs package.json node_modules $out/
     '';
   };
 
