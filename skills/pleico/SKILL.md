@@ -18,6 +18,9 @@ pleico runs coding agents for one user, on their own machine, through a web page
 | Skills, rules, templates, plugins | Instructions that are loaded, applied, or started from | `pleico-skills` |
 | MCP servers | Tools of outside services | `pleico-mcp` |
 | Models | Providers, profiles, kinds of work, costs | `pleico-models` |
+| Automation | Tasks that start by the clock, by a script or a webhook; git sync | `pleico-automation` |
+| Services, locks, sweeper | Commands that always run; tasks that wait for each other | `pleico-services` |
+| Secrets, notifications | Tokens for commands; news when the page is closed | `pleico-secrets` |
 | Jobs | Commands in the background, and terminals | `pleico-jobs` |
 | Deploy | pleico building and replacing itself | `pleico-deploy` |
 | Prompts | What makes a prompt clear, and the designer | `pleico-prompts` |

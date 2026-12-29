@@ -27,6 +27,8 @@ pub struct Template {
     prompt: str = "",
     fields: Vec<TemplateField> = [],
     skills: Vec<str> = [],
+    /// Locks it has to hold before it starts.
+    locks: Vec<str> = [],
     budget: Budget = Budget {},
     profile: str = "",
     kind: str = "",
@@ -86,7 +88,7 @@ fn read_template(mut t: Template) fails { Fault } {
     if t.text.starts_with("---") && root.is_none() { fail Fault { message: "its front matter is not valid YAML" } }
     t.prompt = f.body.trim().clone()
     if root is .Some(top) {
-        let wrong = key_error(f, top, ["description", "title", "skills", "budget", "profile", "kind", "project", "worktree", "fields"], "the front matter")
+        let wrong = key_error(f, top, ["description", "title", "skills", "locks", "budget", "profile", "kind", "project", "worktree", "fields"], "the front matter")
         if !wrong.is_empty() { fail Fault { message: wrong } }
         t.description = scalar(f, top, "description")?
         t.title = scalar(f, top, "title")?
@@ -95,6 +97,7 @@ fn read_template(mut t: Template) fails { Fault } {
         t.worktree = scalar(f, top, "worktree")?
         if t.project.is_empty() { t.project = scalar(f, top, "project")? }
         t.skills = f.list("skills")
+        t.locks = f.list("locks")
         if f.doc.get(top, "budget") is .Some(b) {
             let odd = key_error(f, b, ["tokens", "cost", "minutes"], "the budget")
             if !odd.is_empty() { fail Fault { message: odd } }
@@ -218,6 +221,7 @@ pub fn from_template(asked: NewTask) -> NewTask needs { World } fails { Fault, s
     if n.title.trim().is_empty() { n.title = fill_in(t.title, values) }
     if n.project.is_empty() { n.project = t.project.clone() }
     if n.skills.is_empty() { n.skills = t.skills.clone() }
+    if n.locks.is_empty() { n.locks = t.locks.clone() }
     if n.profile.is_empty() { n.profile = t.profile.clone() }
     if n.kind.is_empty() { n.kind = t.kind.clone() }
     if n.worktree.is_empty() { n.worktree = t.worktree.clone() }
@@ -254,11 +258,11 @@ pub fn template_list_text(project: Project) -> str needs { std.sys.Fs, std.sys.E
     if out.is_empty() { "No templates." } else { out }
 }
 
-const CI: str = "---\ndescription: Fix a failing CI job\ntitle: \"Fix CI: {{job}}\"\nskills: [deploy]\nbudget: { cost: 2, minutes: 60 }\nfields:\n  - name: job\n    label: Job name\n    required: true\n  - name: branch\n    type: select\n    options: [trunk, staging]\n    default: trunk\n  - name: urgent\n    type: checkbox\n  - name: notes\n    type: multiline\n---\nThe job {{job}} fails on {{ branch }} (urgent: {{urgent}}), see {{ github.sha }}.\n{{notes}}"
+const CI: str = "---\ndescription: Fix a failing CI job\ntitle: \"Fix CI: {{job}}\"\nskills: [deploy]\nlocks: [ci]\nbudget: { cost: 2, minutes: 60 }\nfields:\n  - name: job\n    label: Job name\n    required: true\n  - name: branch\n    type: select\n    options: [trunk, staging]\n    default: trunk\n  - name: urgent\n    type: checkbox\n  - name: notes\n    type: multiline\n---\nThe job {{job}} fails on {{ branch }} (urgent: {{urgent}}), see {{ github.sha }}.\n{{notes}}"
 
 test "a form is read, its values checked, and the prompt filled in once" {
     let t = parse_template("ci", "project", CI)
-    assert t.problem == "" && t.fields.len() == 4 && t.skills.len() == 1 && t.budget.cost == 2.0 && t.budget.minutes == 60
+    assert t.problem == "" && t.fields.len() == 4 && t.skills.len() == 1 && t.locks.len() == 1 && t.budget.cost == 2.0 && t.budget.minutes == 60
     let none: Option<Map<str, str>> = try template_values(t, std.json.Value.parse("{}")?)
     let odd: Option<Map<str, str>> = try template_values(t, std.json.Value.parse(r#"{"job":"x","branch":"main"}"#)?)
     let more: Option<Map<str, str>> = try template_values(t, std.json.Value.parse(r#"{"job":"x","nope":1}"#)?)

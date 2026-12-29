@@ -29,7 +29,26 @@ Every chat is a task. You can write to it while it works, and it reads your mess
 - **Subtasks:** the agent can hand work to subtasks, which report back to it. The approver judges their calls by what *you* asked for.
 - **Queue:** limit how many tasks run at once, for everything or per project.
 - **Budgets:** tokens, dollars or minutes per task pause it when they are used up; a project can also have a price per day.
+- **Worktrees:** tasks make larger changes in a git worktree of their own. Per project, a reviewer, you, or nobody decides on the merge. A project can also keep long-lived worktrees that chats start in.
 - **Pause** lets running calls finish, **Stop** kills them, and **Cancel** ends the task and its subtasks for good.
+
+## Automation
+
+- **Cron entries, triggers and webhooks** start tasks by the clock, from a script that watches something, or from a call to `POST /hook/PROJECT/NAME` with the secret shown under Automation. Behind a proxy, only `/hook/` has to be reachable from outside.
+- **Git sync** keeps a project's folder level with its remote; a task sorts out conflicts.
+- **Services** keep a project's commands running, and start a task to repair one that keeps failing. Named **locks** keep tasks out of each other's way. The **sweeper** proposes what to do with old unfinished tasks.
+
+Scripts that a task wrote or that came with a repository run only after you have allowed exactly that version.
+
+## Library
+
+**Templates** are prompts with fields, from `.agents/templates` or kept by pleico. **Plugins** are git repositories whose skills, rules and templates every task gets; add only what you trust. **Design a prompt** works a rough goal out with you. **Docs** explain pleico, to you and to the agent.
+
+## Notifications and secrets
+
+Subscribe a browser under **Notifications** (needs https or localhost), or add [Apprise](https://github.com/caronc/apprise) URLs (needs `apprise` on `PATH`).
+
+**Secrets** are tokens that commands get as environment variables, for one project or all. They are encrypted with `secret.key` in the state folder; back it up separately from `pleico.db`. Their values are hidden in results, logs and messages, unless the agent asks for one with `secret_get`, which needs no approval.
 
 ## LLM profiles
 
@@ -44,7 +63,7 @@ API keys entered there are stored unencrypted in the state folder, readable only
 
 ## MCP servers
 
-Add remote MCP servers (Streamable HTTP) under **MCP servers**: with an OAuth sign-in, a bearer token, or no authentication. Their tools work with every provider and go through the same approval. For OAuth servers that can't register clients by themselves, create a client there with the redirect address `http://localhost:7717/oauth/callback` and enter its ID. Credentials are stored unencrypted in the state folder, readable only by you. Local (stdio) servers and the old SSE transport are not supported.
+Add MCP servers under **MCP servers**, for every project or for one: remote ones (Streamable HTTP) with an OAuth sign-in, a bearer token, a header with a secret, or no authentication, and programs on this computer, which run with your permissions. Their tools work with every provider and go through the same approval. For OAuth servers that can't register clients by themselves, create a client there with the redirect address `http://localhost:7717/oauth/callback` and enter its ID. Tokens entered there are stored unencrypted in the state folder, readable only by you. The old SSE transport is not supported.
 
 ## Settings from the environment
 

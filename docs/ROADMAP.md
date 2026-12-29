@@ -19,21 +19,21 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 - [x] Asking the user; todo lists; working memory
 - [x] Everything in one SQLite database, with migrations
 - [x] Jobs in the background and terminals that outlive restarts
-- [ ] Worktrees: per task and persistent; merge by review, approval or automatically
+- [x] Worktrees: per task and persistent; merge by review, approval or automatically
 - [x] Memory, global and per project; skills
 - [x] Task checkpoints in the memory; search through old tasks and long results
-- [ ] pleico's own documentation as skills; reading its own source
-- [ ] MCP servers of a single project; checks for loops and duplicate calls
+- [x] pleico's own documentation as skills; reading its own source
+- [x] MCP servers of a single project; checks for loops and duplicate calls
 
 ## 3. Automation
 
-- [ ] Cron, triggers and webhooks, services, git sync, locks, the sweeper
-- [ ] Prompt templates, the designer, plugins
-- [ ] Notifications: Web Push and Apprise
+- [x] Cron, triggers and webhooks, services, git sync, locks, the sweeper
+- [x] Prompt templates, the designer, plugins
+- [x] Notifications: Web Push and Apprise
 
 ## 4. Remote use
 
 - [ ] Password login and sessions; API tokens
 - [ ] pleico's own MCP API
-- [ ] Secrets per project, masked in what models see
+- [x] Secrets per project, masked in what models see
 - [ ] Command line for all of it
