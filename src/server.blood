@@ -11,32 +11,37 @@ fn json_response(status: u16, move body: str) -> http.Response {
 
 fn error_response(status: u16, message: str) -> http.Response { json_response(status, "{\"error\":${js(message)}}") }
 
-/// Starts `pleico turn` in a session of its own, so that it outlives this server.
+/// Starts `pleico turn` in a session of its own, so that it outlives this server. A short-lived
+/// bash in between notes the process group for Stop, and leaves no zombie behind here.
 fn start_turn(chat: str, compact_only: bool) needs { World } fails { std.sys.IoError } {
-    let args: Vec<str> = ["turn", chat.clone()]
+    let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; \"$$@\" &", "bash", chat_file(chat, "pid"), std.sys.Process.self_path()?, "turn", chat.clone()]
     if compact_only { args.push("--compact") }
     let log: std.sys.Stream = .File { path: chat_file(chat, "turn.log"), append: true }
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true }
-    let child = std.sys.spawn_io(command(std.sys.Process.self_path()?, args), options)?
-    match child.detach() {
-        .Ok(_) => {}
-        .Err(e) => {
-            let std.sys.IoDetachError { child: stuck, error } = move e
-            stuck.abort()
-            fail error
-        }
-    }
+    let bash = std.sys.spawn_io(command("bash", args), options)?
+    let _ = bash.wait()?
+    // Wait for the turn to take its lock, so that the page sees it running from the start.
+    for _ in 0..50 { if !is_running(chat) { std.sys.Clock.sleep(std.time.millis(10)) } }
 }
 
-fn stop_turn(chat: str) needs { World } fails { std.sys.IoError, std.Malformed } {
-    for name in ["pid", "child"] {
-        let path = chat_file(chat, name)
-        if !std.sys.Fs.exists(path)? { continue }
-        let pid = std.num.parse_u64(std.sys.Fs.read_text(path)?) catch { _ => continue }
-        kill_group(pid, "KILL")
+fn kill_noted(path: str) -> bool needs { World } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return false }
+    let pid = std.num.parse_u64(text.trim()) catch { _ => return false }
+    kill_group(pid, "KILL")
+    forget(path)?
+    true
+}
+
+/// Kills the turn first: once it is gone, nothing new can start. Its last child may need a
+/// moment to note itself.
+fn stop_turn(chat: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let _ = kill_noted(chat_file(chat, "pid"))?
+    for _ in 0..15 {
+        if kill_noted(chat_file(chat, "child"))? { break }
+        std.sys.Clock.sleep(std.time.millis(20))
     }
-    for _ in 0..50 { if is_running(chat) { std.sys.Clock.sleep(std.time.millis(20)) } }
     std.sys.write_text(chat_file(chat, "live.txt"), "")?
+    close_calls(chat)?
     append_event(chat, Event { kind: "notice", text: "Stopped." })?
 }
 
@@ -70,7 +75,8 @@ fn create_chat(req: http.Request) -> str needs { World } fails { Fault, std.sys.
     let wanted = body<NewChat>(req)?.workspace
     let workspace = if !wanted.trim().is_empty() { wanted.trim().clone() } else if !source_dir().is_empty() { source_dir() } else { env_or("HOME", "/") }
     let dir = std.sys.Fs.resolve(workspace) catch { _ => fail Fault { message: "there is no folder $workspace" } }
-    if !(std.sys.Fs.stat(dir)?.kind is .Dir) { fail Fault { message: "$workspace is not a folder" } }
+    let found = std.sys.Fs.stat(dir) catch { _ => fail Fault { message: "there is no folder $workspace" } }
+    if !(found.kind is .Dir) { fail Fault { message: "$workspace is not a folder" } }
     let id = "c${now_ms()}"
     std.sys.Fs.make_dir_all(std.path.join(chats_dir(), id))?
     write_atomic(chat_file(id, "meta.json"), std.json.encode(Meta { title: "New chat", workspace: dir, created: now_ms() }))?
@@ -86,6 +92,7 @@ fn post_message(chat: str, req: http.Request) needs { World } fails { Fault, std
         meta.title = line[0..line.floor_char_boundary(std.num.min(line.len(), 60))].clone()
         write_atomic(chat_file(chat, "meta.json"), std.json.encode(meta))?
     }
+    close_calls(chat)?
     append_event(chat, Event { kind: "user", text })?
     start_turn(chat, false)?
 }

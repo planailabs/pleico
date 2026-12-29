@@ -93,7 +93,7 @@
 </dialog>
 <script>
 const $ = (id) => document.getElementById(id);
-let chats = [], chat = null, next = 0, running = false, settings = null, live = null, generation = 0;
+let chats = [], chat = null, next = 0, running = false, settings = null, live = null, generation = 0, last = "", quiet = 0;
 const open = new Map(); // approval id -> its box
 
 async function api(path, body) {
@@ -179,11 +179,15 @@ async function poll(mine) {
       live?.remove(); live = null;
       for (const e of r.events) {
         const node = render(e);
+        last = e.kind;
         if (node) log.append(node);
         if (e.kind === "assistant" && e.tokens) $("context").textContent = `${Math.round(e.tokens / 1000)}k of ${Math.round(settings.context_window / 1000)}k tokens`;
         if (e.kind === "compact") $("context").textContent = "just compacted";
       }
       next = r.next;
+      // A turn that crashed can't say so itself: its log just stops in the middle.
+      quiet = !r.running && !r.events.length && ["user", "tool_result", "approval", "approval_request"].includes(last) ? quiet + 1 : 0;
+      if (quiet === 3) log.append(render({ kind: "error", text: "The turn ended unexpectedly." }));
       if (r.live) { live = el("div", "assistant", r.live); live.setAttribute("aria-live", "off"); log.append(live); }
       else if (r.running && !open.size) { live = el("div", "note", "Working…"); log.append(live); }
       if (!r.running) for (const box of open.values()) box.querySelectorAll("button").forEach((b) => b.remove());
@@ -198,7 +202,7 @@ async function poll(mine) {
 }
 
 function select(id) {
-  chat = id; next = 0; running = false; live = null; open.clear();
+  chat = id; next = 0; running = false; live = null; last = ""; quiet = 0; open.clear();
   $("log").replaceChildren(); $("context").textContent = "";
   $("where").textContent = chats.find((c) => c.id === id)?.workspace ?? "";
   location.hash = id;

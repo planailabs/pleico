@@ -42,11 +42,17 @@ fn compact(chat: str, workspace: str, settings: Settings) needs { World } fails 
     append_event(chat, Event { kind: "compact", text: summary, raw: recent_tail(events, settings.context_window) })?
 }
 
-fn work(chat: str, compact_only: bool) needs { World } fails { std.sys.IoError, std.Malformed, std.json.Bad, Fault } {
-    let workspace = read_meta(chat)?.workspace
+/// Answers the calls that a crashed or stopped turn left open. This has to happen before the next
+/// user message is logged: providers want the results right after the calls.
+pub fn close_calls(chat: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Fault } {
     for c in dangling_calls(read_events(chat)?) {
         append_event(chat, Event { kind: "tool_result", id: c.id.clone(), name: c.name.clone(), text: "Interrupted before it finished. It may have run in part.", error: true })?
     }
+}
+
+fn work(chat: str, compact_only: bool) needs { World } fails { std.sys.IoError, std.Malformed, std.json.Bad, Fault } {
+    let workspace = read_meta(chat)?.workspace
+    close_calls(chat)?
     if compact_only { return compact(chat, workspace, read_settings()?)? }
     let live = chat_file(chat, "live.txt")
     while true {
@@ -80,7 +86,8 @@ pub fn turn_main(chat: str, compact_only: bool) -> u8 needs { World } {
             std.sys.Stdio.eprintln("a turn is already running in $chat")
             return 3
         }
-        std.sys.write_text(chat_file(chat, "pid"), "${std.sys.Process.pid()}")?
+        // Left by a turn that crashed; its number may belong to another process by now.
+        forget(chat_file(chat, "child"))?
         let problem = try {
             work(chat, compact_only)?
             ""
