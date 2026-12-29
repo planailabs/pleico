@@ -6,7 +6,8 @@ import { spawn } from "node:child_process";
 import { accessSync, constants, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { sleep, fakeProvider, anthropic, verdict, isReview, start } from "./helpers.mjs";
+import { sleep, fakeProvider, anthropic, verdict, isReview, start, startService } from "./helpers.mjs";
+import { fakeMcp } from "../claude-service/fakes.mjs";
 
 function findBrowser() {
   if (process.env.PLEICO_CHROMIUM) return process.env.PLEICO_CHROMIUM;
@@ -164,6 +165,37 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.click("Compact");
       await page.see("Conversation compacted.");
       await page.see("just compacted");
+      page.close();
+    }),
+
+    t.test("MCP servers: a wrong token, then an OAuth sign-in", async (t) => {
+      const [bearer, oauth] = [await fakeMcp("bearer"), await fakeMcp("oauth")];
+      t.after(() => { bearer.close(); oauth.close(); });
+      const s = await start(await startService());
+      const page = await open(s.base);
+      await page.click("MCP servers");
+      await page.see("None yet.");
+      const fill = async (name, url, auth) => {
+        await page.type("#mcp-dialog [name=name]", name);
+        await page.type("#mcp-dialog [name=url]", url);
+        await page.js(`{ const e = document.querySelector("#mcp-dialog [name=auth]"); e.value = "${auth}"; e.dispatchEvent(new Event("change")); }`);
+      };
+      await fill("tokens", bearer.url, "bearer");
+      await page.type("#mcp-dialog [name=token]", "wrong");
+      await page.click("Add");
+      await page.see("tokens refused the credentials.");
+      await fill("signin", oauth.url, "oauth");
+      await page.click("Add");
+      await page.see("Open the sign-in page of signin");
+      const link = await page.js(`document.querySelector("#servers a").href`);
+      // The fake server agrees at once and sends the browser back to pleico.
+      const { webSocketDebuggerUrl } = await (await fetch(`http://${endpoint}/json/new?${encodeURIComponent(link)}`, { method: "PUT" })).json();
+      assert.ok(webSocketDebuggerUrl);
+      await page.see("2 tools: echo.item, fail");
+      assert.equal(new URL(oauth.log.registrations[0].redirect_uris[0]).origin, s.base);
+      await page.js(`document.querySelector('[aria-label="Remove tokens"]').click()`);
+      await page.until("the server to go", `!document.getElementById("servers").innerText.includes("tokens")`);
+      await page.click("Close");
       page.close();
     }),
 

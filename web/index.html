@@ -36,6 +36,10 @@
   dialog { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 10px; width: min(480px, 92vw); }
   dialog label { display: block; margin: 0 0 12px; }
   dialog input:not([type=checkbox]), dialog select { display: block; width: 100%; margin-top: 3px; }
+  dialog h2 { font-size: 16px; margin: 0 0 10px; }
+  dialog fieldset { border: 1px solid var(--line); border-radius: 8px; margin: 14px 0; padding: 12px; }
+  .server { border-bottom: 1px solid var(--line); padding: 8px 0; overflow-wrap: anywhere; }
+  .server button, .server a { margin: 6px 8px 0 0; }
   dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
   @media (max-width: 720px) { body { grid-template-columns: 1fr; grid-template-rows: auto 1fr; } nav { max-height: 26dvh; border-right: 0; border-bottom: 1px solid var(--line); } }
 </style>
@@ -49,6 +53,7 @@
     <span class="where" id="where">No chat selected</span>
     <span class="note" id="context"></span>
     <button id="compact" disabled>Compact</button>
+    <button id="mcp">MCP servers</button>
     <button id="settings">Settings</button>
   </header>
   <div id="log" role="log" aria-live="polite" tabindex="0" aria-label="Conversation"></div>
@@ -67,6 +72,28 @@
     </label>
     <p class="bad" role="alert"></p>
     <div class="row"><button value="cancel" formnovalidate>Cancel</button><button class="main" value="ok">Create</button></div>
+  </form>
+</dialog>
+<dialog id="mcp-dialog" aria-labelledby="mcp-title">
+  <h2 id="mcp-title">MCP servers</h2>
+  <div id="servers" aria-live="polite"></div>
+  <form>
+    <fieldset>
+      <legend>Add a server</legend>
+      <label>Name <input name="name" required maxlength="20" placeholder="lowercase, like github"></label>
+      <label>URL <input name="url" type="url" required placeholder="https://example.com/mcp"></label>
+      <label>Authentication
+        <select name="auth"><option value="oauth">OAuth sign-in<option value="bearer">Bearer token<option value="none">None</select>
+      </label>
+      <label data-for="bearer">Token <input name="token" type="password" autocomplete="off"></label>
+      <details data-for="oauth"><summary>Own OAuth client, if the server can't register one</summary>
+        <label>Client ID <input name="client_id" autocomplete="off"></label>
+        <label>Client secret <input name="client_secret" type="password" autocomplete="off"></label>
+      </details>
+      <button class="main">Add</button>
+    </fieldset>
+    <p class="bad" role="alert"></p>
+    <div class="row"><button type="button" id="mcp-close">Close</button></div>
   </form>
 </dialog>
 <dialog id="settings-dialog" aria-label="Settings">
@@ -258,6 +285,64 @@ $("settings").onclick = () => attempt(async () => {
   for (const [k, v] of Object.entries(settings)) form.elements[k][form.elements[k].type === "checkbox" ? "checked" : "value"] = v;
   settingsDialog.showModal();
 });
+
+const mcpDialog = $("mcp-dialog"), mcpForm = mcpDialog.querySelector("form"), mcpAlert = mcpDialog.querySelector("[role=alert]");
+let drawnServers = "";
+
+function serverStatus(s) {
+  if (s.busy) return "Connecting…";
+  if (s.problem) return s.problem;
+  if (!s.signedIn) return s.signInUrl ? "Waiting for you to sign in." : "Not signed in.";
+  return `${s.tools.length} tools: ${s.tools.join(", ")}`;
+}
+
+function drawServers(servers) {
+  // Redrawing would take the focus away, so only do it when something changed.
+  if (JSON.stringify(servers) === drawnServers) return;
+  drawnServers = JSON.stringify(servers);
+  $("servers").replaceChildren(...servers.map((s) => {
+    const box = el("div", "server");
+    box.append(el("strong", "", s.name), el("div", "note", s.url), el("div", s.problem && !s.busy ? "bad" : "", serverStatus(s)));
+    if (s.signInUrl && !s.busy) {
+      const a = el("a", "", `Open the sign-in page of ${s.name}`);
+      a.href = s.signInUrl; a.target = "_blank"; a.rel = "noopener noreferrer";
+      box.append(a);
+    }
+    const act = (label, action) => {
+      const b = el("button", "", label);
+      b.type = "button"; b.disabled = s.busy;
+      b.setAttribute("aria-label", `${label} ${s.name}`);
+      b.onclick = () => mcpDo(() => api("/mcp/action", { name: s.name, action, origin: location.origin }));
+      box.append(b);
+    };
+    if (s.auth === "oauth") act("Sign in", "sign-in");
+    if (s.signedIn) act("Refresh", "refresh");
+    act("Remove", "remove");
+    return box;
+  }));
+  if (!servers.length) $("servers").append(el("p", "note", "None yet. Tools of the servers you add here are available in every chat."));
+}
+
+async function mcpDo(f) {
+  mcpAlert.textContent = "";
+  try { await f(); drawServers(await api("/mcp")); return true; } catch (e) { mcpAlert.textContent = e.message; }
+}
+
+mcpForm.auth.onchange = () => mcpForm.querySelectorAll("[data-for]").forEach((e) => { e.hidden = e.dataset.for !== mcpForm.auth.value; });
+mcpForm.onsubmit = async (ev) => {
+  ev.preventDefault();
+  const fields = Object.fromEntries(["name", "url", "auth", "token", "client_id", "client_secret"].map((k) => [k, mcpForm.elements[k].value.trim()]));
+  if (await mcpDo(() => api("/mcp", { ...fields, origin: location.origin }))) { mcpForm.reset(); mcpForm.auth.onchange(); }
+};
+$("mcp-close").onclick = () => mcpDialog.close();
+$("mcp").onclick = async () => {
+  drawnServers = ""; $("servers").replaceChildren(); mcpForm.auth.onchange();
+  mcpDialog.showModal();
+  while (mcpDialog.open) {
+    try { drawServers(await api("/mcp")); } catch (e) { mcpAlert.textContent = e.message; }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+};
 
 $("compact").onclick = () => attempt(() => api(`/chats/${chat}/compact`, {}));
 $("stop").onclick = () => attempt(() => api(`/chats/${chat}/stop`, {}));

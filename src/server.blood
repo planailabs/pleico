@@ -83,6 +83,38 @@ fn create_chat(req: http.Request) -> str needs { World } fails { Fault, std.sys.
     "{\"id\":${js(id)}}"
 }
 
+@derive(std.Json) struct NewServer { name: str, url: str, auth: str, token: str = "", client_id: str = "", client_secret: str = "", origin: str }
+@derive(std.Json) struct ServerAction { name: str, action: str, origin: str }
+
+/// Where a sign-in sends the browser back to: this server, as the page's address bar has it.
+pub fn redirect_for(origin: str, host: str) -> str fails { Fault } {
+    if origin != "http://$host" && origin != "https://$host" { fail Fault { message: "the page and the server disagree about the address" } }
+    "$origin/oauth/callback"
+}
+
+fn add_server(req: http.Request) needs { World } fails { Fault } {
+    let s = body<NewServer>(req)?
+    let redirect = redirect_for(s.origin, req.header("host") ?? "")?
+    let _ = service_ask("/mcp/add", "{\"name\":${js(s.name)},\"url\":${js(s.url)},\"auth\":${js(s.auth)},\"token\":${js(s.token)},\"clientId\":${js(s.client_id)},\"clientSecret\":${js(s.client_secret)},\"redirect\":${js(redirect)}}")?
+}
+
+fn act_on_server(req: http.Request) needs { World } fails { Fault } {
+    let a = body<ServerAction>(req)?
+    if !one_of(a.action, ["refresh", "remove", "sign-in"]) { fail Fault { message: "unknown action" } }
+    let redirect = redirect_for(a.origin, req.header("host") ?? "")?
+    let _ = service_ask("/mcp/${a.action}", "{\"name\":${js(a.name)},\"redirect\":${js(redirect)}}")?
+}
+
+/// The browser comes back from a sign-in. The service checks the one-time `state`.
+fn finish_sign_in(req: http.Request) -> http.Response needs { World } {
+    let query = std.text.from_utf8_lossy(req.query())
+    let message = try {
+        let _ = service_ask("/mcp/finish", "{\"query\":${js(query)}}")?
+        "Thank you. You can close this tab; pleico shows whether the sign-in worked."
+    } catch { Fault { message, .. } => message }
+    http.Response.text(200, "$message\n").with_header("Referrer-Policy", "no-referrer")
+}
+
 fn post_message(chat: str, req: http.Request) needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = body<NewMessage>(req)?.text
     if text.trim().is_empty() { fail Fault { message: "the message is empty" } }
@@ -126,6 +158,10 @@ pub layer Web: http.App needs { World } {
         b.add(.Get, "/api/settings", 9)?
         b.add(.Post, "/api/settings", 10)?
         b.add(.Post, "/api/chats/{id}/retry", 11)?
+        b.add(.Get, "/api/mcp", 12)?
+        b.add(.Post, "/api/mcp", 13)?
+        b.add(.Post, "/api/mcp/action", 14)?
+        b.add(.Get, "/oauth/callback", 15)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -185,6 +221,16 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
             start_turn(chat, false)?
             json_response(202, "{}")
         }
+        12 => json_response(200, service_ask("/mcp/list", "{}")?),
+        13 => {
+            add_server(req)?
+            json_response(202, "{}")
+        }
+        14 => {
+            act_on_server(req)?
+            json_response(202, "{}")
+        }
+        15 => finish_sign_in(req),
         _ => error_response(404, "not found"),
     }
 }
@@ -199,6 +245,12 @@ test "only the page itself may use the API" {
     assert !is_trusted("evil.example:7717", "", true, "")
     assert !is_trusted("", "", true, "")
     assert is_trusted("box.lan", "box.lan", true, "")
+}
+
+test "a sign-in can only come back to the page it started from" {
+    assert redirect_for("http://localhost:7717", "localhost:7717")? == "http://localhost:7717/oauth/callback"
+    let other: Option<str> = try redirect_for("http://evil.example", "localhost:7717")
+    assert other.is_none()
 }
 
 test "ids can't leave the chats folder" {

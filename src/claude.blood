@@ -1,17 +1,48 @@
-/// Claude through a subscription, by way of the Node service in `claude-service/`.
+/// The Node service: MCP servers, and Claude through a subscription, both by way of the Node service in `claude-service/`.
 /// There the Agent SDK runs the loop; every tool call comes back here to be judged and run.
 namespace pleico
 
-fn service_request(path: str, body: str) -> http.ClientRequest needs { World } fails { Fault } {
-    let url = std.sys.Env.var_non_empty("PLEICO_CLAUDE_URL") ?? fail Fault { message: "the Claude service is not running; start pleico with `pleico up`" }
-    with_secret(http.ClientRequest.post("$url$path"), "Authorization", "Bearer ${env_or("PLEICO_CLAUDE_TOKEN", "")}")?.with_json_body(body)
+/// Where the Node service listens. `pleico up` writes it down, because it changes with each deploy
+/// while a turn from before the deploy may still be running.
+@derive(std.Json)
+pub struct Service { url: str, token: str }
+
+pub fn service_file() -> str needs { std.sys.Env } { std.path.join(data_dir(), "service.json") }
+
+pub fn find_service() -> Service needs { World } fails { Fault } {
+    if std.sys.Env.var_non_empty("PLEICO_CLAUDE_URL") is .Some(url) { return Service { url: url.clone(), token: env_or("PLEICO_CLAUDE_TOKEN", "") } }
+    let text = std.sys.Fs.read_text(service_file()) catch { _ => fail Fault { message: "the Node service is not running; start pleico with `pleico up`" } }
+    std.json.decode<Service>(text) catch { _ => fail Fault { message: "service.json is damaged; restart `pleico up`" } }
+}
+
+fn service_request(at: Service, path: str, body: str) -> http.ClientRequest fails { Fault } {
+    with_secret(http.ClientRequest.post("${at.url}$path"), "Authorization", "Bearer ${at.token}")?.with_json_body(body)
+}
+
+/// Asks the service something and returns its JSON answer.
+pub fn service_ask(path: str, body: str) -> str needs { World } fails { Fault } {
+    let s = stream_open(service_request(find_service()?, path, body)?)?
+    defer http.HttpStream.close(move s)
+    let ok = s.is_ok()
+    let text = s.read_all_text() catch { e => fail Fault { message: e.describe() } }
+    if ok { return text }
+    let bytes = std.bytes.of_str(text)
+    fail Fault { message: std.json.Cursor.new(bytes.view_of()).str_or("error", "the Node service failed") ?? "the Node service failed" }
+}
+
+/// Runs a tool of an MCP server.
+pub fn mcp_call(t: ToolSpec, input: str) -> (bool, str) needs { World } fails { Fault } {
+    let answer = service_ask("/mcp/call", "{\"server\":${js(t.server)},\"tool\":${js(t.tool)},\"input\":$input}")?
+    let bytes = std.bytes.of_str(answer)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try { (!c.bool_or("error", false)?, clip(c.str_or("text", "")?, 60000)) } catch { _ => fail Fault { message: "the Node service sent JSON this app can't read" } }
 }
 
 /// Right after a start or a deploy, the service needs a moment before it listens.
-fn wait_for_service() needs { World } fails { Fault } {
+fn wait_for_service(at: Service) needs { World } fails { Fault } {
     for _ in 0..50 {
         // Any answer will do, even "not found".
-        let up: Option<http.HttpStream> = try stream_open(service_request("/", "{}")?)
+        let up: Option<http.HttpStream> = try stream_open(service_request(at, "/", "{}")?)
         if move up is .Some(s) {
             http.HttpStream.close(move s)
             return
@@ -23,8 +54,8 @@ fn wait_for_service() needs { World } fails { Fault } {
 
 fn service_body(ask: Ask, model: str, workspace: str, session: str, prompt: str) -> str {
     let tools: Vec<str> = []
-    if ask.with_tools {
-        for t in tool_specs() { tools.push("{\"name\":${js(t.name)},\"description\":${js(t.description)},\"schema\":${t.schema}}") }
+    if !ask.tools.is_empty() {
+        for t in ask.tools { tools.push("{\"name\":${js(t.name)},\"description\":${js(t.description)},\"schema\":${t.schema}}") }
     }
     "{\"model\":${js(model)},\"effort\":${js(ask.settings.effort)},\"system\":${js(ask.system)},\"cwd\":${js(workspace)},\"session\":${js(session)},\"prompt\":${js(prompt)},\"noCalls\":${ask.no_calls},\"tools\":[${std.text.join(tools, ",")}]}"
 }
@@ -66,10 +97,11 @@ pub struct ClaudeEnd { text: str, tokens: u64, over_limit: bool }
 /// With a `chat`, everything that happens goes into its log.
 pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, model: str, limit: u64) -> ClaudeEnd needs { World } fails { Fault, std.sys.IoError } {
     let input = claude_input(ctx, ask.extra)
-    let key = "claude/$model"
-    wait_for_service()?
+    let key = ask.key()
+    let at = find_service()?
+    wait_for_service(at)?
     try {
-        let s = stream_open(service_request("/turn", service_body(ask, model, workspace, input.0, input.1))?)?
+        let s = stream_open(service_request(at, "/turn", service_body(ask, model, workspace, input.0, input.1))?)?
         defer http.HttpStream.close(move s)
         expect_ok(mut s)?
         let p = http.SseParser.new()
@@ -92,10 +124,10 @@ pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, model: str
                     let call = Call { id: c.str_or("id", "")?, name: c.str_or("name", "")?, input: std.text.from_utf8_lossy(c.field("input")?.raw()?) }
                     append_event(chat, Event { kind: "assistant", by: key.clone(), text: std.mem.take(mut text), calls: [call.clone()], tokens })?
                     if !ask.live.is_empty() { std.sys.write_text(ask.live, "")? }
-                    let r = handle_call(chat, workspace, ask.settings, call)?
+                    let r = handle_call(chat, workspace, ask, call)?
                     if limit > 0 && tokens + r.1.len() / 3 > limit { return ClaudeEnd { text: all, tokens, over_limit: true } }
                     let answer = "{\"id\":${js(call.id)},\"error\":${!r.0},\"text\":${js(r.1)}}"
-                    let a = stream_open(service_request("/tool-result", answer)?)?
+                    let a = stream_open(service_request(at, "/tool-result", answer)?)?
                     defer http.HttpStream.close(move a)
                     expect_ok(mut a)?
                 }

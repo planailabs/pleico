@@ -5,8 +5,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { symlinkSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { createService } from "../claude-service/server.mjs";
-import { cleanups, listen, sleep, REVIEWER, fakeProvider, anthropic, verdict, isReview, start } from "./helpers.mjs";
+import { fakeMcp, sdkClient } from "../claude-service/fakes.mjs";
+import { cleanups, sleep, REVIEWER, fakeProvider, anthropic, verdict, isReview, start, startService } from "./helpers.mjs";
 
 test("Anthropic and the page", { concurrency: true }, async (t) => {
   await Promise.all([
@@ -169,6 +169,59 @@ test("Anthropic and the page", { concurrency: true }, async (t) => {
   ]);
 });
 
+async function connected(s, name) {
+  for (let i = 0; i < 100; i++) {
+    const found = (await s.get("/api/mcp")).find((x) => x.name === name);
+    if (found && !found.busy) { assert.equal(found.problem, ""); return found; }
+    await sleep(50);
+  }
+  assert.fail(`${name} never connected`);
+}
+
+test("MCP servers, added in the middle of a chat, for both APIs", async () => {
+  const remote = await fakeMcp("bearer");
+  cleanups.push(remote.close);
+  const claude = await fakeProvider((body) => {
+    if (isReview(body)) return verdict(JSON.stringify(body).includes("dangerous") ? "deny" : "allow");
+    const said = body.messages.at(-1).content.at(-1);
+    const tags = /use it (\w+)/.exec(said.text ?? "")?.[1];
+    return tags ? anthropic({ thinking: "t", tool: { name: "srv__echo_item", input: { item: { tags: [tags] } } } }) : anthropic({ thinking: "t", text: "fine" });
+  });
+  const done = (items) => [...items.map((item) => ({ type: "response.output_item.done", item })), { type: "response.completed", response: { status: "completed", usage: {} } }];
+  const openai = await fakeProvider((body) => {
+    if (isReview(body)) return [{ type: "response.output_text.delta", delta: '{"decision":"allow","reason":"ok"}' }, ...done([])];
+    return body.input.at(-1).type === "function_call_output" ? done([]) : done([{ type: "function_call", call_id: "c", name: "srv__echo_item", arguments: '{"item":{}}' }]);
+  });
+  const s = await start({ ...(await startService()), ANTHROPIC_BASE_URL: claude.url, OPENAI_BASE_URL: openai.url });
+  await s.say("hello");
+  await s.idle();
+  assert.equal((await s.post("/api/mcp", { name: "srv", url: remote.url, auth: "bearer", token: "sesame", origin: "http://evil.example" })).status, 400);
+  assert.equal((await s.post("/api/mcp", { name: "srv", url: "http://example.com/", auth: "none", origin: s.base })).status, 400);
+  await s.post("/api/mcp", { name: "srv", url: remote.url, auth: "bearer", token: "sesame", origin: s.base });
+  await connected(s, "srv");
+
+  await s.say("use it a");
+  let events = await s.until("the answer", (r) => !r.running && r.events.filter((e) => e.kind === "assistant").length === 3);
+  assert.equal(events.findLast((e) => e.kind === "tool_result").text, 'echo {"item":{"tags":["a"]}}');
+  const [, first, review, second] = claude.requests.map((r) => r.body);
+  assert.deepEqual(first.tools.find((t) => t.name === "srv__echo_item").input_schema.required, ["item"]);
+  // New tools change what comes before the history, so old thinking must not be replayed ...
+  assert.equal(first.messages.length, 1);
+  assert.match(first.messages[0].content[0].text, /hello[^]*fine[^]*use it a/);
+  // ... and from there on requests grow at the end again.
+  assert.deepEqual([second.tools, second.messages.slice(0, 1)], [first.tools, first.messages]);
+  assert.match(review.messages[0].content[0].text, new RegExp(`<mcp_tool server="${remote.url}" tool="echo.item">`));
+
+  await s.say("use it dangerous");
+  events = await s.until("the refusal", (r) => !r.running && r.events.at(-1).kind === "assistant" && r.events.some((e) => e.text?.startsWith("Auto-denied")));
+  assert.equal(remote.log.calls.length, 1);
+
+  await s.post("/api/settings", { ...(await s.get("/api/settings")), provider: "openai" });
+  await s.say("once more");
+  await s.until("OpenAI's call", (r) => !r.running && remote.log.calls.length === 2);
+  assert.ok(!JSON.stringify([claude.requests, openai.requests, await s.get("/api/mcp"), events]).includes("sesame"));
+});
+
 test("the other providers", { concurrency: true }, async (t) => {
   await Promise.all([
     t.test("OpenAI: tool loop with replayed reasoning, then a switch to Anthropic", async () => {
@@ -207,20 +260,24 @@ test("the other providers", { concurrency: true }, async (t) => {
         let text = "plain";
         if (options.systemPrompt.startsWith(REVIEWER)) text = '{"decision":"allow","reason":"ok"}';
         else if (prompt.startsWith("use a tool")) {
-          const shell = options.mcpServers.pleico.instance._registeredTools.shell;
-          text = `got ${(await (shell.handler ?? shell.callback)({ script: "echo from-shell" }, {})).content[0].text}`;
+          const client = await sdkClient(options);
+          const calls = [{ name: "shell", arguments: { script: "echo from-shell" } }, { name: "srv__echo_item", arguments: { item: { tags: ["b"] } } }];
+          text = "got";
+          for (const c of calls) text += ` ${(await client.callTool(c)).content[0].text}`;
         }
         yield { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text } } };
         yield { type: "assistant", message: { usage: { input_tokens: 10, output_tokens: 1 } } };
         yield { type: "result", subtype: "success", result: text };
       };
-      const service = createService({ token: "tok", query, claudePath: () => "/bin/true" });
-      const port = await listen(service);
-      cleanups.push(() => { service.closeAllConnections(); service.close(); });
-      const s = await start({ PLEICO_CLAUDE_URL: `http://127.0.0.1:${port}`, PLEICO_CLAUDE_TOKEN: "tok" }, { provider: "claude" });
+      const remote = await fakeMcp("bearer");
+      cleanups.push(remote.close);
+      const s = await start(await startService(query), { provider: "claude" });
+      const origin = s.base;
+      assert.equal((await s.post("/api/mcp", { name: "srv", url: remote.url, auth: "bearer", token: "sesame", origin })).status, 202);
+      await connected(s, "srv");
       await s.say("use a tool");
       let events = await s.idle();
-      assert.match(events.at(-1).text, /got from-shell/);
+      assert.match(events.at(-1).text, /got from-shell[^]*echo {"item":{"tags":\["b"\]}}/);
       assert.ok(events.some((e) => e.kind === "approval") && events.at(-1).tokens === 11);
       await s.say("second");
       await s.until("the second answer", (r) => !r.running && r.events.at(-1).text === "plain");

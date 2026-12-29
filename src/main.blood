@@ -27,7 +27,7 @@ fn port() -> u16 needs { std.sys.Env } fails { Fault } {
 fn restart_file() -> str needs { std.sys.Env } { std.path.join(data_dir(), "restart") }
 
 fn serve(p: u16, honor_restart: bool) -> u8 needs { World, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
-    std.sys.Fs.make_dir_all(chats_dir())?
+    open_data_dir()?
     let addr = if env_or("PLEICO_LISTEN_ALL", "") == "1" { http.ANY_ADDR } else { http.LOOPBACK }
     let listener = http.listen_on(addr, p)?
     defer std.sys.Net.close(move listener) ?? ()
@@ -134,6 +134,22 @@ fn random_token() -> str needs { std.sys.Random } fails { Fault } {
     std.text.to_hex(std.sys.Random.bytes(24) catch { _ => fail Fault { message: "no random numbers available" } })
 }
 
+/// Writes a file that only this user can read.
+fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 0o600)?
+    std.sys.AtomicFile.write_all(f, text) catch { e => {
+        std.sys.AtomicFile.abort(move f)
+        fail e
+    } }
+    std.sys.AtomicFile.commit_with(move f, .None)?
+}
+
+/// Creates the state folder and closes it to other users: chats and credentials are in there.
+fn open_data_dir() needs { World } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(chats_dir())?
+    let _ = std.sys.Process.run_status(command("chmod", ["700", data_dir()]))?
+}
+
 /// Puts the previous release back. False if there is none.
 fn roll_back() -> bool needs { World } fails { std.sys.IoError } {
     let current = std.path.join(releases_dir(), "current")
@@ -158,11 +174,12 @@ fn run_release(signals: std.sys.SignalWatcher, p: u16, after_deploy: bool) -> bo
     let exe = current_exe()?
     let claude_port = free_port()?
     let token = random_token()?
-    let service_env: Vec<str> = ["PLEICO_CLAUDE_PORT=$claude_port", "PLEICO_CLAUDE_TOKEN=$token"]
+    let service_env: Vec<str> = ["PLEICO_CLAUDE_PORT=$claude_port", "PLEICO_CLAUDE_TOKEN=$token", "PLEICO_DATA=${data_dir()}"]
+    write_private(service_file(), std.json.encode(Service { url: "http://127.0.0.1:$claude_port", token: token.clone() }))?
     let service = spawn_self(exe, ["claude-service"], service_env)?
     let service_started = now_ms()
     let service_off = false
-    let server = spawn_self(exe, ["serve"], ["PLEICO_CLAUDE_URL=http://127.0.0.1:$claude_port", "PLEICO_CLAUDE_TOKEN=$token", "PLEICO_SUPERVISED=1"]) catch { e => {
+    let server = spawn_self(exe, ["serve"], ["PLEICO_SUPERVISED=1"]) catch { e => {
         service.abort()
         fail e
     } }
@@ -220,7 +237,7 @@ fn run_release(signals: std.sys.SignalWatcher, p: u16, after_deploy: bool) -> bo
 }
 
 fn up() -> u8 needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } {
-    std.sys.Fs.make_dir_all(data_dir())?
+    open_data_dir()?
     let p = port()?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()

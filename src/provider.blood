@@ -19,12 +19,22 @@ pub struct Ask {
     system: str,
     /// Text for one extra user message at the end; not part of the log.
     extra: str = "",
-    /// Offer the tools. Off for one-shot questions such as an approval.
-    with_tools: bool = true,
+    /// None for one-shot questions such as an approval.
+    tools: Vec<ToolSpec> = [],
     /// Keep the tools in the request (for the cache) but forbid calling them.
     no_calls: bool = false,
     /// Where to stream text to; empty for nowhere.
     live: str = "",
+}
+
+/// Names the writer of a history: provider, model, and a digest of the system prompt and tools.
+/// All of those come before the history in a request. When one changes, for instance after a deploy
+/// or with a new MCP server, native replay would be refused, so the history has to go in as text.
+pub fn Ask.key(ask: Ask) -> str {
+    let all = ask.system.clone()
+    for t in ask.tools { all.push("\n${t.name}\n${t.description}\n${t.schema}") }
+    let digest = std.crypto.sha256(std.bytes.of_str(all).view_of())
+    "${ask.settings.provider}/${ask.settings.model()}#${std.text.to_hex(digest[0..6].to_vec())}"
 }
 
 /// A string as a JSON literal.
@@ -219,9 +229,9 @@ pub fn anthropic_body(ctx: Context, ask: Ask, model: str) -> str {
     b.push(",\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":${js(ask.settings.effort)}}")
     if has_server_fallback(model) { b.push(",\"fallbacks\":\"default\"") }
     b.push(",\"system\":[{\"type\":\"text\",\"text\":${js(ask.system)},\"cache_control\":{\"type\":\"ephemeral\"}}]")
-    if ask.with_tools {
+    if !ask.tools.is_empty() {
         let tools: Vec<str> = []
-        for t in tool_specs() {
+        for t in ask.tools {
             tools.push("{\"name\":${js(t.name)},\"description\":${js(t.description)},\"input_schema\":${t.schema},\"eager_input_streaming\":true}")
         }
         b.push(",\"tools\":[${std.text.join(tools, ",")}]")
@@ -320,9 +330,9 @@ pub fn openai_input(ctx: Context, extra: str) -> str {
 pub fn openai_body(ctx: Context, ask: Ask, model: str) -> str {
     let b = "{\"model\":${js(model)},\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"]"
     b.push(",\"reasoning\":{\"effort\":${js(ask.settings.effort)}},\"instructions\":${js(ask.system)}")
-    if ask.with_tools {
+    if !ask.tools.is_empty() {
         let tools: Vec<str> = []
-        for t in tool_specs() {
+        for t in ask.tools {
             tools.push("{\"type\":\"function\",\"name\":${js(t.name)},\"description\":${js(t.description)},\"parameters\":${t.schema},\"strict\":false}")
         }
         b.push(",\"tools\":[${std.text.join(tools, ",")}]")
@@ -368,4 +378,14 @@ pub fn step(ctx: Context, ask: Ask, model: str) -> Reply needs { World } fails {
         }
         break result
     }
+}
+
+test "the key changes with the model, the prompt and the tools" {
+    let settings = std.json.decode<Settings>("{}")?
+    let a = Ask { settings: settings.clone(), system: "s", tools: builtin_tools() }
+    let b = Ask { settings: settings.clone(), system: "s", tools: builtin_tools(), extra: "x" }
+    let c = Ask { settings: settings.clone(), system: "s" }
+    let d = Ask { settings: settings.clone(), system: "t", tools: builtin_tools() }
+    assert a.key() == b.key() && a.key() != c.key() && a.key() != d.key()
+    assert a.key().starts_with("anthropic/claude-opus-5-6#")
 }

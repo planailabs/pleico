@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createService, subscriptionEnv, toZod, contextTokens } from "./server.mjs";
+import { createService, subscriptionEnv, contextTokens } from "./server.mjs";
+import { sdkClient } from "./fakes.mjs";
 
 const tools = [{ name: "shell", description: "run", schema: { type: "object", properties: { script: { type: "string" }, timeout_s: { type: "integer" } }, required: ["script"] } }];
 
@@ -18,13 +19,6 @@ test("API keys never reach the subscription session", () => {
   assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, "sub");
 });
 
-test("schemas keep required and optional fields apart", () => {
-  const shape = toZod(tools[0].schema);
-  assert.equal(shape.script.safeParse(undefined).success, false);
-  assert.equal(shape.timeout_s.safeParse(undefined).success, true);
-  assert.equal(shape.timeout_s.safeParse(1.5).success, false);
-});
-
 test("tokens count cached input", () => {
   assert.equal(contextTokens({ input_tokens: 1, cache_read_input_tokens: 10, cache_creation_input_tokens: 100, output_tokens: 1000 }), 1111);
 });
@@ -40,8 +34,9 @@ test("a tool call goes out on the stream and its result comes back in", async ()
   const { server, post } = await start(async function* ({ options }) {
     assert.deepEqual(options.tools, []);
     yield { type: "system", subtype: "init", session_id: "s1" };
-    const registered = options.mcpServers.pleico.instance._registeredTools.shell;
-    seen = await (registered.handler ?? registered.callback)({ script: "ls" }, {});
+    const client = await sdkClient(options);
+    assert.deepEqual((await client.listTools()).tools[0].inputSchema, tools[0].schema);
+    seen = await client.callTool({ name: "shell", arguments: { script: "ls" } });
     yield { type: "result", subtype: "success", result: "ok" };
   });
   const res = await post("/turn", { model: "m", effort: "low", system: "s", cwd: "/", session: "", prompt: "p", noCalls: false, tools });
@@ -64,8 +59,8 @@ test("a tool call goes out on the stream and its result comes back in", async ()
 
 test("a retiring service still takes tool results for open turns", async () => {
   const { server, post } = await start(async function* ({ options }) {
-    const registered = options.mcpServers.pleico.instance._registeredTools.shell;
-    await (registered.handler ?? registered.callback)({ script: "deploy" }, {});
+    const client = await sdkClient(options);
+    await client.callTool({ name: "shell", arguments: { script: "deploy" } });
     yield { type: "result", subtype: "success", result: "ok" };
   });
   const res = await post("/turn", { tools, prompt: "p" });

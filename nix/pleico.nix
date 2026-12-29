@@ -42,7 +42,8 @@ let
     checkPhase = "node --test";
     installPhase = ''
       mkdir -p $out
-      cp -r server.mjs package.json node_modules $out/
+      # fakes.mjs is for the end-to-end tests, which run against this package.
+      cp -r server.mjs mcp.mjs fakes.mjs package.json node_modules $out/
     '';
   };
 in

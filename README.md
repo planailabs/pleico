@@ -13,6 +13,12 @@ Run from this checkout, the agent works on its own source by default. For the Cl
 
 A reviewer model approves safe tool calls and asks you about the rest. It is a convenience, not a sandbox: approved commands run with your full permissions. Turn it off in Settings to approve every call yourself.
 
+## MCP servers
+
+Add remote MCP servers (Streamable HTTP) under **MCP servers**: with an OAuth sign-in, a bearer token, or no authentication. Their tools work with every provider and go through the same approval. For OAuth servers that can't register clients by themselves, create a client there with the redirect address `http://localhost:7717/oauth/callback` and enter its ID. Credentials are stored unencrypted in the state folder, readable only by you. Local (stdio) servers and the old SSE transport are not supported.
+
+## Settings from the environment
+
 | Variable | Meaning |
 |---|---|
 | `PLEICO_PORT` | Port, default 7717 |

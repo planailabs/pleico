@@ -1,9 +1,24 @@
 /// The tools and what they do. Whether a call may run is decided in `approve.blood`.
 namespace pleico
 
-pub struct ToolSpec { name: str, description: str, schema: str }
+/// A tool as the model sees it. `server`, `tool` and `url` are set for tools of MCP servers.
+@derive(std.Json)
+pub struct ToolSpec { name: str, description: str, schema: str, server: str = "", tool: str = "", url: str = "" }
 
-pub fn tool_specs() -> Vec<ToolSpec> {
+/// The built-in tools plus those of the MCP servers, as the service last saw them.
+pub fn all_tools() -> Vec<ToolSpec> needs { std.sys.Fs, std.sys.Env } fails { Fault, std.sys.IoError } {
+    let out = builtin_tools()
+    let path = std.path.join(data_dir(), "mcp-tools.json")
+    if !std.sys.Fs.exists(path)? { return out }
+    let bytes = std.sys.Fs.read(path)?
+    let found = std.json.decode_bytes<Vec<ToolSpec>>(bytes) catch { _ => fail Fault { message: "mcp-tools.json is damaged; refresh a server under MCP servers" } }
+    for t in found { out.push(t.clone()) }
+    out
+}
+
+pub fn find_tool(tools: Vec<ToolSpec>, name: str) -> Option<ToolSpec> { tools.find({ t => t.name == name }) }
+
+pub fn builtin_tools() -> Vec<ToolSpec> {
     let path = r#""path":{"type":"string","description":"Absolute, or relative to the workspace"}"#
     [
         ToolSpec {
@@ -175,7 +190,7 @@ pub fn shell_cmd(script: str, dir: str) -> std.sys.Command needs { std.sys.Env }
 }
 
 /// Runs an approved call. Returns whether it worked, and the text for the model.
-pub fn run_tool(chat: str, workspace: str, call: Call) -> (bool, str) needs { World } {
+pub fn run_tool(chat: str, workspace: str, tools: Vec<ToolSpec>, call: Call) -> (bool, str) needs { World } {
     try {
         match call.name {
             "read_file" => (true, clip(read_file(full_path(workspace, arg_str(call.input, "path")?), arg_u64(call.input, "offset", 1)?, arg_u64(call.input, "limit", 1000)?)?, MAX_OUTPUT * 3)),
@@ -208,7 +223,10 @@ pub fn run_tool(chat: str, workspace: str, call: Call) -> (bool, str) needs { Wo
             }
             "shell" => run_logged(chat, shell_cmd(arg_str(call.input, "script")?, workspace), std.num.clamp(arg_u64(call.input, "timeout_s", 120)?, 1, 3600))?,
             "deploy" => deploy(chat)?,
-            _ => (false, "there is no tool called ${call.name}"),
+            _ => match find_tool(tools, call.name) {
+                .Some(t) => mcp_call(t, call.input)?,
+                .None => (false, "there is no tool called ${call.name}"),
+            },
         }
     } catch {
         Fault { message, .. } => (false, message),

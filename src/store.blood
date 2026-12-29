@@ -19,7 +19,7 @@ pub struct Event {
     @std.Json(omit_empty) text: str = "",
     /// The provider's own output items, replayed to it byte for byte.
     @std.Json(omit_empty) raw: str = "",
-    /// `provider/model` that wrote an assistant event.
+    /// The `Ask.key` that wrote an assistant event.
     @std.Json(omit_empty) by: str = "",
     @std.Json(omit_empty) calls: Vec<Call> = [],
     @std.Json(omit_empty) id: str = "",
@@ -58,8 +58,6 @@ pub fn Settings.model(s: Settings) -> str {
         _ => s.anthropic_model.clone(),
     }
 }
-
-pub fn Settings.key(s: Settings) -> str { "${s.provider}/${s.model()}" }
 
 pub fn one_of(s: str, options: Vec<str>) -> bool { options.contains(s) }
 

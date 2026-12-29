@@ -25,6 +25,8 @@ nix flake check    # the browser tests as well; run it before you deploy a chang
 - **Requests only grow at the end** (`context.blood`). Claude refuses replayed thinking if the history before it changed. Compacted history, and history from another model, goes in as text before the first message.
 - **Approval** (`approve.blood`): reads inside the workspace are free, the rest goes to a reviewer model that sees only the user's messages and the call. Anything unclear goes to the user.
 - **Deploy** (`deploy.blood`, `up` in `main.blood`): build a commit, smoke-test it, switch the `current` link, restart; `up` goes back to `previous` if the release doesn't get healthy.
+- **Everything in front of the history is part of its identity** (`Ask.key`): provider, model, system prompt, tools. Changing a prompt or a tool turns existing chats into text once; that is intended.
+- **MCP servers** (`claude-service/mcp.mjs`): the Node service holds the credentials, does OAuth and makes the calls, for all providers. The agent builds its tool list from `mcp-tools.json`, which changes only when a server is added, refreshed or removed. MCP calls always go through approval; a server's own "read-only" hints are not trusted.
 - **Subscription Claude** (`claude.blood`, `claude-service/`): the Agent SDK runs the loop, but its tools call back into pleico, so approval and logging are the same.
 
 `ponytail:` comments mark deliberate shortcuts and when to replace them.

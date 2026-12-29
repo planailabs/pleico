@@ -6,6 +6,8 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createService } from "../claude-service/server.mjs";
+import { createMcp } from "../claude-service/mcp.mjs";
 
 const bin = process.env.PLEICO_BIN ?? assert.fail("set PLEICO_BIN to a built pleico");
 const share = path.resolve(import.meta.dirname, "..");
@@ -62,6 +64,15 @@ export function anthropic({ thinking, text, tool, tokens = 100, stop }) {
 
 export const verdict = (decision) => anthropic({ text: JSON.stringify({ decision, reason: "because" }) });
 export const isReview = (body) => (body.system?.[0]?.text ?? body.instructions ?? "").startsWith(REVIEWER);
+
+/** The Node service, in this process, with a state folder that `start` can use as well. */
+export async function startService(query) {
+  const root = mkdtempSync(path.join(tmpdir(), "pleico-e2e-"));
+  const service = createService({ token: "tok", query, claudePath: () => "/bin/true", mcp: createMcp(path.join(root, "state")) });
+  const port = await listen(service);
+  cleanups.push(() => { service.closeAllConnections(); service.close(); rmSync(root, { recursive: true, force: true }); });
+  return { PLEICO_CLAUDE_URL: `http://127.0.0.1:${port}`, PLEICO_CLAUDE_TOKEN: "tok", PLEICO_DATA: path.join(root, "state") };
+}
 
 /** Starts `pleico serve` with its own state and workspace. */
 export async function start(env, settings = {}) {

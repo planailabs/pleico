@@ -8,7 +8,8 @@ runCommand "pleico-browser-check" {
   FONTCONFIG_FILE = makeFontsConf { fontDirectories = [ dejavu_fonts ]; };
 } ''
   export HOME=$TMPDIR
-  cd $src
+  cp -r $src/* .
+  ln -s ${pleico.claudeService} claude-service
   node --test test/browser.test.mjs
   touch $out
 ''

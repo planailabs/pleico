@@ -4,13 +4,18 @@
 //   POST /turn         {model, effort, system, cwd, session, prompt, noCalls, tools} -> SSE:
 //                      session {id} | text {text} | usage {tokens} | tool_call {id,name,input} | done {} | failed {message}
 //   POST /tool-result  {id, text, error}
+//
+// It also looks after the MCP servers, for every provider; see mcp.mjs. Those are POST /mcp/*.
 import http from "node:http";
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import { accessSync, constants } from "node:fs";
+import { accessSync, constants, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
-import { query as sdkQuery, tool, createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
-import { z } from "zod";
+import { fileURLToPath } from "node:url";
+import { query as sdkQuery } from "@anthropic-ai/claude-agent-sdk";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { createMcp, McpError } from "./mcp.mjs";
 
 const DAY_MS = 24 * 3600 * 1000;
 
@@ -33,16 +38,17 @@ export function subscriptionEnv(env = process.env) {
   return { ...rest, CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1", CLAUDE_AGENT_SDK_CLIENT_APP: "pleico" };
 }
 
-/** pleico's tool schemas are flat objects of strings and integers. */
-export function toZod(schema) {
-  const required = new Set(schema.required ?? []);
-  return Object.fromEntries(
-    Object.entries(schema.properties ?? {}).map(([name, prop]) => {
-      let type = prop.type === "integer" ? z.number().int() : z.string();
-      if (prop.description) type = type.describe(prop.description);
-      return [name, required.has(name) ? type : type.optional()];
-    }),
-  );
+/**
+ * pleico's tools as an in-process MCP server for the Agent SDK. The SDK's own helper wants Zod
+ * schemas; this one passes JSON schemas through untouched, which MCP tools need.
+ */
+export function toolServer(tools, call) {
+  const instance = new Server({ name: "pleico", version: "0.1.0" }, { capabilities: { tools: {} } });
+  instance.setRequestHandler(ListToolsRequestSchema, () => ({
+    tools: tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.schema, _meta: { "anthropic/alwaysLoad": true } })),
+  }));
+  instance.setRequestHandler(CallToolRequestSchema, (request) => call(request.params.name, request.params.arguments ?? {}));
+  return { type: "sdk", name: "pleico", instance, timeout: DAY_MS };
 }
 
 export function contextTokens(usage) {
@@ -55,7 +61,7 @@ async function readJson(req) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 
-export function createService({ token, query = sdkQuery, claudePath = findClaude }) {
+export function createService({ token, query = sdkQuery, claudePath = findClaude, mcp }) {
   const pending = new Map();
   let open = 0;
   let onIdle = null;
@@ -74,7 +80,7 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
       for (const id of mine) pending.get(id)?.({ text: "The turn was stopped.", error: true });
     });
 
-    const call = (name) => (input) =>
+    const call = (name, input) =>
       new Promise((resolve) => {
         if (ask.noCalls) return resolve({ isError: true, content: [{ type: "text", text: "Tools are off for this message. Answer in text." }] });
         const id = randomUUID();
@@ -108,8 +114,7 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
         persistSession: ask.tools.length > 0,
       };
       if (ask.tools.length > 0) {
-        const tools = ask.tools.map((t) => tool(t.name, t.description, toZod(t.schema), call(t.name)));
-        options.mcpServers = { pleico: createSdkMcpServer({ name: "pleico", tools, alwaysLoad: true, timeout: DAY_MS }) };
+        options.mcpServers = { pleico: toolServer(ask.tools, call) };
         // pleico judges each call itself before it runs.
         options.allowedTools = ["mcp__pleico__*"];
       }
@@ -134,6 +139,16 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
     }
   }
 
+  const mcpRoutes = {
+    "/mcp/list": () => mcp.list(),
+    "/mcp/add": (b) => mcp.start.add(b),
+    "/mcp/remove": (b) => mcp.remove(b.name),
+    "/mcp/refresh": (b) => mcp.start.refresh(b.name),
+    "/mcp/sign-in": (b) => mcp.start.signIn(b.name, b.redirect),
+    "/mcp/finish": (b) => mcp.start.finish(b.query),
+    "/mcp/call": (b) => mcp.call(b),
+  };
+
   const server = http.createServer(async (req, res) => {
     const reply = (status, body) => res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(body));
     const got = Buffer.from(req.headers.authorization ?? "");
@@ -147,8 +162,10 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
         resolve({ text, error });
         return reply(200, {});
       }
+      if (req.method === "POST" && mcp && Object.hasOwn(mcpRoutes, req.url)) return reply(200, (await mcpRoutes[req.url](await readJson(req))) ?? {});
       reply(404, { error: "not found" });
     } catch (e) {
+      if (!(e instanceof McpError) && !(e instanceof SyntaxError)) console.error(e);
       if (!res.headersSent) reply(400, { error: String(e?.message ?? e) });
       else res.end();
     }
@@ -165,13 +182,16 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
   return server;
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
+// Module URLs have links resolved, so the argument needs that too.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const { PLEICO_CLAUDE_PORT, PLEICO_CLAUDE_TOKEN } = process.env;
+  // The same folder as data_dir() in store.blood.
+  const dataDir = process.env.PLEICO_DATA || path.join(process.env.XDG_STATE_HOME || path.join(homedir(), ".local/state"), "pleico");
   if (!PLEICO_CLAUDE_PORT || !PLEICO_CLAUDE_TOKEN) {
     console.error("PLEICO_CLAUDE_PORT and PLEICO_CLAUDE_TOKEN must be set");
     process.exit(2);
   }
-  const server = createService({ token: PLEICO_CLAUDE_TOKEN });
+  const server = createService({ token: PLEICO_CLAUDE_TOKEN, mcp: createMcp(dataDir) });
   server.listen(Number(PLEICO_CLAUDE_PORT), "127.0.0.1");
   // Finish open turns first: one of them may have asked for the deploy that is stopping us.
   const stop = () => server.retire().then(() => process.exit(0));
