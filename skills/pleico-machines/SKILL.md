@@ -21,7 +21,7 @@ pleico local serve                           # takes their calls until you stop 
 
 Then start a task with that machine: `pleico task start --project shop --machine laptop "..."`. Subtasks work where their task does. A task that wants to start work on another machine than its own always asks you.
 
-`pleico local list` shows folders and limits, `status` whether the connection works, `remove` takes a folder back, `logout` forgets the server. On the server there are `pleico machine list`, `renew` (a new token) and `remove`.
+`pleico local list` shows folders and limits, `status` whether the connection works, `remove` takes a folder back, `logout` forgets the server. `pleico local tui` lets you work with your tasks from there (`pleico-terminal`). On the server there are `pleico machine list`, `renew` (a new token) and `remove`.
 
 ## What the machine decides itself
 

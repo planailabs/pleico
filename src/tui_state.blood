@@ -80,6 +80,7 @@ struct Asked { tool: str, input: str, typed: str = "", of: str = "" }
 @derive(Eq, Copy)
 enum How { Ok, No, Away, Out }
 
+const KEPT: str = "Not connected. What you typed stays here."
 const NO_ANSWER: str = "No answer from the server, so this may have arrived or not. Look before you send it again."
 
 struct Ui {
@@ -303,7 +304,7 @@ fn Ui.new_key(mut u: Ui, code: u32, mods: u8) -> Want {
 }
 
 fn Ui.may_send(mut u: Ui) -> bool {
-    if !u.connected { u.note = "Not connected. What you typed stays here." }
+    if !u.connected { u.note = KEPT.clone() }
     u.connected
 }
 
@@ -422,6 +423,7 @@ fn Ui.heard(mut u: Ui, tool: str, typed: str, of: str, how: How, answer: str) ->
         return .None
     }
     u.connected = true
+    if u.note == KEPT { u.note = "" }
     if how is .No {
         // A task that is gone takes the page with it, not the interface.
         if tool == "look" { u.loaded = true }
@@ -434,6 +436,7 @@ fn Ui.heard(mut u: Ui, tool: str, typed: str, of: str, how: How, answer: str) ->
         if id.is_empty() || !(u.at is .New) { return .Look }
         return u.show(id)
     }
+    if tool == "task_pause" { u.note = "It pauses once the call that is running has ended." }
     if tool != "look" { return .Look }
     let l = std.json.decode<Looked>(answer) catch { _ => {
         u.note = "The server's answer can't be read; is it a pleico of this version?"
@@ -442,6 +445,8 @@ fn Ui.heard(mut u: Ui, tool: str, typed: str, of: str, how: How, answer: str) ->
     u.clock = l.now
     if l.list is .Some(list) {
         u.list = list.clone()
+        // A new task that was begun before anything was known has nothing in its fields yet.
+        if !u.loaded && u.at is .New { let _ = u.start_new() }
         u.loaded = true
         if u.list.tasks.find_index({ t => t.id == u.chosen }).is_none() { u.chosen = u.next("", 0) }
     }
@@ -578,6 +583,11 @@ test "a new task begins with what is meant" {
     let w = Ui { place: Origin { server: "https://x", machine: "laptop", project: "p", folder: "/l/src" }, list: list.clone() }
     let _ = w.key('n', 0)
     assert w.project == "p" && w.machine == "laptop" && w.choices(2).map({ c => c.0.clone() }) == ["", "desk", "laptop"] && w.choices(2)[1].1.contains("away") && w.choices(0).len() == 2
+    let early = Ui { place: w.place.clone() }
+    let _ = early.key('n', 0)
+    let _ = type_in(mut early, "so")
+    let _ = early.heard("look", "", "", .Ok, std.json.encode(Looked { list: .Some(list.clone()) }))
+    assert early.machine == "laptop" && early.typed().text == "so"
     // Another project has no folder here, so its tasks work on the server.
     w.field = 0
     let _ = w.key(terminal.KEY_RIGHT, 0)
@@ -600,6 +610,13 @@ test "answers fill what is shown, and only that" {
     let t = TaskNow { id: "a", title: "A", state: "done", next: 7, events: [Said { kind: "user", text: "hi" }] }
     let text = std.json.encode(Looked { now: 5, task: .Some(t.clone()) })
     assert told(u.heard("look", "", "", .Ok, text)) == "" && u.said.len() == 1 && u.now.next == 7 && u.looks(true) == r#"{"task":"a","after":7,"list":true}"#
+    // Once the server answers again, nothing says that it doesn't.
+    u.connected = false
+    let _ = u.key(terminal.KEY_ENTER, 0)
+    let _ = type_in(mut u, "x\n")
+    assert u.note == KEPT
+    let _ = u.heard("look", "", "", .Ok, "{}")
+    assert u.connected && u.note == "" && u.typed().text == "x"
     // One that was asked for before another task was opened, and one that is late.
     let _ = u.heard("look", "", "", .Ok, std.json.encode(Looked { task: .Some(TaskNow { next: 3, ..t.clone() }) }))
     let _ = u.heard("look", "", "", .Ok, std.json.encode(Looked { task: .Some(TaskNow { id: "b", next: 9, ..t.clone() }) }))

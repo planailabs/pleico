@@ -21,7 +21,6 @@ This page is the plan. What is built moves to DESIGN.md.
 - `~/.config/pleico-local/` belongs to the machine; the server can't change it. It names the folders that may be used, the paths that file tools may never touch (`~/.ssh`, `~/.gnupg`, `~/.aws` and itself, from the start) and commands that are never run. They are checked there, before anything is done.
 - The project's secrets go along only if its checkout says so, which it doesn't at first. What comes back is masked on the server like everything else.
 - Starting a subtask on another machine than one's own always asks the user.
-- The terminal interface acts as the user, with a token for that device that only serves it. The file tools can't read it, and commands that name its folder aren't run.
 
 ## Data
 
@@ -41,4 +40,4 @@ This page is the plan. What is built moves to DESIGN.md.
 - [ ] A task's worktree, merge reviews and persistent worktrees there
 - [ ] The page: machines, checkouts, where a task works, a machine that is away
 - [ ] `install`, `uninstall`, `stop` and `update`
-- [ ] The terminal interface
+- [x] The terminal interface

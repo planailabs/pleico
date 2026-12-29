@@ -30,11 +30,14 @@ function tokens(state, body) {
   name.name = "token-name"; name.required = true; name.maxLength = 40; name.placeholder = "Name, like laptop";
   name.setAttribute("aria-label", "Name of the new token");
   shown.setAttribute("aria-live", "polite");
-  form.append(name, el("button", "main", "New token"));
+  const terminal = el("input"), only = el("label", "", " Only for the terminal interface");
+  terminal.type = "checkbox"; terminal.name = "token-terminal";
+  only.prepend(terminal);
+  form.append(name, only, el("button", "main", "New token"));
   form.onsubmit = (ev) => {
     ev.preventDefault();
     access.attempt(async () => {
-      const { token } = await api("/access/tokens", { name: name.value.trim() });
+      const { token } = await api("/access/tokens", { name: name.value.trim(), terminal: terminal.checked });
       await access.refresh();
       const box = body.querySelector("#new-token");
       box.append(el("p", "", "Copy it now; it won't be shown again."), el("pre", "", token));
@@ -44,9 +47,9 @@ function tokens(state, body) {
   const list = state.tokens.map((t) => {
     const b = button("Revoke", () => access.attempt(async () => { await api("/access/tokens/revoke", { name: t.name }); await access.refresh(); }));
     b.setAttribute("aria-label", `Revoke ${t.name}`);
-    return item(t.name, `Made ${when(t.created)}, last used ${when(t.used)}`, b);
+    return item(t.name, `${t.terminal ? "Only for the terminal interface. " : ""}Made ${when(t.created)}, last used ${when(t.used)}`, b);
   });
-  return section("API tokens", el("p", "note", `With one, an agent of yours can start and steer tasks here over MCP, at ${location.origin}/mcp. What it writes counts as your words, and it may allow what tasks ask for.`), ...list, form, shown);
+  return section("API tokens", el("p", "note", `With one, an agent of yours can start and steer tasks here over MCP, at ${location.origin}/mcp. What it writes counts as your words, and it may allow what tasks ask for. One for the terminal interface is only good for \`pleico local tui\` on another machine of yours, which asks for it at \`pleico local login --interactive\`.`), ...list, form, shown);
 }
 
 export const access = panel(async (body) => {

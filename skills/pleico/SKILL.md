@@ -19,6 +19,7 @@ pleico runs coding agents for one user, on their own machine, through a web page
 | MCP servers | Tools of outside services | `pleico-mcp` |
 | Models | Providers, profiles, kinds of work, costs | `pleico-models` |
 | Other machines | Tasks that work on a laptop or another server of yours | `pleico-machines` |
+| Terminal interface | `pleico tui`: the tasks full screen in a terminal, also from another machine | `pleico-terminal` |
 | State machines | A function that decides before every request how a task goes on | `pleico-state-machines` |
 | Planner | Goals with checks, reached by workers and proven by pleico | `pleico-planner` |
 | Automation | Tasks that start by the clock, by a script or a webhook; git sync | `pleico-automation` |
