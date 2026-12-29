@@ -7,7 +7,7 @@ description: Git worktrees in pleico - a task's own worktree and branch, how it 
 
 ## A task's own
 
-1. `worktree_start` makes a worktree on a new branch from the branch the folder is on, and moves the task there. Uncommitted changes in the folder stay behind.
+1. `worktree_start` makes a worktree on a new branch from the one the folder is on, or from `base`, and moves the task there. Uncommitted changes in the folder stay behind.
 2. Work and commit there. `worktree_status` and `worktree_diff` show how it stands.
 3. `worktree_merge` asks for the merge, with a message that says what the change does, and as `merge` (default), `squash` or `rebase`. Everything has to be committed.
 4. The project decides who looks: a **review** task (default), the **user**, or nobody. Without a project it is the user.
@@ -24,7 +24,7 @@ Use one for any change of size in a git repository; small fixes the user watches
 
 ## Persistent ones
 
-The user can give a project worktrees that stay, for longer lines of work, with a name, a branch and the branch they go back to. One that exists already can be taken on by its path. Tasks can be started in one (`worktree` in `task_spawn` and in templates). An exclusive one takes one task at a time; others wait in the queue.
+The user can give a project worktrees that stay, for longer lines of work, with a name, a branch and the branch they go back to. One that exists already can be taken on by its path. Tasks can be started in one, by the user, a template, or for a subtask by a task of the same project (`worktree` in `task_spawn`). A branch that begins in one goes back into it. An exclusive one takes one task at a time; others wait in the queue.
 
 One can also be on another machine of yours; tasks started in it work there (`pleico-machines`). Git sync and services only use those on the server.
 

@@ -38,7 +38,7 @@ fn far_log(machine: str, id: str) -> str needs { std.sys.Env } { std.path.join(d
 /// Where a job's output is, or the copy of it.
 fn log_of(j: Job) -> str needs { std.sys.Env } { if j.machine.is_empty() { job_log(j.id) } else { far_log(j.machine, j.id) } }
 
-fn far_columns() -> sql.Query { sql"id, task, name, script, cwd, (SELECT project FROM tasks WHERE tasks.id = task) AS project, 1 AS devshell, terminal, lines, cols, created, personal, background, 0 AS seen, 0 AS pid, ended, '' AS call, NULL AS stdin, machine" }
+fn far_columns() -> sql.Query { sql"id, task, name, script, cwd, (SELECT project FROM tasks WHERE tasks.id = task) AS project, 1 AS devshell, terminal, lines, cols, created, personal, background, 0 AS seen, 0 AS pid, ended, '' AS call, NULL AS stdin, machine, 0 AS ended_at" }
 
 fn far_job(id: str) -> Option<Job> needs { sql.Db } fails { std.sys.IoError } { row<Job>(sql"SELECT ${far_columns()} FROM machine_jobs WHERE id = $id")? }
 

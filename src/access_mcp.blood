@@ -37,8 +37,9 @@ fn mcp_tools() -> Vec<McpTool> {
         McpTool { name: "task_budget", description: "Set a task's limits. 0 removes one; what is left out stays. A task that was paused by its budget needs task_resume afterwards.", schema: "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},$budget},\"required\":[\"task\"]}" },
         McpTool { name: "task_profile", description: "Move a task to another model profile.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"profile":{"type":"string"}},"required":["task","profile"]}"# },
         McpTool { name: "job_list", description: "The commands, background jobs and terminals of a task.", reads: true, schema: r#"{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}"# },
-        McpTool { name: "job_output", description: "The end of a job's output, or a terminal's screen. For what came earlier in a job, call it with before = from of the last answer.", reads: true, schema: r#"{"type":"object","properties":{"job":{"type":"string"},"bytes":{"type":"integer","minimum":1,"maximum":200000,"description":"Default 20000"},"before":{"type":"integer","minimum":0,"description":"Only what is before this place in the output"}},"required":["job"]}"# },
+        McpTool { name: "job_output", description: "The end of a job's output, or a terminal's screen. For what came earlier in a job, call it with before = from of the last answer. Or lines of it: the last ones (tail), those that fit pattern, or those with the numbers from to to.", reads: true, schema: r#"{"type":"object","properties":{"job":{"type":"string"},"pattern":{"type":"string","description":"A regular expression, in any case"},"tail":{"type":"integer","minimum":1,"description":"So many lines; with pattern 200 if left out"},"from":{"type":"integer","minimum":1},"to":{"type":"integer","minimum":1},"bytes":{"type":"integer","minimum":1,"maximum":200000,"description":"Default 20000"},"before":{"type":"integer","minimum":0,"description":"Only what is before this place in the output"}},"required":["job"]}"# },
     ]
+    for t in library_tools() { if t.name.starts_with("source_") { all.push(McpTool { name: t.name.clone(), description: t.description.clone(), schema: t.schema.clone(), reads: true }) } }
     for t in graph_tools(true) { all.push(McpTool { name: t.name.clone(), description: t.description.clone(), schema: t.schema.clone(), reads: t.name == "graph_read" }) }
     for t in page_tools() { all.push(McpTool { name: t.name.clone(), description: t.about.clone(), schema: t.schema(), reads: t.reads }) }
     all
@@ -112,7 +113,11 @@ pub fn is_settled(id: str) -> bool needs { World } fails { std.sys.IoError, Faul
 @derive(std.Json) struct McpBudgetArgs { task: str, tokens: Option<u64> = .None, cost: Option<f64> = .None, minutes: Option<u64> = .None }
 @derive(std.Json) struct McpProfileArgs { task: str, profile: str }
 @derive(std.Json) struct McpMemoryArgs { project: str = "", file: str = "" }
-@derive(std.Json) struct McpJobArgs { job: str, bytes: u64 = 20000, before: Option<u64> = .None }
+@derive(std.Json) struct McpJobArgs { job: str, bytes: u64 = 20000, before: Option<u64> = .None, pattern: str = "", tail: u64 = 0, from: u64 = 0, to: u64 = 0 }
+@derive(std.Json) struct McpSourceArgs { path: str = "", all: bool = false, offset: u64 = 1, limit: u64 = 400 }
+
+/// The server's thread counts the lines of a job for `/mcp`, which takes it some 10 ms for each MB.
+const MOST_COUNTED: u64 = 10000000
 @derive(std.Json) struct McpEvent { n: i64, kind: str, text: str, @std.Json(omit_empty) thinking: str, name: str, input: str, error: bool, at: u64 }
 
 fn mcp_args<T: std.Json>(input: str) -> T fails { Fault } { std.json.decode<T>(input) catch { b => fail Fault { message: "bad arguments: ${b.format()}" } } }
@@ -236,9 +241,18 @@ fn run_mcp_tool(from: http.Request, token: str, name: str, input: str, may_wait:
             let j = read_job(a.job)?
             watch_there(j)?
             if j.terminal { return .Now("{\"state\":${js(job_state(j))},\"output\":${js(screen_of(j.id, j, 500)?.text)}}") }
+            if !a.pattern.is_empty() || a.tail > 0 || a.from > 0 || a.to > 0 { return .Now("{\"state\":${js(job_state(j))},\"output\":${js(job_lines(j, a.pattern, if a.tail == 0 { 200 } else { a.tail }, a.from, a.to, MOST_COUNTED)?)}}") }
             let most = std.num.clamp(a.bytes, 1, 200000)
             let (from, out) = earlier_output(j, a.before ?? std.u64.MAX, most, most)?
             "{\"state\":${js(job_state(j))},\"from\":$from,\"output\":${js(out)}}"
+        }
+        "source_list" => {
+            let a = mcp_args<McpSourceArgs>(input)?
+            source_list(a.path, a.all)?
+        }
+        "source_read" => {
+            let a = mcp_args<McpSourceArgs>(input)?
+            read_file(source_path(a.path)?, a.offset, a.limit)?
         }
         "graph_read" | "graph_types" | "graph_write" => graph_call(own_graph(arg_str(input, "project")?)?.id, if token == "terminal" { "" } else { "api:$token" }, name, input)?,
         _ => run_page_tool(from, name, input)? ?? fail Fault { message: "there is no tool $name" },

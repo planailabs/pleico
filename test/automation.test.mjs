@@ -357,6 +357,11 @@ test("webhooks", async (t) => {
     await call("plain", { authorization: `Bearer ${secret}`, "x-github-delivery": "d1" }, body);
     await wait("the repeat", async () => /d1: seen before/.test((await x.runs("plain"))[0]?.output));
     // A new secret shuts out the old one.
+    // One that the sender has already.
+    const own = (secret) => x.s.post("/api/triggers/action", { project: "p", name: "plain", action: "new-secret", secret });
+    assert.equal((await own("from-elsewhere")).secret, "from-elsewhere");
+    assert.match((await own("short")).error, /at least 8 characters/);
+    assert.equal((await x.act("secret", "plain")).secret, "from-elsewhere");
     const fresh = (await x.act("new-secret", "plain")).secret;
     assert.equal((await call("plain", { "x-gitlab-token": secret }, body)).status, 403);
     assert.equal((await call("plain", { "x-gitlab-token": fresh }, body)).status, 202);
@@ -490,7 +495,9 @@ test("git sync", { concurrency: true }, async (t) => {
       await x.set({});
       await wait("the first round", async () => (await x.sync()).status === "ok");
       writeFileSync(path.join(x.s.workspace, "junk"), "x");
-      const { fixer } = await x.round("fixing");
+      await x.round("fixing");
+      // Not from the sync: that has forgotten its task already if it ended before anybody looked.
+      const [{ id: fixer }] = await x.tasks("git-sync:");
       assert.match((await x.ended(fixer))[1].text, /uncommitted changes[^]*junk/);
       assert.match((await wait("stuck", async () => { const s = await x.sync(); return s.status === "stuck" && s; })).message, /still isn't clean/);
       await sleep(1100);

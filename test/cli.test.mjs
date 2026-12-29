@@ -207,6 +207,7 @@ test("without a server", { concurrency: true }, async (t) => {
       const next = await c.ok(["trigger", "secret", "hook", "--new", ...at]);
       assert.ok(secret.length > 20 && next.length > 20 && next !== secret);
       assert.equal(await c.ok(["trigger", "secret", "hook", ...at]), next);
+      assert.equal(await c.ok(["trigger", "secret", "hook", "--own", ...at], "sender-has-it\n"), "sender-has-it");
       assert.equal((await c.json("trigger", "show", "hook", ...at)).secret, undefined);
       await c.ok(["trigger", "off", "hook", ...at]);
       assert.match(await c.ok(["trigger", "list"]), /hook {2}webhook {2}Other {2}switched off {2}\[p\]/);

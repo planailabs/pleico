@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
 import { networkInterfaces, tmpdir } from "node:os";
@@ -278,6 +278,25 @@ test("an outside agent starts a task, decides what it asks, and reads how it wen
   for (let i = 0; i < 100 && !screen.includes("42x"); i++) { await sleep(50); screen = (await call("job_output", { job: terminal })).output; }
   assert.match(screen, /42x/);
   await assert.rejects(call("job_output", { job: "../x" }), /no job/);
+
+  // Lines of a job, by number and by what is in them, also when nobody could count that many.
+  const db = new DatabaseSync(path.join(s.root, "state/pleico.db")), log = path.join(s.root, "state/jobs/j9.log");
+  db.exec("PRAGMA busy_timeout = 10000"); db.prepare("INSERT INTO jobs (id, task, name, script, cwd, created, ended) VALUES ('j9', ?, 'n', 's', '/', 1, 'exit status 0')").run(task); db.close();
+  writeFileSync(log, Array.from({ length: 1000 }, (_, i) => `line ${i + 1}\n`).join(""));
+  const lines = async (more) => (await call("job_output", { job: "j9", ...more })).output;
+  assert.equal(await lines({ from: 7, to: 8 }), "7\tline 7\n8\tline 8\n(lines 7 to 8 of 1000; from 9 reads on)\n[exit status 0]");
+  assert.equal(await lines({ pattern: "^LINE \\d99$", tail: 2 }), "line 899\nline 999\n[exit status 0]");
+  assert.equal(await lines({ tail: 2 }), "line 1000\n\n[exit status 0]");
+  await assert.rejects(lines({ pattern: "(" }), /the pattern can't be used/);
+  assert.match(await lines({}), /line 1000\n$/);
+  writeFileSync(log, `${"x".repeat(99)}\n`.repeat(110000));
+  await assert.rejects(lines({ from: 1 }), /too long to count its lines/);
+  assert.match(await lines({ pattern: "(x+x+)+y" }), /^\n\[exit status 0\]$/);
+
+  // pleico's own source, as the tasks see it.
+  assert.match((await call("source_list", { path: "src" })), /(^|\n)turn\.blood {2}\d+ bytes/);
+  assert.match((await call("source_read", { path: "AGENTS.md", limit: 1 })), /^1\t# pleico\n/);
+  await assert.rejects(call("source_read", { path: "../secret" }), /pleico's source has no/);
   await call("task_cancel", { task });
 });
 

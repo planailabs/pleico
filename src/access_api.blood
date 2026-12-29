@@ -75,7 +75,7 @@ fn page_tools() -> Vec<PageTool> {
         PageTool { route: 101, name: "cron_save", about: "Add a cron entry, or replace the one with this id.", input: input_of<SavedCron>() },
         PageTool { route: 102, name: "cron_action", about: "Do something with a cron entry: run, on, off or remove.", input: input_of<CronAction>() },
         PageTool { route: 103, name: "trigger_save", about: "Add or replace a trigger. Its script is allowed by this.", input: input_of<SavedTrigger>() },
-        PageTool { route: 104, name: "trigger_action", about: "Do something with a trigger: run, on, off, remove, secret, new-secret, repo or db (move it there), or allow or deny with the hash of the version you read; a changed one asks again.", input: input_of<TriggerAction>() },
+        PageTool { route: 104, name: "trigger_action", about: "Do something with a trigger: run, on, off, remove, secret, new-secret (a made one, or the one in secret), repo or db (move it there), or allow or deny with the hash of the version you read; a changed one asks again.", input: input_of<TriggerAction>() },
         PageTool { route: 105, name: "sync_save", about: "Set how a project's folder, or the worktree in place, is kept in sync with its git remote.", input: input_of<Sync>() },
         PageTool { route: 106, name: "sync_run", about: "Sync now.", input: input_of<Place>() },
         PageTool { route: 107, name: "automation_runs", about: "The last runs of a trigger or a sync (kind), with their output.", input: input_of<RunsOf>(), reads: true },

@@ -398,6 +398,7 @@ enum TriggerCli {
         @cli.Command(positional: true, help: "Its name") name: str,
         @cli.Command(help: "Its project") project: str,
         @cli.Command(help: "Make a new one first; the old one stops working") new: bool,
+        @cli.Command(help: "Use one that you have already. It is typed without echo, or read from standard input") own: bool,
     },
     @cli.Command(help: "Move one into the repository, or from there to pleico")
     Move(MoveCli),
@@ -418,7 +419,7 @@ fn look_in_repo(p: Project) needs { World } fails { std.sys.IoError } {
     for x in sync_repo_daemons(p)? { tell("${p.id}: $x") }
 }
 
-fn trigger_command(c: TriggerCli) -> u8 needs { World } fails { std.sys.IoError, Fault } {
+fn trigger_command(c: TriggerCli) -> u8 needs { World, std.sys.Tty } fails { std.sys.IoError, Fault } {
     match c {
         .List(l) => {
             let found = Found {}
@@ -477,10 +478,12 @@ fn trigger_command(c: TriggerCli) -> u8 needs { World } fails { std.sys.IoError,
             mention_server()?
         }
         .Off(n) => act_on_trigger_named(n, "off")?,
-        .Secret { name, project, new } => {
+        .Secret { name, project, new, own } => {
             let t = known_trigger(project, name)?
             if t.secret.is_empty() { fail Fault { message: "only a webhook has a secret" } }
-            put_line(event_text(parsed(act_on_trigger(TriggerAction { project: project.clone(), name: name.clone(), action: if new { "new-secret" } else { "secret" } })?)?, "secret"))?
+            let secret = if own { hidden_input("The secret: ", 1000)?.trim().clone() } else { "" }
+            if own && secret.is_empty() { fail Fault { message: "the secret is empty" } }
+            put_line(event_text(parsed(act_on_trigger(TriggerAction { project: project.clone(), name: name.clone(), action: if new || own { "new-secret" } else { "secret" }, secret })?)?, "secret"))?
         }
         .Move(m) => move_trigger(own_project(m.project)?, known_trigger(m.project, m.name)?.name, m.target()?)?,
         .Remove(n) => act_on_trigger_named(n, "remove")?,

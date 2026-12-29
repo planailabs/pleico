@@ -76,7 +76,7 @@ fn arguments(input: str) -> Vec<(str, str)> {
 /// What a call is about, in a line.
 fn gist(input: str) -> str {
     let all = arguments(input)
-    all.retain({ a => a.0 != "_reason" })
+    all.retain({ a => a.0 != "_reason" && a.0 != "_title" })
     for key in ["script", "path", "pattern", "question", "title", "prompt", "name"] { if all.find({ a => a.0 == key }) is .Some(a) { return folded(a.1) } }
     folded(std.text.join(all.map({ a => if a.0.is_empty() { a.1.clone() } else { "${a.0}: ${a.1}" } }), "  "))
 }

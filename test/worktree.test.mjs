@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, existsSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, existsSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { sdkClient } from "../claude-service/fakes.mjs";
@@ -124,6 +124,46 @@ test("a task's own worktree", { concurrency: true }, async (t) => {
       await w.post(`/api/chats/${id}/messages`, { text: "and now?" });
       const again = await w.wait(id, "the reminder", (x) => x.state === "done" && x.events.filter((e) => e.by === "pleico").length === 2);
       assert.match(again.events.findLast((e) => e.by === "pleico").text, /uncommitted:\n\?\? "new file"/);
+    }),
+
+    t.test("from another branch than the one that is checked out, but not out of somebody's worktree", async () => {
+      const w = await setup({
+        "go ": [["worktree_start", { base: "nope" }], ["worktree_start", { base: "-x" }], ["worktree_start", { base: "release" }], ["shell", { script: "ls" }], work(), merge(), "ok"],
+        kept: [["worktree_start", { base: "main" }], ["worktree_start", { base: "keep" }], "ok", "ok"],
+        parent: [["worktree_start"], ["task_spawn", { title: "kid", prompt: "kid" }], (all) => ["task_wait", { task: /Started subtask (c\S+)\./.exec(all)[1] }], "ok", "ok"],
+        kid: [["worktree_start", { base: "main" }], "ok"],
+      }, { project: { merge: "auto" } });
+      git(w.repo, "branch", "release"); writeFileSync(path.join(w.repo, "main-only"), ""); git(w.repo, "add", "-A"); git(w.repo, "commit", "-qm", "on main");
+      const r = await w.ended(await w.add("go "));
+      assert.match(r.results[0].text, /there is no branch nope to start from/);
+      assert.match(r.results[1].text, /not a usable branch name/);
+      assert.match(r.results[2].text, /on the new branch \S+ from release\./);
+      assert.doesNotMatch(r.results[3].text, /main-only/);
+      assert.match(r.results[5].text, /^Merged into release as/);
+      assert.equal(git(w.repo, "log", "-1", "--format=%s", "release"), "Adds b");
+      assert.ok(!existsSync(path.join(w.repo, "b.txt")));
+      assert.equal((await w.post("/api/worktrees/add", { project: "p", name: "keep" })).status, 200);
+      const kept = await w.ended(await w.add("kept", { worktree: "keep" }));
+      assert.match(kept.results[0].text, /only start from that and go back into it/);
+      assert.match(kept.results[1].text, /from keep\./);
+      await w.ended(await w.add("parent"));
+      const kid = await w.ended((await w.chats()).find((c) => c.title === "kid").id);
+      assert.match(kid.results[0].text, /you work in a worktree on pleico\/parent/);
+    }),
+
+    t.test("commands get the dev shell of the worktree, whose branch may have changed it", async () => {
+      const bin = mkdtempSync(path.join(tmpdir(), "pleico-nix-"));
+      cleanups.push(() => rmSync(bin, { recursive: true, force: true }));
+      // Stands in for nix: says whose shell it was asked for, and runs the command.
+      writeFileSync(path.join(bin, "nix"), '#!/bin/sh\nwhile [ "$1" != develop ]; do shift; done\necho "SHELL $2"\nwhile [ "$1" != --command ]; do shift; done\nshift\nexec "$@"\n'); chmodSync(path.join(bin, "nix"), 0o755);
+      const w = await setup((repo) => ({
+        go: [["shell", { script: "echo here" }], ["worktree_start"], ["shell", { script: "pwd", cwd: "sub" }], ["shell", { script: "git rm -q flake.nix" }], ["shell", { script: "true" }], ["shell", { script: "true", cwd: path.join(repo, "..", "other") }], ["shell", { script: "true", devshell: false }], "ok", "ok"],
+      }), { env: { PATH: `${bin}:${process.env.PATH}` }, project: { devshell: "auto" } });
+      for (const d of [path.join(w.repo, "sub"), path.join(w.root, "other")]) { mkdirSync(d); writeFileSync(path.join(d, "f"), ""); }
+      writeFileSync(path.join(w.repo, "flake.nix"), "{}"); git(w.repo, "add", "-A"); git(w.repo, "commit", "-qm", "flake");
+      git(path.join(w.root, "other"), "init", "-q"); writeFileSync(path.join(w.root, "other/flake.nix"), "{}");
+      const r = await w.ended(await w.add("go")), shell = r.results.filter((e) => e.name === "shell").map((e) => /^SHELL (.*)/.exec(e.text)?.[1]);
+      assert.deepEqual(shell, [w.repo, r.workspace, r.workspace, w.repo, w.repo, undefined]);
     }),
 
     t.test("a base that is checked out nowhere, and leftovers of a killed merge", async () => {
@@ -437,6 +477,38 @@ test("a project's persistent worktrees", { concurrency: true }, async (t) => {
       mkdirSync(path.join(w.root, "plain"));
       await w.save({ id: "plain", folder: path.join(w.root, "plain") });
       assert.match((await w.post("/api/worktrees", { project: "plain" })).problem, /not in a git repository/);
+    }),
+
+    t.test("a task puts a subtask into one of its own project, which waits if somebody works alone there", async () => {
+      const spawn = (more) => ["task_spawn", { title: "kid", prompt: "kid", ...more }], waits = (all) => ["task_wait", { task: /Started subtask (c\S+)\./.exec(all)[1], timeout_s: 1 }];
+      const w = await setup({
+        boss: [spawn({ worktree: "none" }), spawn({ worktree: "solo", project: "q" }), spawn({ worktree: "solo" }), waits, ["ask", { question: "Go on?" }], "ok"],
+        inside: [spawn({ worktree: "solo" }), (all) => ["task_wait", { task: /Started subtask (c\S+)\./.exec(all)[1], timeout_s: 30 }], "ok"],
+        kid: [["shell", { script: "pwd" }], "kid is done"], slow: [["ask", { question: "Ready?" }], "ok"], after: ["ok"],
+      });
+      await w.save({ id: "q", folder: w.root });
+      assert.equal((await w.post("/api/worktrees/add", { project: "p", name: "solo", exclusive: true })).status, 200);
+      const [{ path: dir }] = (await w.post("/api/worktrees", { project: "p" })).worktrees;
+      const slow = await w.add("slow", { worktree: "solo" }), e = await w.asked(slow, "question");
+      const boss = await w.add("boss");
+      const other = await w.asked(boss, "approval_request");
+      assert.match(other.text, /another project, q/);
+      await w.decide(boss, other, "allow");
+      const q = await w.asked(boss, "question"), said = (await w.look(boss)).results.map((x) => x.text);
+      assert.match(said[0], /no worktree called none; there are solo/);
+      assert.match(said[1], /only get a persistent worktree of your own project/);
+      assert.match(said[3], /Still at work after 1 seconds: \S+ {2}queued \(another task works alone in the worktree solo\)/);
+      const kid = (await w.chats()).find((c) => c.title === "kid").id;
+      assert.equal((await w.look(kid)).state, "queued");
+      await w.post(`/api/chats/${slow}/answer`, { id: e.id, text: "yes" });
+      const done = await w.ended(kid);
+      assert.equal(done.workspace, dir);
+      assert.match(done.results[0].text, new RegExp(`^${dir}\n`));
+      await w.post(`/api/chats/${boss}/answer`, { id: q.id, text: "yes" });
+      await w.ended(boss);
+      // One that works alone there itself has its subtasks beside it, and doesn't wait for itself.
+      const inside = await w.ended(await w.add("inside", { worktree: "solo" }));
+      assert.match(inside.results[1].text, /kid is done/);
     }),
 
     t.test("an exclusive one takes one task at a time, and none may be pulled away under a task", async () => {

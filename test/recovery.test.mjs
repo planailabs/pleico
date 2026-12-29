@@ -55,7 +55,7 @@ test("a task goes on where its turn died", { concurrency: true }, async (t) => {
       await s.wait("its end", () => s.jobs(id)[0].ended);
       await s.up();
       const r = await s.until(id, "done");
-      assert.deepEqual(results(r).map((e) => [!!e.error, e.text]), [[false, "THE-RESULT\n\n[exit status 0]"]]);
+      assert.deepEqual(results(r).map((e) => [!!e.error, e.text.replace(/, [\d.]+ s\]$/, "]")]), [[false, "THE-RESULT\n\n[exit status 0]"]]);
       assert.equal(s.read("runs"), "begun\n");
       assert.deepEqual([s.jobs(id), s.db("SELECT running_call FROM tasks")[0].running_call], [[], ""]);
     }),

@@ -94,16 +94,12 @@ pub fn keep_result(chat: str, whole: str, usual: u64) -> str needs { World } fai
     "${clip(text, max)}\n[This was cut. read_result with id $id has all of it.]"
 }
 
-pub fn read_result(chat: str, id: str, pattern: str, from: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
+pub fn read_result(chat: str, id: str, pattern: str, from: u64, context: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
     let kept = text_of(sql"SELECT text AS value FROM results WHERE id = $id AND task = $chat")? ?? fail Fault { message: "there is no kept result $id" }
     let lines = kept.split("\n")
-    let out = ""
-    let wanted = std.text.lower(pattern)
-    for i in std.num.max(from, 1) - 1..lines.len() {
-        if !wanted.is_empty() && !std.text.lower(lines[i]).contains(wanted) { continue }
-        out.push("${i + 1}\t${clip(lines[i], 2000)}\n")
-        if out.len() > 25000 { return "$out(more from line ${i + 2})" }
-    }
+    let last = lines.len()
+    let out = numbered(lines, pattern, from, mut last, std.num.min(context, 20), 25000)?
+    if last < lines.len() { return "$out(more from line ${last + 1})" }
     if out.is_empty() { "Nothing there." } else { out }
 }
 

@@ -20,10 +20,11 @@ A task works in turns. A turn starts with a message and ends when the agent answ
 
 ## Subtasks
 
-`task_spawn` hands a piece of work to a subtask that runs beside its parent, in the same folder, or in another project if one is named. It sees nothing of the parent's conversation, so its prompt has to say everything (`pleico-prompts`). A prompt template can take the prompt's place: `template` and `values`.
+`task_spawn` hands a piece of work to a subtask that runs beside its parent, in the same folder, or in another project if one is named. It sees nothing of the parent's conversation, so its prompt has to say everything (`pleico-prompts`). A prompt template can take the prompt's place: `template` and `values`. `worktree` puts it into one of the project's persistent worktrees; if another task works alone there, it waits.
 
 - Its report comes to the parent as a message, or as the result of `task_wait`.
 - `task_message` writes to it, `task_raise_budget` gives it more, `task_cancel` ends it.
+- `task_list`, `task_wait` and `task_message` work for the project's other tasks as well (`all` lists them), and for those of another project once that is approved. A message that would start a task of another project again always asks the user.
 - At most 12 at work at a time, and four levels deep.
 - Its calls are judged by what the *user* asked for, not by what the parent says.
 
@@ -34,6 +35,7 @@ Subtasks in the same folder see each other's changes. For changes side by side, 
 - `ask` for what only the user can decide, with likely answers as options.
 - `todo` for work with several steps: the user sees it, and it survives compaction.
 - `note_set` for ids, decisions and results you will need later; `note_get` after a compaction.
-- At 80% of the model's window the conversation is compacted into a summary and the last messages. `search_history` still finds everything from before, with `all` in every task of the project, or with `task` in one. `project` (an id, or `all`) looks through another project's tasks, which has to be approved; their secrets stay hidden.
-- A result that was cut names an id: `read_result` reads the rest.
+- At 80% of the model's window the conversation is compacted into a summary and the last messages. `search_history` still finds everything from before, by a regular expression in any case, with `all` in every task of the project, or with `task` in one. `project` (an id, or `all`) looks through another project's tasks, which has to be approved; their secrets stay hidden.
+- A result that was cut names an id: `read_result` reads the rest, or the lines that fit a `pattern`, with `context`.
+- A task without a title is called like the beginning of its prompt until its agent names it, with `_title` in its first call or `task_title`.
 - End with a short report: what you did, what you checked, what is left.

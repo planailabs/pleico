@@ -105,7 +105,7 @@ pub fn automation_is_free(chat: str, workspace: str, project: Project, call: Cal
 @derive(std.Json, std.JsonSchema) struct SavedCron { project: str, id: str = "", def: CronDef }
 @derive(std.Json, std.JsonSchema) struct CronAction { project: str, id: str, action: str }
 @derive(std.Json, std.JsonSchema) struct SavedTrigger { project: str, name: str, new: bool = false, def: TriggerDef }
-@derive(std.Json, std.JsonSchema) struct TriggerAction { project: str, name: str, action: str, hash: str = "" }
+@derive(std.Json, std.JsonSchema) struct TriggerAction { project: str, name: str, action: str, hash: str = "", secret: str = "" }
 @derive(std.Json, std.JsonSchema) struct Place { project: str, place: str = "" }
 @derive(std.Json, std.JsonSchema) struct RunsOf { project: str, kind: str, name: str }
 
@@ -191,7 +191,9 @@ fn act_on_trigger(a: TriggerAction) -> str needs { World } fails { Fault, std.sy
         "secret" => return "{\"secret\":${js(t.secret)}}",
         "new-secret" => {
             if t.secret.is_empty() { fail Fault { message: "only a webhook has a secret" } }
-            let secret = random_token()?
+            // One that the sender has already, or gives out itself, can't be made up here.
+            let secret = if a.secret.is_empty() { random_token()? } else { a.secret.clone() }
+            if secret.len() < 8 || std.bytes.of_str(secret).find_index({ b => b <= ' ' || b > '~' }).is_some() { fail Fault { message: "a webhook's secret needs at least 8 characters, and no spaces or special letters" } }
             set_trigger(t, sql"secret = $secret")?
             return "{\"secret\":${js(secret)}}"
         }

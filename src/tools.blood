@@ -36,13 +36,23 @@ pub fn offered(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
 /// The field in which the model says why it makes a call, for whoever has to approve that. No tool sees it.
 const REASON: str = "_reason"
 
-/// A tool as it is offered: with room for a reason, unless nobody ever has to approve it.
+/// The field in which a task names itself. It goes along with a call that is made anyway, so a name costs no request.
+const TITLE: str = "_title"
+
+/// Tools with this field: what a task usually begins with.
+const FIRST_TOOLS: [str; 14] = ["shell", "read_file", "list_files", "find_files", "search", "todo", "load_skill", "memory_read", "edit_file", "write_file", "job_start", "task_spawn", "worktree_start", "graph_read"]
+
+/// A tool as it is offered: with room for a reason, unless nobody ever has to approve it, and for the task's title.
 fn with_reason(t: ToolSpec) -> ToolSpec {
-    if ALWAYS_FREE.to_vec().contains(t.name) || one_of(t.name, ["read_file", "list_files", "find_files", "search"]) { return t.clone() }
+    let free = ALWAYS_FREE.to_vec().contains(t.name) || one_of(t.name, ["read_file", "list_files", "find_files", "search"])
+    let first = FIRST_TOOLS.to_vec().contains(t.name)
+    if free && !first { return t.clone() }
     let schema = try {
         let bytes = std.bytes.of_str(t.schema)
         let fields = if std.json.Cursor.new(bytes.view_of()).opt_field("properties")? is .Some(p) { std.text.from_utf8_lossy(p.raw()?) } else { "{}" }
-        patch(t.schema, "properties", patch(fields, REASON, r#"{"type":"string"}"#)?)?
+        if !free { fields = patch(fields, REASON, r#"{"type":"string"}"#)? }
+        if first { fields = patch(fields, TITLE, r#"{"type":"string"}"#)? }
+        patch(t.schema, "properties", fields)?
     } catch { _ => t.schema.clone() }
     ToolSpec { schema, ..t.clone() }
 }
@@ -53,19 +63,30 @@ pub fn reason_of(call: Call) -> str {
     one_line(std.json.Cursor.new(bytes.view_of()).str_or(REASON, "") ?? "", 500)
 }
 
-/// The input without the reason.
+/// Gives a task the title that came with a call, if the one it has is only the beginning of what it was told.
+pub fn take_title(chat: str, call: Call) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if !call.input.contains(TITLE) { return }
+    let bytes = std.bytes.of_str(call.input)
+    let title = one_line(std.json.Cursor.new(bytes.view_of()).str_or(TITLE, "") ?? "", 120)
+    let has = meta_of(chat)?.title
+    if title.is_empty() || read_events(chat)?.find_index({ e => e.kind == "user" && one_line(e.text, 60) == has }).is_none() { return }
+    // Unless the user renames it at this moment.
+    let _ = change(sql"UPDATE tasks SET title = $title WHERE id = $chat AND title = $has")?
+}
+
+/// The input without the reason and the title.
 fn without_reason(input: str) -> str {
-    if !input.contains(REASON) { return input.clone() }
+    if !input.contains(REASON) && !input.contains(TITLE) { return input.clone() }
     let out: Vec<str> = []
     try {
         let bytes = std.bytes.of_str(input)
         let c = std.json.Cursor.new(bytes.view_of())
-        while c.next_field()? is .Some(f) { if !f.key_eq(REASON) { out.push("${js(f.key_str()?)}:${std.text.from_utf8_lossy(f.value.raw()?)}") } }
+        while c.next_field()? is .Some(f) { if !f.key_eq(REASON) && !f.key_eq(TITLE) { out.push("${js(f.key_str()?)}:${std.text.from_utf8_lossy(f.value.raw()?)}") } }
     } catch { _ => return input.clone() }
     "{${std.text.join(out, ",")}}"
 }
 
-/// The call that is meant, without its reason: what `mcp_use` wraps is judged, run and logged like any other.
+/// The call that is meant, without its reason and title: what `mcp_use` wraps is judged, run and logged like any other.
 pub fn meant(call: Call) -> Call {
     if call.name != "mcp_use" { return Call { id: call.id.clone(), name: call.name.clone(), input: without_reason(call.input) } }
     let bytes = std.bytes.of_str(call.input)
@@ -172,7 +193,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "job_output",
-            description: "The last lines of a job's output (tail, default 200), or only those that contain pattern, or the lines with the numbers from to to (400 without to).",
+            description: "The last lines of a job's output (tail, default 200), or only those that fit pattern, a regular expression in any case, or the lines with the numbers from to to (400 without to).",
             schema: "{\"type\":\"object\",\"properties\":{$job,\"pattern\":{\"type\":\"string\"},\"tail\":{\"type\":\"integer\"},\"from\":{\"type\":\"integer\"},\"to\":{\"type\":\"integer\"}},\"required\":[\"job\"]}",
         },
         ToolSpec {
@@ -187,7 +208,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "list_files",
-            description: "List one directory.",
+            description: "List one directory, with the sizes of its files.",
             schema: "{\"type\":\"object\",\"properties\":{$path},\"required\":[\"path\"]}",
         },
         ToolSpec {
@@ -197,8 +218,8 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "memory_edit",
-            description: "Change a part of a memory file. $EDIT_HELP",
-            schema: "{\"type\":\"object\",\"properties\":{$scope,$file,$EDIT_SCHEMA},\"required\":[\"scope\",\"file\"]}",
+            description: "Change a part of a memory file. $EDIT_HELP about gives it another line in the index, alone or with a change.",
+            schema: "{\"type\":\"object\",\"properties\":{$scope,$file,$EDIT_SCHEMA,\"about\":{\"type\":\"string\"}},\"required\":[\"scope\",\"file\"]}",
         },
         ToolSpec {
             name: "memory_read",
@@ -212,8 +233,8 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "memory_search",
-            description: "Search the global memory and the project's with a regular expression.",
-            schema: r#"{"type":"object","properties":{"pattern":{"type":"string"}},"required":["pattern"]}"#,
+            description: "Search the global memory and this project's, or only the one that scope names, with a regular expression in any case. Each line found says which memory and file it is in.",
+            schema: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},$scope},\"required\":[\"pattern\"]}",
         },
         ToolSpec {
             name: "memory_write",
@@ -237,8 +258,8 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "read_result",
-            description: "Read a long result that you were shown cut: all of it from a line on, or the lines that contain a pattern (plain text, any case).",
-            schema: r#"{"type":"object","properties":{"id":{"type":"string"},"pattern":{"type":"string"},"from":{"type":"integer"}},"required":["id"]}"#,
+            description: "Read a long result that you were shown cut: all of it from a line on, or the lines that fit a pattern (a regular expression in any case), with context lines around each.",
+            schema: r#"{"type":"object","properties":{"id":{"type":"string"},"pattern":{"type":"string"},"from":{"type":"integer"},"context":{"type":"integer","description":"At most 20"}},"required":["id"]}"#,
         },
         ToolSpec {
             name: "search",
@@ -247,7 +268,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "search_history",
-            description: "Find lines that contain a text (any case) in this whole conversation, also from before a compaction. With all: in every task of this project, a few lines each; with task: in that one; with project: in every task of another project, or of all of them. Another project's conversations are read only with approval.",
+            description: "Find lines that fit a regular expression (in any case) in this whole conversation, also from before a compaction. With all: in every task of this project, a few lines each; with task: in that one; with project: in every task of another project, or of all of them. Another project's conversations are read only with approval.",
             schema: r#"{"type":"object","properties":{"pattern":{"type":"string"},"all":{"type":"boolean"},"task":{"type":"string","description":"A task's id"},"project":{"type":"string","description":"A project's id, or all"},"page":{"type":"integer"}},"required":["pattern"]}"#,
         },
         ToolSpec {
@@ -267,12 +288,12 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_list",
-            description: "Your subtasks and their states, or with all every task of the project.",
-            schema: r#"{"type":"object","properties":{"all":{"type":"boolean"}}}"#,
+            description: "Your subtasks and their states; with all, every task of this project; with project, those of another project, or of all of them, which takes approval.",
+            schema: r#"{"type":"object","properties":{"all":{"type":"boolean"},"project":{"type":"string","description":"A project's id, or all"},"unfinished":{"type":"boolean","description":"Only those that are at work, wait, or are paused"}}}"#,
         },
         ToolSpec {
             name: "task_message",
-            description: "Write to another task of the project. It reads the message before its next step, and starts again if it was done.",
+            description: "Write to another task. It reads the message before its next step, and starts again if it was done. For one of another project this takes approval.",
             schema: "{\"type\":\"object\",\"properties\":{$task,\"text\":{\"type\":\"string\"}},\"required\":[\"task\",\"text\"]}",
         },
         ToolSpec {
@@ -283,7 +304,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "task_spawn",
             description: "Hand a self-contained piece of work to a subtask that runs beside you. It sees nothing of this conversation, so the prompt has to say everything: the goal, what is known, where to look, what to report. Its report comes to you as a message. kind is one of the kinds of work: explore, review, code, research, map (draws the map of the system) or the user's own. Instead of a prompt you can name a template (see template_list), with values for its fields.",
-            schema: r#"{"type":"object","properties":{"title":{"type":"string"},"prompt":{"type":"string"},"kind":{"type":"string"},"profile":{"type":"string"},"review_profile":{"type":"string","description":"The model for its critics and its merge review"},"template":{"type":"string"},"values":{"type":"object"},"state_json":{"type":"object","description":"For a kind of work with a state machine: what its state.json begins with"},"project":{"type":"string","description":"Another project than this one"},"machine":{"type":"string","description":"Another of the user's machines than yours; the user is asked"},"skills":{"type":"array","items":{"type":"string"}},"locks":{"type":"array","items":{"type":"string"},"description":"Named locks it has to hold before it starts, as for lock_acquire: deploy, db:shared, global:staging"},"on_busy":{"type":"string","enum":["wait","skip","fail"],"description":"When one of them is busy: wait for it (the usual), don't start the subtask, or have it fail"},"budget":{"type":"object","properties":{"tokens":{"type":"integer"},"cost":{"type":"number"},"minutes":{"type":"integer"}}}}}"#,
+            schema: r#"{"type":"object","properties":{"title":{"type":"string"},"prompt":{"type":"string"},"kind":{"type":"string"},"profile":{"type":"string"},"review_profile":{"type":"string","description":"The model for its critics and its merge review"},"template":{"type":"string"},"values":{"type":"object"},"state_json":{"type":"object","description":"For a kind of work with a state machine: what its state.json begins with"},"project":{"type":"string","description":"Another project than this one"},"machine":{"type":"string","description":"Another of the user's machines than yours; the user is asked"},"worktree":{"type":"string","description":"A persistent worktree of this project to work in, by its name, instead of where you work. If another task works alone there, the subtask waits for it"},"skills":{"type":"array","items":{"type":"string"}},"locks":{"type":"array","items":{"type":"string"},"description":"Named locks it has to hold before it starts, as for lock_acquire: deploy, db:shared, global:staging"},"on_busy":{"type":"string","enum":["wait","skip","fail"],"description":"When one of them is busy: wait for it (the usual), don't start the subtask, or have it fail"},"budget":{"type":"object","properties":{"tokens":{"type":"integer"},"cost":{"type":"number"},"minutes":{"type":"integer"}}}}}"#,
         },
         ToolSpec {
             name: "task_title",
@@ -292,18 +313,18 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_wait",
-            description: "Wait until one of your subtasks is done, and get its report. timeout_s defaults to 600.",
+            description: "Wait until a task is done, and get its report: a subtask of yours, another task of this project, or, with approval, one of another project. timeout_s defaults to 600.",
             schema: "{\"type\":\"object\",\"properties\":{$task,\"timeout_s\":{\"type\":\"integer\"}},\"required\":[\"task\"]}",
         },
         ToolSpec {
             name: "terminal_open",
             description: "Open a terminal for programs that need one: prompts, REPLs, debuggers, full-screen tools. Without a script it is a shell. The user sees it and can type into it too.",
-            schema: r#"{"type":"object","properties":{"script":{"type":"string"},"rows":{"type":"integer"},"cols":{"type":"integer"}}}"#,
+            schema: r#"{"type":"object","properties":{"script":{"type":"string"},"cwd":{"type":"string","description":"The folder to run in; the workspace without it"},"devshell":{"type":"boolean","description":"false: outside the project's nix dev shell"},"rows":{"type":"integer"},"cols":{"type":"integer"}}}"#,
         },
         ToolSpec {
             name: "terminal_screen",
-            description: "What a terminal shows, once it has been quiet for quiet_ms (default 300).",
-            schema: "{\"type\":\"object\",\"properties\":{$job,\"quiet_ms\":{\"type\":\"integer\"}},\"required\":[\"job\"]}",
+            description: "What a terminal shows, once it has been quiet for quiet_ms (default 300). scrollback: how many of the lines that have gone off the top to show as well, at most 2000.",
+            schema: "{\"type\":\"object\",\"properties\":{$job,\"quiet_ms\":{\"type\":\"integer\"},\"scrollback\":{\"type\":\"integer\"}},\"required\":[\"job\"]}",
         },
         ToolSpec {
             name: "terminal_send",
@@ -333,7 +354,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "worktree_start",
             description: "Move to a git worktree of your own, on a new branch, so that your change doesn't touch what the user or other tasks have open. Do this before a change of any size in a git repository.",
-            schema: r#"{"type":"object","properties":{"branch":{"type":"string","description":"Its name; one is made up without it"}}}"#,
+            schema: r#"{"type":"object","properties":{"branch":{"type":"string","description":"Its name; one is made up without it"},"base":{"type":"string","description":"The branch to start from, which it is merged back into; without it the one that is checked out"}}}"#,
         },
         ToolSpec {
             name: "worktree_status",
@@ -442,8 +463,15 @@ pub fn is_inside(dir: str, path: str) -> bool needs { std.sys.Fs } {
     p == d || p.starts_with(if d.ends_with("/") { d.clone() } else { "$d/" })
 }
 
-fn read_file(path: str, offset: u64, limit: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+/// Larger files are read by a command.
+const MOST_READ: u64 = 50000000
+
+fn read_file(path: str, offset: u64, limit: u64) -> str needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let size = std.sys.Fs.stat(path)?.len
+    if size > MOST_READ { fail Fault { message: "$path has $size bytes, which is too much to read as a whole; take a part with a command, such as head or sed -n" } }
+    let bytes = std.sys.Fs.read(path)?
+    for i in 0..std.num.min(bytes.len(), 8000) { if bytes[i] == 0 { fail Fault { message: "$path is not a text file ($size bytes), so it isn't shown" } } }
+    let text = std.text.from_utf8_lossy(bytes)
     let lines = text.split("\n")
     let first = std.num.max(offset, 1) - 1
     if first >= lines.len() { return "(the file has ${lines.len()} lines)" }
@@ -561,8 +589,9 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
             }
             "list_files" => {
                 let names: Vec<str> = []
-                for e in std.sys.Fs.list(full_path(workspace, arg_str(call.input, "path")?))? {
-                    names.push(if e.kind is .Dir { "${e.name}/" } else { e.name.clone() })
+                let dir = full_path(workspace, arg_str(call.input, "path")?)
+                for e in std.sys.Fs.list(dir)? {
+                    names.push(if e.kind is .Dir { "${e.name}/" } else if e.kind is .File { "${e.name}  ${std.sys.Fs.stat(std.path.join(dir, e.name))?.len} bytes" } else { e.name.clone() })
                 }
                 names.sort()
                 (true, clip(std.text.join(names, "\n"), MAX_OUTPUT))
@@ -595,19 +624,20 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
             }
             "sleep" => (true, sleep_tool(chat, call)?),
             "terminal_open" => {
-                let id = terminal_open(chat, workspace, ask.project, arg_str(call.input, "script") ?? "", arg_u64(call.input, "rows", 30)?, arg_u64(call.input, "cols", 110)?)?
-                (true, "Opened terminal $id.\n${quiet_screen(id, 500)?}")
+                let dir = folder_for(workspace, call.input)?
+                let id = terminal_open(chat, dir, ask.project, arg_str(call.input, "script") ?? "", arg_bool(call.input, "devshell", true)?, arg_u64(call.input, "rows", 30)?, arg_u64(call.input, "cols", 110)?)?
+                (true, "Opened terminal $id in $dir.\n${quiet_screen(id, 500, 0)?}")
             }
             "terminal_send" => {
                 let id = arg_str(call.input, "job")?
                 let _ = own_job(chat, id)?
                 job_input(id, keys_to_bytes(arg_str(call.input, "keys")?), false)?
-                (true, quiet_screen(id, arg_u64(call.input, "quiet_ms", 300)?)?)
+                (true, quiet_screen(id, arg_u64(call.input, "quiet_ms", 300)?, 0)?)
             }
             "terminal_screen" => {
                 let id = arg_str(call.input, "job")?
                 let _ = own_job(chat, id)?
-                (true, quiet_screen(id, arg_u64(call.input, "quiet_ms", 300)?)?)
+                (true, quiet_screen(id, arg_u64(call.input, "quiet_ms", 300)?, std.num.min(arg_u64(call.input, "scrollback", 0)?, 2000))?)
             }
             "deploy" => deploy(chat)?,
             "ask" => {
@@ -624,12 +654,12 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 let id = arg_str(call.input, "id")?
                 // What a tool cut on another machine is kept there.
                 if number_of(sql"SELECT count(*) AS value FROM results WHERE id = $id AND task = $chat")? == 0 && !machine_of_task(chat)?.is_empty() { return run_there(chat, workspace, call)? }
-                (true, read_result(chat, id, arg_str(call.input, "pattern") ?? "", arg_u64(call.input, "from", 1)?)?)
+                (true, read_result(chat, id, arg_str(call.input, "pattern") ?? "", arg_u64(call.input, "from", 1)?, arg_u64(call.input, "context", 0)?)?)
             }
             "search_history" => (true, search_history(chat, call.input, ask.project.rules)?),
             "task_spawn" => (true, task_spawn(chat, call.input)?),
             "task_wait" => (true, task_wait(chat, arg_str(call.input, "task")?, arg_u64(call.input, "timeout_s", 600)?)?),
-            "task_list" => (true, task_list(chat, arg_bool(call.input, "all", false)?)?),
+            "task_list" => (true, task_list(chat, call.input, ask.project.rules)?),
             "task_message" => {
                 task_message(chat, arg_str(call.input, "task")?, arg_str(call.input, "text")?)?
                 (true, "sent")
@@ -649,7 +679,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 set_task(chat, sql"title = $title")?
                 (true, "renamed")
             }
-            "worktree_start" => (true, worktree_start(chat, ask.project, arg_str(call.input, "branch") ?? "", call.id)?),
+            "worktree_start" => (true, worktree_start(chat, ask.project, arg_str(call.input, "branch") ?? "", opt_arg(call.input, "base")? ?? "", call.id)?),
             "worktree_status" => (true, worktree_status(chat)?),
             "worktree_diff" => (true, worktree_diff(chat, arg_bool(call.input, "stat", false)?)?),
             "worktree_merge" => worktree_merge(chat, ask, arg_str(call.input, "strategy") ?? "merge", arg_str(call.input, "message")?)?,
@@ -663,20 +693,18 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
             "memory_edit" => {
                 let scope = arg_str(call.input, "scope")?
                 let file = arg_str(call.input, "file")?
-                let text = change_text(memory_read(ask.project, scope, file)?, call.input, file)?
-                memory_change(ask.project, scope, file, .Some(text), "")?
+                let about = opt_arg(call.input, "about")? ?? ""
+                let text = memory_read(ask.project, scope, file)?
+                let only_about = !about.is_empty() && opt_arg(call.input, "op")?.is_none() && opt_arg(call.input, "old_text")?.is_none()
+                if !only_about { text = change_text(text, call.input, file)? }
+                memory_change(ask.project, scope, file, .Some(text), about)?
                 (true, "changed")
             }
             "memory_remove" => {
                 memory_change(ask.project, arg_str(call.input, "scope")?, arg_str(call.input, "file")?, .None, "")?
                 (true, "removed")
             }
-            "memory_search" => {
-                let args: Vec<str> = ["--line-number", "--no-heading", "--no-config", "--max-columns=300", "--glob=*.md", "-e", arg_str(call.input, "pattern")?, "--", memory_dir(Project { id: "" })]
-                if !ask.project.id.is_empty() && ask.project.memory == "repo" { args.push(memory_dir(ask.project)) }
-                let r = run_logged(chat, command("rg", args), 30)?
-                (true, r.1)
-            }
+            "memory_search" => (true, memory_search(chat, ask.project, arg_str(call.input, "pattern")?, opt_arg(call.input, "scope")? ?? "")?),
             _ => {
                 if automation_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
                 if services_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }

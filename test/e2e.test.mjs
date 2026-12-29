@@ -66,7 +66,7 @@ test("Anthropic and the page", { concurrency: true }, async (t) => {
       assert.equal(seen.filter((e) => e.kind === "tool_result").length, 1);
       await s.post(`/api/chats/${s.id}/decisions`, { id: seen.at(-1).id, decision: "allow" });
       const result = (await s.idle()).findLast((e) => e.kind === "tool_result");
-      assert.match(result.text, /PATH=[^]*\[exit status 3\]/);
+      assert.match(result.text, /PATH=[^]*\[exit status 3, [\d.]+ s\]/);
       assert.ok(result.error && !result.text.includes("secret-"));
     }),
 
@@ -585,7 +585,7 @@ test("tasks", { concurrency: true }, async (t) => {
       const events = await s.until("the job's end", (r) => !r.running && r.events.at(-1).text === "all seen");
       const results = events.filter((e) => e.kind === "tool_result").map((e) => e.text);
       assert.match(results[0], /still running after 1 seconds[^]*as job[^]*early/);
-      assert.match(results[3], /ready\ngot:hey\n[^]*\[exit status 4\]/);
+      assert.match(results[3], /ready\ngot:hey\n[^]*\[exit status 4, [\d.]+ s\]/);
       const told = events.filter((e) => e.kind === "user" && e.by?.startsWith("job:"));
       assert.equal(told.length, 1);
       assert.match(told[0].text, /ended: exit status 0[^]*early\nlate/);
@@ -594,7 +594,7 @@ test("tasks", { concurrency: true }, async (t) => {
     t.test("terminals: typed into by the task, and by the user, across a restart of the server", async () => {
       const p = await fakeProvider((body) => {
         if (isReview(body)) return verdict("allow");
-        const n = body.messages.filter((m) => m.role === "assistant").length, id = /Opened terminal (\S+)\./.exec(texts(body).join("\n"))?.[1];
+        const n = body.messages.filter((m) => m.role === "assistant").length, id = /Opened terminal (\S+) in /.exec(texts(body).join("\n"))?.[1];
         if (n === 0) return anthropic({ tool: { id: "o", name: "terminal_open", input: { script: "PS1='$ ' exec bash --norc -i" } } });
         if (n === 1) return anthropic({ tool: { id: "s", name: "terminal_send", input: { job: id, keys: "tty -s && echo is-a-$((40+2))<enter>" } } });
         return anthropic({ text: "end" });

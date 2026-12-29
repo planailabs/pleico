@@ -54,7 +54,7 @@ export function dialog(id, submit) {
 /** The input of a call as lines, maybe `without` one of its fields. */
 export function pretty(input, without) {
   try {
-    return Object.entries(JSON.parse(input)).filter(([k]) => k !== without).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n");
+    return Object.entries(JSON.parse(input)).filter(([k]) => k !== without && k !== "_title").map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n");
   } catch { return input; }
 }
 
