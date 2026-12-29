@@ -249,6 +249,9 @@ pub fn worktree_merge(chat: str, ask: Ask, strategy: str, message: str) -> (bool
         append_event(chat, Event { kind: "approval", id, text: if ok { "You: merge" } else { if why.is_empty() { "You sent it back." } else { "You sent it back: $why" } }, error: !ok })?
         if !ok { return (false, "The user sent it back: ${if why.is_empty() { "(no reason given)" } else { why }}") }
     }
+    let project = read_project(m.project)?
+    let before = take_merge_locks(chat, project)?
+    defer drop_merge_locks(chat, project, before) ?? ()
     let commit = merge_branch(m.home, m.workspace, m.branch, m.base, s.head, strategy, text)?
     (true, "Merged into ${m.base} as $commit. ${leave_worktree(chat, m)?}")
 }
@@ -382,7 +385,7 @@ pub struct Worktree { project: str, name: str, path: str, branch: str, base: str
 pub fn list_worktrees(project: str) -> Vec<Worktree> needs { sql.Db } fails { std.sys.IoError } { rows<Worktree>(sql"SELECT * FROM worktrees WHERE project = $project ORDER BY name")? }
 
 /// One with how it stands, in words.
-pub fn worktree_json(w: Worktree) -> str needs { World } {
+pub fn worktree_json(w: Worktree) -> str needs { World } fails { std.sys.IoError } {
     let how = try {
         let s = standing(w.path, w.base)?
         "${s.ahead} commits ahead of ${w.base}, ${s.behind} behind${if s.dirty.is_empty() { "" } else { ", with uncommitted changes" }}"
@@ -390,7 +393,7 @@ pub fn worktree_json(w: Worktree) -> str needs { World } {
         Fault { message, .. } => message,
         std.sys.IoError { path, .. } => "not readable: $path",
     }
-    "{\"name\":${js(w.name)},\"path\":${js(w.path)},\"branch\":${js(w.branch)},\"base\":${js(w.base)},\"exclusive\":${w.exclusive},\"adopted\":${w.adopted},\"standing\":${js(how)}}"
+    "{\"name\":${js(w.name)},\"path\":${js(w.path)},\"branch\":${js(w.branch)},\"base\":${js(w.base)},\"exclusive\":${w.exclusive},\"adopted\":${w.adopted},\"standing\":${js(how)},\"merge\":${js(merge_note(w.project, w.name)?)}}"
 }
 
 pub fn find_worktree(project: str, name: str) -> Worktree needs { sql.Db } fails { std.sys.IoError, Fault } { row<Worktree>(sql"SELECT * FROM worktrees WHERE project = $project AND name = $name")? ?? fail Fault { message: "this project has no worktree called $name" } }
@@ -442,7 +445,8 @@ fn who_is_in(w: Worktree) -> str needs { sql.Db } fails { std.sys.IoError } {
     text_of(sql"SELECT title AS value FROM tasks WHERE ((project = ${w.project} AND worktree = ${w.name}) OR workspace = ${w.path}) AND (active = 1 OR wake > 0 OR state = 'paused') LIMIT 1")? ?? ""
 }
 
-pub fn merge_worktree(project: Project, name: str, strategy: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+/// Fails if a worktree can't be merged as it is.
+fn check_merge(project: Project, name: str, strategy: str) -> (Worktree, Standing) needs { World } fails { std.sys.IoError, Fault } {
     let w = find_worktree(project.id, name)?
     if !one_of(strategy, ["merge", "squash", "rebase"]) { fail Fault { message: "the strategy is merge, squash or rebase" } }
     let busy = who_is_in(w)?
@@ -451,6 +455,48 @@ pub fn merge_worktree(project: Project, name: str, strategy: str) -> str needs {
     let s = standing(w.path, w.base)?
     if !s.dirty.is_empty() { fail Fault { message: "it has uncommitted changes:\n${s.dirty}" } }
     if s.ahead == 0 { fail Fault { message: "there is nothing to merge: ${w.base} has all commits of ${w.branch}" } }
+    (w, s)
+}
+
+/// Merges a persistent worktree for the user, who doesn't have to wait here: this runs in the server.
+/// Returns the commit; or, if a merge lock is busy and the project wants to wait, nothing and why. It
+/// is merged then as soon as the lock is free, by `pleico automation`.
+pub fn ask_merge(project: Project, name: str, strategy: str) -> (str, str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let _ = check_merge(project, name, strategy)?
+    let locks = parse_locks(project.id, project.locking.merge_locks)?
+    if locks.is_empty() { return (merge_worktree(project, name, strategy)?, "") }
+    if open_runs("merge", project.id, name)? > 0 { fail Fault { message: "it is being merged already, or waits for a lock to be" } }
+    let id = add_run("merge", project.id, name, strategy, false)?
+    // Marked as started, so that the server's tick leaves it alone.
+    if change(sql"UPDATE automation_runs SET started = ${now_ms()} WHERE id = $id AND started = 0")? == 0 { return ("", "it was started elsewhere") }
+    if !take_run_locks(id, title_of(id)?, locks)? {
+        let busy = who_holds(id, locks)?
+        if project.locking.merge_on_busy == "fail" {
+            end_run(read_run(id)?, "It needs a lock that is busy: $busy", "")?
+            fail Fault { message: "not merged, because merging here needs a lock that is busy: $busy" }
+        }
+        let _ = change(sql"UPDATE automation_runs SET started = 0, waits = ${std.json.encode(locks)}, waits_since = ${now_ms()} WHERE id = $id")?
+        return ("", "it needs a lock: $busy")
+    }
+    let _ = automation_main(id)?
+    let r = read_run(id)?
+    if !r.error.is_empty() { fail Fault { message: r.error.clone() } }
+    (r.output.clone(), "")
+}
+
+/// `pleico automation ID` for a merge.
+fn run_merge(r: AutomationRun) needs { World } fails { std.sys.IoError, Fault } { end_run(r, "", merge_worktree(read_project(r.project)?, r.name, r.input)?)? }
+
+/// What the page says of the last merge of a worktree that had to wait: that it does, or that it failed.
+pub fn merge_note(project: str, name: str) -> str needs { sql.Db } fails { std.sys.IoError } {
+    let r = row<AutomationRun>(sql"SELECT * FROM automation_runs WHERE kind = 'merge' AND project = $project AND name = $name ORDER BY id DESC LIMIT 1")? ?? return ""
+    if r.waits_since == 0 { return "" }
+    if r.ended == 0 { return if r.started > 0 { "is being merged" } else { "is merged once the lock is free: ${waits_words(r)}" } }
+    if r.error.is_empty() { "" } else { "the last merge failed: ${r.error}" }
+}
+
+pub fn merge_worktree(project: Project, name: str, strategy: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let (w, s) = check_merge(project, name, strategy)?
     let commit = merge_branch(project.folder, w.path, w.branch, w.base, s.head, strategy, "Merge ${w.branch}")?
     if strategy == "squash" {
         // git doesn't know that the squashed commit is the branch's work. Told so, it won't find

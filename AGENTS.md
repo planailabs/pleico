@@ -33,6 +33,8 @@ What is easiest to break:
 - A committed migration never changes, and leaves the release before it working.
 - Nothing slow in the server's tick or a route.
 - Text on the page is `textContent`, or goes through `markdown()`. Nothing else makes HTML of it.
+- A new field in a trigger's definition is left out while empty (`omit_empty`), or every allowed trigger waits for approval again.
+- A new command goes into `CLI_VERBS`, so that a task can't run it unasked.
 - A new route needs a tool in `src/access_api.blood`; a test says so.
 
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what came from reagent, and what was left out. `ponytail:` comments mark deliberate shortcuts and when to replace them.

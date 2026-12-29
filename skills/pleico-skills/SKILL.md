@@ -49,7 +49,7 @@ fields:
 The CI job {{job}} fails on {{branch}}. Find out why and fix it.
 ```
 
-- The front matter may have `description`, `title`, `skills`, `locks`, `budget` (`tokens`, `cost`, `minutes`), `profile`, `kind`, `project` (the only one it is for), `worktree` (a persistent one) and `fields`. Nothing else: a template with an unknown key is broken.
+- The front matter may have `description`, `title`, `skills`, `locks`, `on_busy`, `budget` (`tokens`, `cost`, `minutes`), `profile`, `kind`, `project` (the only one it is for), `worktree` (a persistent one) and `fields`. Nothing else: a template with an unknown key is broken.
 - A field has `name`, `label`, `type` (`text`, `multiline`, `select` with `options`, `checkbox`, which gives yes or no), `default` and `required`.
 - With fields it is a form. Without, its body is a prompt the user can edit before starting.
 - What is asked for when starting wins over the template.

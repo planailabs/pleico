@@ -11,7 +11,7 @@ test("the pages of automation", { concurrency: true, skip }, async (t) => {
   async function site() {
     const p = await fakeProvider(() => anthropic({ text: "ok" }));
     const s = await start({ ANTHROPIC_BASE_URL: p.url });
-    await s.post("/api/projects", { id: "site", name: "My site", folder: s.workspace });
+    await s.post("/api/projects", { id: "site", name: "My site", folder: s.workspace, locking: { known: [{ name: "deploy", about: "the live site" }] } });
     return s;
   }
   const field = (name) => `#edit-dialog [name="${name}"]`;
@@ -79,6 +79,29 @@ test("the pages of automation", { concurrency: true, skip }, async (t) => {
       await page.see(secret);
       await page.click("New secret");
       await page.until("another secret", `!document.body.innerText.includes("${secret}")`);
+      // Between pleico and the repository, there and back.
+      await label(page, "Move to the repository ci");
+      await label(page, "Move to pleico ci");
+      await label(page, "Move to the repository ci");
+      await page.see("webhook · from the repository");
+      assert.ok(existsSync(path.join(s.workspace, ".agents/triggers/ci/TRIGGER.md")));
+      // One that watches, with a lock for its tasks.
+      await page.click("New trigger");
+      await page.see("Known here: deploy (the live site)");
+      await page.type(field("name"), "feed");
+      await page.type(field("title"), "News");
+      await page.type(field("prompt"), "Look at it");
+      await page.type(field("script"), "echo listening; sleep 60");
+      await page.type(field("locks"), "deploy");
+      await choose(page, "mode", "watch");
+      await choose(page, "on_busy", "wait");
+      await page.click("Save");
+      await page.see("watches all the time · on");
+      await page.until("its output", `(document.querySelector('[aria-label="Runs feed"]').click(), document.body.innerText.includes("listening"))`);
+      const { def } = (await s.get("/api/automation"))[0].triggers.find((t) => t.name === "feed");
+      assert.deepEqual([def.mode, def.locks, def.on_busy], ["watch", ["deploy"], "wait"]);
+      await label(page, "Edit feed");
+      await page.until("its lock", `document.querySelector('${field("locks")}').value === "deploy"`);
       page.close();
     }),
 

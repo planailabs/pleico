@@ -17,8 +17,10 @@ const USAGE: str = r#"usage: pleico COMMAND
   worktree        a project's lasting worktrees: list, add, adopt, diff, merge, remove
   sync            git sync: list, set, run
   cron            list, add, run, on, off, remove
-  trigger         scripts that watch, and webhooks: list, show, add, allow, run, on, off, secret, remove
-  service         commands that always run: list, show, add, allow, start, stop, restart, logs, remove
+  trigger         scripts that watch, and webhooks: list, show, add, allow, run, on, off,
+                  secret, move, remove
+  service         commands that always run: list, show, add, allow, start, stop, restart,
+                  logs, move, remove
   lock            list, release
   memory          list, read, write, remove
   template        list, show

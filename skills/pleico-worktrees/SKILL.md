@@ -14,6 +14,7 @@ description: Git worktrees in pleico - a task's own worktree and branch, how it 
 5. Merged: the worktree and its branch are gone, and the task is back in its folder. Sent back: the result says why. Change it, commit, and ask again.
 
 - **Conflicts** are taken back and named. Merge the base into the branch, resolve them there, commit, ask again.
+- The project may want locks to be held while anything is merged. `worktree_merge` waits for them, up to an hour, or says who has them.
 - The checkout that has the base branch must have no uncommitted changes, or nothing is merged into it.
 - A task that ends with unmerged work is reminded of it once.
 - `worktree_drop` gives the worktree up. With unmerged work it needs `discard`, and the user has to agree.

@@ -507,3 +507,25 @@ test("the help is for people, and the rest of the API is there too", async () =>
   const wrong = await pleico(state, ["api", "sweeper_save", '{"expr":"never"}']);
   assert.deepEqual([wrong.code, /is not a schedule/.test(wrong.err)], [1, true]);
 });
+
+test("locks, watching and moving", async () => {
+  const s = await start({});
+  const state = path.join(s.root, "state"), folder = path.join(s.root, "proj");
+  mkdirSync(folder);
+  const ok = async (args, input) => { const r = await pleico(state, args, { input }); assert.equal(r.code, 0, r.err); return r.out; };
+  const no = async (args, why) => { const r = await pleico(state, args); assert.notEqual(r.code, 0); assert.match(r.err, why); };
+  await ok(["project", "add", "p", folder]);
+  await ok(["trigger", "add", "tail", "--project", "p"], JSON.stringify({ title: "T", prompt: "Look.", mode: "watch", every: "1m", script: "sleep 100", locks: ["db"], on_busy: "fail" }));
+  await ok(["trigger", "off", "tail", "--project", "p"]);
+  assert.match(await ok(["trigger", "show", "tail", "--project", "p"]), /"on_busy": "fail"/);
+  await no(["trigger", "run", "tail", "--project", "p"], /watches all the time/);
+  await no(["trigger", "move", "tail", "--project", "p", "--to", "moon"], /repo or pleico/);
+  await ok(["trigger", "move", "tail", "--project", "p", "--to", "repo"]);
+  assert.match(readFileSync(path.join(folder, ".agents/triggers/tail/TRIGGER.md"), "utf8"), /on_busy/);
+  await ok(["trigger", "move", "tail", "--project", "p", "--to", "pleico"]);
+  assert.ok(!existsSync(path.join(folder, ".agents/triggers/tail")));
+  await ok(["service", "add", "--project", "p"], JSON.stringify({ name: "web", script: "sleep 100" }));
+  await ok(["service", "move", "web", "--project", "p", "--to", "repo"]);
+  assert.ok(existsSync(path.join(folder, ".agents/services/web/SERVICE.md")));
+  await no(["task", "start", "x", "--project", "p", "--on-busy", "maybe"], /wait, skip or fail/);
+});

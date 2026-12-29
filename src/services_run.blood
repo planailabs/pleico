@@ -89,7 +89,7 @@ pub fn save_daemon(project: Project, ask: NewDaemon, by: str) needs { sql.Db } f
     }
     d.validate()?
     if !d.worktree.is_empty() { let _ = find_worktree(project.id, d.worktree)? }
-    for old in daemons_of(project.id)? { if old.name == d.name && old.source == "repo" { fail Fault { message: "${d.name} is defined in the repository; change .agents/services/${d.name} there" } } }
+    for old in daemons_of(project.id)? { if old.name == d.name && old.source == "repo" { fail Fault { message: "${d.name} is defined in the repository; change .agents/services/${d.name} there, or move it to pleico" } } }
     put_daemon(d)?
     if by.is_empty() { set_daemon(d, sql"approved = ${daemon_digest(d)}")? }
 }
@@ -153,15 +153,16 @@ fn read_repo_daemon(project: Project, dir: str, name: str) -> Daemon needs { std
     if f.doc.root_id() is .Some(root) {
         for i in 0..f.doc.pair_count(root) {
             let key = f.doc.as_str(f.doc.at(root, i * 2) ?? continue) ?? ""
-            if !one_of(key, ["description", "script", "health", "interval", "ready_timeout", "stop_timeout", "worktree", "devshell"]) { fail Fault { message: "SERVICE.md says \"${clip(key, 60)}\", which services don't have" } }
+            if !one_of(key, ["description", "script", "health", "interval", "ready_timeout", "stop_timeout", "worktree", "devshell", "notes"]) { fail Fault { message: "SERVICE.md says \"${clip(key, 60)}\", which services don't have" } }
         }
     }
     let file = if f.text("script").is_empty() { "run" } else { f.text("script") }
     let path = std.path.join(dir, file)
     if file.contains("/") || file.starts_with(".") || !is_inside(dir, path) { fail Fault { message: "script is the name of a file beside SERVICE.md" } }
     if !one_of(f.text("devshell"), ["", "true", "false"]) { fail Fault { message: "devshell is true or false" } }
+    if f.has("notes") && !f.body.is_empty() { fail Fault { message: "the notes are either the text below the front matter or \"notes\" in it" } }
     let d = Daemon {
-        project: project.id.clone(), name: name.clone(), source: "repo", made_by: "repo", description: f.text("description"), notes: f.body.clone(), script: read_small(path)?, health: f.text("health").trim().clone(),
+        project: project.id.clone(), name: name.clone(), source: "repo", made_by: "repo", description: f.text("description"), notes: if f.has("notes") { f.text("notes") } else { f.body.clone() }, script: read_small(path)?, health: f.text("health").trim().clone(),
         worktree: f.text("worktree"), devshell: f.text("devshell") != "false",
         interval: seconds_of(f.text("interval"), "interval", 30)?, ready_timeout: seconds_of(f.text("ready_timeout"), "ready_timeout", 60)?, stop_timeout: seconds_of(f.text("stop_timeout"), "stop_timeout", 10)?,
     }
@@ -294,12 +295,15 @@ fn repair_daemon(d: Daemon, how: str) needs { World } fails { std.sys.IoError } 
 /// runs with nobody to look after it, and no process number is ever trusted after a restart.
 const TIED: str = r#"echo $$ > "$1"; shift; exec 3<&0; { trap '' TERM INT HUP; read -r <&3; kill -TERM -- -$$; sleep 5; kill -KILL -- -$$; } >/dev/null 2>&1 & exec "$@" </dev/null 3<&-"#
 
-fn spawn_tied(move cmd: std.sys.Command, pid_file: str, out: str) -> std.sys.IoChild needs { World } fails { std.sys.IoError } {
+fn spawn_tied(cmd: std.sys.Command, pid_file: str, out: str) -> std.sys.IoChild needs { World } fails { std.sys.IoError } { spawn_tied_to(cmd, pid_file, .File { path: out.clone(), append: true }, .MergeStdout)? }
+
+fn spawn_tied_to(tied: std.sys.Command, pid_file: str, stdout: std.sys.Stream, stderr: std.sys.Stream) -> std.sys.IoChild needs { World } fails { std.sys.IoError } {
+    let cmd = tied.clone()
     let args: Vec<str> = ["-c", TIED, "bash", pid_file.clone(), cmd.program.clone()]
     for a in cmd.args { args.push(a.clone()) }
     cmd.program = "bash"
     cmd.args = args
-    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .File { path: out.clone(), append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: stdout.clone(), stderr: stderr.clone(), own_group: true, reset_sigpipe: true })?
 }
 
 /// A command in the service's surroundings.

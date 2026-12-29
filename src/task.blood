@@ -22,6 +22,8 @@ pub struct NewTask {
     values: std.json.Value = .Null,
     /// Locks it has to hold before it starts, such as deploy, db:shared or global:staging.
     locks: Vec<str> = [],
+    /// When one of them is busy: wait, skip (it isn't started) or fail (it ends at once). Empty: as the project says.
+    on_busy: str = "",
 }
 
 pub struct Message { text: str, from: str = "" }
@@ -52,7 +54,7 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
     if !(found.kind is .Dir) { fail Fault { message: "$workspace is not a folder" } }
     let known = find_skills(dir, project)
     for s in ask.skills { if known.find_index({ k => k.name == s }).is_none() { fail Fault { message: "there is no skill called $s" } } }
-    let locks = parse_locks(project.id, ask.locks)?
+    check_locks(project.id, ask.locks, ask.on_busy)?
     let own = project.budget
     let budget = Budget {
         tokens: if ask.budget.tokens > 0 { ask.budget.tokens } else { own.tokens },
@@ -64,11 +66,16 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
         title: if !ask.title.trim().is_empty() { one_line(ask.title, 120) } else if !ask.prompt.trim().is_empty() { one_line(ask.prompt, 60) } else { "New task" }, workspace: dir.clone(), created: now_ms(),
         profile: ask.profile.clone(), kind: ask.kind.clone(), project: project.id.clone(), origin: origin.clone(), parent: parent.clone(), budget, worktree: ask.worktree.clone(),
     })?
-    want_locks(id, locks)?
+    want_locks(id, parse_locks(project.id, ask.locks)?)?
     if !ask.prompt.trim().is_empty() {
+        let refused = locks_or_not(id, busy_rule(project.locking, ask.on_busy, origin, !parent.is_empty()))?
         // Skills come from files, so they are not the user's words.
         for s in ask.skills { queue_message(id, load_skill(dir, project, s)?, "pleico")? }
-        post_message(id, ask.prompt, if parent.is_empty() { "" } else { "task:$parent" })?
+        let from = if parent.is_empty() { "" } else { "task:$parent" }
+        if refused.is_empty() { post_message(id, ask.prompt, from)? } else {
+            queue_message(id, ask.prompt, from)?
+            refuse_task(id, refused)?
+        }
     }
     id
 }
@@ -380,6 +387,12 @@ pub fn task_spawn(chat: str, input: str) -> str needs { World } fails { Fault, s
     // Persistent worktrees are for the user to give out.
     t.worktree = ""
     let id = create_task(t, "task", chat)?
+    let made = meta_of(id)?
+    if made.outcome == "failed" && made.started == 0 {
+        // Said here, so it needn't come as a message as well.
+        for x in read_inbox(chat)? { if x.1.from == "task:$id" { drop_message(x.0)? } }
+        fail Fault { message: "subtask $id ended before it began. ${made.report}" }
+    }
     "Started subtask $id. Its report comes to you as a message when it is done; task_wait waits for it."
 }
 

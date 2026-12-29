@@ -29,6 +29,8 @@ pub struct Template {
     skills: Vec<str> = [],
     /// Locks it has to hold before it starts.
     locks: Vec<str> = [],
+    /// When one of them is busy: wait, skip or fail.
+    on_busy: str = "",
     budget: Budget = Budget {},
     profile: str = "",
     kind: str = "",
@@ -88,7 +90,7 @@ fn read_template(mut t: Template) fails { Fault } {
     if t.text.starts_with("---") && root.is_none() { fail Fault { message: "its front matter is not valid YAML" } }
     t.prompt = f.body.trim().clone()
     if root is .Some(top) {
-        let wrong = key_error(f, top, ["description", "title", "skills", "locks", "budget", "profile", "kind", "project", "worktree", "fields"], "the front matter")
+        let wrong = key_error(f, top, ["description", "title", "skills", "locks", "on_busy", "budget", "profile", "kind", "project", "worktree", "fields"], "the front matter")
         if !wrong.is_empty() { fail Fault { message: wrong } }
         t.description = scalar(f, top, "description")?
         t.title = scalar(f, top, "title")?
@@ -98,6 +100,8 @@ fn read_template(mut t: Template) fails { Fault } {
         if t.project.is_empty() { t.project = scalar(f, top, "project")? }
         t.skills = f.list("skills")
         t.locks = f.list("locks")
+        t.on_busy = scalar(f, top, "on_busy")?
+        check_busy(t.on_busy)?
         if f.doc.get(top, "budget") is .Some(b) {
             let odd = key_error(f, b, ["tokens", "cost", "minutes"], "the budget")
             if !odd.is_empty() { fail Fault { message: odd } }
@@ -222,6 +226,7 @@ pub fn from_template(asked: NewTask) -> NewTask needs { World } fails { Fault, s
     if n.project.is_empty() { n.project = t.project.clone() }
     if n.skills.is_empty() { n.skills = t.skills.clone() }
     if n.locks.is_empty() { n.locks = t.locks.clone() }
+    if n.on_busy.is_empty() { n.on_busy = t.on_busy.clone() }
     if n.profile.is_empty() { n.profile = t.profile.clone() }
     if n.kind.is_empty() { n.kind = t.kind.clone() }
     if n.worktree.is_empty() { n.worktree = t.worktree.clone() }
@@ -258,11 +263,11 @@ pub fn template_list_text(project: Project) -> str needs { std.sys.Fs, std.sys.E
     if out.is_empty() { "No templates." } else { out }
 }
 
-const CI: str = "---\ndescription: Fix a failing CI job\ntitle: \"Fix CI: {{job}}\"\nskills: [deploy]\nlocks: [ci]\nbudget: { cost: 2, minutes: 60 }\nfields:\n  - name: job\n    label: Job name\n    required: true\n  - name: branch\n    type: select\n    options: [trunk, staging]\n    default: trunk\n  - name: urgent\n    type: checkbox\n  - name: notes\n    type: multiline\n---\nThe job {{job}} fails on {{ branch }} (urgent: {{urgent}}), see {{ github.sha }}.\n{{notes}}"
+const CI: str = "---\ndescription: Fix a failing CI job\ntitle: \"Fix CI: {{job}}\"\nskills: [deploy]\nlocks: [ci]\non_busy: skip\nbudget: { cost: 2, minutes: 60 }\nfields:\n  - name: job\n    label: Job name\n    required: true\n  - name: branch\n    type: select\n    options: [trunk, staging]\n    default: trunk\n  - name: urgent\n    type: checkbox\n  - name: notes\n    type: multiline\n---\nThe job {{job}} fails on {{ branch }} (urgent: {{urgent}}), see {{ github.sha }}.\n{{notes}}"
 
 test "a form is read, its values checked, and the prompt filled in once" {
     let t = parse_template("ci", "project", CI)
-    assert t.problem == "" && t.fields.len() == 4 && t.skills.len() == 1 && t.locks.len() == 1 && t.budget.cost == 2.0 && t.budget.minutes == 60
+    assert t.problem == "" && t.fields.len() == 4 && t.skills.len() == 1 && t.locks.len() == 1 && t.on_busy == "skip" && t.budget.cost == 2.0 && t.budget.minutes == 60
     let none: Option<Map<str, str>> = try template_values(t, std.json.Value.parse("{}")?)
     let odd: Option<Map<str, str>> = try template_values(t, std.json.Value.parse(r#"{"job":"x","branch":"main"}"#)?)
     let more: Option<Map<str, str>> = try template_values(t, std.json.Value.parse(r#"{"job":"x","nope":1}"#)?)
@@ -279,6 +284,6 @@ test "plain templates, and broken ones with the reason" {
     for bad in [
         ("---\nfields: [{name: a, type: radio}]\n---\nx", "unknown type radio"), ("---\nfields: [{name: a, type: select}]\n---\nx", "needs options"),
         ("---\nnope: 1\n---\nx", "unknown key \"nope\""), ("---\ntitle: t\n---\n", "no prompt"), ("---\n: [\n---\nx", "not valid YAML"), ("---\ntitle: open", "not valid YAML"),
-        ("---\nfields: [{name: a}, {name: a}]\n---\nx", "two fields"), ("---\nfields: [{name: a b}]\n---\nx", "a field's name"), ("---\nbudget: {cost: much}\n---\nx", "a number"), ("---\ntitle: [a]\n---\nx", "plain text"),
+        ("---\non_busy: maybe\n---\nx", "wait, skip or fail"), ("---\nfields: [{name: a}, {name: a}]\n---\nx", "two fields"), ("---\nfields: [{name: a b}]\n---\nx", "a field's name"), ("---\nbudget: {cost: much}\n---\nx", "a number"), ("---\ntitle: [a]\n---\nx", "plain text"),
     ] { assert parse_template("x", "global", bad.0).problem.contains(bad.1) }
 }

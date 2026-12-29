@@ -67,7 +67,7 @@ addPage("projects", async (box) => {
 });
 
 /** Saves some of a project's settings. The rest may have changed since the page was opened, such as by "Always allow this". */
-async function change(id, out, keys) {
+export async function change(id, out, keys) {
   await loadProjects();
   const now = structuredClone(projects.find((p) => p.id === id));
   for (const k of new Set(keys.map((k) => k.split(".")[0]))) now[k] = out[k];

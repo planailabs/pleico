@@ -1,0 +1,141 @@
+/// Scripts that watch: a trigger with mode watch runs for good and prints an event per line, which
+/// counts as soon as it is there. It has a process of its own like every run, which outlives the
+/// server, and is tied to that process like a service: whatever way that ends, the script goes too.
+namespace pleico
+
+/// How long a script gets to end by itself.
+const WATCH_STOP_NS: u64 = 5000000000
+/// A line longer than this is no event.
+const MAX_LINE: u64 = 1000000
+/// So much of what it prints is kept.
+const WATCH_LOG: u64 = 20000
+
+/// The whole lines at the front of a buffer, which keeps the rest. `all`: the rest as well.
+fn whole_lines(mut buffer: std.bytes.Bytes, all: bool) -> str {
+    let end = buffer.len()
+    if !all { while end > 0 && buffer.view_of()[end - 1] != '\n' { end -= 1 } }
+    if end == 0 { return "" }
+    let text = std.text.from_utf8_lossy(buffer.view_of()[0..end])
+    let rest = buffer.view_of()[end..buffer.len()].to_vec()
+    buffer.clear()
+    buffer.push_bytes(rest.view_of())
+    text
+}
+
+/// Whether the script should go on: nobody changed, removed, switched off or forbade the trigger. A
+/// database that can't be read right now changes nothing.
+fn still_watched(r: AutomationRun, t: TriggerRow) -> bool needs { sql.Db } {
+    let n: Result<i64, std.sys.IoError> = try number_of(sql"SELECT count(*) AS value FROM triggers WHERE project = ${t.project} AND name = ${t.name} AND enabled = 1 AND waits = 0 AND def = ${t.def} AND approved = ${t.approved} AND EXISTS (SELECT 1 FROM automation_runs WHERE id = ${r.id} AND ended = 0)")
+    match n {
+        .Ok(n) => n > 0,
+        .Err(_) => true,
+    }
+}
+
+/// What became of a script. `error` is empty if it ended well, `stopped` says that it had to.
+struct Watched { log: str = "", error: str = "", stopped: bool = false }
+
+/// Adds text to the log, of which the end is kept.
+fn Watched.note(mut w: Watched, text: str) {
+    w.log.push(text)
+    if w.log.len() > 2 * WATCH_LOG { w.log = w.log[w.log.floor_char_boundary(w.log.len() - WATCH_LOG)..w.log.len()].clone() }
+}
+
+/// Delivers the events in some lines. One that can't be is a problem of the trigger, but no reason to
+/// end the script.
+fn take_lines(t: TriggerRow, d: TriggerDef, mut w: Watched, raw: str) needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    if raw.is_empty() { return }
+    let text = mask(t.project, raw)?
+    w.note(if text.ends_with("\n") { text } else { "$text\n" })
+    for line in text.lines() {
+        if !line.trim().starts_with("{") { continue }
+        try { w.note("[pleico] ${dispatch(t, d, line.trim())?}\n") } catch {
+            Fault { message, .. } => {
+                w.note("[pleico] $message\n")
+                set_trigger(t, sql"problem = ${clip(message, 2000)}")?
+            }
+            _ => ?,
+        }
+    }
+}
+
+fn follow_script(mut child: std.sys.IoChild, r: AutomationRun, t: TriggerRow, d: TriggerDef, mut w: Watched) needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let started = now_ms()
+    let settled = false
+    let shown = ""
+    let next_look: u64 = 0
+    let exit: Option<std.sys.Exit> = .None
+    while exit.is_none() {
+        // Fails when nothing comes in that time. 0 says that nothing will ever come again.
+        let got: Option<u64> = try child.read_stdout_within(mut out, 200000000)
+        exit = child.wait_within(if got is .Some(n) && n == 0 { 200000000 } else { 0 })?
+        // It is gone, and so has to be what it left behind, or that would keep the pipe open.
+        if exit.is_some() { kill_group(child.pid().to_u64(), "KILL") }
+        for _ in 0..(if exit.is_some() { MAX_PRINTED / 4096 } else { 1 }) {
+            let more: Option<u64> = if exit.is_some() { try child.read_stdout_within(mut out, 0) } else { .None }
+            let _: Option<u64> = try child.read_stderr_within(mut err, 0)
+            if (more ?? 0) == 0 { break }
+        }
+        let said = whole_lines(mut err, exit.is_some())
+        if !said.is_empty() { w.note(mask(t.project, said)?) }
+        take_lines(t, d, mut w, whole_lines(mut out, exit.is_some()))?
+        if out.len() > MAX_LINE || err.len() > MAX_LINE { fail Fault { message: "it printed a line longer than ${MAX_LINE / 1000000} MB" } }
+        let now = now_ms()
+        if !settled && now > started + STABLE_MS {
+            // What happened before it ran this long is forgotten.
+            settled = true
+            set_trigger(t, sql"problem = CASE WHEN failures > 0 THEN '' ELSE problem END, failures = 0, ends = 0, repair = ''")?
+        }
+        if now < next_look || exit.is_some() { continue }
+        next_look = now + 500
+        if !still_watched(r, t) {
+            w.stopped = true
+            return
+        }
+        if w.log != shown {
+            shown = w.log.clone()
+            let _ = change(sql"UPDATE automation_runs SET output = ${clip(shown, WATCH_LOG)} WHERE id = ${r.id} AND ended = 0") ?? 0
+        }
+    }
+    w.error = match exit {
+        .Some(.Code(c)) => if c == 0 { "" } else { "exit status $c" },
+        .Some(.Signal(n)) => "killed by signal $n",
+        _ => "it ended in an unknown way",
+    }
+}
+
+/// `pleico automation ID` for a trigger that watches.
+fn watch_trigger(r: AutomationRun, t: TriggerRow, d: TriggerDef, project: Project) needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let child = spawn_tied_to(script_command(r, t, d, project)?, run_file(r.id, "child"), .Capture, .Capture)?
+    let pid = child.pid().to_u64()
+    let w = Watched {}
+    try { follow_script(mut child, r, t, d, mut w)? } catch {
+        Fault { message, .. } => { w.error = message },
+        std.sys.IoError { kind, path } => { w.error = "${kind.message()}: $path" },
+        std.Malformed { .. } => { w.error = "a file is not valid UTF-8" },
+    }
+    if (child.wait_within(0) catch { _ => .None }) is .None {
+        kill_group(pid, "TERM")
+        let _ = child.wait_within(WATCH_STOP_NS) catch { _ => .None }
+    }
+    kill_group(pid, "KILL")
+    // Without reading what is left: something could still hold the pipe.
+    child.abort()
+    let log = w.log.trim_end().clone()
+    if w.stopped { return end_run(r, "", "$log\n[pleico] ended, because the trigger was changed, switched off or removed")? }
+    end_trigger(t, w.error, log)?
+    end_run(r, w.error, log)?
+}
+
+test "lines are taken once they are whole" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("one\ntw")
+    assert whole_lines(mut b, false) == "one\n" && whole_lines(mut b, false) == ""
+    b.push_str("o\nthree\nfo")
+    assert whole_lines(mut b, false) == "two\nthree\n" && whole_lines(mut b, true) == "fo" && b.len() == 0
+    let w = Watched {}
+    for _ in 0..50 { w.note(std.text.repeat("ä", 1000)) }
+    assert w.log.len() <= 2 * WATCH_LOG && w.log.ends_with("ä")
+}

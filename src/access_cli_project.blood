@@ -29,6 +29,18 @@ struct AllowCli {
     @cli.Command(help: "Don't ask") yes: bool,
 }
 
+/// Moves a definition between pleico's database and the files of the project's repository.
+@derive(cli.Command)
+struct MoveCli {
+    @cli.Command(positional: true, help: "Its name") name: str,
+    @cli.Command(help: "Its project") project: str,
+    @cli.Command(help: "Where to: repo (files in .agents, for you to commit) or pleico") to: str,
+}
+
+fn MoveCli.target(m: MoveCli) -> str fails { Fault } {
+    match m.to { "repo" => "repo", "pleico" => "db", _ => fail Fault { message: "--to is repo or pleico" } }
+}
+
 fn chosen_projects(only: Option<str>) -> Vec<Project> needs { sql.Db } fails { std.sys.IoError, Fault } {
     if only is .Some(id) && !id.is_empty() { [read_project(id)?] } else { read_projects()? }
 }
@@ -121,13 +133,13 @@ enum WorktreeCli {
     },
 }
 
-fn worktree_command(c: WorktreeCli) needs { World } fails { std.sys.IoError, Fault } {
+fn worktree_command(c: WorktreeCli) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     match c {
         .List(l) => {
             let found = Found {}
             for p in chosen_projects(l.project)? {
                 for w in list_worktrees(p.id)? {
-                    let j = worktree_json(w)
+                    let j = worktree_json(w)?
                     let line = "${w.name}  ${w.branch}  ${event_text(parsed(j)?, "standing")}${if w.exclusive { ", one task at a time" } else { "" }}  ${w.path}${label(p, l.project)}"
                     found.add(in_project(p, j), line)
                 }
@@ -143,7 +155,13 @@ fn worktree_command(c: WorktreeCli) needs { World } fails { std.sys.IoError, Fau
             let w = find_worktree(own_project(n.project)?.id, n.name)?
             put_line(change_of(w.path, w.base, false)?)?
         }
-        .Merge { name, project, strategy } => put_line(merge_worktree(own_project(project)?, name, strategy)?)?,
+        .Merge { name, project, strategy } => {
+            let (commit, waits) = ask_merge(own_project(project)?, name, strategy)?
+            if !waits.is_empty() {
+                tell("It is merged once this is over: $waits")
+                mention_server()?
+            } else { put_line(commit)? }
+        }
         .Remove { name, project, force } => remove_worktree(own_project(project)?, name, force) catch {
             Fault { message, .. } => fail Fault { message: if message.contains("uncommitted") { "$message\n--force removes it all the same" } else { message } },
             _ => ?,
@@ -190,7 +208,7 @@ fn sync_command(c: SyncCli) -> u8 needs { World } fails { std.sys.IoError, Fault
             let p = own_project(project)?
             let place = worktree.clone() ?? ""
             let _ = sync_folder(p, place)?
-            for s in settings { if !one_of(assignment(s)?.0, ["enabled", "every", "strategy", "remote", "branch", "notes"]) { fail Fault { message: "\"$s\": there are enabled, every, strategy, remote, branch and notes" } } }
+            for s in settings { if !one_of(assignment(s)?.0, ["enabled", "every", "strategy", "remote", "branch", "notes", "locks", "on_busy"]) { fail Fault { message: "\"$s\": there are enabled, every, strategy, remote, branch, notes, locks and on_busy" } } }
             let now = list_syncs(p)?.find({ s => s.place == place }) ?? Sync { project: p.id.clone(), place }
             let new = changed(now, settings)?
             save_sync(new)?
@@ -293,6 +311,8 @@ enum TriggerCli {
         @cli.Command(help: "Its project") project: str,
         @cli.Command(help: "Make a new one first; the old one stops working") new: bool,
     },
+    @cli.Command(help: "Move one into the repository, or from there to pleico")
+    Move(MoveCli),
     @cli.Command(help: "Remove one, with what its script kept")
     Remove(NamedCli),
 }
@@ -351,6 +371,7 @@ fn trigger_command(c: TriggerCli) -> u8 needs { World } fails { std.sys.IoError,
         }
         .Run(n) => {
             let t = known_trigger(n.project, n.name)?
+            if trigger_def(t)?.mode == "watch" { fail Fault { message: "${t.name} watches all the time and is started by itself; pleico trigger show says how it is" } }
             need_server()?
             let r = wait_run(run_now(t)?, trigger_def(t)?.timeout * 1000 + 30000, "")?
             put_line(r.1)?
@@ -368,6 +389,7 @@ fn trigger_command(c: TriggerCli) -> u8 needs { World } fails { std.sys.IoError,
             if t.secret.is_empty() { fail Fault { message: "only a webhook has a secret" } }
             put_line(event_text(parsed(act_on_trigger(TriggerAction { project: project.clone(), name: name.clone(), action: if new { "new-secret" } else { "secret" } })?)?, "secret"))?
         }
+        .Move(m) => move_trigger(own_project(m.project)?, known_trigger(m.project, m.name)?.name, m.target()?)?,
         .Remove(n) => act_on_trigger_named(n, "remove")?,
     }
     FINE
@@ -412,6 +434,8 @@ enum ServiceCli {
         @cli.Command(help: "Its project") project: str,
         @cli.Command(help: "How many lines", default: "100") lines: u64,
     },
+    @cli.Command(help: "Move one into the repository, or from there to pleico")
+    Move(MoveCli),
     @cli.Command(help: "Stop one and forget it")
     Remove(NamedCli),
 }
@@ -470,6 +494,7 @@ fn service_command(c: ServiceCli) -> u8 needs { World } fails { std.sys.IoError,
         .Restart(n) => switch_on(known_daemon(n.project, n.name)?, true)?,
         .Stop(n) => stop_daemon(known_daemon(n.project, n.name)?)?,
         .Logs { name, project, lines } => put_line(daemon_logs(known_daemon(project, name)?, std.num.clamp(lines, 1, 100000))?)?,
+        .Move(m) => move_daemon(own_project(m.project)?, known_daemon(m.project, m.name)?.name, m.target()?)?,
         .Remove(n) => remove_daemon(known_daemon(n.project, n.name)?)?,
     }
     FINE

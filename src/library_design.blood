@@ -117,6 +117,7 @@ fn proposed(v: std.json.Value, m: Meta, config: Config, known: Vec<str>) -> Desi
                 t.template = ""
                 t.values = .Null
                 t.locks = []
+                t.on_busy = ""
                 DesignItem { type, name: t.title.clone(), def: std.json.encode(t), problem: if t.prompt.trim().is_empty() { "it has no prompt" } else { "" } }
             }
             "cron" => {

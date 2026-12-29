@@ -427,7 +427,8 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         }
         70 => {
             let project = read_project(body<WorktreeAction>(req)?.project)?
-            let all = list_worktrees(project.id)?.map({ w => worktree_json(w) })
+            let all: Vec<str> = []
+            for w in list_worktrees(project.id)? { all.push(worktree_json(w)?) }
             // Such as a folder that isn't in a git repository.
             let problem = ""
             let more = try { adoptable(project)?.map({ c => "{\"path\":${js(c.path)},\"branch\":${js(c.branch)}}" }) } catch {
@@ -446,7 +447,8 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         }
         72 => {
             let a = body<WorktreeAction>(req)?
-            json_response(200, "{\"commit\":${js(merge_worktree(read_project(a.project)?, a.name, a.strategy)?)}}")
+            let (commit, waits) = ask_merge(read_project(a.project)?, a.name, a.strategy)?
+            json_response(200, "{\"commit\":${js(commit)},\"waits\":${js(waits)}}")
         }
         73 => {
             let a = body<WorktreeAction>(req)?

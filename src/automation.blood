@@ -4,7 +4,7 @@ namespace pleico
 
 /// Tools this part adds. Their order and text are part of every request, so keep them stable.
 pub fn automation_tools() -> Vec<ToolSpec> {
-    let work = r#""title":{"type":"string"},"prompt":{"type":"string","description":"The task sees nothing of this conversation, so it has to say everything"},"profile":{"type":"string"},"kind":{"type":"string"},"skills":{"type":"array","items":{"type":"string"}},"budget":{"type":"object","properties":{"tokens":{"type":"integer"},"cost":{"type":"number"},"minutes":{"type":"integer"}}},"overlap":{"type":"string","enum":["skip","queue","parallel"],"description":"While the last task is still going; skip is the default"}"#
+    let work = r#""title":{"type":"string"},"prompt":{"type":"string","description":"The task sees nothing of this conversation, so it has to say everything"},"profile":{"type":"string"},"kind":{"type":"string"},"skills":{"type":"array","items":{"type":"string"}},"budget":{"type":"object","properties":{"tokens":{"type":"integer"},"cost":{"type":"number"},"minutes":{"type":"integer"}}},"overlap":{"type":"string","enum":["skip","queue","parallel"],"description":"While the last task is still going; skip is the default"},"locks":{"type":"array","items":{"type":"string"},"description":"Named locks its tasks hold, and a trigger's script while it runs, such as deploy or db:shared"},"on_busy":{"type":"string","enum":["wait","skip","fail"],"description":"When one of them is busy; without it as the project says, usually skip"}"#
     [
         ToolSpec {
             name: "cron_add",
@@ -23,8 +23,8 @@ pub fn automation_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "trigger_add",
-            description: "Have a script watch something for this project and start tasks from what it finds, or replace the trigger with that name. It runs every so often (every: 5m, 2h; or cron), or with mode webhook when POST /hook/PROJECT/NAME is called; it then gets {headers, body} on standard input, and without a script the body is the event. For each event the script prints one line of JSON: {\"key\":\"unique id\",\"vars\":{...}}, optionally with title, message and to: new (default) starts a task, running writes the message to the trigger's latest task, close ends it, a task's id writes to that one; of picks the task that the event with that key started. A key is taken once. title and prompt may use {{key}}, {{message}} and {{vars.a.b}}. Scripts run in the project's folder and may keep files in $$PLEICO_STATE; $$PLEICO_TASKS lists the trigger's tasks. The user has to allow it in the inbox before it runs, and again after every change.",
-            schema: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"poll\",\"webhook\"]},\"every\":{\"type\":\"string\"},\"cron\":{\"type\":\"string\"},\"tz\":{\"type\":\"string\"},\"script\":{\"type\":\"string\",\"description\":\"bash, or anything with a #! line\"},\"timeout\":{\"type\":\"integer\",\"description\":\"Seconds, default 60\"},\"devshell\":{\"type\":\"boolean\"},\"description\":{\"type\":\"string\"},$work},\"required\":[\"name\",\"title\",\"prompt\"]}",
+            description: "Have a script watch something for this project and start tasks from what it finds, or replace the trigger with that name. It runs every so often (every: 5m, 2h; or cron), or with mode webhook when POST /hook/PROJECT/NAME is called; it then gets {headers, body} on standard input, and without a script the body is the event. With mode watch it runs for good, each line counts as soon as it is printed (so flush the output), and when it ends it is started again after a pause that grows, first every (default 5s). For each event the script prints one line of JSON: {\"key\":\"unique id\",\"vars\":{...}}, optionally with title, message and to: new (default) starts a task, running writes the message to the trigger's latest task, close ends it, a task's id writes to that one; of picks the task that the event with that key started. A key is taken once. title and prompt may use {{key}}, {{message}} and {{vars.a.b}}. Scripts run in the project's folder and may keep files in $$PLEICO_STATE; $$PLEICO_TASKS lists the trigger's tasks. The user has to allow it in the inbox before it runs, and again after every change.",
+            schema: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"poll\",\"watch\",\"webhook\"]},\"every\":{\"type\":\"string\"},\"cron\":{\"type\":\"string\"},\"tz\":{\"type\":\"string\"},\"script\":{\"type\":\"string\",\"description\":\"bash, or anything with a #! line\"},\"timeout\":{\"type\":\"integer\",\"description\":\"Seconds, default 60\"},\"devshell\":{\"type\":\"boolean\"},\"description\":{\"type\":\"string\"},$work},\"required\":[\"name\",\"title\",\"prompt\"]}",
         },
         ToolSpec {
             name: "trigger_list",
@@ -40,6 +40,11 @@ pub fn automation_tools() -> Vec<ToolSpec> {
             name: "trigger_run",
             description: "Run a trigger now, if the user has allowed it, and get what it printed and did.",
             schema: r#"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"#,
+        },
+        ToolSpec {
+            name: "trigger_move",
+            description: "Move a trigger of this project. repo writes it to .agents/triggers/NAME in the project's folder, to be committed; db has pleico keep it and removes these files. Whether the user has allowed it, a webhook's secret and what its script kept stay.",
+            schema: r#"{"type":"object","properties":{"name":{"type":"string"},"to":{"type":"string","enum":["repo","db"]}},"required":["name","to"]}"#,
         },
     ]
 }
@@ -74,6 +79,13 @@ pub fn automation_run(chat: str, workspace: str, ask: Ask, call: Call) -> Option
         "trigger_remove" => {
             remove_trigger(read_trigger(project.id, arg_str(call.input, "name")?)?)?
             .Some((true, "removed"))
+        }
+        "trigger_move" => {
+            let name = arg_str(call.input, "name")?
+            let to = arg_str(call.input, "to")?
+            move_trigger(project, name, to)?
+            if to == "db" { set_trigger(read_trigger(project.id, name)?, sql"made_by = $by")? }
+            .Some((true, moved_words("triggers", name, to)))
         }
         "trigger_run" => .Some(trigger_run_tool(chat, project.id, arg_str(call.input, "name")?)?),
         _ => .None,
@@ -141,7 +153,7 @@ pub fn automation_route(req: http.Request) -> http.Response needs { World } fail
         107 => {
             let of = body<RunsOf>(req)?
             let all = rows<AutomationRun>(sql"SELECT * FROM automation_runs WHERE project = ${of.project} AND kind = ${of.kind} AND name = ${of.name} ORDER BY id DESC LIMIT 20")?
-                .map({ r => "{\"started\":${r.started},\"ended\":${r.ended},\"error\":${js(r.error)},\"output\":${js(r.output)}}" })
+                .map({ r => "{\"started\":${r.started},\"ended\":${r.ended},\"error\":${js(r.error)},\"output\":${js(r.output)},\"waits\":${js(waits_words(r))}}" })
             json_response(200, "[${std.text.join(all, ",")}]")
         }
         _ => error_response(404, "not found"),
@@ -166,8 +178,12 @@ fn act_on_trigger(a: TriggerAction) -> str needs { World } fails { Fault, std.sy
     let t = read_trigger(a.project, a.name)?
     match a.action {
         "run" => { let _ = run_now(t)? }
-        "on" => set_trigger(t, sql"enabled = 1, failures = 0, repair = '', problem = '', next_run = ${first_poll(trigger_def(t)?)?}")?,
-        "off" => set_trigger(t, sql"enabled = 0")?,
+        "on" => set_trigger(t, sql"enabled = 1, failures = 0, ends = 0, repair = '', problem = '', next_run = ${first_poll(trigger_def(t)?)?}")?,
+        "off" => {
+            set_trigger(t, sql"enabled = 0")?
+            drop_waiting("trigger", t.project, t.name)?
+        }
+        "repo" | "db" => move_trigger(read_project(t.project)?, t.name, a.action)?,
         "allow" => approve_trigger(t, a.hash)?,
         "remove" => remove_trigger(t)?,
         "secret" => return "{\"secret\":${js(t.secret)}}",
@@ -211,18 +227,94 @@ pub fn automation_tick() needs { World } fails { Fault, std.sys.IoError, std.Mal
 /// How many runs may be at work at once, so that a flood of webhooks doesn't take the machine down.
 const RUNS_AT_ONCE: i64 = 8
 
-/// Starts waiting runs, one at a time for each trigger or sync.
-fn start_runs() needs { World } fails { std.sys.IoError } {
-    let room = RUNS_AT_ONCE - number_of(sql"SELECT count(*) AS value FROM automation_runs WHERE ended = 0 AND started > 0")?
-    if room < 1 { return }
-    for r in rows<IdRow>(sql"SELECT min(id) AS id FROM automation_runs r WHERE ended = 0 AND started = 0 AND NOT EXISTS (SELECT 1 FROM automation_runs o WHERE o.ended = 0 AND o.started > 0 AND o.project = r.project AND o.kind = r.kind AND o.name = r.name) GROUP BY project, kind, name ORDER BY id LIMIT $room")? {
-        let _ = change(sql"UPDATE automation_runs SET started = ${now_ms()} WHERE id = ${r.id}")?
+/// Starts waiting runs, one at a time for each trigger, sync or worktree. Scripts that watch have no
+/// end, so they don't count, and neither does what waits for a lock.
+fn start_runs() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let room = RUNS_AT_ONCE - number_of(sql"SELECT count(*) AS value FROM automation_runs WHERE ended = 0 AND started > 0 AND watch = 0")?
+    for r in rows<AutomationRun>(sql"SELECT * FROM automation_runs WHERE id IN (SELECT min(id) FROM automation_runs r WHERE ended = 0 AND started = 0 AND NOT EXISTS (SELECT 1 FROM automation_runs o WHERE o.ended = 0 AND o.started > 0 AND o.project = r.project AND o.kind = r.kind AND o.name = r.name) GROUP BY project, kind, name) ORDER BY id")? {
+        if room < 1 && !r.watch { continue }
+        let may = try { may_run(r)? } catch {
+            Fault { message, .. } => {
+                fail_run(r, message)?
+                false
+            }
+            _ => ?,
+        }
+        if !may { continue }
+        if !r.watch { room -= 1 }
         let log: std.sys.Stream = .File { path: run_file(r.id, "log"), append: true }
         let options = std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true }
         // In a group of its own, which is noted, so that one that hangs can be ended.
         let bash = std.sys.spawn_io(command("bash", ["-c", "echo $$$$ > \"$$1\"; shift; \"$$@\" &", "bash", run_file(r.id, "pid"), std.sys.Process.self_path()?, "automation", r.id.clone()]), options)?
         let _ = bash.wait()?
     }
+}
+
+/// What a run holds while it works, and what happens when that is busy.
+struct RunNeeds { locks: Vec<WantedLock> = [], on_busy: str = "wait", longest_ms: u64 = 0 }
+
+fn needs_of(r: AutomationRun) -> RunNeeds needs { World } fails { Fault, std.sys.IoError } {
+    let project = read_project(r.project)?
+    if r.kind == "merge" { return RunNeeds { locks: parse_locks(project.id, project.locking.merge_locks)?, longest_ms: MERGE_WAIT_MS } }
+    if r.kind == "sync" {
+        let s = find_sync(r.project, r.name)?
+        let _ = apply_sync_file(mut s, sync_folder(project, s.place)?)
+        return RunNeeds { locks: parse_locks(project.id, listed(s.locks))?, on_busy: if s.on_busy.is_empty() { "skip" } else { s.on_busy.clone() } }
+    }
+    let d = trigger_def(read_trigger(r.project, r.name)?)?
+    // One that watches would hold them for good. Without a script there is nothing to guard.
+    if r.watch || d.mode == "watch" || d.script.trim().is_empty() { return RunNeeds {} }
+    // A poll can come later; whoever calls a webhook won't.
+    RunNeeds { locks: parse_locks(project.id, d.locks)?, on_busy: busy_rule(project.locking, d.on_busy, "trigger", false), longest_ms: if d.mode == "webhook" { 600000 } else { 0 } }
+}
+
+/// Marks a run as started, with its locks. When one is busy it stays in the queue, or is over.
+fn may_run(r: AutomationRun) -> bool needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let n = needs_of(r)?
+    let busy = who_holds(r.id, n.locks)?
+    if busy.is_empty() {
+        if change(sql"UPDATE automation_runs SET started = ${now_ms()} WHERE id = ${r.id} AND started = 0")? == 0 { return false }
+        if take_run_locks(r.id, title_of(r.id)?, n.locks)? { return true }
+        // Somebody was faster; look again at the next tick.
+        let _ = change(sql"UPDATE automation_runs SET started = 0 WHERE id = ${r.id}")?
+        return false
+    }
+    let why = "it needs a lock that is busy: $busy"
+    match n.on_busy {
+        "wait" => {
+            if r.waits_since == 0 {
+                let _ = change(sql"UPDATE automation_runs SET waits = ${std.json.encode(n.locks)}, waits_since = ${now_ms()} WHERE id = ${r.id}")?
+                if r.kind == "sync" { let _ = change(sql"UPDATE syncs SET status = 'waiting', message = ${"Waits, because $why"} WHERE project = ${r.project} AND place = ${r.name}")? }
+            } else if n.longest_ms > 0 && now_ms() > r.waits_since + n.longest_ms { fail_run(r, "It waited ${n.longest_ms / 60000} minutes, but $why")? }
+        }
+        "skip" => {
+            if r.kind == "sync" {
+                let s = find_sync(r.project, r.name)?
+                set_sync(s, "skipped", "The last round was skipped, because $why. The next one tries again.", s.fixer)?
+            } else {
+                let t = read_trigger(r.project, r.name)?
+                set_trigger(t, sql"next_run = ${next_poll(trigger_def(t)?, now_ms())?}")?
+            }
+            end_run(r, "", "Skipped, because $why")?
+        }
+        _ => {
+            let news = r.kind != "sync" || find_sync(r.project, r.name)?.status != "error"
+            fail_run(r, "It failed, because $why")?
+            if news { notify(if r.kind == "sync" { "sync" } else { "trigger" }, "${title_of(r.id)?} did not run", "It counts as failed, because $why", "")? }
+        }
+    }
+    false
+}
+
+fn title_of(run: str) -> str needs { sql.Db } fails { std.sys.IoError } { text_of(sql"SELECT ${run_title()} AS value FROM automation_runs r WHERE id = $run")? ?? "a run" }
+
+/// Forgets what waits for a lock, because it isn't wanted any more.
+fn drop_waiting(kind: str, project: str, name: str) needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"DELETE FROM automation_runs WHERE ended = 0 AND started = 0 AND waits <> '' AND kind = $kind AND project = $project AND name = $name")? }
+
+/// The locks a run waits for; empty if it doesn't.
+fn waits_words(r: AutomationRun) -> str {
+    if r.started > 0 || r.ended > 0 || r.waits.is_empty() { return "" }
+    std.text.join((std.json.decode<Vec<WantedLock>>(r.waits) ?? []).map({ l => lock_label(l.project, l.name, l.shared) }), ", ")
 }
 
 /// Notices runs whose process is gone without a word, and ends those that hang.
@@ -243,7 +335,10 @@ fn collect_runs() needs { World } fails { Fault, std.sys.IoError, std.Malformed 
 
 fn fail_run(r: AutomationRun, why: str) needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     if r.kind == "sync" {
-        if row<Sync>(sql"SELECT * FROM syncs WHERE project = ${r.project} AND place = ${r.name}")? is .Some(s) { set_sync(s, "error", why, "")? }
+        if row<Sync>(sql"SELECT * FROM syncs WHERE project = ${r.project} AND place = ${r.name}")? is .Some(s) { set_sync(s, "error", why, if r.started == 0 { s.fixer.clone() } else { "" })? }
+    } else if r.kind == "merge" {
+        // Without a wait, whoever asked for it is told.
+        if r.waits_since > 0 { notify("merge", "The worktree ${r.name} was not merged", why, "")? }
     } else if find_trigger(r.project, r.name)? is .Some(t) { end_trigger(t, why, "")? }
     end_run(r, why, "")?
 }
@@ -265,7 +360,7 @@ pub fn automation_main(id: str) -> u8 needs { World } fails { Fault, std.sys.IoE
     let r = read_run(id)?
     if r.ended > 0 { return 0 }
     let problem = try {
-        if r.kind == "sync" { run_sync(r)? } else { run_trigger(r)? }
+        if r.kind == "sync" { run_sync(r)? } else if r.kind == "merge" { run_merge(r)? } else { run_trigger(r)? }
         ""
     } catch {
         Fault { message, .. } => message,

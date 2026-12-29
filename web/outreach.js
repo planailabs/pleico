@@ -15,7 +15,7 @@ const row = (title, about, ...buttons) => {
 // --- Notifications ---
 
 const canPush = window.isSecureContext && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
-const KINDS = "Such as done, failed, waiting, budget, model, cron, trigger, service, secret. Empty: all";
+const KINDS = "Such as done, failed, waiting, budget, model, cron, trigger, service, sync, merge, secret. Empty: all";
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", (e) => { if (e.data?.open) go(`task/${e.data.open}`); });
 

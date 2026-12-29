@@ -1,5 +1,6 @@
-/// Triggers: a script that looks at something now and then, or a webhook, and what comes of the
-/// events. Each run has a process of its own (`pleico automation ID`), so the server only starts it.
+/// Triggers: a script that looks at something now and then or watches it all the time, or a webhook,
+/// and what comes of the events. Each run has a process of its own (`pleico automation ID`), so the
+/// server only starts it.
 ///
 /// A script prints one JSON object per line for each event; other lines are its log:
 /// `{"key", "to", "of", "title", "message", "vars"}`. All of that is from outside. It reaches a task as
@@ -9,9 +10,10 @@ namespace pleico
 @derive(std.Json, std.JsonSchema)
 pub struct TriggerDef {
     description: str = "",
-    /// poll (by itself) or webhook (POST /hook/PROJECT/NAME)
+    /// poll (by itself, now and then), watch (it runs for good) or webhook (POST /hook/PROJECT/NAME)
     mode: str = "poll",
-    /// For poll, one of these: 90s, 5m, 2h, 1d; or five cron fields in the zone `tz`.
+    /// For poll, one of these: 90s, 5m, 2h, 1d; or five cron fields in the zone `tz`. For watch,
+    /// `every` is the first pause before it is started again.
     every: str = "", cron: str = "", tz: str = "UTC",
     script: str = "",
     /// Seconds a run may take.
@@ -19,16 +21,19 @@ pub struct TriggerDef {
     devshell: bool = true,
     title: str = "", prompt: str = "",
     profile: str = "", kind: str = "", budget: Budget = Budget {}, skills: Vec<str> = [], overlap: str = "skip",
+    /// The script holds these while it runs, unless it watches, and so do its tasks. Left out when
+    /// empty, so that what was allowed before they existed still is.
+    @std.Json(omit_empty) locks: Vec<str> = [], @std.Json(omit_empty) on_busy: str = "",
 }
 
 @derive(sql.Row)
 struct TriggerRow {
     project: str, name: str, source: str, made_by: str, enabled: bool, def: str, approved: str, waits: bool, secret: str,
-    next_run: u64, last_run: u64, failures: u64, repair: str, problem: str,
+    next_run: u64, last_run: u64, failures: u64, repair: str, problem: str, ends: u64,
 }
 
 @derive(sql.Row)
-struct AutomationRun { id: str, project: str, kind: str, name: str, input: str, started: u64, ended: u64, error: str, output: str }
+struct AutomationRun { id: str, project: str, kind: str, name: str, input: str, started: u64, ended: u64, error: str, output: str, watch: bool, waits: str, waits_since: u64 }
 
 /// Failures in a row before a task is started to repair a trigger or a service.
 const REPAIR_AFTER: u64 = 5
@@ -50,13 +55,19 @@ fn check_trigger(project: Project, name: str, d: TriggerDef) needs { World } fai
     if project.id.is_empty() { fail Fault { message: "only a project can have triggers" } }
     if !is_id(name) { fail Fault { message: "a trigger's name may have lowercase letters, digits and dashes" } }
     check_work(project, d.title, d.prompt, d.profile, d.kind, d.skills, d.budget, d.overlap)?
+    check_locks(project.id, d.locks, d.on_busy)?
     if d.timeout < 1 || d.timeout > 3600 { fail Fault { message: "a run may take 1 to 3600 seconds" } }
     if d.mode == "webhook" {
         if !d.every.is_empty() || !d.cron.is_empty() { fail Fault { message: "a webhook runs when it is called, so it has no times" } }
         return
     }
-    if d.mode != "poll" { fail Fault { message: "a trigger's mode is poll or webhook" } }
+    if !one_of(d.mode, ["poll", "watch"]) { fail Fault { message: "a trigger's mode is poll, watch or webhook" } }
     if d.script.trim().is_empty() { fail Fault { message: "it needs a script" } }
+    if d.mode == "watch" {
+        if !d.cron.is_empty() { fail Fault { message: "a script that watches runs all the time, so it has no cron expression" } }
+        if parse_every(d.every)? < 1000 { fail Fault { message: "the pause before it is started again is 1 second at least" } }
+        return
+    }
     if d.every.is_empty() == d.cron.is_empty() { fail Fault { message: "say how often it runs, with either every or cron" } }
     if d.every.is_empty() { let _ = next_time(d.cron, d.tz, now_ms())? } else if parse_every(d.every)? < 10000 { fail Fault { message: "it can run every 10 seconds at most" } }
 }
@@ -82,11 +93,17 @@ fn trigger_def(t: TriggerRow) -> TriggerDef fails { Fault } { std.json.decode<Tr
 
 fn set_trigger(t: TriggerRow, columns: sql.Query) needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"UPDATE triggers SET $columns WHERE project = ${t.project} AND name = ${t.name}")? }
 
+/// A watching script that doesn't say how long it pauses. Set, because a release that doesn't know
+/// this mode needs a span of time in every trigger that isn't a webhook.
+fn usual_pause(mut d: TriggerDef) { if d.mode == "watch" && d.every.is_empty() { d.every = "5s" } }
+
 /// Adds or replaces a trigger. What the user saves is allowed by that; anybody else's has to wait for them.
-fn save_trigger(project: Project, name: str, d: TriggerDef, by: str) needs { World } fails { Fault, std.sys.IoError } {
+fn save_trigger(project: Project, name: str, asked: TriggerDef, by: str) needs { World } fails { Fault, std.sys.IoError } {
+    let d = asked.clone()
+    usual_pause(mut d)
     check_trigger(project, name, d)?
     let old = find_trigger(project.id, name)?
-    if old is .Some(o) && o.source == "repo" { fail Fault { message: "$name comes from the repository; change its files in .agents/triggers/$name" } }
+    if old is .Some(o) && o.source == "repo" { fail Fault { message: "$name comes from the repository; change its files in .agents/triggers/$name, or move it to pleico" } }
     put_trigger(project.id, name, "db", by, d, if by.is_empty() { hash_of(std.json.encode(d)) } else if old is .Some(o) { o.approved.clone() } else { "" })?
 }
 
@@ -94,20 +111,22 @@ fn put_trigger(project: str, name: str, source: str, by: str, d: TriggerDef, app
     let def = std.json.encode(d)
     let waits = approved != hash_of(def)
     let secret = if d.mode == "webhook" { random_token()? } else { "" }
-    let _ = change(sql"INSERT INTO triggers (project, name, source, made_by, def, approved, waits, secret, next_run) VALUES ($project, $name, $source, $by, $def, $approved, $waits, $secret, ${first_poll(d)?}) ON CONFLICT (project, name) DO UPDATE SET source = excluded.source, made_by = excluded.made_by, def = excluded.def, approved = excluded.approved, waits = excluded.waits, secret = CASE secret WHEN '' THEN excluded.secret ELSE secret END, next_run = excluded.next_run, failures = 0, repair = '', problem = ''")?
+    let _ = change(sql"INSERT INTO triggers (project, name, source, made_by, def, approved, waits, secret, next_run) VALUES ($project, $name, $source, $by, $def, $approved, $waits, $secret, ${first_poll(d)?}) ON CONFLICT (project, name) DO UPDATE SET source = excluded.source, made_by = excluded.made_by, def = excluded.def, approved = excluded.approved, waits = excluded.waits, secret = CASE secret WHEN '' THEN excluded.secret ELSE secret END, next_run = excluded.next_run, failures = 0, ends = 0, repair = '', problem = ''")?
     if waits { notify("trigger", "The trigger $name waits for you", "It is new or has changed. It is in the inbox; it runs once you allow it.", "")? }
 }
 
 /// Allows the definition with this hash, which is the one the user was shown.
 fn approve_trigger(t: TriggerRow, hash: str) needs { World } fails { Fault, std.sys.IoError } {
     if hash_of(t.def) != hash { fail Fault { message: "${t.name} changed since you looked at it; look again" } }
-    set_trigger(t, sql"approved = $hash, waits = 0, failures = 0, repair = '', problem = '', next_run = ${first_poll(trigger_def(t)?)?}")?
+    set_trigger(t, sql"approved = $hash, waits = 0, failures = 0, ends = 0, repair = '', problem = '', next_run = ${first_poll(trigger_def(t)?)?}")?
 }
 
 fn state_folder(project: str, name: str) -> str needs { std.sys.Env } { std.path.join(data_dir(), "triggers/$project/$name") }
 
 fn remove_trigger(t: TriggerRow) needs { World } fails { Fault, std.sys.IoError } {
     if t.source == "repo" { fail Fault { message: "${t.name} comes from the repository; remove .agents/triggers/${t.name} there, or switch it off here" } }
+    // Its locks go with the runs, so nothing of them may still be at work.
+    for r in rows<AutomationRun>(sql"SELECT * FROM automation_runs WHERE project = ${t.project} AND kind = 'trigger' AND name = ${t.name} AND ended = 0 AND started > 0")? { if is_locked(run_file(r.id, "lock")) { kill_noted(run_file(r.id, "child"))? } }
     let _ = change(sql"DELETE FROM triggers WHERE project = ${t.project} AND name = ${t.name}")?
     let _ = change(sql"DELETE FROM trigger_keys WHERE project = ${t.project} AND name = ${t.name}")?
     let _ = change(sql"DELETE FROM automation_runs WHERE project = ${t.project} AND kind = 'trigger' AND name = ${t.name}")?
@@ -117,7 +136,7 @@ fn remove_trigger(t: TriggerRow) needs { World } fails { Fault, std.sys.IoError 
 
 // --- From the repository ---
 
-const TRIGGER_KEYS: [str; 17] = ["description", "mode", "every", "cron", "tz", "script", "timeout", "devshell", "title", "profile", "kind", "budget", "skills", "overlap", "tokens", "cost", "minutes"]
+const TRIGGER_KEYS: [str; 20] = ["prompt", "locks", "on_busy", "description", "mode", "every", "cron", "tz", "script", "timeout", "devshell", "title", "profile", "kind", "budget", "skills", "overlap", "tokens", "cost", "minutes"]
 
 /// The text of a file that is one, and not too big; a repository could hold a link to anything.
 fn small_text(path: str) -> str needs { std.sys.Fs } fails { Fault } {
@@ -151,14 +170,18 @@ fn read_repo_trigger(dir: str) -> TriggerDef needs { std.sys.Fs } fails { Fault 
         if f.doc.get(at, "cost") is .Some(n) { budget.cost = f.doc.as_f64(n) ?? fail Fault { message: "budget: cost is a number" } }
         if f.doc.get(at, "minutes") is .Some(n) { budget.minutes = f.doc.as_u64(n) ?? fail Fault { message: "budget: minutes is a whole number" } }
     }
-    TriggerDef {
+    if f.has("prompt") && !f.body.is_empty() { fail Fault { message: "the prompt is either the text below the front matter or \"prompt\" in it" } }
+    let d = TriggerDef {
         description: f.text("description"), mode: mode.clone(), every: f.text("every"), cron: f.text("cron"), tz: text_or(f, "tz", "UTC"),
         // A webhook can do without.
         script: if mode == "webhook" && !f.has("script") && !exists(path) { "" } else { small_text(path)? },
         timeout: std.num.parse_u64(text_or(f, "timeout", "60")) catch { _ => fail Fault { message: "timeout is a number of seconds" } },
-        devshell: text_or(f, "devshell", "true") != "false", title: f.text("title"), prompt: f.body.clone(),
+        devshell: text_or(f, "devshell", "true") != "false", title: f.text("title"), prompt: if f.has("prompt") { f.text("prompt") } else { f.body.clone() },
         profile: f.text("profile"), kind: f.text("kind"), budget, skills: f.list("skills"), overlap: text_or(f, "overlap", "skip"),
+        locks: f.list("locks"), on_busy: f.text("on_busy"),
     }
+    usual_pause(mut d)
+    d
 }
 
 /// Takes over what a project's `.agents/triggers/*/TRIGGER.md` say. Returns what is wrong with them.
@@ -169,6 +192,8 @@ fn scan_repo(project: Project) -> Vec<str> needs { World } fails { std.sys.IoErr
     // Moved or not mounted: that says nothing about its triggers.
     if !exists(project.folder) { return ["the folder ${project.folder} isn't there"] }
     let seen: Vec<str> = []
+    // Before looking at the files: one that is moved there meanwhile isn't gone.
+    let known = rows<TriggerRow>(sql"SELECT * FROM triggers WHERE project = ${project.id} AND source = 'repo'")?
     for place in [".agents/triggers", ".agent/triggers"] {
         let top = std.path.join(project.folder, place)
         for name in folders_in(top) {
@@ -188,8 +213,8 @@ fn scan_repo(project: Project) -> Vec<str> needs { World } fails { std.sys.IoErr
             }
         }
     }
-    for t in rows<TriggerRow>(sql"SELECT * FROM triggers WHERE project = ${project.id} AND source = 'repo'")? {
-        if !seen.contains(t.name) { let _ = change(sql"DELETE FROM triggers WHERE project = ${t.project} AND name = ${t.name}")? }
+    for t in known {
+        if !seen.contains(t.name) { let _ = change(sql"DELETE FROM triggers WHERE project = ${t.project} AND name = ${t.name} AND source = 'repo'")? }
     }
     problems
 }
@@ -262,7 +287,7 @@ fn own_task(t: TriggerRow, of: str) -> str needs { sql.Db } fails { std.sys.IoEr
 }
 
 /// Does what an event says, and tells in a few words what that was.
-fn deliver(t: TriggerRow, d: TriggerDef, e: std.json.Value) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+fn deliver(t: TriggerRow, d: TriggerDef, e: std.json.Value, key: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     let origin = origin_of(t)
     let to = event_text(e, "to")
     let title = event_text(e, "title")
@@ -284,7 +309,7 @@ fn deliver(t: TriggerRow, d: TriggerDef, e: std.json.Value) -> str needs { World
     }
     let going = if d.overlap == "parallel" { [] } else { still_going(origin)? }
     if !going.is_empty() && d.overlap == "queue" {
-        let _ = change(sql"INSERT INTO trigger_events (project, name, event) VALUES (${t.project}, ${t.name}, ${e.encode()})")?
+        let _ = change(sql"INSERT INTO trigger_events (project, name, event, key) VALUES (${t.project}, ${t.name}, ${e.encode()}, $key)")?
         return "waits for task ${going[0]}"
     }
     if !going.is_empty() { return "skipped, because task ${going[0]} is still going or paused" }
@@ -294,10 +319,10 @@ fn deliver(t: TriggerRow, d: TriggerDef, e: std.json.Value) -> str needs { World
     let name = fill_event(if title.is_empty() { d.title.clone() } else { title }, e)
     let id = start_from(NewTask {
         project: t.project.clone(), title: if name.trim().is_empty() { "Trigger ${t.name}" } else { name },
-        profile: d.profile.clone(), kind: d.kind.clone(), budget: d.budget, skills: d.skills.clone(),
+        profile: d.profile.clone(), kind: d.kind.clone(), budget: d.budget, skills: d.skills.clone(), locks: d.locks.clone(), on_busy: d.on_busy.clone(),
     }, origin, messages)?
     let _ = change(sql"INSERT INTO trigger_tasks (task, key) VALUES ($id, ${event_text(e, "key")})")?
-    "started task $id"
+    if meta_of(id)?.outcome == "failed" { "task $id failed, because a lock it needs is busy" } else { "started task $id" }
 }
 
 /// Delivers an event unless one with its key was there in the last 30 days.
@@ -309,10 +334,11 @@ fn dispatch(t: TriggerRow, d: TriggerDef, line: str) -> str needs { World } fail
     let now = now_ms()
     let _ = change(sql"DELETE FROM trigger_keys WHERE at < ${now.to_i64() - 2592000000}")?
     if change(sql"INSERT OR IGNORE INTO trigger_keys (project, name, key, at) VALUES (${t.project}, ${t.name}, $key, $now)")? == 0 { return "$key: seen before" }
-    let done = try { deliver(t, d, e)? } catch {
+    let done = try { deliver(t, d, e, key)? } catch {
         // It didn't get through, so it may come again.
         Fault { message, .. } => {
-            let _ = change(sql"DELETE FROM trigger_keys WHERE project = ${t.project} AND name = ${t.name} AND key = $key")?
+            forget_key(t, key)?
+            if message.starts_with(SKIPPED) { return "$key: $message; it may come again" }
             fail Fault { message: "$key: $message" }
         }
         _ => ?,
@@ -320,15 +346,17 @@ fn dispatch(t: TriggerRow, d: TriggerDef, line: str) -> str needs { World } fail
     "$key: $done"
 }
 
+fn forget_key(t: TriggerRow, key: str) needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"DELETE FROM trigger_keys WHERE project = ${t.project} AND name = ${t.name} AND key = $key")? }
+
 // --- A run ---
 
 fn open_runs(kind: str, project: str, name: str) -> i64 needs { sql.Db } fails { std.sys.IoError } {
     number_of(sql"SELECT count(*) AS value FROM automation_runs WHERE ended = 0 AND kind = $kind AND project = $project AND name = $name")?
 }
 
-fn add_run(kind: str, project: str, name: str, input: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+fn add_run(kind: str, project: str, name: str, input: str, watch: bool) -> str needs { World } fails { Fault, std.sys.IoError } {
     let id = new_id("u")?
-    let _ = change(sql"INSERT INTO automation_runs (id, project, kind, name, input) VALUES ($id, $project, $kind, $name, $input)")?
+    let _ = change(sql"INSERT INTO automation_runs (id, project, kind, name, input, watch) VALUES ($id, $project, $kind, $name, $input, $watch)")?
     id
 }
 
@@ -337,6 +365,7 @@ fn read_run(id: str) -> AutomationRun needs { sql.Db } fails { std.sys.IoError, 
 /// Keeps how a run went, and the 20 latest of its kind.
 fn end_run(r: AutomationRun, error: str, output: str) needs { World } fails { std.sys.IoError } {
     let _ = change(sql"UPDATE automation_runs SET ended = ${now_ms()}, input = '', error = ${clip(error, 2000)}, output = ${clip(output, 20000)} WHERE id = ${r.id}")?
+    free_run_locks(r.id)?
     let _ = change(sql"DELETE FROM automation_runs WHERE kind = ${r.kind} AND project = ${r.project} AND name = ${r.name} AND ended > 0 AND id NOT IN (SELECT id FROM automation_runs WHERE kind = ${r.kind} AND project = ${r.project} AND name = ${r.name} ORDER BY id DESC LIMIT 20)")?
 }
 
@@ -344,14 +373,13 @@ struct Printed { out: str, log: str, error: str }
 
 fn read_printed(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy((std.sys.Fs.read_regular_bounded(path, MAX_PRINTED) catch { _ => return "" }).view_of()) }
 
-/// Runs a trigger's script in the project's surroundings, with `input` on its standard input.
-fn run_script(r: AutomationRun, t: TriggerRow, d: TriggerDef, project: Project, input: str) -> Printed needs { World } fails { Fault, std.sys.IoError } {
+/// A trigger's script in the project's surroundings.
+fn script_command(r: AutomationRun, t: TriggerRow, d: TriggerDef, project: Project) -> std.sys.Command needs { World } fails { Fault, std.sys.IoError } {
     let file = run_file(r.id, "script")
     let state = state_folder(t.project, t.name)
     std.sys.Fs.make_dir_all(state)?
     // What runs is the text that was allowed, not a file somebody could change on the way.
     std.sys.write_text(file, d.script)?
-    std.sys.write_text(run_file(r.id, "in"), input)?
     let start = if d.script.starts_with("#!") { "chmod 700 \"$$PLEICO_SCRIPT\" && exec \"$$PLEICO_SCRIPT\"" } else { "exec bash \"$$PLEICO_SCRIPT\"" }
     let cmd = project_shell(project, "", project.folder, start, d.devshell)?
     let env = cmd.env ?? []
@@ -359,6 +387,13 @@ fn run_script(r: AutomationRun, t: TriggerRow, d: TriggerDef, project: Project, 
     for id in still_going(origin_of(t))? { tasks.push("{\"id\":${js(id)},\"key\":${js(text_of(sql"SELECT key AS value FROM trigger_tasks WHERE task = $id")? ?? "")}}") }
     for v in ["PLEICO_SCRIPT=$file", "PLEICO_TRIGGER=${t.name}", "PLEICO_STATE=$state", "PLEICO_LAST_RUN=${t.last_run / 1000}", "PLEICO_TASKS=[${std.text.join(tasks, ",")}]"] { env.push(v.clone()) }
     cmd.env = .Some(env)
+    cmd
+}
+
+/// Runs a trigger's script with `input` on its standard input.
+fn run_script(r: AutomationRun, t: TriggerRow, d: TriggerDef, project: Project, input: str) -> Printed needs { World } fails { Fault, std.sys.IoError } {
+    let cmd = script_command(r, t, d, project)?
+    std.sys.write_text(run_file(r.id, "in"), input)?
     let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; input=$$2; shift 2; exec \"$$@\" < \"$$input\"", "bash", run_file(r.id, "child"), run_file(r.id, "in"), cmd.program.clone()]
     for a in cmd.args { args.push(a.clone()) }
     cmd.program = "bash"
@@ -393,11 +428,14 @@ fn run_trigger(r: AutomationRun) needs { World } fails { Fault, std.sys.IoError,
     let t = read_trigger(r.project, r.name)?
     if t.approved != hash_of(t.def) { return end_run(r, "It changed before it ran, and waits for you to allow it.", "")? }
     let d = trigger_def(t)?
+    if d.mode == "watch" { return watch_trigger(r, t, d, project)? }
     let printed = Printed { out: "", log: "", error: "" }
     if d.script.trim().is_empty() {
         let call = std.json.Value.parse(r.input) catch { _ => fail Fault { message: "the call of the webhook is damaged" } }
         printed.out = "{\"key\":${js(event_text(call, "key"))},\"vars\":${if call.get_view("body") is .Some(b) { b.encode() } else { "null" }}}"
     } else { printed = run_script(r, t, d, project, r.input)? }
+    // The tasks that its events start take theirs themselves.
+    free_run_locks(r.id)?
     let log = printed.log.trim_end().clone()
     let errors: Vec<str> = []
     if !printed.error.is_empty() { errors.push(printed.error.clone()) }
@@ -429,11 +467,13 @@ fn end_trigger(t: TriggerRow, error: str, log: str) needs { World } fails { Faul
     }
     let d = trigger_def(t)?
     let next = next_poll(d, now)?
-    if error.is_empty() { return set_trigger(t, sql"last_run = $now, next_run = $next, failures = 0, repair = '', problem = ''")? }
+    // A script that watches should never end, so it is started again ever later, whatever its exit status.
+    let ends = if d.mode == "watch" { current.ends + 1 } else { 0 }
+    if ends > 0 { next = now + backed_off(parse_every(d.every)?, ends) }
+    if error.is_empty() { return set_trigger(t, sql"last_run = $now, next_run = $next, failures = 0, ends = $ends, repair = '', problem = ''")? }
     let failures = current.failures + 1
-    let wait = if d.every.is_empty() { 60000 } else { parse_every(d.every)? }
-    for _ in 1..std.num.min(failures, 12) { wait = std.num.min(wait * 2, MAX_BACKOFF_MS) }
-    set_trigger(t, sql"last_run = $now, next_run = ${if d.mode == "webhook" { 0 } else { std.num.max(next, now + wait) }}, failures = $failures, problem = ${clip(error, 2000)}")?
+    let wait = if ends > 0 { 0 } else { backed_off(if d.every.is_empty() { 60000 } else { parse_every(d.every)? }, failures) }
+    set_trigger(t, sql"last_run = $now, next_run = ${if d.mode == "webhook" { 0 } else { std.num.max(next, now + wait) }}, failures = $failures, ends = $ends, problem = ${clip(error, 2000)}")?
     if failures < REPAIR_AFTER || !current.repair.is_empty() { return }
     let kept = if t.source == "repo" { "It comes from the repository: change the files in .agents/triggers/${t.name} of the project's folder." } else { "trigger_add with the same name replaces it." }
     let task = try {
@@ -443,20 +483,29 @@ fn end_trigger(t: TriggerRow, error: str, log: str) needs { World } fails { Faul
     notify("trigger", "The trigger ${t.name} keeps failing", "$error\n\nTo repair it: $task", if is_id(task) { task } else { "" })?
 }
 
-/// Starts due polls, and events that waited for a task to end.
+/// Doubled with each time in a row, up to an hour, unless the span itself is longer.
+fn backed_off(span: u64, times: u64) -> u64 {
+    let wait = span
+    for _ in 1..std.num.min(times, 14) { if wait < MAX_BACKOFF_MS { wait = std.num.min(wait * 2, MAX_BACKOFF_MS) } }
+    wait
+}
+
+/// Starts due polls and watching scripts, and events that waited for a task to end.
 fn trigger_tick() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     for p in read_projects()? { let _ = scan_repo(p)? }
     let now = now_ms()
     for t in rows<TriggerRow>(sql"SELECT * FROM triggers WHERE enabled = 1 AND waits = 0 AND next_run > 0 AND next_run <= $now")? {
-        if open_runs("trigger", t.project, t.name)? == 0 { let _ = add_run("trigger", t.project, t.name, "")? }
+        if open_runs("trigger", t.project, t.name)? == 0 { let _ = add_run("trigger", t.project, t.name, "", trigger_def(t)?.mode == "watch")? }
     }
     for t in rows<TriggerRow>(sql"SELECT * FROM triggers t WHERE enabled = 1 AND waits = 0 AND EXISTS (SELECT 1 FROM trigger_events e WHERE e.project = t.project AND e.name = t.name)")? {
         if !still_going(origin_of(t))?.is_empty() { continue }
         let id = number_of(sql"SELECT min(id) AS value FROM trigger_events WHERE project = ${t.project} AND name = ${t.name}")?
         let event = text_of(sql"SELECT event AS value FROM trigger_events WHERE id = $id")? ?? "null"
+        let key = text_of(sql"SELECT key AS value FROM trigger_events WHERE id = $id")? ?? ""
         let _ = change(sql"DELETE FROM trigger_events WHERE id = $id")?
-        try { let _ = deliver(t, trigger_def(t)?, std.json.Value.parse(event) ?? .Null)? } catch {
-            Fault { message, .. } => set_trigger(t, sql"problem = ${"An event that had waited didn't start a task: $message"}")?,
+        try { let _ = deliver(t, trigger_def(t)?, std.json.Value.parse(event) ?? .Null, key)? } catch {
+            // It comes again when the script reports it again.
+            Fault { message, .. } => if message.starts_with(SKIPPED) { forget_key(t, key)? } else { set_trigger(t, sql"problem = ${"An event that had waited didn't start a task: $message"}")? },
             _ => ?,
         }
     }
@@ -515,7 +564,7 @@ fn hook(req: http.Request) -> http.Response needs { World } {
         let text = std.text.from_utf8_lossy(body)
         let value = if (try std.json.Value.parse(text)) is .Ok(v) { v.encode() } else { "{\"body\":${js(text)}}" }
         let key = req.header("x-github-delivery") ?? req.header("x-gitlab-event-uuid") ?? req.header("x-request-id") ?? hash_of(text)[0..16].clone()
-        let _ = add_run("trigger", project, name, "{\"key\":${js(key)},\"headers\":${headers_json(req)},\"body\":$value}")?
+        let _ = add_run("trigger", project, name, "{\"key\":${js(key)},\"headers\":${headers_json(req)},\"body\":$value}", false)?
         json_response(202, "{}")
     } catch {
         Fault { message, .. } => {
@@ -531,7 +580,7 @@ fn hook(req: http.Request) -> http.Response needs { World } {
 
 // --- For tasks and the page ---
 
-fn when_of(d: TriggerDef) -> str { if d.mode == "webhook" { "webhook" } else if d.every.is_empty() { "${d.cron} (${d.tz})" } else { "every ${d.every}" } }
+fn when_of(d: TriggerDef) -> str { if d.mode == "webhook" { "webhook" } else if d.mode == "watch" { "watches all the time" } else if d.every.is_empty() { "${d.cron} (${d.tz})" } else { "every ${d.every}" } }
 
 fn state_words(t: TriggerRow) -> str {
     if !t.enabled { return "switched off" }
@@ -556,6 +605,7 @@ fn trigger_lines(project: str) -> str needs { sql.Db } fails { std.sys.IoError, 
 fn trigger_run_tool(chat: str, project: str, name: str) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
     let t = read_trigger(project, name)?
     if !t.enabled { fail Fault { message: "the user switched $name off" } }
+    if trigger_def(t)?.mode == "watch" { fail Fault { message: "$name watches all the time and is started by itself; trigger_list says how it is" } }
     wait_run(run_now(t)?, trigger_def(t)?.timeout * 1000 + 30000, chat)?
 }
 
@@ -576,7 +626,9 @@ fn run_now(t: TriggerRow) -> str needs { World } fails { Fault, std.sys.IoError 
     if t.waits { fail Fault { message: "${t.name} waits for the user to allow it, in the inbox" } }
     if trigger_def(t)?.mode == "webhook" { fail Fault { message: "a webhook runs when it is called" } }
     if open_runs("trigger", t.project, t.name)? > 0 { fail Fault { message: "${t.name} is running already" } }
-    add_run("trigger", t.project, t.name, "")?
+    let watches = trigger_def(t)?.mode == "watch"
+    if watches && !t.enabled { fail Fault { message: "${t.name} is switched off; switched on, it runs all the time" } }
+    add_run("trigger", t.project, t.name, "", watches)?
 }
 
 fn trigger_json(t: TriggerRow) -> str {

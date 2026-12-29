@@ -18,7 +18,7 @@ async function draw() {
   const s = section("Persistent worktrees", ...(adoptable.length ? [button("Adopt one", adoptOne)] : []), ...(r.problem ? [] : [button("New worktree", newOne)]));
   s.append(...r.worktrees.map((w) => {
     const row = el("div", "item"), text = el("div");
-    text.append(el("strong", "", w.name), el("div", "note", [`${w.branch}: ${w.standing}`, w.exclusive && "one task at a time", w.adopted && "adopted", w.path].filter(Boolean).join(" · ")));
+    text.append(el("strong", "", w.name), el("div", "note", [`${w.branch}: ${w.standing}`, w.exclusive && "one task at a time", w.adopted && "adopted", w.merge, w.path].filter(Boolean).join(" · ")));
     const b = (label, f) => { const x = button(label, f); x.setAttribute("aria-label", `${label} worktree ${w.name}`); return x; };
     row.append(text,
       b("Changes", () => showDiff(`${w.branch}, compared with ${w.base}`, postDiff("/worktrees/diff", { project: project.id, name: w.name }))),
@@ -33,9 +33,9 @@ async function draw() {
 
 function merge(w) {
   editItem(`Merge ${w.branch} into ${w.base}`, [{ key: "strategy", label: "How", type: "select", options: [["merge", "With a merge commit"], ["squash", "As one commit"], ["rebase", "Rebased, without a merge commit"]] }], { strategy: "merge" }, async ({ strategy }) => {
-    const { commit } = await act("merge", { name: w.name, strategy });
+    const { commit, waits } = await act("merge", { name: w.name, strategy });
     await attempt(draw);
-    said.textContent = `Merged ${w.branch} into ${w.base} as ${commit}.`;
+    said.textContent = waits ? `Not merged yet, because ${waits}. It is merged as soon as that is free, within an hour.` : `Merged ${w.branch} into ${w.base} as ${commit}.`;
   });
 }
 

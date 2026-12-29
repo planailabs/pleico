@@ -84,6 +84,8 @@ struct TaskStart {
     skill: Vec<str>,
     @cli.Command(help: "A lock it needs, such as deploy, db:shared or global:staging; may be repeated")
     lock: Vec<str>,
+    @cli.Command(help: "When a lock is busy: wait, skip or fail [default: as the project says]")
+    on_busy: Option<str>,
     @cli.Command(help: "The project to work in")
     project: Option<str>,
     @cli.Command(help: "The folder to work in, without a project [default: the current one]")
@@ -299,7 +301,7 @@ fn task_command(c: TaskCli) -> u8 needs { World } fails { std.sys.IoError, std.M
             let folder = s.folder.clone() ?? "."
             let id = create_task(NewTask {
                 prompt, project: s.project.clone() ?? "", workspace: folder, worktree: s.worktree.clone() ?? "", kind: s.kind.clone() ?? "",
-                template: s.template.clone() ?? "", values: values_of(s.value)?, skills: s.skill.clone(), locks: s.lock.clone(),
+                template: s.template.clone() ?? "", values: values_of(s.value)?, skills: s.skill.clone(), locks: s.lock.clone(), on_busy: s.on_busy.clone() ?? "",
                 profile: s.profile.clone() ?? "", title: s.title.clone() ?? "", budget: Budget { tokens: s.tokens, cost: s.cost, minutes: s.minutes },
             }, "cli", "")?
             started(id, s.json)?
