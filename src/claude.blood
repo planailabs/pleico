@@ -121,6 +121,10 @@ pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, limit: u64
                     let r = handle_call(chat, workspace, ask, call)?
                     if r.moved { return ClaudeEnd { text: all, tokens, moved: true } }
                     if limit > 0 && tokens + r.text.len() / 3 > limit { return ClaudeEnd { text: all, tokens, over_limit: true } }
+                    // The SDK asks nobody between its steps, so messages travel with a result.
+                    let more = take_messages(chat)?
+                    if !more.is_empty() { r.text.push("\n\n$more") }
+                    if must_stop(chat)? { return ClaudeEnd { text: all, tokens, over_limit: true } }
                     let answer = "{\"id\":${js(call.id)},\"error\":${!r.ok},\"text\":${js(r.text)}}"
                     let a = stream_open(service_request(at, "/tool-result", answer)?)?
                     defer http.HttpStream.close(move a)

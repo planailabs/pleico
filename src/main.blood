@@ -39,6 +39,7 @@ fn serve(p: u16, honor_restart: bool) -> u8 needs { World, std.sys.Signals } fai
     provide { Web } {
         let options = http.ServeOptions { addr, tick_ms: .Some(500), drain_ms: 2000, config: http.Config { max_body: 8 * 1024 * 1024 } }
         http.serve_on_signals(listener, signals, options, { _ =>
+            tend_now()
             if honor_restart && (std.sys.Fs.exists(flag) ?? false) {
                 restart = true
                 http.TickAction.Stop

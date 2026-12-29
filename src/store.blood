@@ -14,14 +14,14 @@ pub struct Fault {
 
 /// One line of a chat's log. Unused fields are left out of the JSON.
 ///
-/// kinds: user, context, assistant, tool_result, approval_request, approval, session, compact, profile, notice, error
+/// kinds: user, context, question, answer, todo, assistant, tool_result, approval_request, approval, session, compact, profile, notice, error
 @derive(std.Json)
 pub struct Event {
     kind: str,
     @std.Json(omit_empty) text: str = "",
     /// The provider's own output items, replayed to it byte for byte.
     @std.Json(omit_empty) raw: str = "",
-    /// The `Ask.key` that wrote an assistant event.
+    /// The `Ask.key` that wrote an assistant event; who a user event is from, if not the user.
     @std.Json(omit_empty) by: str = "",
     @std.Json(omit_empty) calls: Vec<Call> = [],
     @std.Json(omit_empty) id: str = "",
@@ -49,6 +49,20 @@ pub struct Meta {
     kind: str = "",
     /// Empty: just the workspace folder.
     project: str = "",
+    /// Who made it: empty for the user, else task, cron:ID and the like.
+    origin: str = "",
+    parent: str = "",
+    budget: Budget = Budget {},
+    /// What the user or a budget did to it: empty, paused or cancelled.
+    state: str = "",
+    /// Why it waits in the queue; empty: it doesn't.
+    queued: str = "",
+    /// Skip the queue once.
+    start_now: bool = false,
+    /// How the last turn ended: done, failed, stopped or cancelled.
+    outcome: str = "",
+    report: str = "",
+    started: u64 = 0,
 }
 
 pub fn one_of(s: str, options: Vec<str>) -> bool { options.contains(s) }
@@ -98,6 +112,7 @@ pub fn append_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.Io
 pub fn append_event(chat: str, move e: Event) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     e.at = now_ms()
     append_text(chat_file(chat, "events.jsonl"), "${std.json.encode(e)}\n")?
+    note_cost(chat, e.cost)?
 }
 
 /// The whole log as text lines. A last line without its newline is still being written.

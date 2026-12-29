@@ -20,9 +20,15 @@ pub fn find_tool(tools: Vec<ToolSpec>, name: str) -> Option<ToolSpec> { tools.fi
 
 pub fn builtin_tools() -> Vec<ToolSpec> {
     let path = r#""path":{"type":"string","description":"Absolute, or relative to the workspace"}"#
+    let task = r#""task":{"type":"string","description":"The task's id"}"#
     let scope = r#""scope":{"type":"string","enum":["global","project"]}"#
     let file = r#""file":{"type":"string","description":"Such as topics/build.md or folders/web.md"}"#
     [
+        ToolSpec {
+            name: "ask",
+            description: "Ask the user something only they can decide, and wait for the answer. options are answers to click on; they can always write their own. Don't ask what you can find out, or for permission: calls are checked anyway.",
+            schema: r#"{"type":"object","properties":{"question":{"type":"string"},"options":{"type":"array","items":{"type":"string"}}},"required":["question"]}"#,
+        },
         ToolSpec {
             name: "deploy",
             description: "Build, test and switch this agent (pleico) to the committed state of its own source checkout. Commit first: it refuses a dirty tree. The running turn survives the restart; a release that fails its health check is rolled back.",
@@ -69,9 +75,24 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
             schema: "{\"type\":\"object\",\"properties\":{$scope,$file,\"text\":{\"type\":\"string\"},\"about\":{\"type\":\"string\"}},\"required\":[\"scope\",\"file\",\"text\",\"about\"]}",
         },
         ToolSpec {
+            name: "note_get",
+            description: "Your working memory in this task: named notes that survive when the conversation is compacted.",
+            schema: r#"{"type":"object","properties":{}}"#,
+        },
+        ToolSpec {
+            name: "note_set",
+            description: "Keep a named note in your working memory: ids, decisions, intermediate results you will need later in this task. An empty value removes it.",
+            schema: r#"{"type":"object","properties":{"key":{"type":"string"},"value":{"type":"string"}},"required":["key","value"]}"#,
+        },
+        ToolSpec {
             name: "read_file",
             description: "Read a text file with line numbers. offset is the first line (from 1), limit the number of lines (default 1000).",
             schema: "{\"type\":\"object\",\"properties\":{$path,\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}",
+        },
+        ToolSpec {
+            name: "read_result",
+            description: "Read a long result that you were shown cut: all of it from a line on, or the lines that contain a pattern (plain text, any case).",
+            schema: r#"{"type":"object","properties":{"id":{"type":"string"},"pattern":{"type":"string"},"from":{"type":"integer"}},"required":["id"]}"#,
         },
         ToolSpec {
             name: "search",
@@ -79,9 +100,54 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
             schema: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},$path},\"required\":[\"pattern\",\"path\"]}",
         },
         ToolSpec {
+            name: "search_history",
+            description: "Find lines that contain a text (any case) in this whole conversation, also from before a compaction, or with all in every task of the project.",
+            schema: r#"{"type":"object","properties":{"pattern":{"type":"string"},"all":{"type":"boolean"}},"required":["pattern"]}"#,
+        },
+        ToolSpec {
             name: "shell",
             description: "Run a bash script in the workspace and return its output and exit status. timeout_s defaults to 120, at most 3600. Prefer the file tools for reading and editing: they need no approval inside the workspace.",
             schema: r#"{"type":"object","properties":{"script":{"type":"string"},"timeout_s":{"type":"integer"},"devshell":{"type":"boolean","description":"false: outside the project's nix dev shell"}},"required":["script"]}"#,
+        },
+        ToolSpec {
+            name: "task_cancel",
+            description: "End one of your subtasks for good.",
+            schema: "{\"type\":\"object\",\"properties\":{$task},\"required\":[\"task\"]}",
+        },
+        ToolSpec {
+            name: "task_list",
+            description: "Your subtasks and their states, or with all every task of the project.",
+            schema: r#"{"type":"object","properties":{"all":{"type":"boolean"}}}"#,
+        },
+        ToolSpec {
+            name: "task_message",
+            description: "Write to another task of the project. It reads the message before its next step, and starts again if it was done.",
+            schema: "{\"type\":\"object\",\"properties\":{$task,\"text\":{\"type\":\"string\"}},\"required\":[\"task\",\"text\"]}",
+        },
+        ToolSpec {
+            name: "task_raise_budget",
+            description: "Add to the budget of one of your subtasks; one paused over its budget goes on.",
+            schema: "{\"type\":\"object\",\"properties\":{$task,\"tokens\":{\"type\":\"integer\"},\"cost\":{\"type\":\"number\"},\"minutes\":{\"type\":\"integer\"}},\"required\":[\"task\"]}",
+        },
+        ToolSpec {
+            name: "task_spawn",
+            description: "Hand a self-contained piece of work to a subtask that runs beside you. It sees nothing of this conversation, so the prompt has to say everything: the goal, what is known, where to look, what to report. Its report comes to you as a message. kind is one of the kinds of work: explore, review, code, research or the user's own.",
+            schema: r#"{"type":"object","properties":{"title":{"type":"string"},"prompt":{"type":"string"},"kind":{"type":"string"},"profile":{"type":"string"},"project":{"type":"string","description":"Another project than this one"},"skills":{"type":"array","items":{"type":"string"}},"budget":{"type":"object","properties":{"tokens":{"type":"integer"},"cost":{"type":"number"},"minutes":{"type":"integer"}}}},"required":["title","prompt"]}"#,
+        },
+        ToolSpec {
+            name: "task_title",
+            description: "Give this task a fitting title of a few words, when the one it has isn't.",
+            schema: r#"{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}"#,
+        },
+        ToolSpec {
+            name: "task_wait",
+            description: "Wait until one of your subtasks is done, and get its report. timeout_s defaults to 600.",
+            schema: "{\"type\":\"object\",\"properties\":{$task,\"timeout_s\":{\"type\":\"integer\"}},\"required\":[\"task\"]}",
+        },
+        ToolSpec {
+            name: "todo",
+            description: "Write down your plan for work with several steps, and keep it current: the whole list each time. The user sees it, and it survives compaction.",
+            schema: r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"text":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","done","cancelled"]}},"required":["text","status"]}}},"required":["items"]}"#,
         },
         ToolSpec {
             name: "write_file",
@@ -201,7 +267,7 @@ pub fn run_logged(chat: str, move cmd: std.sys.Command, timeout_s: u64) -> (bool
         }
     }
     forget(child_file)?
-    let text = clip(std.text.from_utf8_lossy(std.sys.Fs.read(out_file)?), MAX_OUTPUT)
+    let text = keep_result(chat, std.text.from_utf8_lossy(std.sys.Fs.read(out_file)?), MAX_OUTPUT)?
     let ok = status is .Code(c) && c == 0
     let note = match status {
         .Code(c) => "exit status $c",
@@ -263,8 +329,39 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 let r = run_logged(chat, move cmd, 60)?
                 (r.0 || r.1.ends_with("[exit status 1]"), r.1)
             }
-            "shell" => run_logged(chat, project_shell(ask.project, workspace, arg_str(call.input, "script")?, arg_bool(call.input, "devshell", true)?), std.num.clamp(arg_u64(call.input, "timeout_s", 120)?, 1, 3600))?,
+            "shell" => run_logged(chat, project_shell(ask.project, scratch_dir(chat), workspace, arg_str(call.input, "script")?, arg_bool(call.input, "devshell", true)?), std.num.clamp(arg_u64(call.input, "timeout_s", 120)?, 1, 3600))?,
             "deploy" => deploy(chat)?,
+            "ask" => (true, ask_user(chat, call.input)?),
+            "todo" => (true, set_todo(chat, call.input)?),
+            "note_get" => (true, notes_text(chat)?),
+            "note_set" => {
+                set_note(chat, arg_str(call.input, "key")?, arg_str(call.input, "value")?)?
+                (true, "kept")
+            }
+            "read_result" => (true, read_result(chat, arg_str(call.input, "id")?, arg_str(call.input, "pattern") ?? "", arg_u64(call.input, "from", 1)?)?),
+            "search_history" => (true, search_history(chat, arg_str(call.input, "pattern")?, arg_bool(call.input, "all", false)?)?),
+            "task_spawn" => (true, task_spawn(chat, call.input)?),
+            "task_wait" => (true, task_wait(chat, arg_str(call.input, "task")?, arg_u64(call.input, "timeout_s", 600)?)?),
+            "task_list" => (true, task_list(chat, arg_bool(call.input, "all", false)?)?),
+            "task_message" => {
+                task_message(chat, arg_str(call.input, "task")?, arg_str(call.input, "text")?)?
+                (true, "sent")
+            }
+            "task_raise_budget" => {
+                raise_budget(chat, arg_str(call.input, "task")?, call.input)?
+                (true, "raised")
+            }
+            "task_cancel" => {
+                let id = arg_str(call.input, "task")?
+                if !is_id(id) || !is_under(id, chat) { fail Fault { message: "$id is not a subtask of this task" } }
+                cancel_task(id)?
+                (true, "cancelled")
+            }
+            "task_title" => {
+                let title = one_line(arg_str(call.input, "title")?, 120)
+                change_meta(chat, { mut m => m.title = title.clone() })?
+                (true, "renamed")
+            }
             "load_skill" => (true, load_skill(workspace, ask.project, arg_str(call.input, "name")?)?),
             "memory_read" => (true, memory_read(ask.project, arg_str(call.input, "scope")?, arg_str(call.input, "file") ?? "")?),
             "memory_write" => {

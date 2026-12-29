@@ -1,0 +1,517 @@
+/// Tasks: every chat is one. This is their life cycle: creating, starting (or waiting in the queue),
+/// messages, budgets, pausing, ending, and telling the parent.
+///
+/// Messages go through `inbox/`, whether a turn runs or not. `wake/CHAT` in the state folder asks
+/// the server to look at a chat; `active/CHAT` says that a turn is at work, so that one that died
+/// without a word is noticed.
+namespace pleico
+
+/// 0: no limit.
+@derive(std.Json, Copy)
+pub struct Budget { tokens: u64 = 0, cost: f64 = 0.0, minutes: u64 = 0 }
+
+/// What a new task may say; the rest comes from its kind and project.
+@derive(std.Json)
+pub struct NewTask {
+    workspace: str = "", profile: str = "", kind: str = "", project: str = "",
+    title: str = "", prompt: str = "", budget: Budget = Budget {}, skills: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct Message { text: str, from: str = "" }
+
+const DEEPEST: u64 = 4
+
+pub fn marker(kind: str, chat: str) -> str needs { std.sys.Env } { std.path.join(std.path.join(data_dir(), kind), chat) }
+
+fn set_marker(kind: str, chat: str, text: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(data_dir(), kind))?
+    write_atomic(marker(kind, chat), text)?
+}
+
+fn marked(kind: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(std.path.join(data_dir(), kind)) catch { _ => return out } { if is_id(e.name) { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+pub fn wake(chat: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } { set_marker("wake", chat, "")? }
+
+/// The server and the task's own turn both change `meta.json`, so changes take a lock.
+pub fn change_meta(chat: str, change: (mut Meta) -> ()) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Fault } {
+    let lock = std.sys.Fs.open(chat_file(chat, "meta.lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    let m = meta_of(chat)?
+    change(mut m)
+    write_meta(chat, m)?
+}
+
+pub fn meta_of(chat: str) -> Meta needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, Fault } {
+    read_meta(chat) catch {
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        _ => fail Fault { message: "meta.json of $chat is damaged" },
+    }
+}
+
+// --- Creating ---
+
+/// Makes a task. With a prompt it starts as soon as there is room; without, at its first message.
+pub fn create_task(ask: NewTask, origin: str, parent: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let config = read_config()?
+    let project = read_project(ask.project)?
+    let wanted = if project.id.is_empty() { ask.workspace.trim().clone() } else { project.folder.clone() }
+    if !ask.profile.is_empty() { let _ = config.profile(ask.profile)? }
+    if !ask.kind.is_empty() && config.kind(ask.kind).name.is_empty() { fail Fault { message: "there is no kind called ${ask.kind}" } }
+    if ask.budget.cost < 0.0 { fail Fault { message: "a budget can't be negative" } }
+    let workspace = if !wanted.is_empty() { wanted } else if !source_dir().is_empty() { source_dir() } else { env_or("HOME", "/") }
+    let dir = std.sys.Fs.resolve(workspace) catch { _ => fail Fault { message: "there is no folder $workspace" } }
+    let found = std.sys.Fs.stat(dir) catch { _ => fail Fault { message: "there is no folder $workspace" } }
+    if !(found.kind is .Dir) { fail Fault { message: "$workspace is not a folder" } }
+    let known = find_skills(dir, project)
+    for s in ask.skills { if known.find_index({ k => k.name == s }).is_none() { fail Fault { message: "there is no skill called $s" } } }
+    let own = project.budget
+    let budget = Budget {
+        tokens: if ask.budget.tokens > 0 { ask.budget.tokens } else { own.tokens },
+        cost: if ask.budget.cost > 0.0 { ask.budget.cost } else { own.cost },
+        minutes: if ask.budget.minutes > 0 { ask.budget.minutes } else { own.minutes },
+    }
+    let id = new_id("c")?
+    std.sys.Fs.make_dir_all(chat_file(id, "inbox"))?
+    write_meta(id, Meta {
+        title: if ask.title.trim().is_empty() { "New chat" } else { one_line(ask.title, 120) }, workspace: dir.clone(), created: now_ms(),
+        profile: ask.profile.clone(), kind: ask.kind.clone(), project: project.id.clone(), origin: origin.clone(), parent: parent.clone(), budget,
+    })?
+    if !ask.prompt.trim().is_empty() {
+        let text = ask.prompt.clone()
+        for s in ask.skills { text.push("\n\n<skill name=${js(s)}>\n${load_skill(dir, project, s)?}\n</skill>") }
+        post_message(id, text, if parent.is_empty() { "" } else { "task:$parent" })?
+    }
+    id
+}
+
+/// Sorts by time, and is unique even among those made in the same millisecond.
+pub fn new_id(prefix: str) -> str needs { std.sys.Clock, std.sys.Random } fails { Fault } {
+    let r = std.sys.Random.bytes(3) catch { _ => fail Fault { message: "no random numbers available" } }
+    "$prefix${now_ms()}-${std.text.to_hex(r)}"
+}
+
+pub fn one_line(text: str, max: u64) -> str {
+    let t = text.trim()
+    let line = t[0..t.find("\n") ?? t.len()].trim()
+    line[0..line.floor_char_boundary(std.num.min(line.len(), max))].clone()
+}
+
+// --- Messages ---
+
+/// Queues a message. `from` is empty for the user, else who it is from, such as `task:ID`.
+pub fn post_message(chat: str, text: str, from: str) needs { World } fails { Fault, std.sys.IoError } {
+    if text.trim().is_empty() { fail Fault { message: "the message is empty" } }
+    if meta_of(chat)?.state == "cancelled" { fail Fault { message: "this task was cancelled; clone it to go on" } }
+    std.sys.Fs.make_dir_all(chat_file(chat, "inbox"))?
+    write_atomic(chat_file(chat, "inbox/${new_id("m")?}"), std.json.encode(Message { text: text.clone(), from: from.clone() }))?
+    let title = one_line(text, 60)
+    let person = from.is_empty()
+    change_meta(chat, { mut m =>
+        if m.title == "New chat" { m.title = title.clone() }
+        // The user's word gets a paused task going again; nobody else's does.
+        if person { m.state = "" }
+    })?
+    wake(chat)?
+}
+
+/// The waiting messages, oldest first, by id.
+pub fn read_inbox(chat: str) -> Vec<(str, Message)> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<(str, Message)> = []
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(chat_file(chat, "inbox")) catch { _ => return out } { if is_id(e.name) { names.push(e.name.clone()) } }
+    names.sort()
+    for n in names {
+        let text = std.sys.Fs.read_text(chat_file(chat, "inbox/$n")) catch { _ => continue }
+        out.push((n.clone(), std.json.decode<Message>(text) catch { _ => continue }))
+    }
+    out
+}
+
+/// Moves waiting messages into the log. Returns their text for a model that is in mid-turn.
+pub fn take_messages(chat: str) -> str needs { World } fails { std.sys.IoError } {
+    let out = ""
+    for m in read_inbox(chat) {
+        append_event(chat, Event { kind: "user", text: m.1.text.clone(), by: m.1.from.clone() })?
+        forget(chat_file(chat, "inbox/${m.0}"))?
+        out.push(message_text(m.1.text, m.1.from))
+        out.push("\n")
+    }
+    out
+}
+
+/// Messages that aren't the user's say so to the model.
+pub fn message_text(text: str, from: str) -> str { if from.is_empty() { text.clone() } else { "<message from=${js(from)}>\n$text\n</message>" } }
+
+// --- Starting ---
+
+/// Whether there is room to start a task now; if not, why.
+fn why_wait(meta: Meta, config: Config) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let project = read_project(meta.project) catch { Fault { .. } => return "", _ => ? }
+    if project.daily_cost > 0.0 && cost_today(project.id) >= project.daily_cost { return "the project's budget for today is used up" }
+    // A parent waits for its subtasks, so they must never wait for its place.
+    if !meta.parent.is_empty() { return "" }
+    let all: u64 = 0
+    let here: u64 = 0
+    for c in marked("active") {
+        let m = meta_of(c) catch { _ => continue }
+        if !m.parent.is_empty() { continue }
+        all += 1
+        if !m.project.is_empty() && m.project == meta.project { here += 1 }
+    }
+    if config.max_tasks > 0 && all >= config.max_tasks { return "${config.max_tasks} tasks are running" }
+    if project.max_tasks > 0 && here >= project.max_tasks { return "${project.max_tasks} tasks are running in this project" }
+    ""
+}
+
+/// Starts what can start and notices turns that died. The server calls it all the time.
+pub fn tend() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    for c in marked("active") {
+        if is_running(c) { continue }
+        // It may be about to remove the marker itself.
+        std.sys.Clock.sleep(std.time.millis(30))
+        if is_running(c) || !std.sys.Fs.exists(marker("active", c))? { continue }
+        forget(marker("active", c))?
+        if !std.sys.Fs.exists(chat_file(c, "meta.json"))? { continue }
+        append_event(c, Event { kind: "error", text: "The turn ended unexpectedly.", error: true })?
+        end_task(c, "failed", "The turn ended unexpectedly.")?
+    }
+    let config: Option<Config> = .None
+    for c in marked("wake") {
+        if !std.sys.Fs.exists(chat_file(c, "meta.json"))? {
+            forget(marker("wake", c))?
+            continue
+        }
+        // A running turn takes its messages itself; look again when it is done.
+        if is_running(c) { continue }
+        let meta = meta_of(c)?
+        let again = (std.sys.Fs.read_text(marker("wake", c)) ?? "") != ""
+        if one_of(meta.state, ["paused", "cancelled"]) || (!again && read_inbox(c).is_empty()) {
+            forget(marker("wake", c))?
+            continue
+        }
+        if config is .None { config = .Some(read_config()?) }
+        let wait = if meta.start_now { "" } else { why_wait(meta, config ?? read_config()?)? }
+        if wait != meta.queued { change_meta(c, { mut m => m.queued = wait.clone() })? }
+        if !wait.is_empty() { continue }
+        forget(marker("wake", c))?
+        start_turn(c, false)?
+    }
+}
+
+/// Starts a turn without a new message: after a failure, a pause, or when the queue is skipped.
+pub fn resume_task(chat: str) needs { World } fails { Fault, std.sys.IoError } {
+    if meta_of(chat)?.state == "cancelled" { fail Fault { message: "this task was cancelled; clone it to go on" } }
+    change_meta(chat, { mut m =>
+        m.state = ""
+        m.start_now = true
+    })?
+    set_marker("wake", chat, "again")?
+}
+
+/// Starts `pleico turn` in a session of its own, so that it outlives this server. A short-lived
+/// bash in between notes the process group for Stop, and leaves no zombie behind here.
+pub fn start_turn(chat: str, compact_only: bool) needs { World } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; \"$$@\" &", "bash", chat_file(chat, "pid"), std.sys.Process.self_path()?, "turn", chat.clone()]
+    if compact_only { args.push("--compact") }
+    let log: std.sys.Stream = .File { path: chat_file(chat, "turn.log"), append: true }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true }
+    let bash = std.sys.spawn_io(command("bash", args), options)?
+    let _ = bash.wait()?
+    // Wait for the turn to take its lock, so that the page sees it running from the start.
+    for _ in 0..50 { if !is_running(chat) { std.sys.Clock.sleep(std.time.millis(10)) } }
+}
+
+/// The turn's own first and last steps.
+pub fn begin_turn(chat: str) needs { World } fails { Fault, std.sys.IoError } {
+    set_marker("active", chat, "")?
+    let now = now_ms()
+    change_meta(chat, { mut m =>
+        if m.started == 0 { m.started = now }
+        m.queued = ""
+        m.start_now = false
+        m.outcome = ""
+    })?
+}
+
+/// Records how a turn ended, and tells the parent.
+pub fn end_task(chat: str, outcome: str, report: str) needs { World } fails { Fault, std.sys.IoError } {
+    change_meta(chat, { mut m =>
+        m.outcome = outcome.clone()
+        m.report = clip(report, 20000)
+    })?
+    forget(chat_file(chat, "waiting"))?
+    forget(marker("active", chat))?
+    let m = meta_of(chat)?
+    if m.parent.is_empty() { return }
+    let up = meta_of(m.parent) catch { _ => return }
+    if up.state == "cancelled" { return }
+    let said = match outcome {
+        "done" => "is done. Its report:",
+        "failed" => "failed:",
+        "paused" => "is paused:",
+        _ => "was stopped by the user.",
+    }
+    post_message(m.parent, "Subtask \"${m.title}\" ($chat) $said\n\n$report", "task:$chat")?
+}
+
+// --- Stopping ---
+
+pub fn kill_noted(path: str) -> bool needs { World } fails { std.sys.IoError } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return false }
+    let pid = std.num.parse_u64(text.trim()) catch { _ => return false }
+    kill_group(pid, "KILL")
+    forget(path)?
+    true
+}
+
+/// Kills the turn first: once it is gone, nothing new can start. Its last child may need a
+/// moment to note itself.
+pub fn stop_turn(chat: str, state: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    change_meta(chat, { mut m => m.state = state.clone() })?
+    if is_running(chat) {
+        let _ = kill_noted(chat_file(chat, "pid"))?
+        for _ in 0..15 {
+            if kill_noted(chat_file(chat, "child"))? { break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        std.sys.write_text(chat_file(chat, "live.txt"), "")?
+        close_calls(chat)?
+        append_event(chat, Event { kind: "notice", text: if state == "cancelled" { "Cancelled." } else { "Stopped." } })?
+    }
+    end_task(chat, if state == "cancelled" { "cancelled" } else { "stopped" }, "")?
+}
+
+pub fn children_of(chat: str) -> Vec<str> needs { World } {
+    let out: Vec<str> = []
+    for d in std.sys.Fs.list(chats_dir()) catch { _ => return out } {
+        if !is_id(d.name) { continue }
+        let m = meta_of(d.name) catch { _ => continue }
+        if m.parent == chat { out.push(d.name.clone()) }
+    }
+    out
+}
+
+/// Ends a task for good, with everything under it.
+pub fn cancel_task(chat: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    if meta_of(chat)?.state == "cancelled" { return }
+    stop_turn(chat, "cancelled")?
+    for c in children_of(chat) { cancel_task(c)? }
+}
+
+// --- Budgets ---
+
+/// What a task has used. Tokens are all that were read and written, each turn anew.
+pub fn spent(events: Vec<Event>, started: u64, now: u64) -> Budget {
+    let b = Budget { minutes: if started == 0 || now < started { 0 } else { (now - started) / 60000 } }
+    for e in events {
+        b.cost = b.cost + e.cost
+        if e.kind == "assistant" { b.tokens = b.tokens + e.tokens }
+    }
+    b
+}
+
+/// Which limit is reached, in words; empty if none.
+pub fn over_budget(used: Budget, limit: Budget) -> str {
+    if limit.tokens > 0 && used.tokens >= limit.tokens { return "it used ${used.tokens} of ${limit.tokens} tokens" }
+    if limit.cost > 0.0 && used.cost >= limit.cost { return "it cost as much as it may ($$${limit.cost})" }
+    if limit.minutes > 0 && used.minutes >= limit.minutes { return "it took ${used.minutes} of ${limit.minutes} minutes" }
+    ""
+}
+
+@derive(std.Json)
+struct CostLine { at: u64, chat: str, project: str, cost: f64 }
+
+/// Every cost goes into one file as well, so that a project's day can be added up quickly.
+pub fn note_cost(chat: str, cost: f64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    if cost <= 0.0 { return }
+    let project = (read_meta(chat) catch { _ => return }).project.clone()
+    append_text(std.path.join(data_dir(), "costs.jsonl"), "${std.json.encode(CostLine { at: now_ms(), chat: chat.clone(), project, cost })}\n")?
+}
+
+/// What a project has cost since midnight UTC.
+/// ponytail: reads the whole file; rotate it by month if it ever gets big.
+pub fn cost_today(project: str) -> f64 needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let day = now_ms() / 86400000 * 86400000
+    let sum = 0.0
+    for line in log_lines(std.sys.Fs.read_text(std.path.join(data_dir(), "costs.jsonl")) catch { _ => return 0.0 }) {
+        let c = std.json.decode<CostLine>(line) catch { _ => continue }
+        if c.at >= day && c.project == project { sum = sum + c.cost }
+    }
+    sum
+}
+
+/// Reasons for a turn to end now: paused, cancelled, or over budget. Pauses the task in the last case.
+pub fn must_stop(chat: str) -> bool needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let m = meta_of(chat)?
+    if one_of(m.state, ["paused", "cancelled"]) { return true }
+    let over = over_budget(spent(read_events(chat)?, m.started, now_ms()), m.budget)
+    if over.is_empty() { return false }
+    append_event(chat, Event { kind: "notice", name: "budget", text: "Paused, because $over. Raise the budget to go on." })?
+    change_meta(chat, { mut x => x.state = "paused" })?
+    true
+}
+
+// --- State, for the page and for other tasks ---
+
+pub fn state_of(chat: str, m: Meta) -> str needs { World } {
+    if std.sys.Fs.exists(marker("active", chat)) ?? false {
+        return if std.sys.Fs.exists(chat_file(chat, "waiting")) ?? false { "waiting" } else { "running" }
+    }
+    if !m.state.is_empty() { return m.state.clone() }
+    if !m.queued.is_empty() { return "queued" }
+    // About to start: woken for a reason that is still there.
+    if (std.sys.Fs.exists(marker("wake", chat)) ?? false) && (!read_inbox(chat).is_empty() || !(std.sys.Fs.read_text(marker("wake", chat)) ?? "").is_empty()) { return "running" }
+    if m.outcome.is_empty() { "new" } else { m.outcome.clone() }
+}
+
+pub fn list_tasks(project: str, parent: str) -> Vec<(str, Meta)> needs { World } {
+    let out: Vec<(str, Meta)> = []
+    for d in std.sys.Fs.list(chats_dir()) catch { _ => return out } {
+        if !is_id(d.name) { continue }
+        let m = meta_of(d.name) catch { _ => continue }
+        if (project.is_empty() || m.project == project) && (parent.is_empty() || m.parent == parent) { out.push((d.name.clone(), m)) }
+    }
+    out.sort_by({ (a: (str, Meta), b: (str, Meta)) -> Ordering => b.1.created.cmp(a.1.created) })
+    out
+}
+
+/// The user's own words that stand behind a task: its messages, and those of the tasks above it.
+pub fn user_words(chat: str) -> Vec<str> needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let out: Vec<str> = []
+    let at = chat.clone()
+    for _ in 0..DEEPEST + 1 {
+        let own: Vec<str> = []
+        for e in read_events(at)? { if e.kind == "user" && e.by.is_empty() { own.push(e.text.clone()) } }
+        for o in out { own.push(o.clone()) }
+        out = own
+        at = (meta_of(at) catch { _ => break }).parent.clone()
+        if at.is_empty() { break }
+    }
+    out
+}
+
+// --- Tools ---
+
+fn depth_of(chat: str) -> u64 needs { World } {
+    let at = chat.clone()
+    loop (n: u64 = 0) {
+        let m = meta_of(at) catch { _ => break n }
+        if m.parent.is_empty() || n > DEEPEST { break n }
+        at = m.parent.clone()
+        continue(n + 1)
+    }
+}
+
+fn is_under(chat: str, top: str) -> bool needs { World } {
+    let at = chat.clone()
+    for _ in 0..DEEPEST + 1 {
+        at = (meta_of(at) catch { _ => return false }).parent.clone()
+        if at == top { return true }
+        if at.is_empty() { return false }
+    }
+    false
+}
+
+fn describe(chat: str, m: Meta) -> str needs { World } { "$chat  ${state_of(chat, m)}  ${m.title}${if m.project.is_empty() { "" } else { "  [${m.project}]" }}" }
+
+pub fn task_spawn(chat: str, input: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    if depth_of(chat) + 1 >= DEEPEST { fail Fault { message: "subtasks can't go deeper than $DEEPEST levels; do this part yourself" } }
+    let live: u64 = 0
+    for c in list_tasks("", chat) { if one_of(state_of(c.0, c.1), ["running", "waiting", "queued"]) { live += 1 } }
+    if live >= 12 { fail Fault { message: "12 subtasks are at work already; wait for some of them" } }
+    let me = meta_of(chat)?
+    let t = std.json.decode<NewTask>(input) catch { b => fail Fault { message: "bad arguments: ${b.format()}" } }
+    if t.prompt.trim().is_empty() { fail Fault { message: "a subtask needs a prompt" } }
+    if t.project.is_empty() { t.project = me.project.clone() }
+    // Its workspace is not its own to choose: the project's folder, or this task's.
+    t.workspace = me.workspace.clone()
+    let id = create_task(t, "task", chat)?
+    "Started subtask $id. Its report comes to you as a message when it is done; task_wait waits for it."
+}
+
+pub fn task_wait(chat: str, id: str, timeout_s: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
+    if !is_id(id) || !is_under(id, chat) { fail Fault { message: "$id is not a subtask of this task" } }
+    let end = now_ms() + std.num.clamp(timeout_s, 1, 86400) * 1000
+    while now_ms() < end {
+        let m = meta_of(id)?
+        let state = state_of(id, m)
+        if !one_of(state, ["running", "waiting", "queued"]) {
+            // Its report is here now, so it needn't come as a message as well.
+            for x in read_inbox(chat) { if x.1.from == "task:$id" { forget(chat_file(chat, "inbox/${x.0}"))? } }
+            return "${describe(id, m)}\n\n${m.report}"
+        }
+        // The user's messages shouldn't have to wait for a subtask.
+        if read_inbox(chat).find_index({ x => x.1.from.is_empty() }).is_some() { return "Stopped waiting, because the user wrote. ${describe(id, m)}" }
+        std.sys.Clock.sleep(std.time.millis(400))
+    }
+    "Still at work after $timeout_s seconds: ${describe(id, meta_of(id)?)}"
+}
+
+pub fn task_list(chat: str, all: bool) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let project = meta_of(chat)?.project
+    let out = ""
+    let rows = if all { list_tasks(project, "") } else { list_tasks("", chat) }
+    for i in 0..std.num.min(rows.len(), 100) { out.push("${describe(rows[i].0, rows[i].1)}\n") }
+    if out.is_empty() { "No tasks." } else { out }
+}
+
+pub fn task_message(chat: str, to: str, text: str) needs { World } fails { Fault, std.sys.IoError } {
+    if !is_id(to) || to == chat || !(std.sys.Fs.exists(chat_file(to, "meta.json"))?) { fail Fault { message: "there is no other task called $to" } }
+    if meta_of(to)?.project != meta_of(chat)?.project && !is_under(to, chat) { fail Fault { message: "$to belongs to another project" } }
+    post_message(to, text, "task:$chat")?
+}
+
+/// Lets a task give its own subtasks more.
+pub fn raise_budget(chat: str, id: str, input: str) needs { World } fails { Fault, std.sys.IoError } {
+    if !is_id(id) || !is_under(id, chat) { fail Fault { message: "$id is not a subtask of this task" } }
+    let more = std.json.decode<Budget>(input) catch { _ => fail Fault { message: "tokens and minutes are whole numbers, cost is in dollars" } }
+    if more.cost < 0.0 { fail Fault { message: "a budget can only be raised" } }
+    change_meta(id, { mut m =>
+        if m.budget.tokens > 0 { m.budget.tokens = m.budget.tokens + more.tokens }
+        if m.budget.cost > 0.0 { m.budget.cost = m.budget.cost + more.cost }
+        if m.budget.minutes > 0 { m.budget.minutes = m.budget.minutes + more.minutes }
+    })?
+    if meta_of(id)?.state == "paused" { resume_task(id)? }
+}
+
+/// Searches conversations: this task's, or all of its project's.
+pub fn search_history(chat: str, pattern: str, all: bool) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let project = meta_of(chat)?.project
+    let chats: Vec<str> = if all { list_tasks(project, "").map({ t => t.0.clone() }) } else { [chat.clone()] }
+    let wanted = std.text.lower(pattern)
+    if wanted.trim().is_empty() { fail Fault { message: "the pattern is empty" } }
+    let out = ""
+    for c in chats {
+        let hits: u64 = 0
+        for e in read_events(c) catch { _ => continue } {
+            if !one_of(e.kind, ["user", "assistant", "tool_result", "compact"]) { continue }
+            for line in e.text.lines() {
+                if hits >= (if all { 5 } else { 60 }) || !std.text.lower(line).contains(wanted) { continue }
+                hits += 1
+                if hits == 1 && all { out.push("${describe(c, meta_of(c)?)}\n") }
+                out.push("  ${e.kind}: ${clip(line, 300)}\n")
+            }
+        }
+        if out.len() > 25000 { break }
+    }
+    if out.is_empty() { "Nothing found." } else { out }
+}
+
+test "budgets add up what was read and written, and name the limit" {
+    let events: Vec<Event> = [Event { kind: "assistant", tokens: 100, cost: 0.5 }, Event { kind: "approval", cost: 0.25 }, Event { kind: "assistant", tokens: 200 }]
+    let used = spent(events, 60000, 240000)
+    assert used.tokens == 300 && used.cost == 0.75 && used.minutes == 3
+    assert over_budget(used, Budget {}) == "" && over_budget(used, Budget { tokens: 301, cost: 1.0, minutes: 4 }) == ""
+    assert over_budget(used, Budget { tokens: 300 }).contains("300 of 300 tokens") && over_budget(used, Budget { cost: 0.7 }).contains("0.7") && over_budget(used, Budget { minutes: 3 }).contains("minutes")
+}
+
+test "titles are one line" {
+    assert one_line("  a b\nc", 60) == "a b" && one_line("ääää", 3) == "ä"
+}

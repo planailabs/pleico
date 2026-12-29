@@ -263,8 +263,9 @@ fn touched_paths(events: Vec<Event>, workspace: str) -> Vec<str> {
     out
 }
 
-pub fn context_parts(events: Vec<Event>, workspace: str, project: Project) -> Vec<Part> needs { std.sys.Fs, std.sys.Env } {
+pub fn context_parts(events: Vec<Event>, workspace: str, project: Project, scratch: str) -> Vec<Part> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<Part> = []
+    if !scratch.is_empty() { out.push(Part { name: "Where you work", text: "Your working folder is $workspace. Temporary scripts and output go into $scratch, not into the working folder." }) }
     // Instruction files, the nearest last, so that it has the last word.
     let files: Vec<str> = [std.path.join(home(), ".agents/AGENTS.md"), std.path.join(data_dir(), "AGENTS.md"), std.path.join(workspace, "AGENTS.md")]
     let touched = touched_paths(events, workspace)
@@ -297,6 +298,8 @@ pub fn context_parts(events: Vec<Event>, workspace: str, project: Project) -> Ve
         let own = read_or_empty(std.path.join(memory_dir(project), "INDEX.md"))
         if !own.is_empty() { out.push(Part { name: "Memory of this project", text: clip(own, PART_LIMIT) }) }
     }
+    let todo = todo_text(events)
+    if !todo.is_empty() { out.push(Part { name: "Your todo list", text: todo }) }
     out
 }
 
@@ -358,16 +361,16 @@ test "what applies follows the files a chat touched, and is shown once" {
         put("/w/.agents/skills/a/SKILL.md", "---\nname: a\ndescription: near\n---\nbody")?
         put("/h/.agents/skills/a/SKILL.md", "---\nname: a\ndescription: far\n---\nbody")?
         let p = Project { id: "p", folder: "/w" }
-        let before = context_parts([], "/w", p)
+        let before = context_parts([], "/w", p, "")
         let names = std.text.join(before.map({ x => x.name.clone() }), "|")
         assert names == "Instructions from /w/AGENTS.md|Rule style|More rules|Skills"
         assert before[3].text.contains("near") && !before[3].text.contains("far") && before[2].text.contains("rare.md — about releases")
         let events: Vec<Event> = [Event { kind: "assistant", calls: [Call { id: "1", name: "read_file", input: r#"{"path":"web/x.ts"}"# }] }]
         for x in before { events.push(Event { kind: "context", name: x.name.clone(), text: x.text.clone() }) }
-        let fresh = news(events, context_parts(events, "/w", p))
+        let fresh = news(events, context_parts(events, "/w", p, ""))
         assert std.text.join(fresh.map({ x => x.name.clone() }), "|") == "Instructions from /w/web/AGENTS.md|Rule ts"
         std.sys.Fs.remove("/w/.agents/rules/style.md")?
-        let gone = news(events, context_parts(events, "/w", p))
+        let gone = news(events, context_parts(events, "/w", p, ""))
         assert gone[gone.len() - 1].name == "Rule style" && gone[gone.len() - 1].text == ""
     }
 }

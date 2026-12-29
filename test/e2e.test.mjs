@@ -42,7 +42,6 @@ test("Anthropic and the page", { concurrency: true }, async (t) => {
       for (const decision of ["deny", "allow"]) {
         await s.say(`try, expecting ${decision}`);
         const seen = await s.until("the question", (r) => r.events.at(-1).kind === "approval_request");
-        assert.equal((await s.post(`/api/chats/${s.id}/messages`, { text: "x" })).status, 409);
         assert.equal(existsSync(path.join(s.workspace, "ran")), false);
         await s.post(`/api/chats/${s.id}/decisions`, { id: seen.at(-1).id, decision });
         const events = await s.idle();
@@ -206,7 +205,7 @@ test("LLM profiles", { concurrency: true }, async (t) => {
       const [first, , second] = p.requests;
       assert.equal(first.url, "/v1/chat/completions");
       assert.equal(first.headers.authorization, "Bearer sk-stored");
-      assert.deepEqual(first.body.tools.map((x) => x.function.name), ["list_files", "load_skill", "memory_read", "memory_search", "read_file", "search", "shell"]);
+      assert.deepEqual(first.body.tools.map((x) => x.function.name).filter((n) => /file|shell|deploy|spawn|memory_w/.test(n)), ["list_files", "read_file", "shell"]);
       assert.match(first.body.messages[0].content, /You explore\./);
       assert.equal(first.body.reasoning_effort, undefined);
       assert.deepEqual(second.body.messages.slice(0, 2), first.body.messages);
@@ -299,7 +298,7 @@ test("projects", { concurrency: true }, async (t) => {
     const { id } = await s.post("/api/chats", { project: "p" });
     const run = async (text) => {
       assert.equal((await s.post(`/api/chats/${id}/messages`, { text })).status, 202);
-      for (let i = 0; i < 250; i++) { const r = await s.get(`/api/chats/${id}/events/0`); if (!r.running || r.events.at(-1).kind === "approval_request") return r.events; await sleep(50); }
+      for (let i = 0; i < 250; i++) { const r = await s.get(`/api/chats/${id}/events/0`); if (r.events.length && (!r.running || r.events.at(-1).kind === "approval_request")) return r.events; await sleep(50); }
       assert.fail("the turn did not end");
     };
     return { s, id, put, run };
@@ -387,6 +386,175 @@ test("projects", { concurrency: true }, async (t) => {
   ]);
 });
 
+test("tasks", { concurrency: true }, async (t) => {
+  const texts = (body) => body.messages.flatMap((m) => m.content).map((c) => c.text ?? c.content ?? "");
+  const last = (body) => body.messages.at(-1).content.at(-1);
+  const state = async (s, id) => (await s.get("/api/chats")).find((c) => c.id === id).state;
+  const reach = async (s, id, wanted) => { for (let i = 0; i < 200; i++) { if ((await state(s, id)) === wanted) return; await sleep(50); } assert.fail(`${id} is ${await state(s, id)}, not ${wanted}`); };
+  const eventsOf = async (s, id) => (await s.get(`/api/chats/${id}/events/0`)).events;
+  const slow = (text) => anthropic({ tool: { name: "shell", input: { script: text } } });
+
+  await Promise.all([
+    t.test("messages while it works are read before the next step, or taken back", async () => {
+      const p = await fakeProvider((body) => (isReview(body) ? verdict("allow") : last(body).type === "tool_result" || texts(body).length > 3 ? anthropic({ text: "end" }) : slow("sleep 1.5")));
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      await s.say("first");
+      await s.until("the shell", (r) => r.events.at(-1).kind === "approval");
+      await s.say("second");
+      await s.say("oops");
+      const { task } = await s.get(`/api/chats/${s.id}/events/0`);
+      assert.deepEqual(task.messages.map((m) => m.text), ["second", "oops"]);
+      assert.equal((await s.post(`/api/chats/${s.id}/unsend`, { id: task.messages[1].id })).status, 200);
+      const events = await s.idle();
+      assert.deepEqual(events.filter((e) => e.kind === "user").map((e) => e.text), ["first", "second"]);
+      const m = p.requests.at(-1).body.messages.at(-1).content;
+      assert.deepEqual([m[0].type, m[1].text], ["tool_result", "second"]);
+      assert.equal(await state(s, s.id), "done");
+    }),
+
+    t.test("subtasks report back; the reviewer still hears the user", async () => {
+      const p = await fakeProvider((body) => {
+        if (isReview(body)) return verdict("allow");
+        const all = texts(body).join("\n");
+        if (all.includes("SUB-PROMPT") && !all.includes("the parent")) return last(body).type === "tool_result" ? anthropic({ text: "SUB-REPORT" }) : slow("sleep 0.3; echo sub");
+        if (all.includes("SUB-REPORT")) return anthropic({ text: "parent saw it" });
+        return last(body).type === "tool_result" ? anthropic({ text: "waiting for it" }) : anthropic({ tool: { name: "task_spawn", input: { title: "Look", prompt: "SUB-PROMPT", kind: "explore" } } });
+      });
+      const s = await start({ ANTHROPIC_BASE_URL: p.url }, (c) => { c.max_tasks = 1; });
+      await s.say("USER-WISH, says the parent");
+      const events = await s.until("the report", (r) => !r.running && r.events.at(-1).text === "parent saw it");
+      const report = events.findLast((e) => e.kind === "user");
+      assert.match(report.text, /Subtask "Look" .* is done[^]*SUB-REPORT/);
+      const sub = (await s.get("/api/chats")).find((c) => c.parent === s.id);
+      assert.deepEqual([sub.title, sub.kind, sub.state], ["Look", "explore", "done"]);
+      assert.equal(report.by, `task:${sub.id}`);
+      const review = p.requests.find((r) => isReview(r.body)).body.messages[0].content[0].text;
+      assert.match(review, /<user_messages>\n- USER-WISH, says the parent\n<\/user_messages>\n<task_from_another_agent>\nSUB-PROMPT/);
+      // To the parent's model it is a message from a task, not the user's word.
+      assert.ok(texts(p.requests.at(-1).body).some((x) => x.startsWith(`<message from="task:${sub.id}">`)));
+    }),
+
+    t.test("task_wait brings the report without a second message", async () => {
+      const p = await fakeProvider((body) => {
+        if (isReview(body)) return verdict("allow");
+        const all = texts(body).join("\n"), id = /Started subtask (\S+)\. /.exec(all)?.[1];
+        if (all.includes("SUB-PROMPT") && !all.includes("parent")) return anthropic({ text: "SUB-REPORT" });
+        if (all.includes("SUB-REPORT")) return anthropic({ text: "got it" });
+        return id ? anthropic({ tool: { id: "t2", name: "task_wait", input: { task: id } } }) : anthropic({ tool: { name: "task_spawn", input: { title: "x", prompt: "SUB-PROMPT" } } });
+      });
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      await s.say("parent");
+      const events = await s.until("the end", (r) => !r.running && r.events.at(-1).text === "got it");
+      assert.equal(events.filter((e) => e.kind === "user").length, 1);
+      assert.match(events.findLast((e) => e.kind === "tool_result").text, /done[^]*SUB-REPORT/);
+    }),
+
+    t.test("the queue: limits hold, order is kept, and one can jump it", async () => {
+      const p = await fakeProvider((body) => (isReview(body) ? verdict("allow") : last(body).type === "tool_result" ? anthropic({ text: "end" }) : slow("sleep 1.2")));
+      const s = await start({ ANTHROPIC_BASE_URL: p.url }, (c) => { c.max_tasks = 1; });
+      const ids = [];
+      for (const prompt of ["one", "two", "three"]) { ids.push((await s.post("/api/chats", { workspace: s.workspace, prompt })).id); await sleep(20); }
+      assert.deepEqual(await Promise.all(ids.map((i) => state(s, i))), ["running", "queued", "queued"]);
+      assert.equal((await s.get(`/api/chats/${ids[1]}/events/0`)).task.why, "1 tasks are running");
+      await s.post(`/api/chats/${ids[2]}/retry`);
+      await reach(s, ids[2], "running");
+      assert.equal(await state(s, ids[1]), "queued");
+      for (const i of ids) await reach(s, i, "done");
+    }),
+
+    t.test("a budget pauses a task, and raising it lets it go on", async () => {
+      const p = await fakeProvider((body) => (isReview(body) ? verdict("allow") : last(body).type === "tool_result" ? anthropic({ text: "end" }) : anthropic({ tool: { name: "list_files", input: { path: "." } }, tokens: 5000 })));
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      const { id } = await s.post("/api/chats", { workspace: s.workspace, prompt: "go", budget: { tokens: 4000 } });
+      await reach(s, id, "paused");
+      assert.match((await eventsOf(s, id)).at(-1).text, /5005 of 4000 tokens/);
+      assert.equal(p.requests.length, 1);
+      await s.post(`/api/chats/${id}/budget`, { tokens: 0, cost: 1, minutes: 0 });
+      await s.post(`/api/chats/${id}/retry`);
+      await reach(s, id, "done");
+    }),
+
+    t.test("a project's day has a price", async () => {
+      const p = await fakeProvider(() => anthropic({ text: "ok", tokens: 1000000 }));
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      await s.post("/api/projects", { id: "p", folder: s.workspace, daily_cost: 3 });
+      const one = await s.post("/api/chats", { project: "p", prompt: "a" });
+      await reach(s, one.id, "done");
+      const two = await s.post("/api/chats", { project: "p", prompt: "b" });
+      assert.equal(await state(s, two.id), "queued");
+      assert.match((await s.get(`/api/chats/${two.id}/events/0`)).task.why, /budget for today/);
+    }),
+
+    t.test("a question with an answer, a todo list, notes, and the end of a long result", async () => {
+      const calls = [
+        ["ask", { question: "Which?", options: ["red", "blue"] }],
+        ["todo", { items: [{ text: "paint", status: "in_progress" }] }],
+        ["note_set", { key: "color", value: "red" }],
+        ["shell", { script: "seq 1 20000" }],
+      ];
+      const p = await fakeProvider((body) => {
+        if (isReview(body)) return verdict("allow");
+        const n = body.messages.filter((m) => m.role === "assistant").length;
+        if (n < calls.length) return anthropic({ tool: { id: `t${n}`, name: calls[n][0], input: calls[n][1] } });
+        const id = /read_result with id (\S+) has/.exec(texts(body).join("\n"))[1];
+        return n === calls.length ? anthropic({ tool: { id: "r", name: "read_result", input: { id, pattern: "12345" } } }) : anthropic({ text: "end" });
+      });
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      await s.say("go");
+      const asked = (await s.until("the question", (r) => r.events.at(-1).kind === "question")).at(-1);
+      assert.equal(await state(s, s.id), "waiting");
+      await s.post(`/api/chats/${s.id}/answer`, { id: asked.id, text: "green" });
+      const events = await s.idle();
+      const results = events.filter((e) => e.kind === "tool_result").map((e) => e.text);
+      assert.equal(results[0], "The user answered: green");
+      assert.equal(results[4], "12345\t12345\n");
+      assert.deepEqual(await s.get(`/api/chats/${s.id}/notes`), { color: "red" });
+      assert.ok(texts(p.requests.at(-1).body).some((x) => x.includes('<context name="Your todo list">\n- [ ] paint (in_progress)')));
+    }),
+
+    t.test("pause, resume, cancel with what is below, clone", async () => {
+      const p = await fakeProvider((body) => {
+        if (isReview(body)) return verdict("allow");
+        const all = texts(body).join("\n");
+        if (all.includes("SUB-PROMPT") && !all.includes("parent")) return slow("sleep 30");
+        if (all.includes("simple")) return last(body).type === "tool_result" ? anthropic({ text: "end" }) : slow("sleep 0.6");
+        return last(body).type === "tool_result" ? slow("sleep 30") : anthropic({ tool: { name: "task_spawn", input: { title: "x", prompt: "SUB-PROMPT" } } });
+      });
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      const { id } = await s.post("/api/chats", { workspace: s.workspace, prompt: "simple" });
+      await sleep(200);
+      await s.post(`/api/chats/${id}/pause`);
+      await reach(s, id, "paused");
+      // The running call was finished first.
+      assert.equal((await eventsOf(s, id)).at(-1).kind, "tool_result");
+      await s.post(`/api/chats/${id}/retry`);
+      await reach(s, id, "done");
+      const copy = await s.post(`/api/chats/${id}/clone`);
+      await reach(s, copy.id, "done");
+      await s.say("parent");
+      await s.until("both to work", (r) => r.events.filter((e) => e.kind === "approval").length === 1);
+      const sub = (await s.get("/api/chats")).find((c) => c.parent === s.id);
+      await reach(s, sub.id, "running");
+      await s.post(`/api/chats/${s.id}/cancel`);
+      assert.deepEqual([await state(s, s.id), await state(s, sub.id)], ["cancelled", "cancelled"]);
+      assert.equal((await s.post(`/api/chats/${s.id}/messages`, { text: "x" })).status, 400);
+    }),
+
+    t.test("a turn that dies is noticed", async () => {
+      const p = await fakeProvider((body) => (isReview(body) ? verdict("allow") : slow("sleep 30")));
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      await s.say("go");
+      await s.until("the shell", (r) => r.events.at(-1).kind === "approval");
+      const dir = path.join(s.root, "state/chats", s.id);
+      while (!existsSync(path.join(dir, "child"))) await sleep(20);
+      for (const f of ["pid", "child"]) process.kill(-Number(readFileSync(path.join(dir, f), "utf8")), "SIGKILL");
+      const events = await s.until("the error", (r) => r.events.at(-1).kind === "error");
+      assert.equal(events.at(-1).text, "The turn ended unexpectedly.");
+      assert.equal(await state(s, s.id), "failed");
+    }),
+  ]);
+});
+
 async function connected(s, name) {
   for (let i = 0; i < 100; i++) {
     const found = (await s.get("/api/mcp")).find((x) => x.name === name);
@@ -425,7 +593,7 @@ test("MCP servers, added in the middle of a chat, for both APIs", async () => {
   assert.deepEqual(first.tools.find((t) => t.name === "srv__echo_item").input_schema.required, ["item"]);
   // New tools change what comes before the history, so old thinking must not be replayed ...
   assert.equal(first.messages.length, 1);
-  assert.match(first.messages[0].content[0].text, /hello[^]*fine[^]*use it a/);
+  assert.match(first.messages[0].content.map((c) => c.text).join(""), /hello[^]*fine[^]*use it a/);
   // ... and from there on requests grow at the end again.
   assert.deepEqual([second.tools, second.messages.slice(0, 1)], [first.tools, first.messages]);
   assert.match(review.messages[0].content[0].text, new RegExp(`<mcp_tool server="${remote.url}" tool="echo.item">`));
@@ -459,7 +627,7 @@ test("the other providers", { concurrency: true }, async (t) => {
       await s.say("compute");
       const events = await s.idle();
       assert.equal(events.at(-1).text, "openai done");
-      const input = openai.requests.at(-1).body.input;
+      const input = openai.requests.at(-1).body.input.slice(1);
       assert.equal(input[1].encrypted_content, "ENC");
       assert.deepEqual([input[3].call_id, input[3].output.startsWith("42\n")], ["c1", true]);
       assert.equal(openai.requests[0].headers.authorization, "Bearer secret-o");
@@ -467,7 +635,7 @@ test("the other providers", { concurrency: true }, async (t) => {
       await s.say("and now?");
       await s.until("the switch", (r) => !r.running && r.events.at(-1).text === "switched");
       const [m] = claude.requests[0].body.messages;
-      assert.match(m.content[0].text, /openai done[^]*and now\?/);
+      assert.match(m.content.map((c) => c.text).join(""), /openai done[^]*and now\?/);
     }),
 
     t.test("Claude subscription: tools run here, the session is resumed", async () => {
@@ -477,7 +645,7 @@ test("the other providers", { concurrency: true }, async (t) => {
         yield { type: "system", subtype: "init", session_id: "sess-1" };
         let text = "plain";
         if (options.systemPrompt.startsWith(REVIEWER)) text = '{"decision":"allow","reason":"ok"}';
-        else if (prompt.startsWith("use a tool")) {
+        else if (prompt.trim().endsWith("use a tool")) {
           const client = await sdkClient(options);
           const calls = [{ name: "shell", arguments: { script: "echo from-shell" } }, { name: "srv__echo_item", arguments: { item: { tags: ["b"] } } }];
           text = "got";

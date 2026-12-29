@@ -16,17 +16,18 @@
     <span class="note" id="cost" title="What this chat has cost, by the profiles' prices"></span>
     <span class="note" id="context"></span>
     <select id="profile" aria-label="Model profile" hidden></select>
+    <span id="task-actions" style="display:contents"></span>
     <button id="compact" disabled>Compact</button>
     <button id="projects">Projects</button>
     <button id="mcp">MCP servers</button>
     <button id="settings">Settings</button>
   </header>
   <div id="log" role="log" aria-live="polite" tabindex="0" aria-label="Conversation"></div>
+  <div id="pinned" aria-live="polite"></div>
   <form id="send">
     <div>
       <textarea id="text" aria-label="Message" placeholder="What should be done?" disabled></textarea>
       <button id="go" class="main" disabled>Send</button>
-      <button id="stop" type="button" hidden>Stop</button>
     </div>
   </form>
 </main>
@@ -38,6 +39,11 @@
     </label>
     <label>Kind of work <select name="kind"></select></label>
     <label>Model profile <select name="profile"></select></label>
+    <details><summary>Budget</summary>
+      <label>Tokens, read and written <input name="tokens" type="number" min="0" placeholder="The project's, or no limit"></label>
+      <label>Cost in $ <input name="cost" type="number" min="0" step="any" placeholder="The project's, or no limit"></label>
+      <label>Minutes <input name="minutes" type="number" min="0" placeholder="The project's, or no limit"></label>
+    </details>
     <p class="bad" role="alert"></p>
     <div class="row"><button value="cancel" formnovalidate>Cancel</button><button class="main" value="ok">Create</button></div>
   </form>

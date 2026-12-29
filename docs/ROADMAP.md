@@ -12,15 +12,17 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 
 ## 2. Projects and tasks
 
-- [x] Projects: folder, default profile, environment, dev shell; `AGENTS.md` and rules
-- [ ] Tasks instead of chats: states, reports, queue and limits, subtasks, messages while running, pause, retry, clone
-- [ ] Budgets: tokens, cost, minutes per task; cost per day and project
+- [x] Projects: folder, default profile, budget, environment, dev shell; `AGENTS.md` and rules
+- [x] Tasks instead of chats: states, reports, queue and limits, subtasks, messages while running, pause, retry, clone
+- [x] Budgets: tokens, cost, minutes per task; cost per day and project
 - [x] Policy: allow, ask or deny by tool, command and target, in front of the approver
-- [ ] Asking the user; todo lists
+- [x] Asking the user; todo lists; working memory
 - [ ] Jobs in the background and terminals, owned by a process that outlives restarts
 - [ ] Worktrees: per task and persistent; merge by review, approval or automatically
 - [x] Memory, global and per project; skills
-- [ ] Task checkpoints in the memory; search through old tasks and long results; pleico's own documentation as skills
+- [x] Task checkpoints in the memory; search through old tasks and long results
+- [ ] pleico's own documentation as skills; reading its own source
+- [ ] MCP servers of a single project; checks for loops and duplicate calls
 
 ## 3. Automation
 
@@ -31,6 +33,6 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 ## 4. Remote use
 
 - [ ] Password login and sessions; API tokens
-- [ ] pleico's own MCP API and a Chat Completions endpoint
+- [ ] pleico's own MCP API
 - [ ] Secrets per project, masked in what models see
 - [ ] Command line for all of it

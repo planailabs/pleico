@@ -140,10 +140,14 @@ function rename(c, list, from, to) {
   }
 }
 
+// A key may lead into an object: budget.cost
+const at = (o, key) => key.split(".").reduce((x, k) => x?.[k], o);
+const put = (o, key, value) => { const path = key.split("."), last = path.pop(); path.reduce((x, k) => x[k], o)[last] = value; };
+
 let editing = null;
 const editDialog = dialog("edit-dialog", async (form) => {
-  const out = { ...editing.item };
-  for (const f of editing.fields) if (f.key !== "$key") out[f.key] = readField(f, form.elements[f.key]);
+  const out = structuredClone(editing.item);
+  for (const f of editing.fields) if (f.key !== "$key") put(out, f.key, readField(f, form.elements[f.key]));
   await editing.submit(out, form);
 });
 
@@ -151,7 +155,7 @@ const editDialog = dialog("edit-dialog", async (form) => {
 export function editItem(title, fields, item, submit, extra) {
   editing = { fields, item, submit };
   $("edit-title").textContent = title;
-  $("edit-fields").replaceChildren(...fields.map((f) => field(f, f.key === "$key" ? "" : item[f.key])));
+  $("edit-fields").replaceChildren(...fields.map((f) => field(f, f.key === "$key" ? "" : at(item, f.key))));
   const alert = editDialog.querySelector("[role=alert]");
   alert.textContent = "";
   $("edit-extra").replaceChildren(...(extra ? [button(extra.label, async () => { try { await extra.run(); editDialog.close(); } catch (e) { alert.textContent = e.message; } })] : []));
@@ -199,7 +203,9 @@ function draw() {
   box.type = "checkbox"; box.name = "auto_approve"; box.checked = config.auto_approve;
   box.onchange = () => attempt(() => save((c) => { c.auto_approve = box.checked; }));
   auto.append(box, " Let a model approve safe calls and ask me about the rest");
-  grid.append(role("default_profile", "Default profile", names("profiles")), role("approver_profile", "Approver", same), role("compaction_profile", "Compaction", same), auto);
+  const limit = field({ key: "max_tasks", label: "Tasks at once", type: "number", hint: "0: no limit. Subtasks don't count" }, config.max_tasks);
+  limit.querySelector("input").onchange = (ev) => attempt(() => save((c) => { c.max_tasks = Number(ev.target.value); }));
+  grid.append(role("default_profile", "Default profile", names("profiles")), role("approver_profile", "Approver", same), role("compaction_profile", "Compaction", same), limit, auto);
   roles.append(el("h3", "", "Roles"), grid);
   $("settings-body").replaceChildren(roles, ...lists);
 }

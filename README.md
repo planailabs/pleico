@@ -22,6 +22,15 @@ A project is a folder with its own rules, memory, environment, dev shell and mod
 - **Skills** are found in `.agents/skills`, `.claude/skills` and `.codex/skills`, in the project and in your home folder.
 - **Memory** is markdown the agent keeps for later chats, one for everything and one per project. You can read and edit it under Knowledge.
 
+## Tasks
+
+Every chat is a task. You can write to it while it works, and it reads your message before its next step.
+
+- **Subtasks:** the agent can hand work to subtasks, which report back to it. The approver judges their calls by what *you* asked for.
+- **Queue:** limit how many tasks run at once, for everything or per project.
+- **Budgets:** tokens, dollars or minutes per task pause it when they are used up; a project can also have a price per day.
+- **Pause** lets running calls finish, **Stop** kills them, and **Cancel** ends the task and its subtasks for good.
+
 ## LLM profiles
 
 Under **Settings** you define providers (Anthropic, OpenAI, a Claude subscription, or anything that speaks Chat Completions: DeepSeek, OpenRouter, Ollama, vLLM and so on) and profiles on them: model, effort, context window, prices. Each chat has a profile, which you can change at any time in its header.

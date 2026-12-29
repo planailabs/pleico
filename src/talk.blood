@@ -1,0 +1,95 @@
+/// Tools by which a task talks to the user and to itself: questions, its todo list, its working
+/// memory, and the parts of long results that it was not shown.
+namespace pleico
+
+@derive(std.Json) struct Question { question: str, options: Vec<str> = [] }
+@derive(std.Json) struct TodoItem { text: str, status: str = "pending" }
+@derive(std.Json) struct TodoList { items: Vec<TodoItem> }
+
+/// Waits for a file that the server writes when the user has decided something. Meanwhile the task
+/// counts as waiting.
+pub fn wait_for_user(chat: str, id: str, what: str) -> str needs { World } fails { std.sys.IoError } {
+    let file = chat_file(chat, "decisions/$id")
+    std.sys.Fs.make_dir_all(chat_file(chat, "decisions"))?
+    std.sys.write_text(chat_file(chat, "waiting"), what)?
+    while !std.sys.Fs.exists(file)? { std.sys.Clock.sleep(std.time.millis(250)) }
+    forget(chat_file(chat, "waiting"))?
+    std.sys.Fs.read_text(file) ?? ""
+}
+
+/// Asks the user and waits for the answer, however long that takes.
+pub fn ask_user(chat: str, input: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let q = std.json.decode<Question>(input) catch { _ => fail Fault { message: "question is a string, options a list of strings" } }
+    if q.question.trim().is_empty() { fail Fault { message: "the question is empty" } }
+    let id = new_id("q")?
+    append_event(chat, Event { kind: "question", id: id.clone(), text: q.question.clone(), input: std.json.encode(q.options) })?
+    let answer = wait_for_user(chat, id, "a question")?
+    append_event(chat, Event { kind: "answer", id, text: answer.clone() })?
+    "The user answered: $answer"
+}
+
+pub fn set_todo(chat: str, input: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let list = std.json.decode<TodoList>(input) catch { _ => fail Fault { message: "items is a list of {text, status}" } }
+    for i in list.items { if !one_of(i.status, ["pending", "in_progress", "done", "cancelled"]) { fail Fault { message: "a status is pending, in_progress, done or cancelled" } } }
+    append_event(chat, Event { kind: "todo", input: std.json.encode(list.items) })?
+    "kept"
+}
+
+/// The current todo list as text; empty if there is none or all of it is over.
+pub fn todo_text(events: Vec<Event>) -> str {
+    let last = ""
+    for e in events { if e.kind == "todo" { last = e.input.clone() } }
+    if last.is_empty() { return "" }
+    let items = std.json.decode<Vec<TodoItem>>(last) catch { _ => return "" }
+    if items.find_index({ i => i.status == "pending" || i.status == "in_progress" }).is_none() { return "" }
+    let out = ""
+    for i in items { out.push("- [${if i.status == "done" { "x" } else { " " }}] ${i.text}${if one_of(i.status, ["pending", "done"]) { "" } else { " (${i.status})" }}\n") }
+    out
+}
+
+// --- Working memory: named values that survive a compaction ---
+
+fn read_notes(chat: str) -> Map<str, str> needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let text = std.sys.Fs.read_text(chat_file(chat, "notes.json")) catch { _ => return Map.new() }
+    std.json.decode<Map<str, str>>(text) catch { _ => fail Fault { message: "notes.json of this task is damaged" } }
+}
+
+pub fn notes_text(chat: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } { std.json.encode(read_notes(chat)?) }
+
+/// An empty value removes the note.
+pub fn set_note(chat: str, key: str, value: str) needs { std.sys.Fs, std.sys.Env } fails { Fault, std.sys.IoError } {
+    let all = read_notes(chat)?
+    if value.is_empty() { let _ = all.remove(key) } else { all.insert(key.clone(), value.clone()) }
+    write_atomic(chat_file(chat, "notes.json"), std.json.encode(all))?
+}
+
+// --- Long results ---
+
+/// Shortens a result for the model and keeps all of it for `read_result`.
+pub fn keep_result(chat: str, text: str, max: u64) -> str needs { World } fails { std.sys.IoError } {
+    if text.len() <= max { return text.clone() }
+    let id = new_id("r") catch { _ => return clip(text, max) }
+    std.sys.Fs.make_dir_all(chat_file(chat, "results"))?
+    std.sys.write_text(chat_file(chat, "results/$id"), text)?
+    "${clip(text, max)}\n[This was cut. read_result with id $id has all of it.]"
+}
+
+pub fn read_result(chat: str, id: str, pattern: str, from: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
+    if !is_id(id) || !std.sys.Fs.exists(chat_file(chat, "results/$id"))? { fail Fault { message: "there is no kept result $id" } }
+    let lines = std.text.from_utf8_lossy(std.sys.Fs.read(chat_file(chat, "results/$id"))?).split("\n")
+    let out = ""
+    let wanted = std.text.lower(pattern)
+    for i in std.num.max(from, 1) - 1..lines.len() {
+        if !wanted.is_empty() && !std.text.lower(lines[i]).contains(wanted) { continue }
+        out.push("${i + 1}\t${clip(lines[i], 2000)}\n")
+        if out.len() > 25000 { return "$out(more from line ${i + 2})" }
+    }
+    if out.is_empty() { "Nothing there." } else { out }
+}
+
+test "the todo list is shown until everything on it is over" {
+    let events: Vec<Event> = [Event { kind: "todo", input: r#"[{"text":"a","status":"done"},{"text":"b","status":"in_progress"}]"# }]
+    assert todo_text(events) == "- [x] a\n- [ ] b (in_progress)\n"
+    events.push(Event { kind: "todo", input: r#"[{"text":"a","status":"done"}]"# })
+    assert todo_text(events) == ""
+}

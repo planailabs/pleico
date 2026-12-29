@@ -57,6 +57,8 @@ pub struct Config {
     approver_profile: str = "",
     compaction_profile: str = "",
     auto_approve: bool = true,
+    /// How many tasks may run at once, subtasks aside. 0: no limit.
+    max_tasks: u64 = 0,
 }
 
 /// The settings file from before there were profiles.
@@ -72,8 +74,8 @@ struct OldSettings {
 }
 
 fn default_config(old: OldSettings) -> Config {
-    let look: Vec<str> = ["read_file", "list_files", "search", "shell", "load_skill", "memory_read", "memory_search"]
-    let research: Vec<str> = ["read_file", "list_files", "search", "*__*", "load_skill", "memory_read", "memory_search"]
+    let look: Vec<str> = ["read_file", "list_files", "search", "shell", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_title"]
+    let research: Vec<str> = ["read_file", "list_files", "search", "*__*", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_title"]
     Config {
         providers: [
             Provider { name: "anthropic", kind: "anthropic" },

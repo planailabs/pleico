@@ -24,7 +24,7 @@ pub fn clip(s: str, max: u64) -> str {
 
 pub fn render_event(e: Event) -> str {
     match e.kind {
-        "user" => "USER:\n${e.text}\n\n",
+        "user" => if e.by.is_empty() { "USER:\n${e.text}\n\n" } else { "${message_text(e.text, e.by)}\n\n" },
         "assistant" => {
             let out = if e.text.is_empty() { "" } else { "ASSISTANT:\n${e.text}\n\n" }
             for c in e.calls { out.push("TOOL CALL ${c.name}: ${clip(c.input, 4000)}\n\n") }
@@ -183,7 +183,7 @@ pub fn as_messages(ctx: Context) -> Context {
         }
         if user is .Some(u) { out.push(u.clone()) }
         user = .None
-        if e.kind == "user" { user = .Some(e.clone()) } else { out.push(e.clone()) }
+        if e.kind == "user" { user = .Some(Event { kind: "user", text: message_text(e.text, e.by) }) } else { out.push(e.clone()) }
     }
     if user is .Some(u) { out.push(u.clone()) }
     Context { prefix: ctx.prefix.clone(), items: out }

@@ -18,6 +18,8 @@ pub struct Ask {
     config: Config,
     profile: Profile,
     project: Project = Project { id: "" },
+    /// The task it is about; empty for one-shot questions.
+    chat: str = "",
     system: str,
     /// Text for one extra user message at the end; not part of the log.
     extra: str = "",

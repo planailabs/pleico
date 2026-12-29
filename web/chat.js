@@ -1,9 +1,9 @@
 // Chats: the list, the conversation, and sending.
 import { $, api, button, dialog, el, fill } from "./core.js";
-import { config, loadConfig } from "./settings.js";
+import { config, editItem, loadConfig } from "./settings.js";
 import { projects } from "./projects.js";
 
-let chats = [], chat = null, next = 0, running = false, live = null, generation = 0, last = "", quiet = 0, cost = 0;
+let chats = [], chat = null, next = 0, running = false, live = null, generation = 0, cost = 0, task = {}, todo = [], used = 0;
 const open = new Map(); // approval id -> its box
 
 function pretty(input) {
@@ -25,7 +25,23 @@ function firstLine(input) {
 
 function render(e) {
   switch (e.kind) {
-    case "user": return el("div", "user", e.text);
+    case "user": return e.by ? fold(`Message from ${sender(e.by)}`, e.text) : el("div", "user", e.text);
+    case "question": {
+      const box = el("div", "ask"), form = el("form", "row-inline"), input = el("input");
+      box.append(el("p", "", e.text));
+      const answer = (text) => attempt(() => api(`/chats/${chat}/answer`, { id: e.id, text }));
+      input.setAttribute("aria-label", "Your answer"); input.placeholder = "Your answer";
+      form.append(...JSON.parse(e.input || "[]").map((o) => button(o, () => answer(o))), input, el("button", "main", "Answer"));
+      form.onsubmit = (ev) => { ev.preventDefault(); if (input.value.trim()) answer(input.value); };
+      box.append(form);
+      open.set(e.id, box);
+      return box;
+    }
+    case "answer": {
+      open.get(e.id)?.querySelector("form")?.remove();
+      open.delete(e.id);
+      return el("div", "note", `You answered: ${e.text}`);
+    }
     case "assistant": {
       const box = el("div");
       if (e.text) box.append(el("div", "assistant", e.text));
@@ -76,7 +92,8 @@ async function poll(mine) {
       live?.remove(); live = null;
       for (const e of r.events) {
         const node = render(e);
-        last = e.kind;
+        if (e.kind === "todo") todo = JSON.parse(e.input);
+        if (e.kind === "assistant") used += e.tokens ?? 0;
         cost += e.cost ?? 0;
         if (node) log.append(node);
         if (e.kind === "assistant" && e.tokens) $("context").textContent = `${Math.round(e.tokens / 1000)}k of ${Math.round(windowOf() / 1000)}k tokens`;
@@ -85,16 +102,16 @@ async function poll(mine) {
       next = r.next;
       if (cost) $("cost").textContent = `$${cost < 1 ? cost.toFixed(4) : cost.toFixed(2)}`;
       if (r.events.some((e) => e.kind === "profile")) loadChats();
-      // A turn that crashed can't say so itself: its log just stops in the middle.
-      quiet = !r.running && !r.events.length && ["user", "tool_result", "approval", "approval_request"].includes(last) ? quiet + 1 : 0;
-      if (quiet === 3) log.append(render({ kind: "error", text: "The turn ended unexpectedly." }));
+      task = r.task;
+      drawTask();
       if (r.live) { live = el("div", "assistant", r.live); live.setAttribute("aria-live", "off"); log.append(live); }
       else if (r.running && !open.size) { live = el("div", "note", "Working…"); log.append(live); }
-      if (!r.running) for (const box of open.values()) box.querySelectorAll("button").forEach((b) => b.remove());
+      if (!r.running) for (const box of open.values()) box.querySelectorAll("button, form").forEach((b) => b.remove());
       if (atEnd && (r.events.length || live)) log.scrollTop = log.scrollHeight;
-      if (r.running !== running) { running = r.running; loadChats(); }
-      $("go").disabled = $("text").disabled = $("compact").disabled = false;
-      $("go").hidden = running; $("compact").disabled = running; $("stop").hidden = !running;
+      running = r.running;
+      if (Date.now() - listed > (running ? 3000 : 6000) || task.state !== current()?.state) { listed = Date.now(); await loadChats(); }
+      $("go").disabled = $("text").disabled = task.state === "cancelled";
+      $("compact").disabled = running || task.state === "cancelled";
       document.title = "pleico";
     } catch { document.title = "pleico (reconnecting)"; } // The server restarts during a deploy.
     await new Promise((r) => setTimeout(r, running ? 300 : 1200));
@@ -102,7 +119,7 @@ async function poll(mine) {
 }
 
 function select(id) {
-  chat = id; next = 0; running = false; live = null; last = ""; quiet = 0; cost = 0; open.clear();
+  chat = id; next = 0; running = false; live = null; cost = 0; todo = []; used = 0; task = {}; drawTask(); open.clear();
   $("log").replaceChildren(); $("context").textContent = $("cost").textContent = "";
   location.hash = id;
   drawChats();
@@ -119,15 +136,72 @@ function drawChats() {
   $("profile").hidden = !c;
   if (c && document.activeElement !== $("profile")) fill($("profile"), config.profiles.map((p) => p.name), profileOf(c));
   const draw = (c) => {
-    const b = el("button", "chat", (c.running ? "● " : "") + c.title);
+    const b = el("button", c.parent ? "chat sub" : "chat", c.title);
+    if (WORDS[c.state]) b.prepend(el("span", "state", { running: "● ", waiting: "? ", failed: "! " }[c.state] ?? "‖ "));
+    if (WORDS[c.state]) b.append(el("span", "note", ` ${WORDS[c.state]}`));
     b.title = c.workspace;
     b.setAttribute("aria-current", c.id === chat);
     b.onclick = () => select(c.id);
     return b;
   };
+  // Subtasks right under their parent.
+  const nested = (list) => {
+    const ids = new Set(list.map((c) => c.id)), below = (id) => list.filter((c) => c.parent === id).reverse().flatMap((c) => [c, ...below(c.id)]);
+    return list.filter((c) => !ids.has(c.parent)).flatMap((c) => [c, ...below(c.id)]).map(draw);
+  };
   const known = projects.filter((p) => chats.some((c) => c.project === p.id));
   const loose = chats.filter((c) => !known.some((p) => p.id === c.project));
-  $("chats").replaceChildren(...known.flatMap((p) => [el("h2", "", p.name), ...chats.filter((c) => c.project === p.id).map(draw)]), ...(known.length && loose.length ? [el("h2", "", "Other folders")] : []), ...loose.map(draw));
+  $("chats").replaceChildren(...known.flatMap((p) => [el("h2", "", p.name), ...nested(chats.filter((c) => c.project === p.id))]), ...(known.length && loose.length ? [el("h2", "", "Other folders")] : []), ...nested(loose));
+}
+
+const sender = (by) => (by.startsWith("task:") ? `task ${chats.find((c) => c.id === by.slice(5))?.title ?? by.slice(5)}` : by);
+const WORDS = { new: "", done: "", running: "working", waiting: "waiting for you", queued: "in the queue", paused: "paused", stopped: "stopped", failed: "failed", cancelled: "cancelled" };
+
+/** The part of the page about the task as a whole: its buttons, todo list and unread messages. */
+let drawn = "", listed = 0;
+function drawTask() {
+  const now = JSON.stringify([chat, task, todo, cost, used]);
+  if (now === drawn) return;
+  drawn = now;
+  const act = (label, path, body = {}) => button(label, () => attempt(async () => { const r = await api(`/chats/${chat}/${path}`, body); await loadChats(); if (r.id) select(r.id); }));
+  const busy = ["running", "waiting"].includes(task.state), actions = [];
+  if (busy) actions.push(act("Stop", "stop"), act("Pause", "pause"));
+  if (task.state === "queued") actions.push(act("Start now", "retry"));
+  if (["paused", "stopped", "failed"].includes(task.state)) actions.push(act("Resume", "retry"));
+  if (task.state && task.state !== "cancelled" && task.state !== "new") actions.push(act("Cancel", "cancel"));
+  if (["done", "failed", "cancelled", "paused", "stopped"].includes(task.state)) actions.push(act("Clone", "clone"));
+  if (task.state) actions.push(button("Budget", editBudget), button("Rename", rename));
+  $("task-actions").replaceChildren(...actions);
+  const pinned = [];
+  if (task.parent) { const c = chats.find((x) => x.id === task.parent); pinned.push(button(`Subtask of ${c?.title ?? task.parent}`, () => select(task.parent))); }
+  if (WORDS[task.state] && !busy) pinned.push(el("div", "note", `This task is ${WORDS[task.state]}${task.why ? `: ${task.why}` : ""}.`));
+  const b = task.budget;
+  if (b && (b.tokens || b.cost || b.minutes)) pinned.push(el("div", "note", "Budget: " + [b.tokens && `${used} of ${b.tokens} tokens`, b.cost && `$${cost.toFixed(2)} of $${b.cost}`, b.minutes && `${task.started ? Math.floor((Date.now() - task.started) / 60000) : 0} of ${b.minutes} minutes`].filter(Boolean).join(", ")));
+  if (todo.some((t) => t.status === "pending" || t.status === "in_progress")) {
+    const list = el("ul", "todo");
+    list.setAttribute("aria-label", "Todo list");
+    list.append(...todo.map((t) => el("li", t.status, `${{ done: "✓", in_progress: "▸", cancelled: "–", pending: "○" }[t.status]} ${t.text}`)));
+    pinned.push(list);
+  }
+  for (const m of task.messages ?? []) {
+    const box = el("div", "from", `${m.from ? `From ${sender(m.from)}` : "Not read yet"}: ${m.text}`);
+    if (!m.from) box.append(" ", act("Take back", "unsend", { id: m.id }));
+    pinned.push(box);
+  }
+  $("pinned").replaceChildren(...pinned);
+}
+
+function editBudget() {
+  const b = task.budget;
+  editItem("Budget of this task", [
+    { key: "tokens", label: "Tokens, read and written", type: "number", hint: "0: no limit" },
+    { key: "cost", label: "Cost in $", type: "price", hint: "0: no limit" },
+    { key: "minutes", label: "Minutes since it started", type: "number", hint: "0: no limit" },
+  ], b, async (out) => { await api(`/chats/${chat}/budget`, out); if (task.state === "paused") await api(`/chats/${chat}/retry`, {}); });
+}
+
+function rename() {
+  editItem("Rename", [{ key: "text", label: "Title", required: true }], { text: task.title }, async (out) => { await api(`/chats/${chat}/title`, out); await loadChats(); });
 }
 
 async function loadChats() { chats = await api("/chats"); drawChats(); }
@@ -135,7 +209,7 @@ async function loadChats() { chats = await api("/chats"); drawChats(); }
 export function redraw() { drawChats(); }
 
 const newDialog = dialog("new-dialog", async (form) => {
-  const { id } = await api("/chats", { workspace: form.workspace.value, profile: form.profile.value, kind: form.kind.value, project: form.project.value });
+  const { id } = await api("/chats", { workspace: form.workspace.value, profile: form.profile.value, kind: form.kind.value, project: form.project.value, budget: { tokens: Number(form.tokens.value), cost: Number(form.cost.value), minutes: Number(form.minutes.value) } });
   form.reset();
   await loadChats();
   select(id);
@@ -158,11 +232,10 @@ $("new").onclick = () => {
 $("profile").onchange = () => attempt(async () => { await api(`/chats/${chat}/profile`, { profile: $("profile").value }); await loadChats(); });
 
 $("compact").onclick = () => attempt(() => api(`/chats/${chat}/compact`, {}));
-$("stop").onclick = () => attempt(() => api(`/chats/${chat}/stop`, {}));
 $("send").onsubmit = async (ev) => {
   ev.preventDefault();
   const text = $("text").value;
-  if (!text.trim() || running || $("go").disabled) return;
+  if (!text.trim() || $("go").disabled) return;
   $("go").disabled = true;
   if (await attempt(() => api(`/chats/${chat}/messages`, { text }))) { $("text").value = ""; $("log").scrollTop = $("log").scrollHeight; loadChats(); }
   $("go").disabled = false;

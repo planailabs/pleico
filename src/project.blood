@@ -23,6 +23,11 @@ pub struct Project {
     devshell_attr: str = "",
     /// central (in the state folder) or repo (in `.pleico/memory`, to be committed)
     memory: str = "central",
+    /// For each task that doesn't bring its own.
+    budget: Budget = Budget {},
+    /// In dollars. Once a day has cost this much, no more turns start. 0: no limit.
+    daily_cost: f64 = 0.0,
+    max_tasks: u64 = 0,
 }
 
 fn projects_file() -> str needs { std.sys.Env } { std.path.join(data_dir(), "projects.json") }
@@ -50,6 +55,7 @@ pub fn Project.validate(p: Project, c: Config) fails { Fault } {
         if !(is_id(p.devshell_attr[i..i + 1]) || (b >= 'A' && b <= 'Z') || b == '_' || b == '.') { fail Fault { message: "the dev shell's name has characters it can't have" } }
     }
     for v in p.env { if v.name.is_empty() || v.name.contains("=") { fail Fault { message: "a variable needs a name without =" } } }
+    if p.daily_cost < 0.0 || p.budget.cost < 0.0 { fail Fault { message: "a budget can't be negative" } }
     for r in p.rules { r.validate()? }
 }
 
@@ -78,8 +84,19 @@ pub fn remove_project(id: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys
     write_atomic(projects_file(), std.json.encode(all))?
 }
 
+/// A task's own temporary folder, made when it is missing.
+pub fn scratch_dir(chat: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let top = std.path.join(env_or("TMPDIR", "/tmp"), "pleico-scratch")
+    let dir = std.path.join(top, chat)
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        std.sys.Fs.make_dir_all(top) ?? ()
+        std.sys.Fs.create_dir_mode(dir, 0o700) ?? ()
+    }
+    dir
+}
+
 /// A bash command in a project's surroundings: its variables, and its dev shell if it has one.
-pub fn project_shell(p: Project, dir: str, script: str, devshell: bool) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+pub fn project_shell(p: Project, scratch: str, dir: str, script: str, devshell: bool) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
     let has_flake = std.sys.Fs.exists(std.path.join(p.folder, "flake.nix")) ?? false
     let inside = devshell && !p.id.is_empty() && (p.devshell == "on" || (p.devshell == "auto" && has_flake))
     let flake = if p.devshell_attr.is_empty() { p.folder.clone() } else { "${p.folder}#${p.devshell_attr}" }
@@ -93,6 +110,7 @@ pub fn project_shell(p: Project, dir: str, script: str, devshell: bool) -> std.s
         env.retain({ e => !e.starts_with("${v.name}=") })
         env.push("${v.name}=${v.value}")
     }
+    if !scratch.is_empty() { for v in ["TMPDIR", "TMP", "TEMP", "PLEICO_SCRATCH"] { env.push("$v=$scratch") } }
     // Nothing may wait for somebody at a terminal.
     for quiet in ["PAGER=cat", "GIT_PAGER=cat", "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0"] { env.push(quiet.clone()) }
     cmd.env = .Some(env)

@@ -212,6 +212,43 @@ test("the page", { concurrency: true, skip }, async (t) => {
       page.close();
     }),
 
+    t.test("a question, a todo list, a message taken back, a budget, and a subtask in the list", async () => {
+      const p = await fakeProvider((body) => {
+        if (isReview(body)) return verdict("allow");
+        const all = JSON.stringify(body.messages), n = body.messages.filter((m) => m.role === "assistant").length;
+        if (all.includes("SUB-PROMPT") && !all.includes("the big one")) return anthropic({ text: "sub done" });
+        return [
+          anthropic({ tool: { id: "a", name: "todo", input: { items: [{ text: "Mix paint", status: "in_progress" }] } } }),
+          anthropic({ tool: { id: "b", name: "ask", input: { question: "Which color?", options: ["Red", "Blue"] } } }),
+          anthropic({ tool: { id: "c", name: "task_spawn", input: { title: "Helper", prompt: "SUB-PROMPT" } } }),
+        ][n] ?? anthropic({ text: "All painted." });
+      });
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      const page = await open(`${s.base}/#${s.id}`);
+      await page.type("#text", "the big one");
+      await page.enter();
+      await page.see("Which color?");
+      await page.see("▸ Mix paint");
+      await page.type("#text", "never mind");
+      await page.enter();
+      await page.see("Not read yet: never mind");
+      await page.click("Take back");
+      await page.until("it to go", `!document.getElementById("pinned").innerText.includes("never mind")`);
+      await page.click("Blue");
+      await page.see("You answered: Blue");
+      await page.see("All painted.");
+      await page.until("the subtask", `[...document.querySelectorAll("nav .sub")].some((b) => b.textContent.includes("Helper"))`);
+      await page.click("Budget");
+      await page.type("#edit-dialog [name=cost]", "5");
+      await page.click("Save");
+      await page.see("of $5");
+      await page.click("Rename");
+      await page.type("#edit-dialog [name=text]", "Painting");
+      await page.click("Save");
+      await page.until("the title", `document.querySelector("[aria-current=true]").textContent.includes("Painting")`);
+      page.close();
+    }),
+
     t.test("an error can be retried, and a chat compacted by hand", async () => {
       let broken = true;
       const p = await fakeProvider((body) => {

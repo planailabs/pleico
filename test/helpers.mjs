@@ -18,11 +18,16 @@ export const listen = (server) => new Promise((r) => server.listen(0, "127.0.0.1
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const REVIEWER = "You are the safety reviewer";
 
+/** Not from the range the system hands out by itself, or another test's server could take it first. */
 export async function freePort() {
-  const s = http.createServer();
-  const p = await listen(s);
-  await new Promise((r) => s.close(r));
-  return p;
+  for (;;) {
+    const port = 11000 + Math.floor(Math.random() * 9000);
+    const s = http.createServer();
+    const ok = await new Promise((r) => { s.once("error", () => r(false)); s.listen(port, "127.0.0.1", () => r(true)); });
+    if (!ok) continue;
+    await new Promise((r) => s.close(r));
+    return port;
+  }
 }
 
 /** A provider that answers each request with what `script(body, n)` returns. */
@@ -91,7 +96,14 @@ export async function start(env, change) {
     if (i > 100) assert.fail("the server did not start");
     await sleep(50);
   }
-  const get = async (p) => (await fetch(base + p)).json();
+  const get = async (p) => {
+    const r = await (await fetch(base + p)).json();
+    // Where a task works is told to every one of them; no test is about that.
+    if (r.task && r.events) r.events = r.events.filter((e) => e.name !== "Where you work");
+    // A message waits in the inbox for a moment; a turn that is about to start counts as running.
+    if (r.task) r.running ||= r.task.messages.length > 0 && r.task.state !== "paused";
+    return r;
+  };
   const post = async (p, body = {}) => {
     const r = await fetch(base + p, { method: "POST", headers: { "x-pleico": "1" }, body: JSON.stringify(body) });
     return { status: r.status, ...(await r.json()) };
@@ -108,7 +120,7 @@ export async function start(env, change) {
   const until = async (what, ok) => {
     for (let i = 0; i < 250; i++) {
       const r = await get(`/api/chats/${id}/events/0`);
-      if (ok(r)) return r.events;
+      if (r.events.length && ok(r)) return r.events;
       await sleep(60);
     }
     assert.fail(`timed out waiting for ${what}: ${JSON.stringify(await events(), null, 1)}`);

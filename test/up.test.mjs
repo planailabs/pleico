@@ -1,18 +1,18 @@
 // The supervisor: restarts a crashed server and goes back from a release that doesn't start.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import http from "node:http";
 import { spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, symlinkSync, readlinkSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { freePort } from "./helpers.mjs";
 
 const bin = path.resolve(process.env.PLEICO_BIN ?? assert.fail("set PLEICO_BIN to a built pleico"));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** Runs the bare binary's own Claude service, without the wrapper script around it. */
 async function service(share, probe) {
-  const port = await new Promise((r) => { const s = http.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
+  const port = await freePort();
   const child = spawn(bin, ["claude-service"], { env: { PATH: process.env.PATH, PLEICO_SHARE: share, PLEICO_CLAUDE_PORT: String(port), PLEICO_CLAUDE_TOKEN: "t" }, stdio: ["ignore", "ignore", "pipe"], detached: true });
   let err = "";
   child.stderr.on("data", (d) => (err += d));
@@ -45,7 +45,7 @@ test("crash, bad release, rollback, clean exit", async () => {
   release("good", `[ "$1" = claude-service ] && exec sleep 1000\necho $$ >> ${root}/starts\nexec ${bin} "$@"`);
   release("bad", "exit 1");
   point("current", "good");
-  const port = await new Promise((r) => { const s = http.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); }); });
+  const port = await freePort();
   const up = spawn(bin, ["up"], { env: { PATH: process.env.PATH, HOME: root, PLEICO_DATA: root, PLEICO_PORT: String(port), PLEICO_SHARE: path.resolve(import.meta.dirname, "..") }, stdio: "ignore" });
   const answers = async () => { try { return (await fetch(`http://127.0.0.1:${port}/healthz`, { signal: AbortSignal.timeout(1000), headers: { connection: "close" } })).ok; } catch { return false; } };
   const becomes = async (want, ms) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if ((await answers()) === want) return; assert.fail(`the server never became ${want ? "healthy" : "unreachable"}`); };

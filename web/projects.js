@@ -22,12 +22,17 @@ const fields = (isNew) => [
   { key: "devshell", label: "Nix dev shell", type: "select", options: [["auto", "If there is a flake.nix"], ["on", "Always"], ["off", "Never"]] },
   { key: "devshell_attr", label: "Name of the dev shell", hint: "Empty: the default one" },
   { key: "memory", label: "Memory", type: "select", options: [["central", "Kept by pleico"], ["repo", "In .pleico/memory, to commit"]] },
+  { key: "daily_cost", label: "Cost per day in $", type: "price", hint: "0: no limit. Once reached, no more turns start until midnight UTC" },
+  { key: "max_tasks", label: "Tasks at once", type: "number", hint: "0: no limit" },
+  { key: "budget.tokens", label: "Budget of a task: tokens", type: "number", hint: "0: no limit" },
+  { key: "budget.cost", label: "Budget of a task: $", type: "price", hint: "0: no limit" },
+  { key: "budget.minutes", label: "Budget of a task: minutes", type: "number", hint: "0: no limit" },
   { key: "env", label: "Environment, one NAME=value per line", type: "env", hint: "The agent can read these. They are not for secrets" },
   { key: "rules", label: "Rules: the first that fits decides", type: "rules", hint: "* stands for anything. A command line is only allowed when it is plain and every command in it is allowed; one fragment is enough to ask or deny" },
 ];
 
 async function edit(project) {
-  const item = project ?? { id: "", name: "", folder: "", profile: "", default_action: "auto", rules: await api("/starter-rules"), env: [], devshell: "auto", devshell_attr: "", memory: "central" };
+  const item = project ?? { id: "", name: "", folder: "", profile: "", default_action: "auto", rules: await api("/starter-rules"), env: [], devshell: "auto", devshell_attr: "", memory: "central", budget: { tokens: 0, cost: 0, minutes: 0 }, daily_cost: 0, max_tasks: 0 };
   editItem(project ? `Edit project ${project.name}` : "New project", fields(!project), item, async (out) => {
     if (!project && projects.some((p) => p.id === out.id)) throw new Error(`There already is a project called ${out.id}.`);
     await api("/projects", out);
