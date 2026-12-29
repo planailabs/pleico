@@ -194,8 +194,9 @@ export function following(load, draw, ms = 1000, clock = 5000) {
   async function update(body, project, forced) {
     const data = await load(project);
     const now = JSON.stringify([data, clock && Math.floor(Date.now() / clock)]);
-    // While it loaded, somebody may have begun something.
-    if (!forced && (now === shown || isAsking(body) || isBusy(body))) return;
+    // While it loaded, somebody may have begun something. A question stays also if an earlier action wanted
+    // this; what is new is drawn once it is over.
+    if (isAsking(body) || (!forced && (now === shown || isBusy(body)))) return;
     shown = now;
     redraw(body, draw(data, project));
   }

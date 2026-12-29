@@ -11,13 +11,13 @@ function watch(id) {
   stop();
   const box = el("div");
   $("job-screen").replaceChildren(box);
-  stop = (terminals ? showTerminal : showLog)(box, id, { attempt, title: (text) => { if ($("job-title")) $("job-title").textContent = text; }, ended: () => { if (!isAsking($("jobs-body"))) list(); } });
+  stop = (terminals ? showTerminal : showLog)(box, id, { attempt, title: (text) => { if ($("job-title")) $("job-title").textContent = text; }, ended: list });
 }
 
 /** `quiet`: it looks by itself, so what is said on the page stays, also if this fails. */
 async function list(quiet) {
   const look = () => api(`/chats/${chat}/jobs`), all = await (quiet === true ? look() : attempt(look));
-  if (!all || !$("jobs-body")) return;
+  if (!all || !$("jobs-body") || isAsking($("jobs-body"))) return;
   const jobs = all.filter((j) => j.terminal === terminals), now = JSON.stringify(jobs);
   // Drawn anew, it would take the focus away.
   if (now === drawn && $("jobs-body").childNodes.length) return;
@@ -52,7 +52,7 @@ const jobs = panel(async (body) => {
   await list();
   // Another machine says what it has only when somebody asks, and the answer is there the next time.
   const view = $("jobs-view-body");
-  if (tasks.find((t) => t.id === chat)?.machine && view) { setTimeout(() => { if (view.isConnected && !isAsking(view)) list(true).catch(() => {}); }, 400); keep(view, 3000, () => list(true)); }
+  if (tasks.find((t) => t.id === chat)?.machine && view) { setTimeout(() => { if (view.isConnected) list(true).catch(() => {}); }, 400); keep(view, 3000, () => list(true)); }
 });
 
 /** A task's commands and background jobs, or its terminals. */

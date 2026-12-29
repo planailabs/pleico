@@ -29,7 +29,7 @@ addPage("inbox", async (box) => {
   async function draw(quiet) {
     const [tasks] = await Promise.all([loadTasks(), lookAtInbox()]);
     const now = JSON.stringify([tasks, inbox, Math.floor(Date.now() / 60000)]);
-    if (now === drawn || (quiet && (isBusy(body) || isAsking(body)))) return;
+    if (now === drawn || isAsking(body) || (quiet && isBusy(body))) return;
     drawn = now;
     // What was unfolded stays so.
     const unfolded = new Set([...body.querySelectorAll("details[open]")].map((d) => d.dataset.id));

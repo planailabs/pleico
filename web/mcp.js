@@ -13,7 +13,7 @@ function serverStatus(s) {
 function drawServers(all) {
   const servers = only ? all.filter((s) => s.project === only) : all;
   // Redrawing would take the focus away, so only do it when something changed.
-  if (JSON.stringify(servers) === drawnServers) return;
+  if (JSON.stringify(servers) === drawnServers || isAsking($("servers"))) return;
   drawnServers = JSON.stringify(servers);
   redraw($("servers"), ...servers.map((s) => {
     const box = el("div", "server");
@@ -98,7 +98,7 @@ export const mcp = panel(async (body, project) => {
   edit(null);
   $("mcp-back").onclick = () => edit(null);
   $("mcp-for").hidden = !!only;
-  keep(body, 1000, async () => { const all = await api("/mcp"); if (!isBusy($("servers")) && !isAsking($("servers"))) drawServers(all); });
+  keep(body, 1000, async () => { const all = await api("/mcp"); if (!isBusy($("servers"))) drawServers(all); });
   drawServers(await api("/mcp"));
 });
 

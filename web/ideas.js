@@ -1,6 +1,6 @@
 // Ideas and components: what is being worked on right now, the pieces of work there are, and the ideas
 // behind them.
-import { addPage, api, button, el, fill, go, keep, link, section, sure } from "./core.js";
+import { addPage, api, button, el, fill, go, isAsking, keep, link, section, sure } from "./core.js";
 import { markdown } from "./markdown.js";
 import { loadMachines, placesOf } from "./machines.js";
 import { projects } from "./projects.js";
@@ -116,7 +116,7 @@ addPage("ideas", async (box) => {
   function draw(forced) {
     // The age of things moves on by itself.
     const as = JSON.stringify([data, show, words, Math.floor(Date.now() / 60000)]);
-    if (as === drawn && !forced) return;
+    if (!forced && (as === drawn || isAsking(box))) return;
     drawn = as;
     const focused = document.activeElement?.getAttribute("aria-label");
     const busy = data.components.flatMap((c) => c.runs.filter(going).map((r) => runRow(r, `on ${c.title}`)));

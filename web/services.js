@@ -88,7 +88,7 @@ const isWatched = (s) => watched?.project === s.project && watched.name === s.na
 
 /** One start of a service, with its output once it is unfolded. */
 function pastRun(r, about) {
-  const d = el("details"), { past, project, name } = watched;
+  const d = el("details", "past"), { past, project, name } = watched;
   d.dataset.id = r.id;
   d.open = r.id in past;
   d.append(el("summary", "", `Started ${when(r.started)}: ${r.ended ? r.how : "running"}`));
