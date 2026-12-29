@@ -40,7 +40,7 @@ test("the pages of automation", { concurrency: true, skip }, async (t) => {
       await page.js(`[...document.querySelectorAll("#page a")].find((a) => a.textContent === "last task").click()`);
       await page.see("Look at the open issues");
       await page.visit("project/site/cron");
-      await label(page, "Remove Morning round");
+      await page.sure("Remove Morning round");
       await page.until("it to go", `!document.querySelector('[aria-label="Remove Morning round"]')`);
       page.close();
     }),
@@ -77,7 +77,7 @@ test("the pages of automation", { concurrency: true, skip }, async (t) => {
       await page.see(`${s.base}/hook/site/ci`);
       const secret = (await s.post("/api/triggers/action", { project: "site", name: "ci", action: "secret" })).secret;
       await page.see(secret);
-      await page.click("New secret");
+      await page.sure("New secret");
       await page.until("another secret", `!document.body.innerText.includes("${secret}")`);
       // Between pleico and the repository, there and back.
       await label(page, "Move to the repository ci");

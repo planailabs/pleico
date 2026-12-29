@@ -159,6 +159,6 @@ async function openMemory(project, file) {
       { key: "about", label: "Its line in the index", hint: file ? "Empty: as it is" : "" },
       { key: "text", label: "Text", type: "textarea", rows: 14 },
     ], { file, about: "", text }, async (out) => { await api("/memory/write", { project, ...out }); await memory.refresh(); },
-    file && { label: "Remove", run: async () => { await api("/memory/remove", { project, file }); await memory.refresh(); } });
+    file && { label: "Remove", final: true, run: async () => { await api("/memory/remove", { project, file }); await memory.refresh(); } });
   });
 }

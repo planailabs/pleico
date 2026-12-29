@@ -1,5 +1,5 @@
 // Prompt templates, plugins, the designer, and pleico's own documentation.
-import { addPage, api, button, el, fill, go, link, panel, section, tabs } from "./core.js";
+import { addPage, api, button, el, fill, go, keep, link, panel, section, sure, tabs } from "./core.js";
 import { markdown } from "./markdown.js";
 import { config, editItem } from "./settings.js";
 import { projects } from "./projects.js";
@@ -23,7 +23,7 @@ export const templatePanel = panel(async (body, project = "") => {
   s.append(...templates.map((t) => {
     const r = row(t.name, t.description, [t.source, t.project && `only for ${t.project}`, t.fields.length && `fields: ${t.fields.map((f) => f.name).join(", ")}`].filter(Boolean).join(" · "), t.problem && el("div", "bad", `Can't be used: ${t.problem}`));
     if (!t.problem) r.append(named(button("Start", () => go(`quick/${t.project || project || "-"}/${encodeURIComponent(t.name)}`)), `Start template ${t.name}`));
-    if (t.id) r.append(named(button("Edit", () => editTemplate(t)), `Edit template ${t.name}`), named(button("Remove", () => templatePanel.attempt(async () => { await api("/templates/remove", { id: t.id }); await templatePanel.refresh(); })), `Remove template ${t.name}`));
+    if (t.id) r.append(named(button("Edit", () => editTemplate(t)), `Edit template ${t.name}`), sure(named(button("Remove"), `Remove template ${t.name}`), () => templatePanel.attempt(async () => { await api("/templates/remove", { id: t.id }); await templatePanel.refresh(); })));
     return r;
   }));
   if (!templates.length) s.append(el("p", "note", "None yet. Keep one here, or put markdown files into .agents/templates of a project or your home folder."));
@@ -215,7 +215,7 @@ function editTask(task, keep) {
 
 export const pluginPanel = panel(async (body) => {
   const plugins = await api("/plugins");
-  if (plugins.some((p) => p.busy)) setTimeout(() => { if (body.isConnected) pluginPanel.refresh(); }, 700);
+  
   const s = section("Plugins", ...(plugins.length ? [button("Update all", () => change("/plugins/update", { id: "" }))] : []), button("Add a plugin", () => editItem("Add a plugin", [
     { key: "url", label: "URL of the git repository", required: true, hint: "Every task gets its skills, rules and templates, so add only what you trust" },
     { key: "ref", label: "Branch or tag", hint: "Empty: the default branch" },
@@ -240,11 +240,12 @@ export const pluginPanel = panel(async (body) => {
     const at = p.commit && `${p.commit} ${p.subject} · ${new Date(p.date * 1000).toLocaleDateString()}`;
     const r = row(p.id, [p.url, p.ref].filter(Boolean).join(" · "), p.busy ? "Fetching…" : at, p.problem && el("div", "bad", p.problem), ...parts);
     const act = (label, path) => { const b = named(button(label, () => change(path, { id: p.id })), `${label} plugin ${p.id}`); b.disabled = p.busy; return b; };
-    r.append(act("Update", "/plugins/update"), act("Remove", "/plugins/remove"));
+    r.append(act("Update", "/plugins/update"), sure(act("Remove", ""), () => change("/plugins/remove", { id: p.id })));
     return r;
   }));
   if (!plugins.length) s.append(el("p", "note", "None yet. A plugin is a git repository whose skills, rules and templates every task gets."));
   body.replaceChildren(s);
+  if (plugins.some((p) => p.busy)) keep(s, 700, () => pluginPanel.refresh());
 });
 
 // --- Docs ---

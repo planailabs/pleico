@@ -20,6 +20,8 @@ details { border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; 
 summary { cursor: pointer; overflow-wrap: anywhere; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.45 ui-monospace, monospace; margin: 8px 0; max-height: 420px; overflow-y: auto; }
 textarea.code { font: 13px/1.45 ui-monospace, monospace; tab-size: 2; }
+/* Only for those who hear the page. */
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .hint { display: block; color: var(--dim); font-size: 13px; }
 
 /* The frame */

@@ -68,6 +68,6 @@ test("ideas and components on the page", { skip }, async () => {
   // Removing takes two clicks.
   await press("Remove: A switch");
   assert.equal((await s.get("/api/ideas")).components.length, 2);
-  await press("Remove: A switch");
+  await page.js(`document.querySelector("[data-sure]").click()`);
   await wait("it to be removed", async () => (await s.get("/api/ideas")).components.length === 1);
 });

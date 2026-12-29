@@ -1,5 +1,5 @@
 // Notifications and secrets. The MCP servers of single projects are in mcp.js.
-import { api, button, el, go, link, panel } from "./core.js";
+import { api, button, el, go, link, panel, sure } from "./core.js";
 import { editItem } from "./settings.js";
 import { projects } from "./projects.js";
 
@@ -56,7 +56,7 @@ export const news = panel(async (body) => {
       act("Test", c.name, change(() => api("/notifications/test", { id: c.id }))),
       act("Edit", c.name, () => edit(c)),
       act(c.enabled ? "Turn off" : "Turn on", c.name, change(() => api("/notifications/channel", { id: c.id, type: c.type, name: c.name, kinds: c.kinds, enabled: !c.enabled }))),
-      act("Remove", c.name, change(async () => { if (c === mine) await own.unsubscribe(); await api("/notifications/remove", { id: c.id }); })))), button("Add an apprise channel", () => edit(null))),
+      sure(act("Remove", c.name), change(async () => { if (c === mine) await own.unsubscribe(); await api("/notifications/remove", { id: c.id }); })))), button("Add an apprise channel", () => edit(null))),
     section("Address of this page, for links in messages", addressForm, el("p", "note", "As your devices reach it, such as https://pleico.example.org. Empty: messages through apprise have no link.")),
     section("Past notifications", ...(history.length ? history.map((n) => {
       const d = el("details");
@@ -97,7 +97,7 @@ export const vault = panel(async (body, project = "") => {
         show.textContent = value.hidden ? "Show" : "Hide";
       }));
       const r = row(s.name, `${ownerName(s.project)} · changed ${new Date(s.updated).toLocaleString()}`, show, act("Replace", name, () => edit(s)),
-        act("Remove", name, () => vault.attempt(async () => { await api("/secrets/remove", { project: s.project, name: s.name }); await vault.refresh(); })));
+        sure(act("Remove", name), () => vault.attempt(async () => { await api("/secrets/remove", { project: s.project, name: s.name }); await vault.refresh(); })));
       r.firstChild.append(value);
       return r;
     }),

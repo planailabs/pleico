@@ -280,7 +280,7 @@ export async function systemMap(box, project, first) {
       { key: "label", label: "Label", hint: "A few words, such as what is read" },
       ...fieldForms(def),
     ], item, async (out) => { await write("write", { edges: [{ from: out.from, type: out.type, to: out.to, ...(!e || out.label !== e.label ? { label: out.label } : {}), ...fieldsFrom(def, out, e?.fields ?? {}) }] }); },
-    e && { label: "Remove", run: () => write("write", { remove: [known] }) });
+    e && { label: "Remove", final: true, run: () => write("write", { remove: [known] }) });
     if (e) return;
     suggest("from", "to");
     const form = $("edit-fields").closest("form");
@@ -410,7 +410,7 @@ async function drawTypes(box, project) {
       if (Object.keys(fields).length) patch.fields = fields;
       if (!t && types[list].some((x) => x.name === out.name)) throw new Error(`There already is a type called ${out.name}.`);
       if (!t || Object.keys(patch).length) await change({ [list]: { [out.name]: patch } });
-    }, t && { label: "Remove", run: () => change({ [list]: { [t.name]: null } }) });
+    }, t && { label: "Remove", final: true, run: () => change({ [list]: { [t.name]: null } }) });
   };
   const draw = () => {
     body.replaceChildren(...[["nodes", "Entries", "New type of entry"], ["edges", "Edges", "New type of edge"]].map(([list, title, more]) => {

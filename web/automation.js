@@ -1,5 +1,5 @@
 // Cron entries, triggers with webhooks, and git sync: a tab of the project for each.
-import { api, button, el, link, panel, section } from "./core.js";
+import { api, button, el, link, panel, section, sure } from "./core.js";
 import { config, editItem } from "./settings.js";
 import { BUSY, knownLocks } from "./services.js";
 import { loadMachines, placesOf } from "./machines.js";
@@ -89,9 +89,10 @@ function row(name, about, problem, ...buttons) {
   text.append(el("strong", "", name), el("div", "note", about.filter(Boolean).join(" · ")));
   if (problem) text.append(el("div", "bad", problem));
   const all = el("span", "row-inline");
-  for (const [label, run] of buttons.filter(Boolean)) {
-    const b = button(label, () => shown().attempt(run));
+  for (const [label, run, final] of buttons.filter(Boolean)) {
+    const act = () => shown().attempt(run), b = button(label, act);
     b.setAttribute("aria-label", `${label} ${name}`);
+    if (final) sure(b, act);
     all.append(b);
   }
   text.append(all);
@@ -117,7 +118,7 @@ async function showRuns(at, project, kind, name) {
 function drawCron(project, c) {
   const act = (action) => async () => { await api("/crons/action", { project: project.id, id: c.id, action }); await redraw(); };
   const box = row(c.def.title, [`${c.def.expr} (${c.def.tz})`, c.enabled ? `next ${when(c.next)}` : "switched off", c.last && `last ${when(c.last)}`, c.queued && "one waits", by(c.by)], c.problem,
-    ["Edit", () => editCron(project, c)], ["Run now", act("run")], c.enabled ? ["Switch off", act("off")] : ["Switch on", act("on")], ["Remove", act("remove")]);
+    ["Edit", () => editCron(project, c)], ["Run now", act("run")], c.enabled ? ["Switch off", act("off")] : ["Switch on", act("on")], ["Remove", act("remove"), true]);
   if (c.task) box.querySelector(".note").append(" · ", taskLink(c.task, "last task"));
   return box;
 }
@@ -143,7 +144,7 @@ function drawTrigger(project, t) {
   const box = row(t.name, [d.description, hook ? "webhook" : watch ? "watches all the time" : d.every ? `every ${d.every}` : `${d.cron} (${d.tz})`, !t.enabled && "switched off", !hook && t.enabled && !t.waits && (watch && t.next <= Date.now() ? "on" : `${watch ? "starts again" : "next"} ${when(t.next)}`), t.last && `last ${watch ? "ended " : ""}${when(t.last)}`, by(t.by)],
     t.problem && `${t.failures > 1 ? `${t.failures} times in a row: ` : ""}${t.problem}`,
     !repo && ["Edit", () => editTrigger(project, t)], !hook && !t.waits && !(watch && t.next <= Date.now()) && ["Run now", act("run")], ["Runs", () => showRuns(box, project.id, "trigger", t.name)],
-    hook && ["Address and secret", async () => showSecret(box, project, t, await send("secret"), send)], t.enabled ? ["Switch off", act("off")] : ["Switch on", act("on")], repo ? ["Move to pleico", act("db")] : ["Move to the repository", act("repo")], !repo && ["Remove", act("remove")]);
+    hook && ["Address and secret", async () => showSecret(box, project, t, await send("secret"), send)], t.enabled ? ["Switch off", act("off")] : ["Switch on", act("on")], repo ? ["Move to pleico", act("db")] : ["Move to the repository", act("repo")], !repo && ["Remove", act("remove"), true]);
   if (/^c\d/.test(t.repair)) box.querySelector(".note").append(" · ", taskLink(t.repair, "a task looks at it"));
   if (t.waits) box.querySelector("div").append(askTrigger(project.id, t, (f) => shown().attempt(async () => { await f(); await redraw(); })));
   return box;
@@ -154,7 +155,7 @@ function showSecret(box, project, t, { secret }, send) {
   const s = el("div", "secret");
   s.append(el("p", "note", "POST to this address. The secret goes into the webhook settings of GitHub or GitLab, or into a header Authorization: Bearer."),
     el("pre", "", `${location.origin}/hook/${project.id}/${t.name}\n${secret}`),
-    button("New secret", () => shown().attempt(async () => showSecret(box, project, t, await send("new-secret"), send))));
+    sure(button("New secret"), () => shown().attempt(async () => showSecret(box, project, t, await send("new-secret"), send)), "Make the old one useless?"));
   box.querySelector("div").append(s);
 }
 

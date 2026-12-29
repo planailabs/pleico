@@ -54,7 +54,7 @@ test("the page for services, locks and the sweeper", { skip }, async () => {
 
   await page.visit("project/p/locks");
   await page.see("deploy in p");
-  await press("Release the lock deploy in p");
+  await page.sure("Release the lock deploy in p");
   await page.see("Nobody holds one.");
   await page.click("Settings of the locks");
   await page.type("#edit-fields [name=known]", "deploy: the site: live\nglobal:staging");

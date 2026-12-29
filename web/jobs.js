@@ -1,5 +1,5 @@
 // Background jobs and terminals of a task.
-import { $, api, button, el, keep, panel } from "./core.js";
+import { $, api, button, el, isAsking, keep, panel, sure } from "./core.js";
 import { tasks } from "./tasks.js";
 import { showLog, showTerminal } from "./live.js";
 
@@ -10,7 +10,7 @@ function watch(id) {
   stop();
   const box = el("div");
   $("job-screen").replaceChildren(box);
-  stop = (terminals ? showTerminal : showLog)(box, id, { attempt, title: (text) => { if ($("job-title")) $("job-title").textContent = text; }, ended: list });
+  stop = (terminals ? showTerminal : showLog)(box, id, { attempt, title: (text) => { if ($("job-title")) $("job-title").textContent = text; }, ended: () => { if (!isAsking($("jobs-body"))) list(); } });
 }
 
 /** `quiet`: it looks by itself, so what is said on the page stays, also if this fails. */
@@ -27,7 +27,7 @@ async function list(quiet) {
     const act = (label, f) => { const b = button(label, f); b.setAttribute("aria-label", `${label} ${j.name}`); return b; };
     row.append(text, act("Show", () => watch(j.id)));
     if (j.state === "running" && !j.background) row.append(act("Move to background", () => attempt(async () => { await api(`/jobs/${j.id}/background`, {}); await list(); })));
-    if (j.state === "running") row.append(act("End", () => attempt(async () => { await api(`/jobs/${j.id}/kill`, {}); await list(); })));
+    if (j.state === "running") row.append(sure(act("End"), () => attempt(async () => { await api(`/jobs/${j.id}/kill`, {}); await list(); })));
     return row;
   }));
   if (!jobs.length) $("jobs-body").append(el("p", "note", terminals ? "No terminals. The agent opens them for programs that need one, and you can open some of your own." : "Nothing runs or ran in the background."));
@@ -43,7 +43,7 @@ const jobs = panel(async (body) => {
   await list();
   // Another machine says what it has only when somebody asks, and the answer is there the next time.
   const view = $("jobs-view-body");
-  if (tasks.find((t) => t.id === chat)?.machine && view) { setTimeout(() => { if (view.isConnected) list(true).catch(() => {}); }, 400); keep(view, 3000, () => list(true)); }
+  if (tasks.find((t) => t.id === chat)?.machine && view) { setTimeout(() => { if (view.isConnected && !isAsking(view)) list(true).catch(() => {}); }, 400); keep(view, 3000, () => list(true)); }
 });
 
 /** A task's commands and background jobs, or its terminals. */

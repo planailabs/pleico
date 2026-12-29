@@ -108,7 +108,7 @@ test("worktrees on the page", { concurrency: true, skip }, async (t) => {
       await page.see("laptop merges it as soon as it can");
       await page.see("far: 0 commits ahead of main, 1 behind");
       assert.equal(git(s.folder, "show", "main:a.txt"), "from there");
-      await page.click("Remove");
+      await page.sure("Remove worktree far");
       await page.see("Removed far. Its branch far stays.");
       page.close();
     }),
@@ -148,7 +148,7 @@ test("worktrees on the page", { concurrency: true, skip }, async (t) => {
       await page.see("Merged next into main as");
       assert.equal(git(s.workspace, "show", "main:a.txt"), "from next");
       writeFileSync(path.join(dir, "loose.txt"), "x");
-      await s.label(page, "Remove worktree next");
+      await page.sure("Remove worktree next");
       await page.see("?? loose.txt");
       assert.ok(existsSync(dir));
       await page.click("Remove it and lose these files");
@@ -162,7 +162,7 @@ test("worktrees on the page", { concurrency: true, skip }, async (t) => {
       await page.type("#edit-dialog [name=name]", "mine");
       await page.click("Save");
       await page.see("adopted · ");
-      await s.label(page, "Remove worktree mine");
+      await page.sure("Remove worktree mine");
       await page.see("mine is no longer kept here.");
       assert.ok(existsSync(mine));
       page.close();

@@ -1,5 +1,5 @@
 // The worktrees a project keeps: long-lived branches in folders of their own that tasks can start in.
-import { api, button, el, link, panel, section } from "./core.js";
+import { api, button, el, keep, link, panel, section, sure } from "./core.js";
 import { editItem } from "./settings.js";
 import { postDiff, showDiff } from "./diff.js";
 
@@ -38,7 +38,7 @@ async function draw() {
       b("Changes", () => showDiff(`${w.branch}, compared with ${w.base}`, postDiff("/worktrees/diff", { project: project.id, name: w.name }))),
       b("Merge", () => merge(w)),
       b(w.exclusive ? "Allow several tasks" : "One task at a time", () => attempt(async () => { await act("share", { name: w.name, exclusive: !w.exclusive }); await draw(); })),
-      b("Remove", () => attempt(() => remove(w, row, false))));
+      sure(b("Remove"), () => attempt(() => remove(w, row, false))));
     return row;
   }));
   if (!r.worktrees.length) s.append(el("p", "note", r.problem ? `${r.problem}.` : "None yet. One is a branch in a folder of its own, for a feature or a release that takes many tasks."));
@@ -56,7 +56,7 @@ async function draw() {
     } catch (e) { for (const x of mine) x.textContent = e.message; }
   })();
   // A merge on a machine is on its way: show what comes of it.
-  if (r.worktrees.some((w) => w.machine && /^is (about to be|being) merged/.test(w.merge))) setTimeout(() => { if (s.isConnected) attempt(draw); }, 1000);
+  if (r.worktrees.some((w) => w.machine && /^is (about to be|being) merged/.test(w.merge))) keep(s, 1000, () => attempt(draw));
 }
 
 function merge(w) {

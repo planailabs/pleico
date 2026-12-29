@@ -41,7 +41,7 @@ test("the library", { concurrency: true, skip }, async (t) => {
       await page.click("Quick prompt");
       await page.until("the prompt", `document.querySelector("[name=prompt]")?.checkVisibility() && !document.querySelector("[data-field]")`);
       await page.visit("project/site/templates");
-      await label("Remove template greet");
+      await page.sure("Remove template greet");
       await page.see("None yet. Keep one here");
       page.close();
     }),
@@ -64,7 +64,7 @@ test("the library", { concurrency: true, skip }, async (t) => {
       await page.see("first");
       await page.js(`document.querySelector("#page .check input").click()`);
       await page.until("the rule to be off", `fetch("/api/plugins").then((r) => r.json()).then((p) => p[0].rules_off[0] === "tone")`);
-      await page.js(`document.querySelector('[aria-label="Remove plugin tools"]').click()`);
+      await page.sure("Remove plugin tools");
       await page.until("it to go", `!document.querySelector('[aria-label="Remove plugin tools"]')`);
       await page.click("Docs");
       await page.click("pleico-worktrees");

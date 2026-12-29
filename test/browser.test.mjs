@@ -134,7 +134,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.click("Save");
       await page.until("the new name", `!!document.querySelector('[aria-label="Edit profile renamed"]')`);
       assert.equal((await s.get("/api/config")).config.default_profile, "renamed");
-      await page.js(`document.querySelector('[aria-label="Remove profile renamed"]').click()`);
+      await page.sure("Remove profile renamed");
       await page.see("there is no profile called renamed");
       await page.visit(`task/${s.id}`);
       await page.type("#text", "who are you?");
@@ -224,7 +224,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.js(`[...document.querySelectorAll('[aria-label="Limit: Cost in $"] button')].find((b) => b.textContent === "No limit").click()`);
       await page.type("#page [name=prompt]", "do it");
       await page.click("Start");
-      await page.see("ok");
+      await page.until("its page", `location.hash.startsWith("#/task/")`);
       const [c] = await s.get("/api/chats");
       assert.deepEqual([c.kind, (await s.get(`/api/chats/${c.id}/events/0`)).task.budget], ["", { tokens: 5000000, cost: 0, minutes: 0 }]);
       page.close();
@@ -258,7 +258,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.see("and pauses after this turn");
       await page.click("Don't pause after this turn");
       await page.until("it to go on", `!document.querySelector("#facts").textContent.includes("pauses after")`);
-      await page.click("Take back");
+      await page.sure("Take back");
       await page.until("it to go", `!document.getElementById("unread").innerText.includes("never mind")`);
       await page.click("Blue");
       await page.see("You answered: Blue");
@@ -287,7 +287,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       for (const c of "echo $((6*7))x") await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: c, text: c });
       await page.enter();
       await page.until("the result", `[...document.querySelectorAll("#job-screen .xterm-rows > div")].some((l) => l.textContent.trim() === "42x")`);
-      await page.js(`document.querySelector('[aria-label="End bash"]').click()`);
+      await page.sure("End bash");
       await page.until("the end", `/bash: (killed|exit)/.test(document.getElementById("job-title").textContent)`);
       page.close();
     }),
@@ -338,7 +338,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       assert.ok(webSocketDebuggerUrl);
       await page.see("2 tools: echo.item, fail");
       assert.equal(new URL(oauth.log.registrations[0].redirect_uris[0]).origin, s.base);
-      await page.js(`document.querySelector('[aria-label="Remove tokens"]').click()`);
+      await page.sure("Remove tokens");
       await page.until("the server to go", `!document.getElementById("servers").innerText.includes("tokens")`);
       page.close();
     }),

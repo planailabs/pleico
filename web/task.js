@@ -1,5 +1,5 @@
 // One task: what it waits for, how it stands, what one can do with it, and its conversation.
-import { $, addPage, api, button, el, fill, go, keep, link, pretty, sleep, tabs } from "./core.js";
+import { $, addPage, api, button, el, fill, go, isAsking, keep, link, pretty, sleep, sure, tabs } from "./core.js";
 import { config, editItem } from "./settings.js";
 import { drawGoals, isPlanner } from "./goals.js";
 import { showJobs } from "./jobs.js";
@@ -259,9 +259,10 @@ function draw() {
   const t = current(), { state, view: seen } = contexts.get(at);
   drawContexts();
   const now = JSON.stringify([id, task, todo, cost, used, t, state, at, seen, open.size, reports.length, tasks.filter((x) => x.parent === id), Math.floor(Date.now() / 60000)]);
-  if (now === drawn || !t) return;
+  if (now === drawn || !t || isAsking(view)) return;
   drawn = now;
-  const act = (label, path, body = {}) => button(label, () => attempt(async () => { const r = await api(`/chats/${id}/${path}`, body); if (r.id) go(`task/${r.id}`); else await loadTasks(); }));
+  const doing = (path, body = {}) => () => attempt(async () => { const r = await api(`/chats/${id}/${path}`, body); if (r.id) go(`task/${r.id}`); else await loadTasks(); });
+  const act = (label, path, body) => button(label, doing(path, body));
 
   part("glyph").replaceChildren(glyph(task.state));
   part("title").textContent = task.title;
@@ -274,7 +275,7 @@ function draw() {
   if (busy) actions.push(act("Stop", "stop"), act("Pause", "pause"), task.pause_after ? act("Don't pause after this turn", "pause-after", { off: true }) : act("Pause after this turn", "pause-after"));
   if (task.state === "queued") actions.push(act("Start now", "retry"));
   if (["paused", "stopped", "failed"].includes(task.state)) actions.push(act("Resume", "retry"));
-  if (task.state !== "cancelled" && task.state !== "new") actions.push(act("Cancel", "cancel"));
+  if (task.state !== "cancelled" && task.state !== "new") actions.push(sure(button("Cancel"), doing("cancel")));
   if (["done", "failed", "cancelled", "paused", "stopped"].includes(task.state)) actions.push(act("Clone", "clone"));
   const designed = t.origin === "design" && task.state === "done" ? `${id} ${reports.length}` : "";
   if (designed && designAt !== designed) {
@@ -297,7 +298,7 @@ function draw() {
   const unread = budgetLines().length ? [el("p", "note", `Budget: ${budgetLines().map((b) => b.text).join(", ")}`)] : [];
   for (const m of task.messages ?? []) {
     const box = el("div", "from", `${m.from ? `From ${sender(m.from)}` : "Not read yet"}: ${m.text}`);
-    if (!m.from) box.append(" ", button("Edit", () => editItem("Edit the message", [{ key: "text", label: "Message", type: "textarea", rows: 8 }], { text: m.text }, (out) => api(`/chats/${id}/edit-message`, { id: m.id, text: out.text }))), " ", act("Take back", "unsend", { id: m.id }));
+    if (!m.from) box.append(" ", button("Edit", () => editItem("Edit the message", [{ key: "text", label: "Message", type: "textarea", rows: 8 }], { text: m.text }, (out) => api(`/chats/${id}/edit-message`, { id: m.id, text: out.text }))), " ", sure(button("Take back"), doing("unsend", { id: m.id })));
     unread.push(box);
   }
   if (designed && design && (!design.found || design.old)) {

@@ -31,6 +31,35 @@ export function button(label, onclick, cls = "") {
   return b;
 }
 
+/** Whether a question of `sure` is open in there. Then nothing may be drawn anew, or it would be gone. */
+export const isAsking = (box) => !!box.querySelector("[data-sure]");
+
+/**
+ * Has a button for what can't be undone ask first: the first press asks on the button itself, the second
+ * does it, and after 5 seconds it is as before. `question` may be a function; an empty one means that
+ * there is nothing to ask. Returns the button.
+ */
+export function sure(b, f, question = `${b.textContent} for good?`) {
+  let back = null;
+  // A key that is held down, and the second half of a double click, are no second thought.
+  b.addEventListener("keydown", (ev) => { if (ev.repeat) ev.preventDefault(); });
+  b.onclick = (ev) => {
+    if (ev.detail > 1) return;
+    const asks = back ? "" : typeof question === "function" ? question() : question;
+    if (!asks) { back?.(); return f(ev); }
+    const label = b.textContent, name = b.getAttribute("aria-label"), said = el("span", "unseen");
+    b.dataset.sure = "1"; b.textContent = asks;
+    if (name) b.setAttribute("aria-label", name.startsWith(label) ? asks + name.slice(label.length) : `${asks} ${name}`);
+    // Beside the button, because what is outside an open dialog isn't read out.
+    said.setAttribute("role", "alert");
+    said.textContent = `Press again within 5 seconds: ${name ?? label}`;
+    b.after(said);
+    const timer = setTimeout(() => back(), 5000);
+    back = () => { clearTimeout(timer); back = null; delete b.dataset.sure; b.textContent = label; if (name) b.setAttribute("aria-label", name); said.remove(); };
+  };
+  return b;
+}
+
 /** Fills a select; `items` are names or [value, label] pairs. Keeps `value` even if it is unknown. */
 export function fill(select, items, value = "") {
   const pairs = items.map((i) => (Array.isArray(i) ? i : [i, i]));
@@ -103,12 +132,12 @@ export async function showPage() {
   } catch (e) { box.append(el("p", "bad", e.message)); }
 }
 
-/** Calls `f` again and again while `box` is on the page. The server restarts during a deploy, so failures don't count. */
+/** Calls `f` again and again while `box` is on the page, but not while it asks for a second thought. The server restarts during a deploy, so failures don't count. */
 export async function keep(box, ms, f) {
   for (;;) {
     await sleep(ms);
     if (!box.isConnected) return;
-    if (!document.hidden) try { await f(); } catch { /* the next time, then */ }
+    if (!document.hidden && !isAsking(box)) try { await f(); } catch { /* the next time, then */ }
   }
 }
 

@@ -145,7 +145,7 @@ test("the map on the page", { concurrency: true, skip }, async (t) => {
       await page.click("Save");
       await page.see("From anything to service");
       await label("Edit the type pays");
-      await page.click("Remove");
+      await page.sure("Remove");
       await page.until("it to be gone", `!document.body.innerText.includes("From anything to service")`);
       // The form of an entry has the new field.
       await page.visit("project/p/graph/a");

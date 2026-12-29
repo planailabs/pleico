@@ -1,5 +1,5 @@
 // Services and locks, which are tabs of a project, and the sweeper, which is in the settings.
-import { api, button, el, go, keep, link, panel, section } from "./core.js";
+import { api, button, el, go, keep, link, panel, section, sure } from "./core.js";
 import { config, editItem } from "./settings.js";
 import { change as changeProject, projects } from "./projects.js";
 
@@ -98,7 +98,7 @@ function edit(s, project) {
   ], item, async ({ project, name, description, script, health, interval, ready_timeout, stop_timeout, worktree, devshell, notes }) => {
     await api("/services", { project, service: { name, description, script, health, interval, ready_timeout, stop_timeout, worktree, devshell: devshell === "yes", notes } });
     await load();
-  }, s && { label: "Remove", run: async () => { await api("/services/action", { project: s.project, name: s.name, action: "remove" }); await load(); } });
+  }, s && { label: "Remove", final: true, run: async () => { await api("/services/action", { project: s.project, name: s.name, action: "remove" }); await load(); } });
 }
 
 const FROM = [["person", "you"], ["agent", "an agent with an API token"], ["task", "another task"], ["cron", "a cron entry"], ["trigger", "a trigger, or its script"]];
@@ -131,7 +131,7 @@ function lockRows(uses, project) {
     const row = el("div", "item"), text = el("div");
     text.append(el("strong", "", label), ...(about.get(key) ? [el("div", "note", about.get(key))] : []), ...(all.length ? [] : [el("div", "note", "Free")]), ...all.map((u) => el("div", "note", `${u.waits ? "Waiting:" : u.shared ? "Shared by" : "Held by"} ${u.title}, since ${ago(u.since)}`)));
     row.append(text);
-    if (all.some((u) => !u.waits)) row.append(act("Release", `the lock ${label}`, () => change(() => api("/locks/release", { project, name }))));
+    if (all.some((u) => !u.waits)) row.append(sure(act("Release", `the lock ${label}`), () => change(() => api("/locks/release", { project, name })), "Release it anyway?"));
     return row;
   });
 }
@@ -163,7 +163,7 @@ function proposal(i) {
     box.append(label);
   }
   const decide = (accept) => change(() => decideSwept(i, accept));
-  box.append(act("Do it", what, () => decide(true), "main"), " ", act("Reject", what, () => decide(false)), " ", act("Open the task", what, () => openTask(i.task)));
+  box.append(...(i.action === "resume" ? [act("Do it", what, () => decide(true), "main")] : [sure(act("Do it", what, null, "main"), () => decide(true), `${ACTIONS[i.action].split(" ")[0]} for good?`)]), " ", act("Reject", what, () => decide(false)), " ", act("Open the task", what, () => openTask(i.task)));
   return box;
 }
 
@@ -235,6 +235,6 @@ export const sweeper = following(() => api("/sweeper"), (sweeper) => {
     s.append(el("h3", "", "Closed by the last sweep"), ...sweeper.closed.map(closedRow));
     if (sweeper.closed.length > 1) s.append(button("Bring all of them back", () => change(() => api("/sweeper/reopen", { ids: sweeper.closed.map((c) => c.id) }))));
   }
-  if (sweeper.items.length) s.append(el("h3", "", "Proposed"), ...sweeper.items.map(proposal), button("Do the ticked ones", () => change(() => doTicked(sweeper.items.filter(ticked))), "main"));
+  if (sweeper.items.length) s.append(el("h3", "", "Proposed"), ...sweeper.items.map(proposal), sure(button("Do the ticked ones", null, "main"), () => change(() => doTicked(sweeper.items.filter(ticked))), () => (sweeper.items.some((i) => ticked(i) && i.action !== "resume") ? "Do them for good?" : "")));
   return s;
 });

@@ -1,6 +1,6 @@
 // Providers, profiles, kinds and roles. Every change is sent as the whole configuration, which the
 // server checks as a whole.
-import { $, api, button, dialog, el, fill, panel, readObject, section } from "./core.js";
+import { $, api, button, dialog, el, fill, panel, readObject, section, sure } from "./core.js";
 
 export let config = null;
 let keys = {}, machines = [];
@@ -206,7 +206,7 @@ const editDialog = dialog("edit-dialog", (form) => editing.submit(read(form, edi
 
 /**
  * Opens the editor for any object. `extra` is one more button, such as Remove; its `run` gets a function
- * that reads the form. `extra.save` is another word for Save.
+ * that reads the form. `final`: it can't be undone, so it asks first. `extra.save` is another word for Save.
  */
 export function editItem(title, fields, item, submit, extra) {
   editing = { fields, item, submit };
@@ -214,7 +214,8 @@ export function editItem(title, fields, item, submit, extra) {
   $("edit-fields").replaceChildren(...fields.map((f) => field(f, f.key === "$key" ? "" : at(item, f.key))));
   const alert = editDialog.querySelector("[role=alert]");
   alert.textContent = "";
-  $("edit-extra").replaceChildren(...(extra?.label ? [button(extra.label, async () => { try { await extra.run(() => read(editDialog.querySelector("form"), editing)); editDialog.close(); } catch (e) { alert.textContent = e.message; } })] : []));
+  const run = async () => { try { await extra.run(() => read(editDialog.querySelector("form"), editing)); editDialog.close(); } catch (e) { alert.textContent = e.message; } };
+  $("edit-extra").replaceChildren(...(extra?.label ? [extra.final ? sure(button(extra.label), run) : button(extra.label, run)] : []));
   editDialog.querySelector("button[value=ok]").textContent = extra?.save ?? "Save";
   editDialog.showModal();
 }
@@ -296,7 +297,7 @@ export const models = panel((body) => {
       const set = (name) => save((c) => { c.default_profile = name; });
       row.append(text);
       if (!used && list !== "kinds") row.append(act("Set as default", () => models.attempt(() => (list === "profiles" ? set(item.name) : chooseDefault(item.name, set)))));
-      row.append(act("Edit", () => models.attempt(() => edit(list, i))), act("Remove", () => models.attempt(() => save((c) => c[list].splice(i, 1)))));
+      row.append(act("Edit", () => models.attempt(() => edit(list, i))), sure(act("Remove"), () => models.attempt(() => save((c) => c[list].splice(i, 1)))));
       return row;
     }));
     return s;

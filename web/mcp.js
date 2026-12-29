@@ -1,5 +1,5 @@
 // MCP servers: of every project on their own page, and of one project in its tab.
-import { $, addPage, api, el, fill, keep, panel } from "./core.js";
+import { $, addPage, api, el, fill, keep, panel, sure } from "./core.js";
 import { projects } from "./projects.js";
 
 let mcpForm = null, drawnServers = "", only = "";
@@ -29,6 +29,7 @@ function drawServers(all) {
       b.type = "button"; b.disabled = s.busy;
       b.setAttribute("aria-label", `${label} ${s.name}`);
       b.onclick = () => mcpDo(() => api("/mcp/action", { name: s.name, action, origin: location.origin }));
+      if (action === "remove") sure(b, b.onclick);
       box.append(b);
     };
     if (s.enabled && s.auth === "oauth") act("Sign in", "sign-in");
