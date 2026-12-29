@@ -140,6 +140,15 @@ test("the pages of automation", { concurrency: true, skip }, async (t) => {
       for (let i = 0; i < 100 && (await s.get("/api/automation"))[0].syncs[0].settings.status !== "error"; i++) await new Promise((r) => setTimeout(r, 50));
       await label(page, "Runs Folder");
       await page.see("there is no remote called origin");
+      // What the repository says goes first, and is told apart, also in the form.
+      mkdirSync(path.join(s.workspace, ".agents"));
+      writeFileSync(path.join(s.workspace, ".agents/sync.md"), "---\nstrategy: merge\nevery: 2h\n---\nAsk Ann.");
+      await page.see("It sets every to 2h, the strategy to merge, more notes for the task");
+      await page.see("every 2h, merge");
+      await label(page, "Edit Folder");
+      await page.see(".agents/sync.md goes first and sets this to: merge");
+      assert.equal(await page.js(`document.querySelector('${field("strategy")}').value`), "rebase");
+      await shot(page, "sync");
       page.close();
     }),
   ]);

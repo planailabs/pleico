@@ -1,5 +1,5 @@
 // One task: what it waits for, how it stands, what one can do with it, and its conversation.
-import { $, addPage, api, button, el, fill, go, isAsking, keep, link, pretty, sleep, sure, tabs } from "./core.js";
+import { $, addPage, api, button, el, fill, go, isAsking, keep, link, pretty, redraw, sleep, sure, tabs } from "./core.js";
 import { config, editItem, profileOptions } from "./settings.js";
 import { drawGoals, isPlanner } from "./goals.js";
 import { showJobs } from "./jobs.js";
@@ -295,7 +295,7 @@ function draw() {
   if (designed && design?.found) actions.push(button("Proposal", () => go(`proposal/${id}`), "main"));
   if (t.origin === "sweeper") actions.push(button("What it closed and proposes", () => go("settings/sweeper"), "main"));
   actions.push(button("Budget", editBudget), button("Rename", rename));
-  part("task-actions").replaceChildren(...actions);
+  redraw(part("task-actions"), ...actions);
   if (document.activeElement !== part("profile")) {
     const kind = config.kinds.find((k) => k.name === t.kind)?.profile;
     fill(part("profile"), profileOptions(), t.profile || kind || projects.find((p) => p.id === t.project)?.profile || config.default_profile);
@@ -326,7 +326,7 @@ function draw() {
     for (const m of mine) try { await api(`/chats/${id}/unsend`, { id: m.id }); } catch (e) { failed = e; }
     if (failed) throw failed;
   })));
-  part("unread").replaceChildren(...unread);
+  redraw(part("unread"), ...unread);
 
   part("judged").hidden = !judged.length;
   const n = (word) => judged.filter((j) => j.word === word).length, counts = [n("denied") && `${n("denied")} refused`, n("Left to you") && `${n("Left to you")} left to you`].filter(Boolean).join(", ");
@@ -356,7 +356,7 @@ function draw() {
   const below = [], collect = (parent) => { for (const x of tasks) if (x.parent === parent) { below.push(x); collect(x.id); } };
   collect(id);
   part("subtasks").hidden = !below.length;
-  part("subtasks").replaceChildren(el("h2", "", "Subtasks"), ...treeRows(below));
+  redraw(part("subtasks"), el("h2", "", "Subtasks"), ...treeRows(below));
 }
 
 function budgetLines() {
@@ -454,7 +454,7 @@ function findings(box) {
     const all = await api(`/chats/${id}/critics`), now = JSON.stringify(all);
     if (now === drawn) return;
     drawn = now;
-    list.replaceChildren(...(all.length ? all.map((f) => {
+    redraw(list, ...(all.length ? all.map((f) => {
       const d = el("section", `goal ${f.how === "fixed" ? "proven" : f.how ? "dropped" : f.severity === "serious" ? "blocked" : ""}`);
       d.append(el("h3", "", f.title), el("p", f.severity === "serious" ? "bad" : "note", [f.severity, f.place, `by ${f.profile}`].filter(Boolean).join(" · ")));
       if (f.why) d.append(el("p", "", f.why));
@@ -483,7 +483,10 @@ async function drawChanges(box) {
 }
 
 async function drawNotes(box) {
-  const notes = Object.entries(await api(`/chats/${id}/notes`));
+  const notes = Object.entries(await api(`/chats/${id}/notes`)), now = JSON.stringify(notes);
+  // Only what is new, or it would take away what somebody marks, and the place in a long one.
+  if (box.dataset.drawn === now) return;
+  box.dataset.drawn = now;
   const table = el("table");
   table.append(...notes.map(([name, value]) => { const tr = el("tr"), td = el("td"); td.append(el("pre", "", value)); tr.append(el("th", "", name), td); return tr; }));
   box.replaceChildren(notes.length ? table : el("p", "note", "Nothing in its working memory."));

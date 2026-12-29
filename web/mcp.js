@@ -1,5 +1,5 @@
 // MCP servers: of every project on their own page, and of one project in its tab.
-import { $, addPage, api, button, el, fill, keep, panel, redraw, sure } from "./core.js";
+import { $, addPage, api, button, el, fill, isAsking, isBusy, keep, panel, redraw, sure } from "./core.js";
 import { projects } from "./projects.js";
 
 let mcpForm = null, drawnServers = "", only = "", editing = null;
@@ -98,7 +98,7 @@ export const mcp = panel(async (body, project) => {
   edit(null);
   $("mcp-back").onclick = () => edit(null);
   $("mcp-for").hidden = !!only;
-  keep(body, 1000, async () => drawServers(await api("/mcp")));
+  keep(body, 1000, async () => { const all = await api("/mcp"); if (!isBusy($("servers")) && !isAsking($("servers"))) drawServers(all); });
   drawServers(await api("/mcp"));
 });
 
