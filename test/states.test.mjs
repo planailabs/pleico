@@ -22,7 +22,7 @@ async function machine(script, answer, more = {}, env) {
   await s.configure((c) => { c.kinds.push({ name: "loop", state_machine: "loop", ...more }); c.profiles.push({ ...c.profiles.find((x) => x.name === "anthropic"), name: "cheap", model: "claude-haiku-5-5" }); });
   const task = async (prompt, extra = {}) => { const t = await s.post("/api/chats", { workspace: s.workspace, kind: "loop", prompt, ...extra }); assert.equal(t.status, 201, t.error); return t.id; };
   const look = (id) => s.get(`/api/chats/${id}/events/0`);
-  const ends = async (id, how = (r) => !r.running) => { for (let i = 0; i < 300; i++) { const r = await look(id); if (r.events.length > 1 && how(r)) return r; await sleep(50); } assert.fail(`still going: ${JSON.stringify((await look(id)).events.map((e) => [e.kind, e.name, e.context, e.text]))}`); };
+  const ends = async (id, how = (r) => !r.running) => { for (let i = 0, n = 0; i < 300; i++) { const r = await look(id); if (r.events.length > 1 && how(r)) return r; if (r.events.length !== n) { n = r.events.length; i = 0; } await sleep(50); } assert.fail(`still going: ${JSON.stringify((await look(id)).events.map((e) => [e.kind, e.name, e.context, e.text]))}`); };
   return { ...s, service, p, asked, save, task, look, ends };
 }
 

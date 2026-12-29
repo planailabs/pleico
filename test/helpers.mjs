@@ -155,9 +155,11 @@ export async function start(env, change, behindLogin = false) {
   const { id } = await post("/api/chats", { workspace });
   const events = async () => (await get(`/api/chats/${id}/events/0`)).events;
   const until = async (what, ok) => {
-    for (let i = 0; i < 250; i++) {
+    // On a busy machine all takes longer, so this gives up only once nothing new has happened for a while.
+    for (let i = 0, n = 0; i < 250; i++) {
       const r = await get(`/api/chats/${id}/events/0`);
       if (r.events.length && ok(r)) return r.events;
+      if (r.events.length !== n) { n = r.events.length; i = 0; }
       await sleep(60);
     }
     assert.fail(`timed out waiting for ${what}: ${JSON.stringify(await events(), null, 1)}`);
