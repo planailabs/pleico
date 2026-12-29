@@ -331,7 +331,7 @@ test("pleico's own documentation and source", async () => {
   assert.equal(seen.match(/pleico-tasks/g).length, 1);
   const docs = await s.get("/api/docs");
   assert.equal(docs[0].name, "pleico");
-  assert.ok(docs.every((d) => /^pleico(-[a-z]+)?$/.test(d.name) && d.description.length > 30));
+  assert.ok(docs.every((d) => /^pleico(-[a-z]+)*$/.test(d.name) && d.description.length > 30));
   for (const d of docs) assert.match((await s.get(`/api/docs/${d.name}`)).text, /^# /);
   assert.equal((await fetch(`${s.base}/api/docs/mine`)).status, 404);
   // Every skill the documentation refers to is there.

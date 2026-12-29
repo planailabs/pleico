@@ -54,6 +54,12 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 
 - [ ] Tasks on the user's other machines, with a program there that connects out: [MACHINES.md](MACHINES.md) has the plan
 
+## 7. Agent systems
+
+- [x] State machines: a function that decides before every request how a task goes on, with contexts of its own
+- [ ] State machines on the page: write, try and allow them, and see a task's states and contexts
+- [ ] The planner: goals with checks, which only pleico marks as proven
+
 ## Different on purpose
 
 - The approver decides by itself or asks; there is no mode in which it only advises. A project that wants to be asked has "Ask me" as its default.

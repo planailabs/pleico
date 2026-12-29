@@ -18,7 +18,7 @@ pub struct Fault {
 /// One entry of a task's log, which only ever grows. Unused fields are left out of the JSON.
 ///
 /// kinds: user, context, question, answer, todo, assistant, tool_result, approval_request, approval,
-/// merge_request, session, compact, profile, notice, error
+/// merge_request, session, compact, profile, notice, error; and of state machines: machine, state, data, action
 @derive(std.Json)
 pub struct Event {
     kind: str,
@@ -39,6 +39,8 @@ pub struct Event {
     /// In dollars, by the profile's prices.
     cost: f64 = 0.0,
     at: u64 = 0,
+    /// Which of the task's contexts it belongs to. Only a state machine has more than this one.
+    context: str = "main",
 }
 
 /// A tool call; `input` is a JSON object as text.
@@ -168,22 +170,28 @@ pub fn tasks_where(filter: sql.Query) -> Vec<(str, Meta)> needs { sql.Db } fails
 // --- Logs ---
 
 @derive(sql.Row)
-struct EventRow { id: i64, kind: str, text: str, thinking: str, raw: str, author: str, calls: str, ref: str, name: str, input: str, error: bool, tokens: u64, cost: f64, at: u64 }
+struct EventRow { id: i64, kind: str, text: str, thinking: str, raw: str, author: str, calls: str, ref: str, name: str, input: str, error: bool, tokens: u64, cost: f64, at: u64, context: str }
 
 fn to_event(r: EventRow) -> Event fails { Fault } {
     let calls: Vec<Call> = if r.calls == "[]" { [] } else { std.json.decode<Vec<Call>>(r.calls) catch { _ => fail Fault { message: "event ${r.id} is damaged" } } }
-    Event { kind: r.kind.clone(), text: r.text.clone(), thinking: r.thinking.clone(), raw: r.raw.clone(), by: r.author.clone(), calls, id: r.ref.clone(), name: r.name.clone(), input: r.input.clone(), error: r.error, tokens: r.tokens, cost: r.cost, at: r.at }
+    Event { kind: r.kind.clone(), text: r.text.clone(), thinking: r.thinking.clone(), raw: r.raw.clone(), by: r.author.clone(), calls, id: r.ref.clone(), name: r.name.clone(), input: r.input.clone(), error: r.error, tokens: r.tokens, cost: r.cost, at: r.at, context: r.context.clone() }
 }
 
-pub fn append_event(task: str, e: Event) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
+/// Adds to a task's log, in the context that it is in.
+pub fn append_event(task: str, e: Event) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } { add_event(task, sql"(SELECT context FROM tasks WHERE id = $task)", e)? }
+
+/// Adds the state that a task goes into; the database moves the task into its context in the same instant.
+pub fn append_event_in(task: str, context: str, e: Event) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } { add_event(task, sql"$context", e)? }
+
+fn add_event(task: str, context: sql.Query, e: Event) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
     let calls = if e.calls.is_empty() { "[]" } else { std.json.encode(e.calls) }
-    let _ = change(sql"INSERT INTO events (task, kind, text, thinking, raw, author, calls, ref, name, input, error, tokens, cost, at) VALUES ($task, ${e.kind}, ${e.text}, ${e.thinking}, ${e.raw}, ${e.by}, $calls, ${e.id}, ${e.name}, ${e.input}, ${e.error}, ${e.tokens}, ${e.cost}, ${now_ms()})")?
+    let _ = change(sql"INSERT INTO events (task, kind, text, thinking, raw, author, calls, ref, name, input, error, tokens, cost, at, context) VALUES ($task, ${e.kind}, ${e.text}, ${e.thinking}, ${e.raw}, ${e.by}, $calls, ${e.id}, ${e.name}, ${e.input}, ${e.error}, ${e.tokens}, ${e.cost}, ${now_ms()}, $context)")?
 }
 
 /// The log from after event `after` on, with the events' numbers.
 pub fn events_after(task: str, after: i64) -> Vec<(i64, Event)> needs { sql.Db } fails { std.sys.IoError, Fault } {
     let out: Vec<(i64, Event)> = []
-    for r in rows<EventRow>(sql"SELECT id, kind, text, thinking, raw, author, calls, ref, name, input, error, tokens, cost, at FROM events WHERE task = $task AND id > $after ORDER BY id")? { out.push((r.id, to_event(r)?)) }
+    for r in rows<EventRow>(sql"SELECT id, kind, text, thinking, raw, author, calls, ref, name, input, error, tokens, cost, at, context FROM events WHERE task = $task AND id > $after ORDER BY id")? { out.push((r.id, to_event(r)?)) }
     out
 }
 

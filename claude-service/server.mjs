@@ -6,7 +6,7 @@
 //   POST /tool-result  {id, text, error}
 //
 // It also looks after the MCP servers, for every provider; see mcp.mjs. Those are POST /mcp/*.
-// And it sends Web Push messages, POST /push/*; see push.mjs.
+// It sends Web Push messages, POST /push/*; see push.mjs. And it runs state machines, POST /states/*; see states.mjs.
 import http from "node:http";
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import { accessSync, constants, realpathSync } from "node:fs";
@@ -18,6 +18,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { createMcp, McpError } from "./mcp.mjs";
 import { createPush } from "./push.mjs";
+import { stateRoutes } from "./states.mjs";
 
 const DAY_MS = 24 * 3600 * 1000;
 
@@ -193,6 +194,7 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
         return reply(200, {});
       }
       if (req.method === "POST" && mcp && Object.hasOwn(mcpRoutes, req.url)) return reply(200, (await mcpRoutes[req.url](await readJson(req))) ?? {});
+      if (req.method === "POST" && Object.hasOwn(stateRoutes, req.url)) return reply(200, await stateRoutes[req.url](await readJson(req)));
       reply(404, { error: "not found" });
     } catch (e) {
       if (!(e instanceof McpError) && !(e instanceof SyntaxError)) console.error(e);

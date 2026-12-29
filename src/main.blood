@@ -24,6 +24,7 @@ const USAGE: str = r#"usage: pleico COMMAND
   lock            list, release
   memory          list, read, write, remove
   template        list, show
+  state-machine   functions that steer tasks: list, show, save, allow, try, remove
   plugin          list, add, update, remove
   secret          set, list, get, remove
   mcp             MCP servers: list, add, enable, disable, refresh, sign-in, remove

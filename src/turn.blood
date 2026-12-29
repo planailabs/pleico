@@ -24,7 +24,11 @@ pub fn handle_call(chat: str, workspace: str, ask: Ask, made: Call) -> Outcome n
     let call = meant(made)
     let out = Outcome { ok: false, text: "The arguments were not a complete JSON object, so the call did not run. Send it again." }
     let by = ""
-    if find_tool(ask.tools, call.name) is .None && !(call.name == "mcp_find" && find_tool(offered(ask.tools), call.name).is_some()) {
+    let barred = if is_action(made.id) { "" } else { kept_from(ask.frame, call.name) }
+    if !barred.is_empty() {
+        by = "refused"
+        out.text = barred
+    } else if find_tool(ask.tools, call.name) is .None && !(call.name == "mcp_find" && find_tool(offered(ask.tools), call.name).is_some()) {
         out.text = "There is no tool called ${call.name} here."
     } else if !said_twice(made.input).is_empty() {
         out.text = "Not run. The arguments have ${js(said_twice(made.input))} twice, so it isn't clear what is meant. Send it again."
@@ -51,7 +55,7 @@ pub fn handle_call(chat: str, workspace: str, ask: Ask, made: Call) -> Outcome n
     }
     log_result(chat, call, out, by)?
     let p = ask.profile
-    let stuck = p.escalate_after > 0 && !p.escalate.is_empty() && failures_in_a_row(read_events(chat)?) >= p.escalate_after
+    let stuck = p.escalate_after > 0 && !p.escalate.is_empty() && failures_in_a_row(seen_events(chat)?) >= p.escalate_after
     if out.moved || stuck {
         let why = if out.moved { arg_str(call.input, "why") ?? "it asked to" } else { "${p.escalate_after} tool calls in a row failed" }
         move_profile(chat, p.escalate, "Moved up from ${p.name} to ${p.escalate}: $why")?
@@ -62,7 +66,7 @@ pub fn handle_call(chat: str, workspace: str, ask: Ask, made: Call) -> Outcome n
 }
 
 fn log_result(chat: str, call: Call, out: Outcome, by: str) needs { World } fails { std.sys.IoError } {
-    append_event(chat, Event { kind: "tool_result", id: call.id.clone(), name: call.name.clone(), text: out.text.clone(), error: !out.ok, by: by.clone() })?
+    append_event(chat, Event { kind: if is_action(call.id) { "action" } else { "tool_result" }, id: call.id.clone(), name: call.name.clone(), text: out.text.clone(), error: !out.ok, by: by.clone() })?
     set_task(chat, sql"running_call = ''")?
     forget_call(chat, call.id)?
 }
@@ -117,7 +121,9 @@ pub fn move_profile(chat: str, to: str, why: str) needs { World } fails { std.sy
 /// Answers the calls that a stopped turn left open. This has to happen before the next
 /// user message is logged: providers want the results right after the calls.
 pub fn close_calls(chat: str) needs { World } fails { std.sys.IoError, Fault } {
-    for c in dangling_calls(read_events(chat)?) {
+    let open = dangling_calls(read_events(chat)?)
+    for c in open_actions(chat)? { open.push(c.clone()) }
+    for c in open {
         log_result(chat, c, Outcome { ok: false, text: "Interrupted before it finished. It may have run in part." }, "interrupted")?
     }
 }
@@ -135,6 +141,24 @@ fn tools_for(project: Project, kind: Kind, profile: Profile) -> Vec<ToolSpec> ne
     }
     out
 }
+
+/// What the next request of a task is made of. `all_tools`: for the calls that its state machine makes.
+fn ask_for(chat: str, stand_in: str, every_tool: bool) -> Ask needs { World } fails { Fault, std.sys.IoError } {
+    // Read each time, so that a change on the page applies to the next step.
+    let config = read_config()?
+    let meta = meta_of(chat)?
+    let kind = kind_of(config, meta)
+    let project = read_project(meta.project)?
+    let frame = frame_of(chat)?
+    let profile = if !stand_in.is_empty() { config.profile(stand_in)? } else if !frame.profile.is_empty() { config.profile(frame.profile)? } else { config.profile_for(meta, project)? }
+    let tools = sweep_tools(meta, tools_for(project, kind, profile)?)
+    if frame.offered is .Some(only) { if !every_tool { tools.retain({ t => fits_any(only, t.name) }) } }
+    if frame.system is .Some(s) { kind.prompt = s.clone() }
+    let system = if frame.base { system_prompt(source_dir(), kind) } else { kind.prompt.clone() }
+    Ask { config, profile, project, chat: chat.clone(), system, tools, live: true, frame }
+}
+
+fn kind_of(config: Config, meta: Meta) -> Kind { if meta.origin == "design" { design_kind() } else { config.kind(meta.kind) } }
 
 /// What an extra question to a model brought.
 pub struct Answer { text: str, cost: f64 }
@@ -185,17 +209,19 @@ fn squeezed(events: Vec<Event>, window: u64) -> Vec<Event> {
 }
 
 /// `squeeze`: the conversation doesn't fit any more, so the summary is made from a part of it.
-fn compact(chat: str, workspace: str, config: Config, project: Project, kind: Kind, profile: Profile, squeeze: bool) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
-    let events = read_events(chat)?
+fn compact(chat: str, workspace: str, ask: Ask, squeeze: bool) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let events = seen_events(chat)?
+    let config = ask.config
     if context_tokens(events) == 0 || events[events.len() - 1].kind == "compact" { fail Fault { message: "There is nothing to compact yet." } }
     append_event(chat, Event { kind: "notice", text: "Compacting the conversation…" })?
-    let by = if config.compaction_profile.is_empty() { profile.clone() } else { config.profile(config.compaction_profile)? }
-    let answer = ask_once(config, by, if squeeze { squeezed(events, by.context_window) } else { events.clone() }, workspace, system_prompt(source_dir(), kind), SUMMARY_REQUEST, sweep_tools(meta_of(chat)?, tools_for(project, kind, profile)?))?
+    let by = if config.compaction_profile.is_empty() { ask.profile.clone() } else { config.profile(config.compaction_profile)? }
+    let answer = ask_once(config, by, if squeeze { squeezed(events, by.context_window) } else { events.clone() }, workspace, ask.system, SUMMARY_REQUEST, ask.tools)?
     if answer.text.trim().is_empty() { fail Fault { message: "The model returned an empty summary, so nothing was compacted." } }
-    append_event(chat, Event { kind: "compact", text: answer.text.clone(), raw: recent_tail(events, profile.context_window), cost: answer.cost })?
-    if !project.id.is_empty() {
+    append_event(chat, Event { kind: "compact", text: answer.text.clone(), raw: recent_tail(events, ask.profile.context_window), cost: answer.cost })?
+    // Another context of a state machine is not what the task is about.
+    if !ask.project.id.is_empty() && events[0].context == "main" {
         let title = meta_of(chat)?.title
-        memory_change(project, "project", "tasks/$chat.md", .Some("# $title\n\n${answer.text}\n"), title)?
+        memory_change(ask.project, "project", "tasks/$chat.md", .Some("# $title\n\n${answer.text}\n"), title)?
     }
 }
 
@@ -210,24 +236,36 @@ fn work(chat: str, compact_only: bool) -> bool needs { World } fails { std.sys.I
     let squeeze = false
     while true {
         // Providers want the results right after the calls, so messages have to wait for them.
-        let left_open = dangling_calls(read_events(chat)?)
+        let left_open = dangling_calls(seen_events(chat)?)
         if !compact_only {
             if left_open.is_empty() { let _ = take_messages(chat)? }
             if must_stop(chat)? { return true }
         }
-        // Read each time, so that a change on the page applies to the next step.
-        let config = read_config()?
+        let states = false
+        if !compact_only {
+            if machine_of(chat, kind_of(read_config()?, meta_of(chat)?))? is .Some(m) {
+                states = true
+                // What it decides about has to be over: a call without its result can't be left in a context.
+                if left_open.is_empty() && !squeeze {
+                    match follow_states(chat, m, tries.stand_in)? {
+                        .Ask => {}
+                        .Stop => return true,
+                        .End => if turn_is_over(chat)? { return true } else { continue },
+                    }
+                }
+            }
+        }
         let meta = meta_of(chat)?
         let workspace = meta.workspace.clone()
-        let kind = if meta.origin == "design" { design_kind() } else { config.kind(meta.kind) }
-        let project = read_project(meta.project)?
-        let profile = if tries.stand_in.is_empty() { config.profile_for(meta, project)? } else { config.profile(tries.stand_in)? }
+        let ask = ask_for(chat, tries.stand_in, false)?
+        ask.states = states
+        let profile = ask.profile.clone()
         let trouble: Option<Fault> = .None
         let next = try {
-            if compact_only || squeeze || (left_open.is_empty() && needs_compaction(read_events(chat)?, profile.context_window)) { compact(chat, workspace, config, project, kind, profile, squeeze)? }
+            let seen = seen_events(chat)?
+            if compact_only || squeeze || (left_open.is_empty() && (needs_compaction(seen, profile.context_window) || wants_summary(seen))) { compact(chat, workspace, ask, squeeze)? }
             squeeze = false
             if compact_only { return true }
-            let ask = Ask { config: config.clone(), profile: profile.clone(), project: project.clone(), chat: chat.clone(), system: system_prompt(source_dir(), kind), tools: sweep_tools(meta, tools_for(project, kind, profile)?), live: true }
             after_step(mut tries, if left_open.is_empty() { one_step(chat, workspace, ask)? } else if recover_calls(chat, ask, left_open)? { .Moved } else { .More })
         } catch {
             Fault { message, retry, fallback, limit, until, full } => {
@@ -245,7 +283,7 @@ fn work(chat: str, compact_only: bool) -> bool needs { World } fails { std.sys.I
             .Continue => append_event(chat, Event { kind: "user", by: "pleico", name: CUT, text: "Your reply was cut off at the output limit. Go on exactly where it ended, without repeating anything." })?,
             .StandIn { name } => {
                 close_calls(chat)?
-                append_event(chat, Event { kind: "profile", name: name.clone(), text: "${profile.name} failed ($why), so $name takes over for this turn." })?
+                append_event(chat, Event { kind: "profile", name: name.clone(), by: STAND_IN.clone(), text: "${profile.name} failed ($why), so $name takes over for this turn." })?
                 notify_task(chat, "model", "${meta.title} goes on with $name", "${profile.name} failed: $why")?
             }
             .Hold { until } => {
@@ -257,23 +295,31 @@ fn work(chat: str, compact_only: bool) -> bool needs { World } fails { std.sys.I
                 return !advance(chat, .Hold { until, why: said })?
             }
             .Fail { why: w } => fail Fault { message: w },
-            // Somebody may have written while the last reply was being made.
-            .Finish => {
-                // Then only the user's own words are worth another step.
-                if meta_of(chat)?.pause_after && !user_wrote(chat)? { return true }
-                let left = unfinished_work(chat)?
-                if !left.is_empty() { append_event(chat, Event { kind: "user", text: left, by: "pleico" })? } else if read_inbox(chat)?.is_empty() { return true }
-            }
+            // Then a state machine says what comes next, unless the user wants a pause here.
+            .Finish => if states && !meta.pause_after && !meta_of(chat)?.pause_after { continue } else if turn_is_over(chat)? { return true },
         }
     }
     true
 }
 
+/// Whether the turn can end, or has something left to do after all.
+fn turn_is_over(chat: str) -> bool needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    // Only the user's own words are worth another step before a pause.
+    if meta_of(chat)?.pause_after && !user_wrote(chat)? { return true }
+    let left = unfinished_work(chat)?
+    if !left.is_empty() {
+        append_event(chat, Event { kind: "user", text: left, by: "pleico" })?
+        return false
+    }
+    // Somebody may have written while the last reply was being made.
+    read_inbox(chat)?.is_empty()
+}
+
 /// One request and the calls it leads to.
 fn one_step(chat: str, start_in: str, ask: Ask) -> Step needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     let workspace = start_in.clone()
-    let ctx = build_context(read_events(chat)?, ask.key())
-    let parts = context_parts(read_events(chat)?, workspace, ask.project, scratch_dir(chat))
+    let ctx = build_context(seen_events(chat)?, ask.key())
+    let parts = context_parts(seen_events(chat)?, workspace, ask.project, scratch_dir(chat))
     for p in automation_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
     for p in services_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
     for p in library_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
@@ -284,7 +330,7 @@ fn one_step(chat: str, start_in: str, ask: Ask) -> Step needs { World } fails { 
     let fresh = news(ctx.items, parts)
     if !fresh.is_empty() {
         for p in fresh { append_event(chat, Event { kind: "context", name: p.name.clone(), text: p.text.clone() })? }
-        ctx = build_context(read_events(chat)?, ask.key())
+        ctx = build_context(seen_events(chat)?, ask.key())
     }
     ctx.prefix = clip(ctx.prefix, ask.profile.context_window * 2)
     if ask.config.provider(ask.profile.provider)?.kind == "claude" {
@@ -314,6 +360,8 @@ fn report_of(events: Vec<Event>) -> str {
     let goes_on = false
     for e in events {
         if e.kind == "user" { goes_on = e.name == CUT }
+        // What a state machine calls the result.
+        if e.kind == "notice" && e.name == "report" { out = e.text.clone() }
         if e.kind != "assistant" || e.text.is_empty() { continue }
         out = if goes_on { "$out${e.text}" } else { e.text.clone() }
         goes_on = false

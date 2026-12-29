@@ -153,6 +153,7 @@ pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, limit: u64
                     // The SDK asks nobody between its steps, so messages travel with a result.
                     let more = take_messages(chat)?
                     if !more.is_empty() { r.text.push("\n\n$more") }
+                    if ask.states && wants_change(chat)? { return ClaudeEnd { text: all, tokens, step: .More } }
                     if must_stop(chat)? { return ClaudeEnd { text: all, tokens, step: .More } }
                     let answer = "{\"id\":${js(call.id)},\"error\":${!r.ok},\"text\":${js(r.text)}}"
                     let a = stream_open(service_request(at, "/tool-result", answer)?)?

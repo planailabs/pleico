@@ -1,0 +1,537 @@
+/// State machines: kinds of work whose course a function of the user's decides. Before every request to
+/// the model it sees the whole conversation, and says which state comes next: in which context, with
+/// which instructions, tools and model, and what is to be done in between.
+///
+/// A state is one event of the log, `state`, with everything that belongs to it: its context, what the
+/// model is told, and the calls to make. So a turn that dies can't leave half of a change behind, and the
+/// next one goes on from the log as always. The script stands in the log as well (`machine`), so a
+/// task keeps the one it began with. The function runs in the Node service (states.mjs).
+namespace pleico
+
+/// So many states without a request to the model, and something is wrong with the function.
+const MOST_STATES: u64 = 50
+const LONGEST_STATE: u64 = 1000000
+
+// --- Contexts ---
+
+/// What one context of a task holds: what was logged in it, from where it was cleared, and in front of
+/// that what it was forked from. What a state tells the model is a message like any other.
+pub fn in_context(all: Vec<Event>, name: str) -> Vec<Event> { context_until(all, name, all.len()) }
+
+fn context_until(all: Vec<Event>, name: str, end: u64) -> Vec<Event> {
+    let out: Vec<Event> = []
+    let machine = "state machine"
+    for i in 0..end {
+        let e = all[i]
+        if e.kind == "machine" { machine = "state machine ${e.name}" }
+        if e.context != name { continue }
+        if e.kind == "state" {
+            if e.id == "clear" { out.clear() }
+            if e.id.starts_with("fork:") {
+                out = context_until(all, e.id[5..e.id.len()].clone(), i)
+                // Two contexts can't go on in one session of Claude Code; the new one gets it all as text.
+                out.retain({ o => o.kind != "session" })
+            }
+        }
+        out.push(e.clone())
+        if e.kind == "state" && !e.text.is_empty() { out.push(Event { kind: "user", text: e.text.clone(), by: machine.clone(), context: name.clone(), at: e.at }) }
+    }
+    out
+}
+
+/// The conversation as the model is in it now.
+pub fn seen_events(chat: str) -> Vec<Event> needs { sql.Db } fails { std.sys.IoError, Fault } { in_context(read_events(chat)?, text_of(sql"SELECT context AS value FROM tasks WHERE id = $chat")? ?? "main") }
+
+/// What the function said about a state, as states-child.mjs settles it.
+@derive(std.Json)
+struct StateSetup {
+    name: str = "start", context: str = "main", history: str = "",
+    /// None: as before in this context.
+    system: Option<str> = .None, base: Option<bool> = .None, profile: Option<str> = .None, tools: Option<Vec<str>> = .None,
+    input: str = "", calls: Vec<StateCall> = [],
+}
+
+@derive(std.Json) struct StateCall { name: str, input: str }
+
+/// What a `state` event has in `input`. `state` is what the function returned, `json` its state.json, and
+/// `contexts` the json of each context, all as JSON.
+@derive(std.Json)
+struct KeptState { state: str = "{\"name\":\"start\",\"context\":\"main\"}", json: str = "{}", contexts: str = "{}", setup: StateSetup = StateSetup {}, ms: u64 = 0 }
+
+fn kept_state(e: Event) -> KeptState fails { Fault } { std.json.decode<KeptState>(e.input) catch { _ => fail Fault { message: "a state in this task's log is damaged" } } }
+
+/// How things stand in a context: what its states have set, each until another one sets it anew.
+pub struct Frame {
+    state: str = "",
+    system: Option<str> = .None, base: bool = true, profile: str = "",
+    /// What may be called now, and what is in the request. That only grows: taking tools out of it would
+    /// cost the context its history, so a call that isn't allowed is refused instead.
+    tools: Option<Vec<str>> = .None, offered: Option<Vec<str>> = .None,
+    /// Something was asked in it already.
+    begun: bool = false,
+}
+
+fn frame_until(all: Vec<Event>, name: str, end: u64) -> Frame fails { Fault } {
+    let f = Frame {}
+    for i in 0..end {
+        let e = all[i]
+        if e.context != name { continue }
+        if e.kind == "assistant" { f.begun = true }
+        // Whoever moves the task to another profile means this context as well; a stand-in is only for a turn.
+        if e.kind == "profile" && e.by != STAND_IN { f.profile = "" }
+        if e.kind != "state" { continue }
+        if e.id == "clear" { f.begun = false }
+        if e.id.starts_with("fork:") { f = frame_until(all, e.id[5..e.id.len()].clone(), i)? }
+        let s = kept_state(e)?.setup
+        f.state = s.name.clone()
+        if s.system is .Some(t) { f.system = if t.trim().is_empty() { .None } else { .Some(t.clone()) } }
+        if s.base is .Some(b) { f.base = b }
+        if s.profile is .Some(p) { f.profile = p.clone() }
+        if s.tools is .Some(t) { f.tools = if t.contains("*") { .None } else { .Some(t.clone()) } }
+        if !f.begun { f.offered = f.tools.clone() } else if f.tools is .Some(now) {
+            if f.offered is .Some(had) {
+                let more = had.clone()
+                for t in now { if !more.contains(t) { more.push(t.clone()) } }
+                f.offered = .Some(more)
+            }
+        } else { f.offered = .None }
+        f.begun = true
+    }
+    f
+}
+
+const STAND_IN: str = "stand-in"
+
+pub fn frame_of(chat: str) -> Frame needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if number_of(sql"SELECT count(*) AS value FROM events WHERE task = $chat AND kind = 'state'")? == 0 { return Frame {} }
+    let all = read_events(chat)?
+    frame_until(all, text_of(sql"SELECT context AS value FROM tasks WHERE id = $chat")? ?? "main", all.len())?
+}
+
+fn fits_any(patterns: Vec<str>, tool: str) -> bool {
+    for p in patterns { if glob(p, tool) { return true } }
+    false
+}
+
+/// Why a state doesn't let the model use a tool; empty if it does.
+pub fn kept_from(f: Frame, tool: str) -> str {
+    if f.tools is .Some(t) { if !fits_any(t, tool) { return "In the state ${f.state} you can't use $tool, only ${if t.is_empty() { "no tools at all" } else { std.text.join(t, ", ") }}." } }
+    ""
+}
+
+/// Whether there is something in a context for the model to answer.
+fn has_question(events: Vec<Event>) -> bool {
+    for i in 0..events.len() {
+        let e = events[events.len() - 1 - i]
+        if one_of(e.kind, ["user", "tool_result"]) { return true }
+        if e.kind == "assistant" { return false }
+    }
+    false
+}
+
+/// A state that begins with a summary hasn't got it yet.
+pub fn wants_summary(events: Vec<Event>) -> bool {
+    for i in 0..events.len() {
+        let e = events[events.len() - 1 - i]
+        if e.kind == "compact" { return false }
+        if e.kind == "state" { return e.id == "summary" && context_tokens(events) > 0 }
+    }
+    false
+}
+
+// --- The function ---
+
+/// What came back from the function; see `settle` in states-child.mjs.
+@derive(std.Json)
+struct StateAnswer {
+    problem: str = "", same: bool = false, done: bool = false, failed: str = "", report: str = "",
+    state: str = "", json: str = "{}", contexts: str = "{}", memory: Map<str, str> = Map.new(), changed: bool = false, setup: StateSetup = StateSetup {}, log: Vec<str> = [],
+}
+
+@derive(std.Json) struct ReplayStep {
+    after: i64 = 0, from: str = "", to: str = "", done: bool = false, failed: str = "", report: str = "", context: str = "", input: str = "",
+    calls: Vec<StateCall> = [], stayed: u64 = 0, problem: str = "",
+}
+@derive(std.Json) struct Replay { problem: str = "", steps: Vec<ReplayStep> = [], stayed: u64 = 0, log: Vec<str> = [] }
+
+/// A task's log as the function gets it. Left out is what it couldn't read or has no use for: a provider's
+/// own items, sessions, and values of secrets.
+fn events_for_function(chat: str) -> str needs { sql.Db } fails { std.sys.IoError } {
+    text_of(sql"SELECT coalesce(json_group_array(json(e)), '[]') AS value FROM (SELECT json_object('id', id, 'context', context, 'kind', kind, 'text', CASE WHEN name = 'secret_get' THEN '' ELSE text END, 'name', name, 'call', ref, 'from', CASE kind WHEN 'user' THEN author ELSE '' END, 'calls', json(calls), 'error', json(CASE error WHEN 0 THEN 'false' ELSE 'true' END), 'tokens', tokens, 'cost', cost, 'at', at) AS e FROM events WHERE task = $chat AND kind IN ('user', 'assistant', 'tool_result', 'compact', 'notice', 'error', 'action', 'state') ORDER BY id)")? ?? "[]"
+}
+
+fn task_for_function(chat: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let m = meta_of(chat)?
+    "{\"id\":${js(chat)},\"title\":${js(m.title)},\"project\":${js(m.project)},\"kind\":${js(m.kind)},\"workspace\":${js(m.workspace)},\"branch\":${js(m.branch)},\"parent\":${js(m.parent)},\"origin\":${js(m.origin)}}"
+}
+
+/// The function's own faults are the task's; that the Node service is away is nobody's, and no reason for
+/// another model to take over.
+fn ask_states(path: str, body: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    try {
+        wait_for_service(find_service()?)?
+        service_ask(path, body)?
+    } catch {
+        Fault { message, .. } => fail Fault { message: "the state machine couldn't be asked: $message" },
+        std.sys.IoError { kind, path: at } => fail std.sys.IoError { kind, path: at },
+    }
+}
+
+fn last_kept(chat: str) -> KeptState needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let text = text_of(sql"SELECT input AS value FROM events WHERE task = $chat AND kind IN ('state', 'data') ORDER BY id DESC LIMIT 1")? ?? return KeptState { json: text_of(sql"SELECT state_json AS value FROM tasks WHERE id = $chat")? ?? "{}" }
+    kept_state(Event { kind: "state", input: text })?
+}
+
+@derive(std.Json) struct GivenAnswer { after: i64, ms: u64, answer: StateAnswer }
+
+/// Asks the function, unless it has answered already and nothing has happened since: it may have asked
+/// the internet for that.
+fn ask_function(chat: str, machine: Event) -> (StateAnswer, u64) needs { World } fails { Fault, std.sys.IoError } {
+    let began = now_ms()
+    let after = number_of(sql"SELECT coalesce(max(id), 0) AS value FROM events WHERE task = $chat")?
+    let given = text_of(sql"SELECT state_answer AS value FROM tasks WHERE id = $chat")? ?? ""
+    if !given.is_empty() {
+        set_task(chat, sql"state_answer = ''")?
+        if (try std.json.decode<GivenAnswer>(given)) is .Ok(g) { if g.after == after { return (g.answer, g.ms) } }
+    }
+    let kept = last_kept(chat)?
+    let since = number_of(sql"SELECT coalesce(max(id), 0) AS value FROM events WHERE task = $chat AND kind = 'state'")?
+    let text = ask_states("/states/next", "{\"machine\":${js(machine.name)},\"script\":${js(machine.text)},\"events\":${events_for_function(chat)?},\"state\":${kept.state},\"json\":${kept.json},\"contexts\":${kept.contexts},\"memory\":${notes_text(chat)?},\"task\":${task_for_function(chat)?},\"since\":$since}")?
+    let a = std.json.decode<StateAnswer>(text) catch { _ => fail Fault { message: "the Node service sent JSON this app can't read" } }
+    if !a.problem.is_empty() { fail Fault { message: "The state machine ${machine.name} has a mistake, in the state ${last_name(kept)}: ${a.problem}" } }
+    if a.state.len() + a.json.len() + a.contexts.len() > LONGEST_STATE { fail Fault { message: "The state machine ${machine.name} keeps more than 1 MB; it can look things up in the conversation instead" } }
+    (a, now_ms() - began)
+}
+
+fn last_name(k: KeptState) -> str {
+    let v = std.json.Value.parse(k.state) catch { _ => return "start" }
+    word(v, "name")
+}
+
+/// Keeps what the function has stored without going into another state.
+fn keep_stored(chat: str, a: StateAnswer, ms: u64) needs { World } fails { std.sys.IoError, Fault } {
+    for n in a.memory.entries() { set_note(chat, n.0, n.1)? }
+    if !a.changed { return }
+    let k = last_kept(chat)?
+    k.json = a.json.clone()
+    k.contexts = a.contexts.clone()
+    k.ms = ms
+    append_event(chat, Event { kind: "data", input: std.json.encode(k) })?
+}
+
+/// Whether the function wants something else than to go on as it is. For a model whose loop runs
+/// elsewhere, and has to be ended for that.
+pub fn wants_change(chat: str) -> bool needs { World } fails { Fault, std.sys.IoError } {
+    let machine = pinned_machine(chat)? ?? return false
+    let r = ask_function(chat, machine)?
+    if r.0.same {
+        keep_stored(chat, r.0, r.1)?
+        return false
+    }
+    let after = number_of(sql"SELECT coalesce(max(id), 0) AS value FROM events WHERE task = $chat")?
+    set_task(chat, sql"state_answer = ${std.json.encode(GivenAnswer { after, ms: r.1, answer: r.0 })}")?
+    true
+}
+
+/// Calls that a state makes, as opposed to the model.
+pub fn is_action(id: str) -> bool { id.starts_with("step:") }
+
+/// The calls of the current state that have no result yet.
+pub fn open_actions(chat: str) -> Vec<Call> needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let open: Vec<Call> = []
+    if number_of(sql"SELECT count(*) AS value FROM events WHERE task = $chat AND kind = 'state'")? == 0 { return open }
+    for e in read_events(chat)? {
+        if e.kind == "state" { open = e.calls.clone() }
+        if e.kind == "action" { open.retain({ c => c.id != e.id }) }
+    }
+    open
+}
+
+/// The script that a task goes by, with its name. A task whose kind has one gets it when it begins, and
+/// keeps it, whatever becomes of the machine or the kind.
+pub fn machine_of(chat: str, kind: Kind) -> Option<Event> needs { World } fails { Fault, std.sys.IoError } {
+    if pinned_machine(chat)? is .Some(m) { return .Some(m) }
+    if kind.state_machine.is_empty() { return .None }
+    let m = find_machine(kind.state_machine)? ?? fail Fault { message: "the kind ${kind.name} goes by the state machine ${kind.state_machine}, which doesn't exist" }
+    if m.allowed.is_empty() { fail Fault { message: "the state machine ${m.name} waits for the user to allow it" } }
+    append_event(chat, Event { kind: "machine", name: m.name.clone(), text: m.allowed.clone(), id: hash_of(m.allowed) })?
+    pinned_machine(chat)?
+}
+
+@derive(sql.Row) struct PinnedRow { name: str, text: str }
+
+fn pinned_machine(chat: str) -> Option<Event> needs { sql.Db } fails { std.sys.IoError } {
+    let r = row<PinnedRow>(sql"SELECT name, text FROM events WHERE task = $chat AND kind = 'machine' ORDER BY id DESC LIMIT 1")? ?? return .None
+    .Some(Event { kind: "machine", name: r.name.clone(), text: r.text.clone() })
+}
+
+pub enum Course {
+    /// The model has something to answer.
+    Ask,
+    /// There is nothing more to do, for now or for good.
+    End,
+    /// The user or a budget stopped it.
+    Stop,
+}
+
+/// Asks the function and does what it says, until the model has its turn.
+pub fn follow_states(chat: str, machine: Event, stand_in: str) -> Course needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    for _ in 0..MOST_STATES {
+        for c in open_actions(chat)? {
+            if must_stop(chat)? { return .Stop }
+            // Its own calls are judged like the model's, but not kept from it by what the model may do.
+            let _ = recover_calls(chat, ask_for(chat, stand_in, true)?, [c.clone()])?
+        }
+        if must_stop(chat)? { return .Stop }
+        let r = ask_function(chat, machine)?
+        let a = r.0
+        for line in a.log { append_event(chat, Event { kind: "notice", name: "log", text: line.clone() })? }
+        if !a.failed.is_empty() { fail Fault { message: a.failed.clone() } }
+        if a.done || a.same {
+            keep_stored(chat, a, r.1)?
+            if !a.done && has_question(seen_events(chat)?) { return .Ask }
+            if !a.report.is_empty() { append_event(chat, Event { kind: "notice", name: "report", text: a.report.clone() })? }
+            return .End
+        }
+        let s = a.setup
+        if s.profile is .Some(p) { if !p.is_empty() { let _ = read_config()?.profile(p)? } }
+        for n in a.memory.entries() { set_note(chat, n.0, n.1)? }
+        let calls: Vec<Call> = []
+        for c in s.calls { calls.push(Call { id: new_id("step:")?, name: c.name.clone(), input: c.input.clone() }) }
+        append_event_in(chat, s.context, Event { kind: "state", name: s.name.clone(), text: s.input.clone(), id: s.history.clone(), calls: calls.clone(), input: std.json.encode(KeptState { state: a.state.clone(), json: a.json.clone(), contexts: a.contexts.clone(), setup: s.clone(), ms: r.1 }) })?
+        if !calls.is_empty() { continue }
+        let events = seen_events(chat)?
+        if has_question(events) { return .Ask }
+        if events.find({ e => e.kind == "assistant" || e.kind == "compact" }).is_none() { fail Fault { message: "The state ${s.name} has nothing for the model to answer: the context ${s.context} is empty. Give it an input." } }
+        return .End
+    }
+    fail Fault { message: "The state machine ${machine.name} changed its state $MOST_STATES times without asking the model" }
+}
+
+// --- What there is ---
+
+/// `allowed` is the script that the user allowed, and runs; `script` is the newest, which may wait for that.
+@derive(sql.Row)
+pub struct StateMachine { name: str, description: str, script: str, allowed: str, made_by: str, at: u64 }
+
+pub fn find_machine(name: str) -> Option<StateMachine> needs { sql.Db } fails { std.sys.IoError } { row<StateMachine>(sql"SELECT * FROM state_machines WHERE name = $name")? }
+
+fn read_machine(name: str) -> StateMachine needs { sql.Db } fails { std.sys.IoError, Fault } { find_machine(name)? ?? fail Fault { message: "there is no state machine called $name" } }
+
+/// The kinds of work that go by it.
+fn kinds_with(name: str) -> Vec<str> needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let out: Vec<str> = []
+    for k in read_config()?.kinds { if k.state_machine == name { out.push(k.name.clone()) } }
+    out
+}
+
+pub fn machine_json(m: StateMachine) -> str needs { sql.Db } fails { std.sys.IoError, Fault } {
+    "{\"name\":${js(m.name)},\"description\":${js(m.description)},\"script\":${js(m.script)},\"allowed\":${js(m.allowed)},\"waits\":${m.script != m.allowed},\"hash\":${js(hash_of(m.script))},\"made_by\":${js(m.made_by)},\"kinds\":${std.json.encode(kinds_with(m.name)?)}}"
+}
+
+/// All of them, or those that wait for the user.
+pub fn machines_json(waiting: bool) -> str needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let out: Vec<str> = []
+    for m in rows<StateMachine>(sql"SELECT * FROM state_machines ORDER BY name")? { if !waiting || m.script != m.allowed { out.push(machine_json(m)?) } }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Keeps a state machine. `by` is empty if the user wrote or read exactly this script; else it waits, and
+/// what was allowed before goes on meanwhile.
+pub fn save_machine(name: str, description: str, script: str, by: str) needs { World } fails { std.sys.IoError, Fault } {
+    if !is_name(name) { fail Fault { message: "a state machine's name may have lowercase letters, digits and dashes" } }
+    if script.len() > 200000 { fail Fault { message: "the script is longer than 200 kB" } }
+    let problem = replay_script(name, script, "[]", "{}", "{}")?.problem
+    if !problem.is_empty() { fail Fault { message: "this can't be used: $problem" } }
+    let allowed = if by.is_empty() { script.clone() } else { "" }
+    let _ = change(sql"INSERT INTO state_machines (name, description, script, allowed, made_by, at) VALUES ($name, $description, $script, $allowed, $by, ${now_ms()}) ON CONFLICT (name) DO UPDATE SET description = excluded.description, script = excluded.script, allowed = CASE WHEN excluded.allowed = '' THEN allowed ELSE excluded.allowed END, made_by = excluded.made_by, at = excluded.at")?
+}
+
+/// `hash` names the script that the user has read.
+pub fn allow_machine(name: str, hash: str) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let m = read_machine(name)?
+    if hash_of(m.script) != hash { fail Fault { message: "the script of $name has changed since you read it; look at it again" } }
+    if change(sql"UPDATE state_machines SET allowed = script WHERE name = $name AND script = ${m.script}")? == 0 { fail Fault { message: "the script of $name has just changed; look at it again" } }
+}
+
+pub fn remove_machine(name: str) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let used = kinds_with(name)?
+    if !used.is_empty() { fail Fault { message: "the kind of work ${std.text.join(used, ", ")} goes by $name; give it another one first" } }
+    if change(sql"DELETE FROM state_machines WHERE name = $name")? == 0 { fail Fault { message: "there is no state machine called $name" } }
+}
+
+fn replay_script(name: str, script: str, events: str, task: str, json: str) -> Replay needs { World } fails { std.sys.IoError, Fault } {
+    let text = ask_states("/states/replay", "{\"machine\":${js(name)},\"script\":${js(script)},\"events\":$events,\"task\":$task,\"json\":$json}")?
+    std.json.decode<Replay>(text) catch { _ => fail Fault { message: "the Node service sent JSON this app can't read" } }
+}
+
+/// What a script would have made of a task's conversation. Nothing is done.
+pub fn try_machine(name: str, script: str, chat: str) -> Replay needs { World } fails { std.sys.IoError, Fault } {
+    replay_script(name, if script.trim().is_empty() { read_machine(name)?.script } else { script.clone() }, events_for_function(chat)?, task_for_function(chat)?, text_of(sql"SELECT state_json AS value FROM tasks WHERE id = $chat")? ?? "{}")?
+}
+
+// --- Tools ---
+
+pub fn states_tools() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "state_machine_list",
+            description: "The state machines there are: functions that decide before every request to the model how a task goes on. With a name you get its script. The skill pleico-state-machines says how to write one.",
+            schema: r#"{"type":"object","properties":{"name":{"type":"string"}}}"#,
+        },
+        ToolSpec {
+            name: "state_machine_save",
+            description: "Add a state machine, or replace the one with that name. The user has to allow the script, and chooses which kind of work goes by it. Load the skill pleico-state-machines first, and try the script with state_machine_try.",
+            schema: r#"{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string","description":"What it is for"},"script":{"type":"string","description":"JavaScript with export default function next({ state, context, contexts, results, task })"}},"required":["name","description","script"]}"#,
+        },
+        ToolSpec {
+            name: "state_machine_try",
+            description: "See which states a script would have gone through in a conversation: this one, or that of another task of this project. Nothing is done.",
+            schema: r#"{"type":"object","properties":{"script":{"type":"string"},"name":{"type":"string","description":"Instead of a script, one that is kept"},"task":{"type":"string"}}}"#,
+        },
+    ]
+}
+
+pub fn states_run(chat: str, ask: Ask, call: Call) -> Option<(bool, str)> needs { World } fails { Fault, std.sys.IoError } {
+    match call.name {
+        "state_machine_list" => {
+            let name = opt_arg(call.input, "name")? ?? ""
+            if !name.is_empty() {
+                let m = read_machine(name)?
+                return .Some((true, "${m.description}\n${if m.script != m.allowed { "It waits for the user to allow it.\n" } else { "" }}\n${m.script}"))
+            }
+            let out = ""
+            for m in rows<StateMachine>(sql"SELECT * FROM state_machines ORDER BY name")? {
+                let used = kinds_with(m.name)?
+                out.push("${m.name}: ${m.description}${if used.is_empty() { "" } else { " (for the kind ${std.text.join(used, ", ")})" }}${if m.script != m.allowed { " [waits for the user to allow it]" } else { "" }}\n")
+            }
+            .Some((true, if out.is_empty() { "There are none yet." } else { out }))
+        }
+        "state_machine_save" => {
+            let name = arg_str(call.input, "name")?
+            save_machine(name, arg_str(call.input, "description")?, arg_str(call.input, "script")?, "task:$chat")?
+            let m = read_machine(name)?
+            if m.script == m.allowed { return .Some((true, "Kept. It is what the user has allowed already.")) }
+            append_event(chat, Event { kind: "notice", text: "The state machine $name waits for you to allow it. It is in your inbox." })?
+            .Some((true, "Kept. The user has to allow it in the inbox before it runs, and to choose a kind of work for it in the settings."))
+        }
+        "state_machine_try" => {
+            let task = opt_arg(call.input, "task")? ?? ""
+            if task.is_empty() { task = chat.clone() } else if !is_id(task) || !task_exists(task)? || meta_of(task)?.project != ask.project.id { fail Fault { message: "this project has no task $task" } }
+            .Some((true, replay_text(try_machine(opt_arg(call.input, "name")? ?? "script", opt_arg(call.input, "script")? ?? "", task)?)))
+        }
+        _ => .None,
+    }
+}
+
+fn replay_text(r: Replay) -> str {
+    if !r.problem.is_empty() { return "The script has a mistake: ${r.problem}" }
+    let out = ""
+    for s in r.steps {
+        out.push("${s.from}, after ${s.stayed} more requests in it, at event ${s.after} -> ")
+        if !s.problem.is_empty() { out.push("a mistake: ${s.problem}\n") } else if !s.failed.is_empty() { out.push("failed: ${s.failed}\n") } else if s.done { out.push("done${if s.report.is_empty() { "" } else { ": ${one_line(s.report, 300)}" }}\n") } else {
+            out.push("${s.to}, in the context ${s.context}${if s.input.is_empty() { "" } else { ", told: ${one_line(s.input, 300)}" }}\n")
+            for c in s.calls { out.push("  calls ${c.name} ${one_line(c.input, 300)}\n") }
+        }
+    }
+    if out.is_empty() { out = "It would have stayed in its first state.\n" }
+    for l in r.log { out.push("log: $l\n") }
+    out
+}
+
+/// A script that the user hasn't allowed is a program like any other, also if it is only tried.
+pub fn states_is_free(call: Call) -> Option<bool> needs { sql.Db } {
+    if call.name == "state_machine_list" { return .Some(true) }
+    if call.name != "state_machine_try" { return .None }
+    if !(opt_arg(call.input, "script") catch { _ => return .Some(false) } ?? "").is_empty() { return .Some(false) }
+    let m = find_machine(opt_arg(call.input, "name") catch { _ => return .Some(false) } ?? "") catch { _ => return .Some(false) }
+    if m is .Some(m) { .Some(m.script == m.allowed) } else { .Some(true) }
+}
+
+/// The parameter `state_json` of a new task, checked: an object, or nothing.
+pub fn initial_json(v: std.json.Value) -> str fails { Fault } {
+    if v.is_null() { return "{}" }
+    let text = v.encode()
+    if !(v is .Object { .. }) || text.len() > LONGEST_STATE { fail Fault { message: "state_json has to be a JSON object, of 1 MB at most" } }
+    text
+}
+
+// --- The page ---
+
+@derive(std.Json, std.JsonSchema) struct MachineForm { name: str, description: str = "", script: str }
+@derive(std.Json, std.JsonSchema) struct MachineAction { name: str, action: str, hash: str = "" }
+@derive(std.Json, std.JsonSchema) struct MachineTrial { name: str = "", script: str = "", task: str }
+
+/// Routes 240 to 249.
+pub fn states_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/api/state-machines", 240)?
+    b.add(.Post, "/api/state-machines", 241)?
+    b.add(.Post, "/api/state-machines/action", 242)?
+    b.add(.Post, "/api/state-machines/try", 243)?
+}
+
+pub fn states_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError } {
+    match req.route_id() {
+        240 => return json_response(200, machines_json(false)?),
+        241 => {
+            let m = body<MachineForm>(req)?
+            save_machine(m.name.trim(), m.description.trim(), m.script, "")?
+        }
+        242 => {
+            let a = body<MachineAction>(req)?
+            match a.action {
+                "allow" => allow_machine(a.name, a.hash)?,
+                "remove" => remove_machine(a.name)?,
+                _ => fail Fault { message: "unknown action ${a.action}" },
+            }
+        }
+        243 => {
+            let t = body<MachineTrial>(req)?
+            if !is_id(t.task) || !task_exists(t.task)? { return error_response(404, "there is no such chat") }
+            return json_response(200, std.json.encode(try_machine(t.name, t.script, t.task)?))
+        }
+        _ => return error_response(404, "not found"),
+    }
+    json_response(200, "{}")
+}
+
+priv fn state_event(context: str, history: str, text: str, setup: StateSetup) -> Event {
+    Event { kind: "state", context: context.clone(), id: history.clone(), text: text.clone(), name: setup.name.clone(), input: std.json.encode(KeptState { setup: setup.clone() }) }
+}
+
+priv fn texts_in(all: Vec<Event>, context: str) -> str { std.text.join(in_context(all, context).filter({ e => one_of(e.kind, ["user", "assistant", "session"]) }).map({ e => "${e.kind}:${e.text}" }), " ") }
+
+test "contexts are kept apart, forked and cleared" {
+    let all: Vec<Event> = [
+        Event { kind: "machine", name: "m" }, Event { kind: "user", text: "U" }, Event { kind: "session", id: "s" }, Event { kind: "assistant", text: "A" },
+        state_event("critic", "", "look at A", StateSetup { name: "review" }), Event { kind: "assistant", text: "BAD", context: "critic" },
+        state_event("main", "", "", StateSetup { name: "fix" }), Event { kind: "assistant", text: "A2" },
+        state_event("try", "fork:main", "what if", StateSetup {}), Event { kind: "assistant", text: "T", context: "try" },
+        Event { kind: "assistant", text: "later" }, state_event("critic", "clear", "again", StateSetup {}),
+    ]
+    assert texts_in(all, "main") == "user:U session: assistant:A assistant:A2 assistant:later" && texts_in(all, "critic") == "user:again"
+    assert texts_in(all, "try") == "user:U assistant:A assistant:A2 user:what if assistant:T" && texts_in(all, "none") == ""
+    assert in_context(all, "critic").find_index({ e => e.kind == "user" && e.by == "state machine m" }).is_some()
+    assert has_question(in_context(all, "critic")) && !has_question(in_context(all, "try"))
+}
+
+test "what a state leaves out stays as it was in its context, and tools in a request only grow" {
+    let all: Vec<Event> = [
+        state_event("a", "", "", StateSetup { name: "one", system: .Some("S"), profile: .Some("p"), tools: .Some(["read_*", "shell"]) }),
+        state_event("a", "", "", StateSetup { name: "two", tools: .Some(["read_*"]) }), state_event("b", "", "", StateSetup { name: "x" }),
+        state_event("c", "fork:a", "", StateSetup { name: "three", tools: .Some(["note_*"]) }), Event { kind: "profile", context: "a", by: "stand-in" },
+    ]
+    let a = frame_until(all, "a", all.len())?
+    assert a.state == "two" && (a.system ?? "") == "S" && a.profile == "p" && (a.offered ?? []).len() == 2 && kept_from(a, "shell").contains("state two") && kept_from(a, "read_file").is_empty()
+    let c = frame_until(all, "c", all.len())?
+    assert (c.system ?? "") == "S" && (c.offered ?? []).len() == 3 && !kept_from(c, "read_file").is_empty()
+    let b = frame_until(all, "b", all.len())?
+    assert b.system.is_none() && b.offered.is_none() && kept_from(b, "deploy").is_empty()
+    all.push(Event { kind: "profile", context: "a", name: "q" })
+    all.push(state_event("a", "", "", StateSetup { name: "all", tools: .Some(["*"]), system: .Some("") }))
+    let open = frame_until(all, "a", all.len())?
+    assert open.profile == "" && open.offered.is_none() && open.tools.is_none() && open.system.is_none()
+    // Before it narrowed them, a context was asked with all tools, so they stay.
+    let late = frame_until([Event { kind: "assistant" }, state_event("main", "", "", StateSetup { tools: .Some(["x"]) })], "main", 2)?
+    assert late.offered.is_none() && !kept_from(late, "y").is_empty()
+}

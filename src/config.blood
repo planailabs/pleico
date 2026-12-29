@@ -48,6 +48,8 @@ pub struct Kind {
     prompt: str = "",
     /// Patterns with `*` over tool names. None: every tool.
     tools: Vec<str> = [],
+    /// The state machine that decides how its tasks go on; empty: the model does, until it is done.
+    state_machine: str = "",
 }
 
 @derive(std.Json, std.JsonSchema)

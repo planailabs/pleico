@@ -24,6 +24,8 @@ pub struct NewTask {
     locks: Vec<str> = [],
     /// Limits (tokens, cost, minutes) that it doesn't take over from the project. Not for subtasks.
     unlimited: Vec<str> = [],
+    /// What a state machine finds in its state.json at first: an object.
+    state_json: std.json.Value = .Null,
     /// When one of them is busy: wait, skip (it isn't started) or fail (it ends at once). Empty: as the project says.
     on_busy: str = "",
 }
@@ -67,11 +69,13 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
         cost: if ask.budget.cost > 0.0 { ask.budget.cost } else { own.cost },
         minutes: if ask.budget.minutes > 0 { ask.budget.minutes } else { own.minutes },
     }
+    let json = initial_json(ask.state_json)?
     let id = new_id("c")?
     insert_task(id, Meta {
         title: if !ask.title.trim().is_empty() { one_line(ask.title, 120) } else if !ask.prompt.trim().is_empty() { one_line(ask.prompt, 60) } else { "New task" }, workspace: dir.clone(), created: now_ms(),
         profile: ask.profile.clone(), kind: ask.kind.clone(), project: project.id.clone(), origin: origin.clone(), parent: parent.clone(), budget, worktree: ask.worktree.clone(),
     })?
+    set_task(id, sql"state_json = $json")?
     want_locks(id, parse_locks(project.id, ask.locks)?)?
     if !ask.prompt.trim().is_empty() {
         let refused = locks_or_not(id, busy_rule(project.locking, ask.on_busy, origin, !parent.is_empty()))?

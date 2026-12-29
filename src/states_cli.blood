@@ -1,0 +1,61 @@
+/// `pleico state-machine`: the functions that decide how tasks of a kind go on; see states.blood.
+namespace pleico
+
+@derive(cli.Command)
+enum StateMachineCli {
+    @cli.Command(help: "List them")
+    List { @cli.Command(help: "Print JSON") json: bool },
+    @cli.Command(help: "Show the script of one")
+    Show { @cli.Command(positional: true, help: "Its name") name: str, @cli.Command(help: "Print JSON") json: bool },
+    @cli.Command(help: "Add one, or replace its script. What you save is allowed by that. Kinds of work are given one in the settings")
+    Save {
+        @cli.Command(positional: true, help: "Its name: lowercase letters, digits and dashes") name: str,
+        @cli.Command(positional: true, help: "A file with the script; - reads it from standard input") file: str,
+        @cli.Command(help: "What it is for") description: Option<str>,
+    },
+    @cli.Command(help: "Allow the newest script of one, which a task has written. Shows it and asks first, unless --yes is there")
+    Allow { @cli.Command(positional: true, help: "Its name") name: str, @cli.Command(help: "Don't ask") yes: bool },
+    @cli.Command(help: "Show the states that one would have gone through in a task's conversation. Nothing is done")
+    Try { @cli.Command(positional: true, help: "Its name") name: str, @cli.Command(positional: true, help: "The task's id") task: str, @cli.Command(help: "Print JSON") json: bool },
+    @cli.Command(help: "Remove one that no kind of work goes by. Tasks that began with it go on")
+    Remove { @cli.Command(positional: true, help: "Its name") name: str },
+}
+
+fn state_machine_command(c: StateMachineCli) -> u8 needs { World } fails { std.sys.IoError, Fault } {
+    match c {
+        .List { json } => {
+            let found = Found {}
+            for m in rows<StateMachine>(sql"SELECT * FROM state_machines ORDER BY name")? {
+                let used = kinds_with(m.name)?
+                found.add(machine_json(m)?, "${m.name}  ${m.description}${if used.is_empty() { "" } else { "  (${std.text.join(used, ", ")})" }}${if m.script == m.allowed { "" } else { "  waits for you: pleico state-machine allow ${m.name}" }}")
+            }
+            put_found(found, json, "No state machines.")?
+        }
+        .Show { name, json } => {
+            let m = read_machine(name)?
+            put_line(if json { machine_json(m)? } else { m.script.clone() })?
+        }
+        .Save { name, file, description } => {
+            let script = if file == "-" { stdin_text(200000)? } else { std.sys.Fs.read_text(file) catch { _ => fail Fault { message: "$file can't be read" } } }
+            let old = find_machine(name)?
+            save_machine(name, description ?? if old is .Some(m) { m.description.clone() } else { "" }, script, "")?
+        }
+        .Allow { name, yes } => {
+            let m = read_machine(name)?
+            if m.script == m.allowed {
+                tell("$name is allowed already.")
+                return 0
+            }
+            put_line(m.script)?
+            if !confirmed(yes, "Allow exactly this to steer tasks?")? { return NEEDS_YOU }
+            // What was printed, not what is there by now.
+            allow_machine(name, hash_of(m.script))?
+        }
+        .Try { name, task, json } => {
+            let r = try_machine(name, "", known_task(task)?)?
+            put_line(if json { std.json.encode(r) } else { replay_text(r).trim().clone() })?
+        }
+        .Remove { name } => remove_machine(name)?,
+    }
+    0
+}

@@ -73,6 +73,19 @@ A `phase` is a generated column, so releases before it can go on writing what it
 
 Not everything with a flag is one. A cron entry is on or off and may have one run queued; a delivery is waiting, sent or failed and has a single writer; a proposal of the sweeper is decided once, and an item of a design is created once. More would only be more to read. A merge is not kept either: up to the merge itself nothing has an effect, so after an interruption it is simply asked for again.
 
+## State machines of the user's
+
+A kind of work may name a **state machine** (`states.blood`, `claude-service/states.mjs`): a function in JavaScript that is called before every request and says how the task goes on. `skills/pleico-state-machines` has what it gets and returns. It is a function and not a table of states and events, because what matters is mostly in the conversation, and a function can just look.
+
+- **It decides, pleico does.** What it wants done comes back as calls (`action` events), which go through `handle_call` like the model's: rules, approver, secrets, recovery. Its input to the model carries a sender, so it is never taken for the user's word. It can only take rights away.
+- **A state is one event** (`state`) with its context, its input, its calls and all that is stored, so a turn that dies leaves no half of a change. A trigger in the database moves the task into the context in the same instant. `follow_states` begins with the calls that have no result yet.
+- **Contexts** are a column of `events`. `in_context` makes the conversation of one from the log: a state may clear it or fork it from another, which copies nothing. Use `seen_events` for what the model has in front of it, and `read_events` for what happened in the task.
+- **What a state leaves out stays as it was in its context** (`frame_until`), so that coming back to a context finds the same system prompt and keeps its cache and thinking. For the same reason a tool that a state takes away stays in the request and is refused (`kept_from`); the tools in a request only grow.
+- **The script stands in the task's log** (`machine`). A task keeps the one it began with, and a new version can't surprise it halfway.
+- **The function runs in a process of its own,** new for each call, so nothing can last that isn't stored. Node's permissions keep it from files, programs and the environment. They don't cover the network: `states-net.mjs` only lets sockets go to public addresses, checked when they connect, because the function may well fetch an address from the conversation. All that guards against accidents. Against a wicked script there is the user, who allows its exact text, and the approver, who is asked before a task tries one that isn't allowed.
+- **It costs little:** 50 to 100 ms for each request, 300 ms with 20 MB of conversation, which it gets whole. Waiting for `fetch` has a clock of its own. Its answer is kept (`state_answer`) if it is needed again before anything else happens.
+- **With a subscription** the SDK runs the loop, so the function is asked after each call (`wants_change`), and a new state ends that loop. Each context has its own session; a fork begins with the conversation as text.
+
 ## What the model sees
 
 **Requests only grow at the end** (`context.blood`). That keeps the prompt cache warm, and Claude refuses its own thinking if anything before it changed. So:

@@ -48,6 +48,7 @@ fn needs_nobody(chat: str, workspace: str, project: Project, call: Call) -> bool
     if automation_is_free(chat, workspace, project, call) is .Some(f) { return f }
     if services_is_free(chat, workspace, project, call) is .Some(f) { return f }
     if library_is_free(chat, workspace, project, call) is .Some(f) { return f }
+    if states_is_free(call) is .Some(f) { return f }
     if outreach_is_free(chat, workspace, project, call) is .Some(f) { return f }
     if access_is_free(chat, workspace, project, call) is .Some(f) { return f }
     // One that makes no sense fails by itself.

@@ -369,6 +369,22 @@ UPDATE settings SET value = json_set(value, '$.kinds', json((
 WHERE name = 'config' AND json_valid(value) AND json_type(value, '$.kinds') = 'array';
 "#
 
+const STATES: str = r#"
+-- A task that a state machine drives has several contexts, each with a history of its own.
+ALTER TABLE events ADD COLUMN context TEXT NOT NULL DEFAULT 'main';
+ALTER TABLE tasks ADD COLUMN context TEXT NOT NULL DEFAULT 'main';
+-- What state.json begins with, and what the function said last: {after, answer}, good while no event came after it.
+ALTER TABLE tasks ADD COLUMN state_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE tasks ADD COLUMN state_answer TEXT NOT NULL DEFAULT '';
+CREATE TRIGGER state_context AFTER INSERT ON events WHEN new.kind = 'state' BEGIN UPDATE tasks SET context = new.context WHERE id = new.task; END;
+CREATE INDEX events_states ON events (task, kind, id) WHERE kind IN ('machine', 'state', 'data');
+-- allowed: the script that the user allowed, and runs. script: the newest one.
+CREATE TABLE state_machines (
+    name TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '', script TEXT NOT NULL, allowed TEXT NOT NULL DEFAULT '',
+    made_by TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL
+) STRICT;
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -390,6 +406,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 19, name: "buttons", up: BUTTONS },
         sql.Migration { version: 20, name: "decided", up: DECIDED },
         sql.Migration { version: 21, name: "tools", up: TOOLS },
+        sql.Migration { version: 22, name: "states", up: STATES },
     ]
     // One that comes before what was applied already could never run, and the driver doesn't say so.
     if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'schema_migrations'")? > 0 {

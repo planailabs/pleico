@@ -51,6 +51,7 @@ A project is a folder with its own rules, memory, environment, dev shell and mod
 Every chat is a task. You can write to it while it works, and it reads your message before its next step.
 
 - **Subtasks:** the agent can hand work to subtasks, which report back to it. The approver judges their calls by what *you* asked for.
+- **State machines:** a kind of work can go by a JavaScript function of yours. Before every request it looks at the conversation and decides which instructions, context, tools and model come next, for example fix, review and repeat until the reviewer agrees. It can keep JSON, ask the internet, run commands, start subtasks and ask you.
 - **Queue:** limit how many tasks run at once, for everything or per project. Tasks that repair something wait until their project is otherwise idle.
 - **Earlier conversations:** a task can search those of its own project. For another project's, the approver or you are asked, and that project's secrets stay hidden.
 - **Budgets:** tokens, dollars or minutes per task pause it when they are used up; a project can also have a price per day.
