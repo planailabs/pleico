@@ -477,7 +477,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 let r = run_logged(chat, move cmd, 60)?
                 (r.0 || r.1.ends_with("[exit status 1]"), r.1)
             }
-            "shell" => shell_tool(chat, workspace, ask.project, arg_str(call.input, "script")?, std.num.clamp(arg_u64(call.input, "timeout_s", 600)?, 1, 86400), arg_bool(call.input, "devshell", true)?)?,
+            "shell" => shell_tool(chat, call.id, workspace, ask.project, arg_str(call.input, "script")?, std.num.clamp(arg_u64(call.input, "timeout_s", 600)?, 1, 86400), arg_bool(call.input, "devshell", true)?)?,
             "job_start" => {
                 let script = arg_str(call.input, "script")?
                 let name = arg_str(call.input, "name") ?? one_line(script, 60)

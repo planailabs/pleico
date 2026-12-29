@@ -258,9 +258,23 @@ fn run_release(signals: std.sys.SignalWatcher, p: u16, after_deploy: bool) -> bo
     true
 }
 
+/// As a systemd service, pleico is restarted with all processes of its unit, unless that says otherwise.
+fn check_unit() needs { World } {
+    if env_or("INVOCATION_ID", "").is_empty() { return }
+    let place = (std.sys.Fs.read_text("/proc/self/cgroup") catch { _ => return }).trim().clone()
+    let unit = std.path.file_name(place) ?? ""
+    if !unit.ends_with(".service") || unit.starts_with("user@") { return }
+    let args: Vec<str> = ["show", "--property=KillMode", "--value", unit.clone()]
+    if place.contains("/user@") { args.push("--user") }
+    let r = std.sys.Process.run_status(command("systemctl", args)) catch { _ => return }
+    let mode = r.stdout.trim()
+    if !mode.is_empty() && mode != "process" { std.sys.Stdio.eprintln("pleico: $unit has KillMode=$mode, so restarting it ends all running tasks and commands. Set KillMode=process") }
+}
+
 fn up() -> u8 needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } {
     migrate()?
     check_exposure()?
+    check_unit()
     let p = port()?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()

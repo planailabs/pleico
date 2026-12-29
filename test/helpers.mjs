@@ -48,7 +48,9 @@ export async function fakeProvider(script) {
   const requests = [];
   const server = http.createServer(async (req, res) => {
     let raw = "";
-    for await (const c of req) raw += c;
+    // Whoever asked may have been killed in the middle of it.
+    try { for await (const c of req) raw += c; } catch { return; }
+    if (!req.complete || !raw) return;
     const body = JSON.parse(raw);
     requests.push({ url: req.url, headers: req.headers, body });
     const answer = script(body, requests.length);

@@ -16,7 +16,7 @@ pleico runs coding agents for one user on their own machine, and is developed by
 | `automation ID`, `fetch ID`, `send` | One run of a trigger, sync or merge that had to wait, one fetch, one round of sending | itself; for a trigger that watches, its script |
 | `claude-service` | Node: Claude subscriptions, MCP servers, Web Push | a deploy, after its open turns |
 
-Everything but `up`, `serve` and the Node service is detached. A Blood trap (an index out of bounds) ends the whole process, so it must not be the server's, and a turn has to survive the restart that its own deploy causes.
+Everything but `up`, `serve` and the Node service is detached. systemd ends a unit with all its processes, detached or not, so the unit needs `KillMode=process`; `up` warns if it has another. A Blood trap (an index out of bounds) ends the whole process, so it must not be the server's, and a turn has to survive the restart that its own deploy causes.
 
 The server's tick has to be quick, because the same thread answers requests: it only looks at the database, and starts and collects processes. A process proves that it lives by holding a lock on `run/ID.lock`, which the kernel frees when it dies, however it dies. Process numbers are only used while such a lock is held.
 
@@ -45,7 +45,12 @@ Every chat is a task (`task.blood`). Its log, `events`, is append-only, and ever
   - It doesn't fit into the context window: compact from a part that fits for sure, once; if it still doesn't fit, fail.
   - The provider fails: the fallback profile takes over for the rest of the turn.
   - A limit on use, and no fallback: the turn ends and the task is queued until the limit ends (`held_until`), so it holds no place meanwhile. The provider says when that is, or the pauses grow to an hour. A balance or a cap that is used up is no such limit.
-- **If a turn dies,** the tick notices, because the task is `running` and nobody holds the lock.
+- **If a turn dies,** the tick notices, because the task is `running` and nobody holds the lock. Another turn takes over at once (`Revive`), up to three times an hour; then the task fails. It begins with `recover_calls`, because a provider wants a result for every call:
+  - A command outlives its turn. `jobs.call` says which call it belongs to, so the new turn waits for it, or takes the result if it has ended meanwhile.
+  - `running_call` is written before a call runs. A call that isn't that one never began, such as one that waited for approval, and runs now. What only reads runs again, and a question still stands.
+  - For anything else the model hears "Command interrupted" and has to look itself. An interrupted `secret_set` is never run again, because the log doesn't have the value.
+- **If a job's runner dies,** as when the computer goes down, `lost_jobs` notices in the same way. A background job's task gets a message; a call that waits gets "Command interrupted".
+- **Why there is no daemon for commands:** each has a runner of its own (`pleico job`), which survives everything that a daemon would, and takes only its own command along when it dies.
 - **Subtasks** report to their parent with a message. They never wait for a free place, or a parent waiting for them would block it.
 
 ## What the model sees

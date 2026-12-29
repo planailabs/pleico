@@ -14,6 +14,7 @@ A task works in turns. A turn starts with a message and ends when the agent answ
 - **Messages** sent during a turn are read before the next step, and can be taken back until then.
 - **Pause** lets running calls finish. **Stop** kills them. **Cancel** ends the task and its subtasks, with their jobs. **Resume** starts a turn without a message. **Clone** makes a new task with the same first message and settings.
 - **Queue:** the settings and each project may limit how many tasks run at once. The rest wait, oldest first; Start now skips the queue. Subtasks don't count and never wait for a place. A task also waits here while its provider's limit is reached, and says until when.
+- **Interruptions:** if a turn dies, another one takes over by itself, up to three times an hour. A call that never began is made then, a question still stands, and a call that was cut off returns "Command interrupted".
 - **Budgets:** tokens, dollars, or minutes since the start. A task over one is paused; raising it lets it go on. A project may also have a price per day.
 
 ## Subtasks

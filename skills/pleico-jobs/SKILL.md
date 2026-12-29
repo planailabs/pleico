@@ -12,7 +12,7 @@ description: Shell commands, background jobs and terminals in pleico - time limi
 
 The user sees all of them under Jobs and Terminals of the task, can type into terminals and open some of their own.
 
-Jobs don't depend on the server or the turn: they go on across restarts and deploys, and after the turn ends. Stopping a task ends what it waits for; cancelling it ends all of its jobs.
+Jobs don't depend on the server or the turn: they go on across restarts and deploys, after the turn ends, and also if it dies: the next one waits for the same command and gets its result. "Command interrupted" means that the command itself was cut off, such as by a reboot. It may have run in part, so look what it has done before you run it again. Stopping a task ends what it waits for; cancelling it ends all of its jobs.
 
 Commands run in the task's folder, in the project's dev shell and with its variables. Nothing can ask at a terminal there: pagers and editors are switched off, and git doesn't prompt. Temporary files go into `$PLEICO_SCRATCH`, which is also `$TMPDIR`.
 

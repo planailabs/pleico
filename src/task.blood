@@ -158,12 +158,21 @@ fn why_wait(id: str, meta: Meta, config: Config) -> str needs { World } fails { 
 
 /// Starts what can start and notices turns that died. The server calls it all the time.
 pub fn tend() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    lost_jobs()?
     for t in rows<IdRow>(sql"SELECT id FROM tasks WHERE ${in_turn()}")? {
         if is_running(t.id) { continue }
         // It may be about to say itself that it ended.
         std.sys.Clock.sleep(std.time.millis(30))
+        if is_running(t.id) { continue }
+        // The one that takes over looks after the call that was cut off: `recover_calls`.
+        if advance(t.id, .Revive { now: now_ms() })? {
+            // Nobody would hear what a review says; the merge is asked for again.
+            cancel_reviews(t.id)?
+            append_event(t.id, Event { kind: "notice", name: "revived", text: "The turn ended unexpectedly. Another one takes over." })?
+            continue
+        }
         let why = "The turn ended unexpectedly."
-        if is_running(t.id) || !advance(t.id, .End { outcome: "failed", report: why.clone() })? { continue }
+        if !advance(t.id, .End { outcome: "failed", report: why.clone() })? { continue }
         kill_jobs_of(t.id, false)?
         cancel_reviews(t.id)?
         append_event(t.id, Event { kind: "error", text: why.clone(), error: true })?

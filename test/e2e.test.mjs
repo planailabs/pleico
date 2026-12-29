@@ -587,18 +587,6 @@ test("tasks", { concurrency: true }, async (t) => {
       assert.equal((await s.get(`/api/jobs/${job.id}`)).state, "exit status 3");
     }),
 
-    t.test("a turn that dies is noticed", async () => {
-      const p = await fakeProvider((body) => (isReview(body) ? verdict("allow") : slow("sleep 30")));
-      const s = await start({ ANTHROPIC_BASE_URL: p.url });
-      await s.say("go");
-      await s.until("the shell", (r) => r.events.at(-1).kind === "approval");
-      process.kill(-Number(readFileSync(path.join(s.root, "state/run", `${s.id}.pid`), "utf8")), "SIGKILL");
-      const events = await s.until("the error", (r) => r.events.at(-1).kind === "error");
-      assert.equal(events.at(-1).text, "The turn ended unexpectedly.");
-      assert.equal(await state(s, s.id), "failed");
-      // What it was waiting for is ended with it.
-      for (const j of await s.get(`/api/chats/${s.id}/jobs`)) assert.notEqual(j.state, "running");
-    }),
   ]);
 });
 

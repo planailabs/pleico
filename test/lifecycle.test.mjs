@@ -20,7 +20,7 @@ async function setup(script, change) {
 }
 
 test("only the state machine writes what a task is doing", () => {
-  const src = path.resolve(import.meta.dirname, "../src"), columns = "active|waiting|wake|start_now|queued|holds|state|outcome";
+  const src = path.resolve(import.meta.dirname, "../src"), columns = "active|waiting|wake|start_now|queued|holds|crashes|state|outcome";
   for (const f of readdirSync(src).filter((f) => f.endsWith(".blood") && f !== "lifecycle.blood")) {
     const code = readFileSync(path.join(src, f), "utf8").split(/^(?:priv fn|test ")/m)[0];
     for (const [text] of code.matchAll(/(set_task\([^\n]*|UPDATE tasks SET[^\n]*)/g)) assert.doesNotMatch(text.split(" WHERE ")[0], new RegExp(`\\b(${columns}) = `), `${f}: ${text}`);

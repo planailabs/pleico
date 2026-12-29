@@ -198,8 +198,9 @@ test("a busy lock", { concurrency: true }, async (t) => {
       // It doesn't work in the folder, or the sync would be skipped for that.
       const holder = await s.post("/api/chats", { workspace: s.root, prompt: "ANY" });
       await s.ends(holder.id);
-      s.db("INSERT INTO locks (project, name, holder, shared, since) VALUES ('p', 'deploy', ?, 0, 5)", holder.id);
+      // Paused first: what a finished task holds is freed at once.
       s.db("UPDATE tasks SET state = 'paused' WHERE id = ?", holder.id);
+      s.db("INSERT INTO locks (project, name, holder, shared, since) VALUES ('p', 'deploy', ?, 0, 5)", holder.id);
       const sync = async () => (await s.at()).syncs[0].settings;
       const set = (more) => s.ok("/api/syncs", { project: "p", place: "", enabled: true, every: "15m", ...more });
       assert.match((await s.post("/api/syncs", { project: "p", place: "", enabled: true, on_busy: "x" })).error, /wait, skip or fail/);
@@ -288,8 +289,8 @@ test("locks of merges", { concurrency: true }, async (t) => {
       // One that fails after a wait is told, because nobody is looking any more.
       const again = await s.task("AGAIN");
       await s.ends(again);
-      s.db("INSERT INTO locks (project, name, holder, shared, since) VALUES ('p', 'deploy', ?, 0, 5)", again);
       s.db("UPDATE tasks SET state = 'paused' WHERE id = ?", again);
+      s.db("INSERT INTO locks (project, name, holder, shared, since) VALUES ('p', 'deploy', ?, 0, 5)", again);
       change("c");
       assert.match((await act("/merge", { name: "side" })).waits, /AGAIN/);
       const [w] = s.db("SELECT path FROM worktrees WHERE name = 'side'");

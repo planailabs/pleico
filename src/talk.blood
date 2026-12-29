@@ -31,8 +31,13 @@ pub fn ask_user(chat: str, input: str) -> str needs { World } fails { Fault, std
     if q.question.trim().is_empty() { fail Fault { message: "the question is empty" } }
     let id = new_id("q")?
     append_event(chat, Event { kind: "question", id: id.clone(), text: q.question.clone(), input: std.json.encode(q.options) })?
+    await_answer(chat, id)?
+}
+
+/// Waits for the answer to a question that was asked, maybe by a turn that has died since.
+pub fn await_answer(chat: str, id: str) -> str needs { World } fails { Fault, std.sys.IoError } {
     let answer = wait_for_user(chat, id, "a question")?
-    append_event(chat, Event { kind: "answer", id, text: answer.clone() })?
+    append_event(chat, Event { kind: "answer", id: id.clone(), text: answer.clone() })?
     "The user answered: $answer"
 }
 

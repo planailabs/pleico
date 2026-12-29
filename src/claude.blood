@@ -81,12 +81,16 @@ pub fn claude_input(ctx: Context, extra: str) -> (str, str) {
         }
         if ctx.items.is_empty() && extra.is_empty() { prompt.push("Continue where this left off.") }
     } else {
-        // The session knows everything up to its last reply; send what came after.
+        // The session knows everything up to its last reply; send what came after. There are results only
+        // if its turn ended in the middle of a call, so that it never got them.
         let from = loop (i: u64 = ctx.items.len()) {
-            if i == 0 || ctx.items[i - 1].kind != "user" { break i }
+            if i == 0 || !one_of(ctx.items[i - 1].kind, ["user", "tool_result"]) { break i }
             continue(i - 1)
         }
-        for i in from..ctx.items.len() { prompt.push("${ctx.items[i].text}\n") }
+        for i in from..ctx.items.len() {
+            let e = ctx.items[i]
+            prompt.push(if e.kind == "user" { "${e.text}\n" } else { "<result_of_interrupted_call name=${js(e.name)}>\n${without_tags(e.text)}\n</result_of_interrupted_call>\n" })
+        }
         if prompt.is_empty() && extra.is_empty() { prompt = "Continue where you left off." }
     }
     prompt.push(extra)
@@ -188,4 +192,7 @@ test "a new session gets the whole context, a resumed one only the news" {
     ] }
     let b = claude_input(resumed, "")
     assert b.0 == "s1" && b.1 == "more\n"
+    resumed.items = [Event { kind: "session", id: "s1" }, Event { kind: "assistant" }, Event { kind: "tool_result", name: "shell", text: "out" }]
+    let c = claude_input(resumed, "").1
+    assert c.contains("name=\"shell\">\nout\n<")
 }

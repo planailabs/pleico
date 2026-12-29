@@ -24,6 +24,8 @@ pub struct Job {
     pid: u64 = 0,
     /// How it ended; empty while it runs.
     ended: str = "",
+    /// The model's call it belongs to, until its result is in the log.
+    call: str = "",
 }
 
 pub fn job_log(id: str) -> str needs { std.sys.Env } { std.path.join(data_dir(), "jobs/$id.log") }
@@ -41,11 +43,16 @@ pub fn is_locked(path: str) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(_)
 }
 
+/// How a job ended whose runner is gone without a word: it was killed, or the computer went down.
+pub const INTERRUPTED: str = "interrupted"
+
+const CUT_OFF: str = "Command interrupted: pleico or the computer stopped in the middle of it, so it may have run in part. Look what it has done before you run it again."
+
 /// `running`, or how it ended.
 pub fn job_state(j: Job) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !j.ended.is_empty() { return j.ended.clone() }
     // Its runner needs a moment to take the lock.
-    if is_locked(run_file(j.id, "lock")) || now_ms() < j.created + 5000 { "running" } else { "lost" }
+    if is_locked(run_file(j.id, "lock")) || now_ms() < j.created + 5000 { "running" } else { INTERRUPTED.clone() }
 }
 
 pub fn list_jobs(chat: str) -> Vec<Job> needs { sql.Db } fails { std.sys.IoError } { rows<Job>(sql"SELECT * FROM jobs WHERE task = $chat ORDER BY id")? }
@@ -55,7 +62,7 @@ pub fn start_job(move j: Job, background: bool) -> str needs { World } fails { F
     // Often the first line of the script, which may have a secret in it.
     j.name = mask(j.project, j.name)?
     std.sys.write_text(job_log(id), "")?
-    let _ = change(sql"INSERT INTO jobs (id, task, name, script, cwd, project, devshell, terminal, lines, cols, created, personal, background) VALUES ($id, ${j.chat}, ${j.name}, ${j.script}, ${j.cwd}, ${j.project}, ${j.devshell}, ${j.terminal}, ${j.rows}, ${j.cols}, ${now_ms()}, ${j.personal}, $background)")?
+    let _ = change(sql"INSERT INTO jobs (id, task, name, script, cwd, project, devshell, terminal, lines, cols, created, personal, background, call) VALUES ($id, ${j.chat}, ${j.name}, ${j.script}, ${j.cwd}, ${j.project}, ${j.devshell}, ${j.terminal}, ${j.rows}, ${j.cols}, ${now_ms()}, ${j.personal}, $background, ${j.call})")?
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: run_file(id, "log"), append: true }, stderr: .MergeStdout, own_group: false, reset_sigpipe: true, detached: true }
     let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "job", id.clone()]), options)?
     let _ = bash.wait()?
@@ -163,6 +170,7 @@ pub fn job_main(id: str) -> u8 needs { World, pty.PtySys, std.os.Libc } fails { 
     let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; exec \"$$@\"", "bash", run_file(id, "pid"), cmd.program.clone()]
     for a in cmd.args { args.push(a.clone()) }
     let how = if j.terminal { run_terminal(id, j, cmd, args)? } else { run_command(id, cmd, args)? }
+    // `lost_jobs` may have been faster, if this process was asleep.
     set_job(id, sql"ended = $how")?
     for f in ["pid", "lock", "log"] { forget(run_file(id, f))? }
     let now = read_job(id)?
@@ -317,19 +325,33 @@ fn own_job(chat: str, id: str) -> Job needs { World } fails { Fault, std.sys.IoE
 
 /// Runs a script and waits for it; past the time limit, or when the user says so, it goes on in
 /// the background.
-pub fn shell_tool(chat: str, workspace: str, project: Project, script: str, timeout_s: u64, devshell: bool) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
-    let id = start_job(Job { chat: chat.clone(), name: one_line(script, 60), script: script.clone(), cwd: workspace.clone(), project: project.id.clone(), devshell }, false)?
-    let end = now_ms() + timeout_s * 1000
+pub fn shell_tool(chat: str, call: str, workspace: str, project: Project, script: str, timeout_s: u64, devshell: bool) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
+    let id = start_job(Job { chat: chat.clone(), name: one_line(script, 60), script: script.clone(), cwd: workspace.clone(), project: project.id.clone(), devshell, call: call.clone() }, false)?
+    await_job(chat, id, project, timeout_s)?
+}
+
+/// The command that a call has started, if there is one: a turn that takes over from one that died
+/// goes on waiting for it.
+pub fn job_of_call(chat: str, call: str) -> Option<Job> needs { sql.Db } fails { std.sys.IoError } { row<Job>(sql"SELECT * FROM jobs WHERE task = $chat AND call = $call AND call <> '' ORDER BY id DESC LIMIT 1")? }
+
+/// The result of a call is in the log, so its command is of no more use, unless it goes on in the background.
+pub fn forget_call(chat: str, call: str) needs { World } fails { std.sys.IoError } {
+    let j = job_of_call(chat, call)? ?? return
+    if j.background || job_state(j) == "running" { return set_job(j.id, sql"call = ''")? }
+    let _ = change(sql"DELETE FROM jobs WHERE id = ${j.id}")?
+    forget(job_log(j.id))?
+}
+
+/// Waits for a command until it has run for `timeout_s`, and returns what the model gets to see.
+pub fn await_job(chat: str, id: str, project: Project, timeout_s: u64) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
+    let end = read_job(id)?.created + timeout_s * 1000
     let pause: i64 = 15
     while true {
         let j = read_job(id)?
         let state = job_state(j)
         if state != "running" {
             let out = job_output(id, project.id, 20000000)?
-            // The log has the result; the job itself is of no more use.
-            let _ = change(sql"DELETE FROM jobs WHERE id = $id")?
-            forget(job_log(id))?
-            return (state == "exit status 0", "${keep_result(chat, out, 30000)?}\n[$state]")
+            return (state == "exit status 0", "${keep_result(chat, out, 30000)?}\n[${if state == INTERRUPTED { CUT_OFF } else { state }}]")
         }
         let moved = j.background
         if moved || now_ms() > end {
@@ -388,6 +410,16 @@ pub fn terminal_open(chat: str, workspace: str, project: Project, script: str, r
         chat: chat.clone(), name: if script.trim().is_empty() { "bash" } else { one_line(script, 60) }, script: what, cwd: workspace.clone(), project: project.id.clone(), terminal: true,
         rows: std.num.clamp(rows, 5, 200), cols: std.num.clamp(cols, 20, 400),
     }, true)?
+}
+
+/// Notices jobs whose runner is gone, and tells their tasks. Nobody else would: the runner is who does.
+pub fn lost_jobs() needs { World } fails { Fault, std.sys.IoError } {
+    for j in rows<Job>(sql"SELECT * FROM jobs WHERE ended = ''")? {
+        if job_state(j) != INTERRUPTED || change(sql"UPDATE jobs SET ended = $INTERRUPTED WHERE id = ${j.id} AND ended = ''")? == 0 { continue }
+        // Whoever waits for it sees that itself.
+        if j.personal || !j.background || j.seen { continue }
+        post_message(j.chat, "${if j.terminal { "Terminal" } else { "Job" }} \"${j.name}\" (${j.id}): $CUT_OFF The end of its output:\n\n${clip(job_output(j.id, j.project, 4000)?, 3000)}", "job:${j.id}") catch { Fault { .. } => {}, _ => ? }
+    }
 }
 
 /// Removes jobs that ended two weeks ago, with their output.

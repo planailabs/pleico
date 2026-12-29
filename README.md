@@ -13,6 +13,21 @@ Run from this checkout, the agent works on its own source by default. For the Cl
 
 A reviewer model approves safe tool calls and asks you about the rest. It is a convenience, not a sandbox: approved commands run with your full permissions. Turn it off in Settings to approve every call yourself.
 
+To have it always running, make it a systemd user unit, `~/.config/systemd/user/pleico.service`:
+
+```ini
+[Service]
+ExecStart=/path/to/pleico up
+Restart=always
+# Or a restart would end all running tasks and commands with it
+KillMode=process
+
+[Install]
+WantedBy=default.target
+```
+
+Start it with `systemctl --user enable --now pleico`; `loginctl enable-linger` keeps it running while you are logged out. Tasks and commands go on while pleico restarts. If the computer goes down, tasks go on when pleico is back, and hear which of their commands were interrupted.
+
 ## The page
 
 - **Inbox:** what waits for you (approvals, questions, merges, scripts to allow, failed tasks), what goes on, and what is new.
