@@ -45,7 +45,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.send("Page.reload");
       await sleep(200);
       await page.until("the chat to come back", `document.getElementById("log")?.innerText === ${JSON.stringify(before)}`);
-      assert.equal(await page.js(`document.getElementById("title").textContent`), "Please Deny");
+      await page.until("its title", `document.getElementById("title").textContent === "Please Deny"`);
       // A draft is still there when one comes back from another page.
       await page.type("#text", "half a thought");
       await page.visit("inbox");
