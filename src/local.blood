@@ -406,7 +406,7 @@ pub fn local_main(args: Vec<str>) -> u8 needs { World, FullScreen } fails { Faul
     let c = cli.parse_versioned<LocalCli>("pleico local", if STAMP.is_empty() { "dev" } else { STAMP }, args) catch { u => return cli.report(u) }
     let internal = c is .Call { .. } | .Watch { .. } | .Feed
     if !internal && !env_or("PLEICO_TASK", "").is_empty() { fail Fault { message: "this is a task's shell; pleico's command line is for the user" } }
-    if !internal { migrate()? }
+    if !internal { upgrade()? }
     match c {
         .Login { url, interactive } => {
             let old = read_local()?

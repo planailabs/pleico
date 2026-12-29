@@ -603,8 +603,8 @@ const TERMINALS: str = r#"
 CREATE TABLE terminals (name TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0) STRICT;
 "#
 
-pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
-    let all: Vec<sql.Migration> = [
+fn migrations() -> Vec<sql.Migration> {
+    [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
         sql.Migration { version: 2, name: "worktrees", up: WORKTREES },
         sql.Migration { version: 3, name: "library", up: LIBRARY },
@@ -634,6 +634,20 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 34, name: "terminals", up: TERMINALS },
         sql.Migration { version: 35, name: "graph", up: GRAPH },
     ]
+}
+
+/// The first migration that a database with data in it still needs.
+pub fn first_pending() -> Option<i64> needs { sql.Db } fails { std.sys.IoError } {
+    if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'schema_migrations'")? == 0 { return .None }
+    let last = number_of(sql"SELECT coalesce(max(version), 0) AS value FROM schema_migrations")?
+    if last == 0 { return .None }
+    for m in migrations() { if m.version > last { return .Some(m.version) } }
+    .None
+}
+
+/// Applies the migrations that are missing. `upgrade` copies the database first.
+pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
+    let all = migrations()
     // One that comes before what was applied already could never run, and the driver doesn't say so.
     if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'schema_migrations'")? > 0 {
         let last = number_of(sql"SELECT coalesce(max(version), 0) AS value FROM schema_migrations")?

@@ -264,8 +264,8 @@ fn need_server() needs { World } fails { Fault } { if !server_answers()? { fail 
 
 /// The first `pleico passwd` may come before the first start of the server. An older database is left
 /// to `up`, which knows how to go back.
-fn ready_database() needs { sql.Db } fails { std.sys.IoError, Fault } {
-    if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'settings'")? == 0 { migrate()? }
+fn ready_database() needs { World } fails { std.sys.IoError, Fault } {
+    if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'settings'")? == 0 { upgrade()? }
     if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'api_tokens'")? == 0 { fail Fault { message: "the database belongs to an older pleico; start this one's server first" } }
 }
 
@@ -565,12 +565,15 @@ fn show_status(json: bool) -> u8 needs { World } fails { std.sys.IoError, Fault 
         let state = state_of(t.1)
         counts.insert(state.clone(), (counts.get(state) ?? 0) + 1)
     }
+    let copies = database_copies()?
     if json {
-        put_line("{\"running\":$up,\"port\":$p,\"data\":${js(data_dir())},\"password\":${has_password()?},\"tasks\":${std.json.encode(counts)}}")?
+        put_line("{\"running\":$up,\"port\":$p,\"data\":${js(data_dir())},\"password\":${has_password()?},\"tasks\":${std.json.encode(counts)},\"copies\":[${std.text.join(copies.map({ c => "{\"path\":${js(c.path)},\"bytes\":${c.bytes},\"at\":${c.at.ns / 1000000}}" }), ",")}]}")?
     } else {
         put_line(if up { "The server runs at http://127.0.0.1:$p" } else { "No server answers at http://127.0.0.1:$p" })?
         put_line("State in ${data_dir()}; ${if has_password()? { "a password is set" } else { "no password, so only this machine may connect" }}")?
         for state in ["running", "waiting", "queued", "paused", "new", "done", "failed", "stopped", "cancelled"] { let n = counts.get(state) ?? 0; if n > 0 { put_line("$n $state")? } }
+        if !copies.is_empty() { put_line("The database as it was before this version changed its structure, newest first (the README, \"Going back\", says how to use one):")? }
+        for c in copies { put_line("  ${c.path}, ${c.bytes / 1000000} MB, ${(now_ms() - (c.at.ns / 1000000).to_u64()) / 3600000} hours ago")? }
     }
     if up { FINE } else { NEEDS_YOU }
 }

@@ -28,6 +28,19 @@ WantedBy=default.target
 
 Start it with `systemctl --user enable --now pleico`; `loginctl enable-linger` keeps it running while you are logged out. Tasks and commands go on while pleico restarts. If the computer goes down, tasks go on when pleico is back, and hear which of their commands were interrupted.
 
+## Going back
+
+A new release that doesn't start is replaced by the one before, and that one works with the database as it is by then. Only for going further back, or if an upgrade damaged something, you need a copy: before a new version changes the structure of the database, pleico copies it to `backups/before-NUMBER.db` in its state folder and keeps the last three. Without room for a copy it doesn't start, and changes nothing. `pleico status` lists the copies. To use one, with the version of pleico from that time:
+
+```sh
+systemctl --user stop pleico
+mkdir ~/.local/state/pleico/replaced
+mv ~/.local/state/pleico/pleico.db* ~/.local/state/pleico/replaced/    # with -wal and -shm, which belong to it
+cp -p ~/.local/state/pleico/backups/before-36.db ~/.local/state/pleico/pleico.db
+```
+
+What happened since then is only in the folder `replaced`. Let running tasks end first, because they go on writing there. Links to deployed releases are in `releases/`; remove `releases/current` there if you want to start the version you installed.
+
 ## The page
 
 - **Inbox:** what waits for you (approvals, questions, merges, scripts and state machines to allow, failed tasks), what goes on, and what is new.

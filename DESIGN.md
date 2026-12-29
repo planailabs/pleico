@@ -25,9 +25,13 @@ The server's tick has to be quick, because the same thread answers requests: it 
 Everything is in the state folder, `~/.local/state/pleico` or `PLEICO_DATA`.
 
 - **`pleico.db`**: SQLite in WAL mode, opened by every process for itself. `db.blood` is a small driver over the real libsqlite3 for Blood's `sql` package.
-- **Files**: `run/` (locks, process groups), `jobs/ID.log` (output), `memory/`, `plugins/`, `worktrees/`, `releases/`, `secret.key`.
+- **Files**: `run/` (locks, process groups), `backups/` (the database before an upgrade), `jobs/ID.log` (output), `memory/`, `plugins/`, `worktrees/`, `releases/`, `secret.key`.
 
 **Migrations** (`schema.blood`) are numbered in the order they were released; a number that was committed never changes, and none is added below the highest. Only `up` and `serve` migrate; `smoke` never does, because it tries builds that aren't live. A migration must leave the release before it working: its turns are still running, and it may be gone back to.
+
+**A copy before each upgrade** (`upgrade.blood`): if a database with data in it needs a migration, `VACUUM INTO` writes it to `backups/before-N.db` first, where N is that migration, with all that is still in the WAL. Under a lock, because several processes may start at once; `up` doesn't count the time that a server holds it as a failed start. Without the copy nothing is migrated and the server ends, so that a full disk makes a deploy go back instead of leaving no way back. The last three are kept.
+
+What is guaranteed: `up` goes back to `previous` without touching the database, which works because of the rule above, so nothing is lost by that. It holds for one release back. Whoever goes further needs the copy, by hand, and loses what came after it. What turns of the old release write between the copy and the migration is in the database but not in the copy.
 
 Several processes write the same task, so a change names only its own columns (`set_task`), and whatever is decided and done has to be one statement.
 
