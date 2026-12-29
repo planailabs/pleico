@@ -142,6 +142,7 @@ pub fn tend() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
         std.sys.Clock.sleep(std.time.millis(30))
         if is_running(t.id) || !meta_of(t.id)?.active { continue }
         kill_jobs_of(t.id, false)?
+        cancel_reviews(t.id)?
         append_event(t.id, Event { kind: "error", text: "The turn ended unexpectedly.", error: true })?
         end_task(t.id, "failed", "The turn ended unexpectedly.")?
     }
@@ -180,6 +181,8 @@ pub fn start_turn(chat: str, compact_only: bool) needs { World } fails { std.sys
     let _ = bash.wait()?
     // Wait for the turn to take its lock, so that the page sees it running from the start.
     for _ in 0..50 { if !is_running(chat) { std.sys.Clock.sleep(std.time.millis(10)) } }
+    // And to say that it works, or the next one in the queue would not see it.
+    for _ in 0..50 { if is_running(chat) && number_of(sql"SELECT active AS value FROM tasks WHERE id = $chat")? == 0 { std.sys.Clock.sleep(std.time.millis(10)) } }
 }
 
 /// The turn's own first and last steps.
@@ -191,7 +194,8 @@ pub fn begin_turn(chat: str) needs { World } fails { std.sys.IoError } {
 pub fn end_task(chat: str, outcome: str, report: str) needs { World } fails { Fault, std.sys.IoError } {
     set_task(chat, sql"active = 0, waiting = '', live = '', outcome = $outcome, report = ${clip(report, 20000)}")?
     let m = meta_of(chat)?
-    if m.parent.is_empty() { return }
+    // A review's report is a decision about a merge, which takes it from here.
+    if m.parent.is_empty() || m.origin == "review" { return }
     let up = meta_of(m.parent) catch { _ => return }
     if up.state == "cancelled" { return }
     let said = match outcome {
@@ -222,6 +226,7 @@ pub fn stop_turn(chat: str, state: str) needs { World } fails { std.sys.IoError,
         close_calls(chat)?
         append_event(chat, Event { kind: "notice", text: if state == "cancelled" { "Cancelled." } else { "Stopped." } })?
     }
+    cancel_reviews(chat)?
     end_task(chat, if state == "cancelled" { "cancelled" } else { "stopped" }, "")?
 }
 
@@ -233,6 +238,7 @@ pub fn cancel_task(chat: str) needs { World } fails { std.sys.IoError, std.Malfo
     stop_turn(chat, "cancelled")?
     kill_jobs_of(chat, true)?
     for c in children_of(chat)? { cancel_task(c)? }
+    release_worktree(chat)?
 }
 
 // --- Budgets ---
@@ -336,6 +342,8 @@ pub fn task_spawn(chat: str, input: str) -> str needs { World } fails { Fault, s
     if t.project.is_empty() { t.project = me.project.clone() }
     // Its workspace is not its own to choose: the project's folder, or this task's.
     t.workspace = me.workspace.clone()
+    // Persistent worktrees are for the user to give out.
+    t.worktree = ""
     let id = create_task(t, "task", chat)?
     "Started subtask $id. Its report comes to you as a message when it is done; task_wait waits for it."
 }
