@@ -103,6 +103,8 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
         strictMcpConfig: true,
         // pleico compacts by itself.
         settings: { autoCompactEnabled: false },
+        // Needs Claude Code 2.1.327 or newer.
+        settingsDelivery: "initialize",
         persistSession: ask.tools.length > 0,
       };
       if (ask.tools.length > 0) {

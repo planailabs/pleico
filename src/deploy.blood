@@ -12,6 +12,16 @@ pub fn relink(link: str, target: str) needs { std.sys.Fs } fails { std.sys.IoErr
     std.sys.Fs.rename(tmp, link)?
 }
 
+/// Drops the links to all releases but the current and the previous one, so that Nix can free them.
+fn prune_releases(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let keep: Vec<str> = []
+    for name in ["current", "previous"] { keep.push(std.sys.Fs.read_link(std.path.join(dir, name)) ?? "") }
+    for e in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Symlink && e.name.starts_with("r") && !keep.contains(path) { std.sys.Fs.remove(path)? }
+    }
+}
+
 /// Builds the committed source, tries the result on a spare port, then asks the server to restart.
 pub fn deploy(chat: str) -> (bool, str) needs { World } fails { std.sys.IoError, Fault } {
     let source = source_dir()
@@ -31,6 +41,21 @@ pub fn deploy(chat: str) -> (bool, str) needs { World } fails { std.sys.IoError,
     let current = std.path.join(dir, "current")
     if (try std.sys.Fs.read_link(current)) is .Ok(old) { relink(std.path.join(dir, "previous"), old)? }
     relink(current, release)?
+    prune_releases(dir)?
     std.sys.write_text(std.path.join(data_dir(), "restart"), "")?
     (true, "Built and tested $release. The server is restarting into it; `pleico up` rolls back if it doesn't come up healthy.")
+}
+
+test "pruning keeps the current and the previous release" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/r")?
+        for n in ["r1", "r2", "r3"] { std.sys.Fs.symlink("/nix/store/$n", "/r/$n")? }
+        std.sys.Fs.symlink("/r/r2", "/r/previous")?
+        std.sys.Fs.symlink("/r/r3", "/r/current")?
+        prune_releases("/r")?
+        let gone = std.sys.Fs.read_link("/r/r1") ?? "gone"
+        assert gone == "gone"
+        assert std.sys.Fs.read_link("/r/r2")? == "/nix/store/r2" && std.sys.Fs.read_link("/r/r3")? == "/nix/store/r3"
+        assert std.sys.Fs.read_link("/r/current")? == "/r/r3"
+    }
 }

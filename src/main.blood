@@ -58,10 +58,11 @@ fn probe(p: u16, path: str) -> Option<str> needs { World } {
     } catch { _ => .None }
 }
 
-/// A port nobody listens on right now.
+/// A random port nobody listens on right now.
 fn free_port() -> u16 needs { World } fails { Fault } {
-    for i in 0..200 {
-        let p = (20000 + (now_ms() + i * 37) % 20000).to_u16()
+    for _ in 0..200 {
+        let r = std.sys.Random.bytes(2) catch { _ => fail Fault { message: "no random numbers available" } }
+        let p = (20000 + (r[0].to_u64() * 256 + r[1].to_u64()) % 12000).to_u16()
         let fd = http.listen(p) catch { _ => continue }
         std.sys.Net.close(move fd) ?? ()
         return p
@@ -140,7 +141,9 @@ fn run_release(signals: std.sys.SignalWatcher, p: u16, after_deploy: bool) -> bo
     let exe = current_exe()?
     let claude_port = free_port()?
     let token = random_token()?
-    let service = spawn_self(exe, ["claude-service"], ["PLEICO_CLAUDE_PORT=$claude_port", "PLEICO_CLAUDE_TOKEN=$token"])?
+    let service_env: Vec<str> = ["PLEICO_CLAUDE_PORT=$claude_port", "PLEICO_CLAUDE_TOKEN=$token"]
+    let service = spawn_self(exe, ["claude-service"], service_env)?
+    let service_started = now_ms()
     let server = spawn_self(exe, ["serve"], ["PLEICO_CLAUDE_URL=http://127.0.0.1:$claude_port", "PLEICO_CLAUDE_TOKEN=$token", "PLEICO_SUPERVISED=1"]) catch { e => {
         service.abort()
         fail e
@@ -154,6 +157,16 @@ fn run_release(signals: std.sys.SignalWatcher, p: u16, after_deploy: bool) -> bo
         if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
             quit = true
             break
+        }
+        let service_gone = service.wait_within(0) catch { _ => .None }
+        if service_gone.is_some() && now_ms() - service_started > 3000 {
+            std.sys.Stdio.eprintln("pleico: the Claude service stopped; starting it again")
+            let _ = service.close_exit() ?? std.sys.Exit.Unknown
+            service = spawn_self(exe, ["claude-service"], service_env) catch { e => {
+                server.abort()
+                fail e
+            } }
+            service_started = now_ms()
         }
         if !healthy {
             healthy = probe(p, "/healthz").is_some()

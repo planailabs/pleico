@@ -116,7 +116,7 @@ test "only a clean allow allows" {
     assert parse_decision(r#"{"decision":true}"#).verdict == .Ask
 }
 
-fn read_call(p: str) -> Call { Call { id: "1", name: "read_file", input: "{\"path\":${js(p)}}" } }
+priv fn read_call(p: str) -> Call { Call { id: "1", name: "read_file", input: "{\"path\":${js(p)}}" } }
 
 test "reads are free only inside the workspace" {
     provide { std.sys.MemFs } {

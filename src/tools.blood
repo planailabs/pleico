@@ -162,6 +162,8 @@ pub fn command(program: str, move args: Vec<str>) -> std.sys.Command {
 
 /// Signals a whole process group. The standard library only signals single processes.
 pub fn kill_group(pid: u64, signal: str) needs { std.sys.Process } {
+    // A child that was already waited for has pid 0, and signalling group 0 would hit ourselves.
+    if pid < 2 { return }
     let _ = std.sys.Process.run_status(command("bash", ["-c", "kill -$signal -- -$pid 2>/dev/null"])) catch { _ => return }
 }
 

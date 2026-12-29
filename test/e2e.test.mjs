@@ -301,7 +301,7 @@ test("the other providers", { concurrency: true }, async (t) => {
         yield { type: "system", subtype: "init", session_id: "sess-1" };
         let text = "plain";
         if (options.systemPrompt.startsWith(REVIEWER)) text = '{"decision":"allow","reason":"ok"}';
-        else if (prompt.includes("use a tool")) {
+        else if (prompt.startsWith("use a tool")) {
           const shell = options.mcpServers.pleico.instance._registeredTools.shell;
           text = `got ${(await (shell.handler ?? shell.callback)({ script: "echo from-shell" }, {})).content[0].text}`;
         }
@@ -321,6 +321,14 @@ test("the other providers", { concurrency: true }, async (t) => {
       await s.until("the second answer", (r) => !r.running && r.events.at(-1).text === "plain");
       assert.equal(seen.at(-1).options.resume, "sess-1");
       assert.equal(seen.at(-1).prompt.trim(), "second");
+      // Compaction asks a fork of the session, and the next message starts a fresh one.
+      await s.post(`/api/chats/${s.id}/compact`);
+      await s.until("the compaction", (r) => !r.running && r.events.at(-1).kind === "compact");
+      assert.deepEqual([seen.at(-1).options.resume, seen.at(-1).options.forkSession], ["sess-1", true]);
+      await s.say("third");
+      await s.until("the third answer", (r) => !r.running && r.events.at(-1).text === "plain");
+      assert.equal(seen.at(-1).options.resume, undefined);
+      assert.match(seen.at(-1).prompt, /compacted[^]*plain[^]*second[^]*third$/);
     }),
   ]);
 });

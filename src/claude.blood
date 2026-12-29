@@ -7,6 +7,20 @@ fn service_request(path: str, body: str) -> http.ClientRequest needs { World } f
     with_secret(http.ClientRequest.post("$url$path"), "Authorization", "Bearer ${env_or("PLEICO_CLAUDE_TOKEN", "")}")?.with_json_body(body)
 }
 
+/// Right after a start or a deploy, the service needs a moment before it listens.
+fn wait_for_service() needs { World } fails { Fault } {
+    for _ in 0..50 {
+        // Any answer will do, even "not found".
+        let up: Option<http.HttpStream> = try stream_open(service_request("/", "{}")?)
+        if move up is .Some(s) {
+            http.HttpStream.close(move s)
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    fail Fault { message: "the Claude service does not answer; look at the output of `pleico up`" }
+}
+
 fn service_body(ask: Ask, model: str, workspace: str, session: str, prompt: str) -> str {
     let tools: Vec<str> = []
     if ask.with_tools {
@@ -53,6 +67,7 @@ pub struct ClaudeEnd { text: str, tokens: u64, over_limit: bool }
 pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, model: str, limit: u64) -> ClaudeEnd needs { World } fails { Fault, std.sys.IoError } {
     let input = claude_input(ctx, ask.extra)
     let key = "claude/$model"
+    wait_for_service()?
     try {
         let s = stream_open(service_request("/turn", service_body(ask, model, workspace, input.0, input.1))?)?
         defer http.HttpStream.close(move s)

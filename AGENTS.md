@@ -1,0 +1,27 @@
+# pleico
+
+A coding agent for one user, written in [Blood](https://github.com/anomalyco/blood) (pre-alpha; pinned in `nix/blood.nix` and `package.blood`), with a web page and a small Node service for Claude subscriptions.
+
+Work inside `nix develop`. Learn the language with `blood guide`, `blood guide language` and `blood guide traps`; look up signatures with `blood map --sig 'std.sys.*'`.
+
+## Checks
+
+```sh
+blood check && blood test
+blood build pleico.main -o /tmp/pleico && PLEICO_BIN=/tmp/pleico node --test test/*.mjs   # needs `npm ci --omit=optional` in claude-service
+(cd claude-service && node --test)
+nix build          # all of the above in the sandbox; this is what a deploy runs
+```
+
+`nix build` only sees files that git tracks.
+
+## Design
+
+- **A turn is a process** (`pleico turn CHAT`), detached from the server. A Blood trap ends the whole process, so it must not be the server's; and a turn has to survive the restart its own deploy causes.
+- **The log is the state.** Server and turns share only `chats/ID/`: `events.jsonl` is append-only, `lock` is held while a turn runs, `decisions/` holds the user's answers.
+- **Requests only grow at the end** (`context.blood`). Claude refuses replayed thinking if the history before it changed. Compacted history, and history from another model, goes in as text before the first message.
+- **Approval** (`approve.blood`): reads inside the workspace are free, the rest goes to a reviewer model that sees only the user's messages and the call. Anything unclear goes to the user.
+- **Deploy** (`deploy.blood`, `up` in `main.blood`): build a commit, smoke-test it, switch the `current` link, restart; `up` goes back to `previous` if the release doesn't get healthy.
+- **Subscription Claude** (`claude.blood`, `claude-service/`): the Agent SDK runs the loop, but its tools call back into pleico, so approval and logging are the same.
+
+`ponytail:` comments mark deliberate shortcuts and when to replace them.

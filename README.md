@@ -1,0 +1,25 @@
+# pleico
+
+A small web-based coding agent written in Blood. It works with the Anthropic API, the OpenAI API and your own Claude subscription, compacts long conversations, and can develop and deploy itself.
+
+```sh
+export ANTHROPIC_API_KEY=...   # and/or OPENAI_API_KEY
+nix run . -- up                # then open http://localhost:7717
+```
+
+Run from this checkout, the agent works on its own source by default. For the Claude subscription, install Claude Code 2.1.327 or newer and log in with `claude`, or set `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`. It is meant for your own use only: Anthropic doesn't allow offering a claude.ai login to others without approval.
+
+A reviewer model approves safe tool calls and asks you about the rest. It is a convenience, not a sandbox: approved commands run with your full permissions. Turn it off in Settings to approve every call yourself.
+
+| Variable | Meaning |
+|---|---|
+| `PLEICO_PORT` | Port, default 7717 |
+| `PLEICO_DATA` | State folder, default `~/.local/state/pleico` |
+| `PLEICO_SOURCE` | The checkout to deploy from; set by itself when started inside one |
+| `PLEICO_CLAUDE_BIN` | Path of `claude` if it isn't on `PATH` |
+| `PLEICO_LISTEN_ALL=1`, `PLEICO_HOST` | Listen on all interfaces, and the host name to accept. **There is no login**: only do this behind something that has one |
+| `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | Other endpoints |
+
+Blood and its TLS are pre-alpha and unaudited. API keys for Anthropic and OpenAI travel over that TLS.
+
+`nix develop` gives you Blood, Clang 19, lld and Node. See [AGENTS.md](AGENTS.md) for the design and the checks.
