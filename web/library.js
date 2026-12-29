@@ -1,5 +1,6 @@
 // Prompt templates, plugins, the designer, and pleico's own documentation.
-import { addPage, api, button, el, fill, go, panel, section, tabs } from "./core.js";
+import { addPage, api, button, el, fill, go, link, panel, section, tabs } from "./core.js";
+import { markdown } from "./markdown.js";
 import { config, editItem } from "./settings.js";
 import { projects } from "./projects.js";
 
@@ -158,5 +159,7 @@ addPage("docs", async (box, name) => {
   const grid = el("div", "docs"), text = el("article");
   grid.append(tabs("Documentation", docs.map((d) => [`docs/${d.name}`, d.name]), `docs/${wanted.name}`), text);
   box.append(grid);
-  text.append(el("pre", "", (await api(`/docs/${wanted.name}`)).text));
+  text.append(markdown((await api(`/docs/${wanted.name}`)).text));
+  // They refer to each other by name.
+  for (const c of text.querySelectorAll("code")) if (c.textContent !== wanted.name && docs.some((d) => d.name === c.textContent)) c.replaceWith(link(c.textContent, `docs/${c.textContent}`));
 });

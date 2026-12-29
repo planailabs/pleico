@@ -114,9 +114,9 @@ fn source_below(dir: str, inside: str, all: bool, mut out: Vec<str>) needs { std
 
 // --- The page ---
 
-@derive(std.Json) struct TemplateForm { id: i64 = 0, project: str = "", name: str = "", text: str = "" }
-@derive(std.Json) struct PluginForm { id: str = "", url: str = "", ref: str = "", rules_off: Vec<str> = [] }
-@derive(std.Json) struct DesignForm { goal: str, project: str = "", workspace: str = "", profile: str = "" }
+@derive(std.Json, std.JsonSchema) struct TemplateForm { id: i64 = 0, project: str = "", name: str = "", text: str = "" }
+@derive(std.Json, std.JsonSchema) struct PluginForm { id: str = "", url: str = "", ref: str = "", rules_off: Vec<str> = [] }
+@derive(std.Json, std.JsonSchema) struct DesignForm { goal: str, project: str = "", workspace: str = "", profile: str = "" }
 
 /// Routes 160 to 189.
 pub fn library_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {

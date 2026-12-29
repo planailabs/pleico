@@ -11,9 +11,9 @@ const MOST_TRIES: u64 = 10
 @derive(sql.Row) struct Channel { id: str, type: str, name: str, target: str, kinds: str, enabled: bool }
 @derive(sql.Row) struct Delivery { notification: i64, channel: str, tries: u64 }
 @derive(sql.Row) struct Fate { notification: i64, name: str, state: str, tries: u64, problem: str }
-@derive(std.Json) struct PostedChannel { id: str = "", type: str, name: str, target: str = "", kinds: Vec<str> = [], enabled: bool = true }
-@derive(std.Json) struct ChannelId { id: str }
-@derive(std.Json) struct PageAddress { address: str }
+@derive(std.Json, std.JsonSchema) struct PostedChannel { id: str = "", type: str, name: str, target: str = "", kinds: Vec<str> = [], enabled: bool = true }
+@derive(std.Json, std.JsonSchema) struct ChannelId { id: str }
+@derive(std.Json, std.JsonSchema) struct PageAddress { address: str }
 @derive(std.Json) struct PushKeys { p256dh: str, auth: str }
 @derive(std.Json) struct Subscription { endpoint: str, keys: PushKeys }
 

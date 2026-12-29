@@ -258,7 +258,7 @@ test("an outside agent starts a task, decides what it asks, and reads how it wen
   const request = one.requests[0].id;
   await assert.rejects(call("task_answer", { task, request, text: "x" }), /use task_decide/);
   await assert.rejects(call("task_decide", { task, request: "a1", decision: "allow" }), /doesn't wait/);
-  await assert.rejects(call("task_decide", { task, request, decision: "always" }), /allow or deny/);
+  await assert.rejects(call("task_decide", { task, request, decision: "always" }), /only a project can keep a rule/);
   await call("task_decide", { task, request, decision: "allow" });
   const two = await call("task_wait", { task, timeout_s: 20 });
   assert.ok(existsSync(path.join(s.workspace, "allowed")));
@@ -353,7 +353,6 @@ test("an outside agent approves a merge, sees a subtask's request, and reads pro
   assert.equal((await s.post("/api/projects", { ...saved, merge: "approve", env: [{ name: "SECRET", value: "hush" }] })).status, 200);
   const projects = await call("project_list");
   assert.deepEqual([projects.length, projects[0].id, projects[0].name], [1, "demo", "Demo"]);
-  assert.ok(!JSON.stringify(projects).includes("hush"));
 
   const { task } = await call("task_start", { prompt: "Merge it", project: "demo" });
   const asks = await call("task_wait", { task, timeout_s: 30 });
@@ -374,12 +373,12 @@ test("an outside agent approves a merge, sees a subtask's request, and reads pro
   await assert.rejects(call("task_message", { task: top, text: "x" }), /was cancelled/);
 
   await s.post("/api/memory/write", { project: "demo", file: "topics/build.md", text: "Use make.", about: "Building" });
-  assert.deepEqual(await call("memory_list", { project: "demo" }), ["topics/build.md"]);
-  assert.equal(await call("memory_read", { project: "demo", file: "topics/build.md" }), "Use make.");
-  assert.match(await call("memory_read", { project: "demo" }), /build/);
+  assert.deepEqual((await call("knowledge_list", { id: "demo" })).memory, ["topics/build.md"]);
+  assert.equal((await call("memory_read", { project: "demo", file: "topics/build.md" })).text, "Use make.");
+  assert.match((await call("memory_read", { project: "demo" })).text, /build/);
   await assert.rejects(call("memory_read", { file: "../pleico.db" }), /memory file/);
-  await assert.rejects(call("memory_list", { project: "nope" }), /no project/);
-  assert.ok((await call("config")).profiles.some((x) => x.name === "anthropic"));
+  await assert.rejects(call("knowledge_list", { id: "nope" }), /no project/);
+  assert.ok((await call("config_get")).config.profiles.some((x) => x.name === "anthropic"));
 });
 
 test("the command line starts, follows and ends tasks", async () => {
@@ -465,4 +464,42 @@ test("a task can't use the command line to speak for the user", async () => {
     await sleep(60);
   }
   assert.fail("nobody was asked");
+});
+
+test("with a token an agent can do what the page can", async () => {
+  const p = await fakeProvider((body) => (isReview(body) ? verdict("ask") : body.messages.at(-1).content.at(-1).type === "tool_result" ? anthropic({ text: "end" }) : anthropic({ tool: { name: "shell", input: { script: "touch made" } } })));
+  const s = await start({ ANTHROPIC_BASE_URL: p.url });
+  const { call, client } = await connect(s, "laptop");
+  const { tools } = await client.listTools();
+  const schema = (name) => tools.find((t) => t.name === name).inputSchema;
+  // From the route's own type: with what is needed, and inside of it.
+  assert.deepEqual(schema("trigger_save").required, ["project", "name", "def"]);
+  assert.ok(schema("trigger_save").properties.def.properties.script);
+  assert.deepEqual([schema("job_input").required, schema("mcp_add").properties.origin], [["job"], undefined]);
+
+  await call("project_save", { id: "demo", folder: s.workspace, devshell: "off" });
+  await assert.rejects(call("project_save", { id: "demo", folder: "/no/such" }), /there is no folder/);
+  await call("trigger_save", { project: "demo", name: "ci", def: { mode: "webhook", title: "T", prompt: "Look" } });
+  assert.match((await call("trigger_action", { project: "demo", name: "ci", action: "secret" })).secret, /^\w{20,}/);
+  await call("secret_set", { project: "demo", name: "TOKEN", value: "hush-4711" });
+  assert.deepEqual([(await call("secret_list")).map((x) => x.name), (await call("secret_show", { project: "demo", name: "TOKEN" })).value], [["TOKEN"], "hush-4711"]);
+
+  const { config } = await call("config_get");
+  config.max_tasks = 3;
+  await call("config_save", config);
+  assert.equal((await call("config_get")).config.max_tasks, 3);
+
+  const { task } = await call("task_start", { project: "demo", prompt: "go" });
+  const { requests } = await call("task_wait", { task, timeout_s: 15 });
+  await call("task_decide", { task, request: requests[0].id, decision: "always" });
+  await call("task_wait", { task, timeout_s: 15 });
+  assert.deepEqual((await call("project_list"))[0].rules[0], { action: "allow", tool: "shell", command: "touch made", target: "" });
+  await call("task_rename", { task, text: "Another name" });
+  assert.equal((await call("task_get", { task })).title, "Another name");
+  await assert.rejects(call("task_rename", { task: "../x", text: "y" }), /not an id/);
+  await assert.rejects(call("task_diff", { task }), /no worktree of its own/);
+  await assert.rejects(call("nonsense"), /no tool|nonsense/i);
+  const other = (await call("token_add", { name: "second" })).token;
+  await call("token_revoke", { name: "second" });
+  assert.equal((await fetch(`${s.base}/mcp`, { method: "POST", headers: { authorization: `Bearer ${other}` }, body: "{}" })).status, 401);
 });

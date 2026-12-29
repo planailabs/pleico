@@ -76,7 +76,20 @@ th { font-weight: 600; color: var(--dim); font-size: 13.5px; }
 #pinned-title { flex: 1; }
 #log > * { margin: 0 0 14px; }
 .user { background: var(--panel); border-radius: 8px; padding: 10px 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
-.assistant, .message { white-space: pre-wrap; overflow-wrap: anywhere; }
+.message { white-space: pre-wrap; overflow-wrap: anywhere; }
+.md { overflow-wrap: anywhere; }
+.md > :first-child { margin-top: 0; }
+.md > :last-child { margin-bottom: 0; }
+.md p, .md ul, .md ol, .md blockquote, .md table { margin: 0 0 10px; }
+.md h1, .md h2, .md h3, .md h4 { font-size: 16px; margin: 18px 0 8px; }
+.md h1 { font-size: 19px; }
+.md ul, .md ol { padding-left: 24px; }
+.md code { font: 13px/1.45 ui-monospace, monospace; background: var(--panel); border-radius: 4px; padding: 1px 5px; }
+.md pre { background: var(--panel); border-radius: 8px; padding: 10px 14px; }
+.md pre code { background: none; padding: 0; }
+.md blockquote { border-left: 3px solid var(--line); padding-left: 12px; color: var(--dim); }
+.md table { display: block; width: auto; overflow-x: auto; }
+.md hr { border: 0; border-top: 1px solid var(--line); }
 .thoughts { border-width: 0 0 0 3px; border-radius: 0; margin-bottom: 8px; color: var(--dim); }
 .thoughts summary { font-size: 13.5px; }
 .ask { border: 2px solid var(--accent); border-radius: 8px; padding: 12px 14px; margin: 8px 0; }
@@ -126,7 +139,7 @@ dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
 .server button, .server a { margin: 6px 8px 0 0; }
 .docs { display: grid; grid-template-columns: 200px 1fr; gap: 20px; align-items: start; }
 .docs .tabs { flex-direction: column; border: 0; margin: 0; }
-.docs pre { max-height: none; margin: 0; }
+.docs pre { max-height: none; }
 .login { display: grid; place-content: center; justify-items: center; min-height: 100dvh; }
 .login form { width: min(320px, 90vw); display: grid; gap: 12px; }
 .login input { display: block; width: 100%; margin-top: 3px; }

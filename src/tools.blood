@@ -3,7 +3,77 @@ namespace pleico
 
 /// A tool as the model sees it. `server`, `tool` and `url` are set for tools of MCP servers.
 @derive(sql.Row)
-pub struct ToolSpec { name: str, description: str, schema: str, server: str = "", tool: str = "", url: str = "" }
+pub struct ToolSpec { name: str, description: str, schema: str, server: str = "", tool: str = "", url: str = "",
+    /// Not offered from the start: a task finds it with `mcp_find` and calls it with `mcp_use`.
+    later: bool = false,
+}
+
+/// A server with more tools than this has them looked for, unless the user chose otherwise.
+const MANY_TOOLS: u64 = 30
+
+/// What goes into requests. The tools that come later are behind two that never change, because a
+/// longer list would cost a task its history (`Ask.key`).
+pub fn offered(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = []
+    let more = false
+    for t in tools { if t.later { more = true } else { out.push(t.clone()) } }
+    if !more { return out }
+    out.push(ToolSpec {
+        name: "mcp_find",
+        description: "Look for tools of MCP servers that aren't in your list: words from their names or descriptions, all of which have to fit. Without words you get the servers. Gives each tool's name, what it does and its input.",
+        schema: r#"{"type":"object","properties":{"words":{"type":"string"},"server":{"type":"string"}}}"#,
+    })
+    out.push(ToolSpec {
+        name: "mcp_use",
+        description: "Call a tool that mcp_find has shown you. input is what that tool takes.",
+        schema: r#"{"type":"object","properties":{"tool":{"type":"string","description":"Its name, such as github__create_issue"},"input":{"type":"object"}},"required":["tool","input"]}"#,
+    })
+    out
+}
+
+/// The call that is meant: what `mcp_use` wraps is judged, run and logged like any other.
+pub fn meant(call: Call) -> Call {
+    if call.name != "mcp_use" { return call.clone() }
+    let bytes = std.bytes.of_str(call.input)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let name = c.str_or("tool", "") catch { _ => return call.clone() }
+    let input = "{}"
+    if (c.opt_field("input") catch { _ => return call.clone() }) is .Some(i) { input = std.text.from_utf8_lossy(i.raw() catch { _ => return call.clone() }) }
+    if name.is_empty() || !input.starts_with("{") { return call.clone() }
+    Call { id: call.id.clone(), name, input }
+}
+
+/// The servers whose tools come later, with how many each has.
+pub fn later_servers(tools: Vec<ToolSpec>) -> str needs { sql.Db } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for t in tools { if t.later && !names.contains(t.server) { names.push(t.server.clone()) } }
+    let out = ""
+    for n in names {
+        let count: u64 = 0
+        for t in tools { if t.later && t.server == n { count += 1 } }
+        let about = text_of(sql"SELECT description AS value FROM mcp_servers WHERE name = $n")? ?? ""
+        out.push("- $n, $count tools${if about.is_empty() { "" } else { ": $about" }}\n")
+    }
+    out
+}
+
+fn mcp_find(tools: Vec<ToolSpec>, words: str, server: str) -> str needs { sql.Db } fails { std.sys.IoError } {
+    let wanted = std.text.lower(words).split(" ")
+    wanted.retain({ w => !w.is_empty() })
+    if wanted.is_empty() && server.is_empty() { return later_servers(tools)? }
+    let out = ""
+    let found: u64 = 0
+    for t in tools {
+        if !t.later || (!server.is_empty() && t.server != server) { continue }
+        let text = std.text.lower("${t.name} ${t.description}")
+        if wanted.find_index({ w => !text.contains(w) }).is_some() { continue }
+        found += 1
+        if found <= 15 { out.push("${t.name}: ${clip(t.description, 600)}\n  input: ${clip(t.schema, 3000)}\n\n") }
+    }
+    if found == 0 { return "Nothing fits all of these words. Try fewer, or others." }
+    if found > 15 { out.push("${found - 15} more fit; add a word.") }
+    out
+}
 
 /// The built-in tools plus those of the MCP servers that a project's tasks get, as the Node service
 /// last saw them. `url` is the command for a server that runs here.
@@ -14,7 +84,7 @@ pub fn all_tools(project: str) -> Vec<ToolSpec> needs { sql.Db } fails { std.sys
     for t in library_tools() { out.push(t.clone()) }
     for t in outreach_tools() { out.push(t.clone()) }
     for t in access_tools() { out.push(t.clone()) }
-    for t in rows<ToolSpec>(sql"SELECT t.name, t.description, t.schema, t.server, t.tool, CASE s.auth WHEN 'command' THEN s.command ELSE s.url END AS url FROM mcp_tools t JOIN mcp_servers s ON s.name = t.server WHERE s.enabled = 1 AND (s.project IS NULL OR s.project = $project) ORDER BY t.name")? { out.push(t.clone()) }
+    for t in rows<ToolSpec>(sql"SELECT t.name, t.description, t.schema, t.server, t.tool, CASE s.auth WHEN 'command' THEN s.command ELSE s.url END AS url, CASE s.offer WHEN 'always' THEN 0 WHEN 'needed' THEN 1 ELSE (SELECT count(*) FROM mcp_tools o WHERE o.server = s.name) > $MANY_TOOLS END AS later FROM mcp_tools t JOIN mcp_servers s ON s.name = t.server WHERE s.enabled = 1 AND (s.project IS NULL OR s.project = $project) ORDER BY t.name")? { out.push(t.clone()) }
     out
 }
 
@@ -512,6 +582,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 if library_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
                 if outreach_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
                 if access_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
+                if call.name == "mcp_find" { return (true, mcp_find(ask.tools, arg_str(call.input, "words") ?? "", arg_str(call.input, "server") ?? "")?) }
                 match find_tool(ask.tools, call.name) {
                 .Some(t) => mcp_call(chat, t, call.input)?,
                 .None => (false, "there is no tool called ${call.name}"),

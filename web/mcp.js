@@ -9,7 +9,7 @@ function serverStatus(s) {
   if (!s.enabled) return "Switched off.";
   if (s.problem) return s.problem;
   if (!s.signedIn) return s.signInUrl ? "Waiting for you to sign in." : "Not signed in.";
-  return `${s.tools.length} tools: ${s.tools.join(", ")}`;
+  return `${s.tools.length} tools: ${s.tools.slice(0, 60).join(", ")}${s.tools.length > 60 ? ` and ${s.tools.length - 60} more` : ""}`;
 }
 
 function drawServers(all) {
@@ -37,6 +37,11 @@ function drawServers(all) {
     if (s.enabled && s.signedIn) act("Refresh", "refresh");
     if (s.enabled) act("Turn off", "disable"); else act("Turn on", "enable");
     act("Remove", "remove");
+    const offer = el("select");
+    offer.setAttribute("aria-label", `When tasks see the tools of ${s.name}`);
+    fill(offer, [["auto", `Automatic: ${s.tools.length > 30 ? "looked for, as there are many" : "offered from the start"}`], ["always", "Offered from the start"], ["needed", "Looked for when needed"]], s.offer);
+    offer.onchange = () => mcpDo(() => api("/mcp/action", { name: s.name, action: "offer", offer: offer.value, origin: location.origin }));
+    box.append(offer);
     return box;
   }));
   if (!servers.length) $("servers").append(el("p", "note", "None yet. Tools of the servers you add here are available in every chat, or in those of one project."));
@@ -55,7 +60,7 @@ const lines = (text) => text.split("\n").map((l) => l.trim()).filter(Boolean);
 const variables = (text) => lines(text).map((l) => { const i = l.indexOf("="); if (i < 1) throw new Error(`Not a NAME=value line: ${l}`); return { name: l.slice(0, i).trim(), value: l.slice(i + 1) }; });
 const onSubmit = async (ev) => {
   ev.preventDefault();
-  const fields = Object.fromEntries(["name", "url", "auth", "token", "client_id", "client_secret", "project", "description", "scopes", "header", "header_value", "command"].map((k) => [k, mcpForm.elements[k].value.trim()]));
+  const fields = Object.fromEntries(["name", "url", "auth", "token", "client_id", "client_secret", "project", "description", "scopes", "header", "header_value", "command", "offer"].map((k) => [k, mcpForm.elements[k].value.trim()]));
   if (await mcpDo(() => api("/mcp", { ...fields, args: lines(mcpForm.args.value), env: variables(mcpForm.env.value), origin: location.origin }))) { mcpForm.reset(); if (only) mcpForm.project.value = only; onKind(); }
 };
 /** With a project, only the servers of its own. */

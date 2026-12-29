@@ -6,7 +6,7 @@
 /// a message from the trigger, never as the user's words.
 namespace pleico
 
-@derive(std.Json)
+@derive(std.Json, std.JsonSchema)
 pub struct TriggerDef {
     description: str = "",
     /// poll (by itself) or webhook (POST /hook/PROJECT/NAME)

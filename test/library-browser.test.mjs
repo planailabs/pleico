@@ -68,7 +68,8 @@ test("the library", { concurrency: true, skip }, async (t) => {
       await page.until("it to go", `!document.querySelector('[aria-label="Remove plugin tools"]')`);
       await page.click("Docs");
       await page.click("pleico-worktrees");
-      await page.see("`worktree_start` makes a worktree");
+      await page.see("worktree_start makes a worktree");
+      assert.ok(await page.js(`document.querySelectorAll("article code, article li").length > 3`));
       page.close();
     }),
 

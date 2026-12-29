@@ -1,0 +1,189 @@
+/// The page's own API as MCP tools: a tool for every route, called just as the page would. What a
+/// route takes says its input type, so a new field is there at once. Tasks have tools of their own in
+/// `access_mcp.blood`, which are easier to use for another agent.
+namespace pleico
+
+struct PageTool {
+    route: u32, name: str, about: str,
+    /// What the part of the path is called that names a task, a job or a document.
+    of: str = "",
+    /// The JSON schema of the body.
+    input: std.json.Value = .Null,
+    reads: bool = false,
+}
+
+fn input_of<T: std.JsonSchema>() -> std.json.Value { T.json_schema() }
+
+/// Routes without a tool here, and why.
+const NOT_TOOLS: [(u32, str); 24] = [
+    (0, "the page"), (1, "health"), (18, "the page's files"), (190, "the page's service worker"), (195, "for a browser that subscribes"),
+    (15, "where a sign-in comes back to"), (HOOK_ROUTE, "for webhooks, with a secret of its own"), (LOGIN, "a token is the login"), (221, "a token has no session"), (MCP, "this API"),
+    (134, "inbox has it"),
+    (2, "task_list"), (3, "task_start"), (4, "task_transcript"), (5, "task_message"), (7, "task_stop"), (8, "task_decide"), (11, "task_resume"), (17, "task_profile"),
+    (41, "task_cancel"), (43, "task_budget"), (44, "task_answer"), (48, "job_list"), (60, "job_output"),
+]
+
+fn page_tools() -> Vec<PageTool> {
+    [
+        PageTool { route: 6, name: "task_compact", about: "Compact a task's conversation now.", of: "task" },
+        PageTool { route: 40, name: "task_pause", about: "Pause a task: running calls finish, then it stops.", of: "task" },
+        PageTool { route: 42, name: "task_clone", about: "Start a new task with the prompt and settings of another.", of: "task" },
+        PageTool { route: 45, name: "task_unsend", about: "Take back a message the task hasn't read yet; id is the message's.", of: "task", input: input_of<MessageId>() },
+        PageTool { route: 46, name: "task_rename", about: "Give a task another title.", of: "task", input: input_of<NewMessage>() },
+        PageTool { route: 47, name: "task_notes", about: "A task's working memory.", of: "task", reads: true },
+        PageTool { route: 50, name: "task_diff", about: "The change in a task's own worktree, compared with its base.", of: "task", reads: true },
+        PageTool { route: 51, name: "task_discard", about: "Throw away a task's branch and worktree. Work that isn't merged is lost.", of: "task" },
+        PageTool { route: 49, name: "terminal_open", about: "Open a terminal in a task's folder, with the user's rights. job_input types into it, job_output shows it.", of: "task" },
+        PageTool { route: 61, name: "job_input", about: "Write to a job's input or a terminal. A line needs its line break.", of: "job", input: input_of<JobInput>() },
+        PageTool { route: 62, name: "job_kill", about: "End a job with all it started.", of: "job" },
+        PageTool { route: 63, name: "job_background", about: "Let the task go on without waiting for this job.", of: "job" },
+        PageTool { route: 64, name: "terminal_resize", about: "Give a terminal another size.", of: "job", input: input_of<Size>() },
+        PageTool { route: 27, name: "inbox", about: "What waits for the user, besides tasks: scripts to allow, proposals of the sweeper, and new notifications.", reads: true },
+        PageTool { route: 28, name: "notification_seen", about: "Mark a notification as seen; with all, those before it too.", input: input_of<Seen>() },
+        PageTool { route: 29, name: "search", about: "Search what was said in all tasks, or in one.", input: input_of<Wanted>(), reads: true },
+        PageTool { route: 19, name: "project_list", about: "The projects with all their settings.", reads: true },
+        PageTool { route: 20, name: "project_save", about: "Add a project, or replace all settings of the one with this id. Start from what project_list has.", input: input_of<Project>() },
+        PageTool { route: 21, name: "project_remove", about: "Forget a project and its secrets, services, triggers and cron entries. Its folder, tasks and memory stay.", input: input_of<ProjectName>() },
+        PageTool { route: 26, name: "rules_starter", about: "The rules a new project usually starts with.", reads: true },
+        PageTool { route: 22, name: "knowledge_list", about: "What a project's tasks know: memory files, skills and rules. An empty id stands for every project.", input: input_of<ProjectName>(), reads: true },
+        PageTool { route: 23, name: "memory_read", about: "Read a memory file; without a file, the index. Without a project, the memory of every project.", input: input_of<MemoryFile>(), reads: true },
+        PageTool { route: 24, name: "memory_write", about: "Write a memory file; about is its line in the index.", input: input_of<MemoryFile>() },
+        PageTool { route: 25, name: "memory_remove", about: "Remove a memory file.", input: input_of<MemoryFile>() },
+        PageTool { route: 9, name: "config_get", about: "Providers, model profiles, kinds of work and who does what. Of keys only whether there is one.", reads: true },
+        PageTool { route: 10, name: "config_save", about: "Replace that configuration as a whole. Start from what config_get has.", input: input_of<Config>() },
+        PageTool { route: 16, name: "key_set", about: "Keep a provider's API key; an empty one forgets it.", input: input_of<NewKey>() },
+        PageTool { route: 12, name: "mcp_list", about: "The MCP servers that tasks can use.", reads: true },
+        PageTool { route: 13, name: "mcp_add", about: "Add an MCP server: auth is none, bearer, oauth, header or command.", input: input_of<NewServer>() },
+        PageTool { route: 14, name: "mcp_action", about: "Do something with an MCP server: refresh, sign-in, enable, disable, remove, or offer with when tasks see its tools: always, needed (they look for them) or auto.", input: input_of<ServerAction>() },
+        PageTool { route: 70, name: "worktree_list", about: "A project's persistent worktrees, and those of git it could adopt.", input: input_of<WorktreeAction>(), reads: true },
+        PageTool { route: 71, name: "worktree_add", about: "Make a persistent worktree, or adopt the one at path.", input: input_of<WorktreeAction>() },
+        PageTool { route: 72, name: "worktree_merge", about: "Merge a persistent worktree's branch into its base: strategy is merge, squash or rebase.", input: input_of<WorktreeAction>() },
+        PageTool { route: 73, name: "worktree_remove", about: "Remove a persistent worktree; its branch stays. force loses uncommitted files.", input: input_of<WorktreeAction>() },
+        PageTool { route: 74, name: "worktree_diff", about: "The change in a persistent worktree, compared with its base.", input: input_of<WorktreeAction>(), reads: true },
+        PageTool { route: 100, name: "automation_list", about: "Cron entries, triggers and git syncs of all projects, with how each stands.", reads: true },
+        PageTool { route: 101, name: "cron_save", about: "Add a cron entry, or replace the one with this id.", input: input_of<SavedCron>() },
+        PageTool { route: 102, name: "cron_action", about: "Do something with a cron entry: run, on, off or remove.", input: input_of<CronAction>() },
+        PageTool { route: 103, name: "trigger_save", about: "Add or replace a trigger. Its script is allowed by this.", input: input_of<SavedTrigger>() },
+        PageTool { route: 104, name: "trigger_action", about: "Do something with a trigger: run, on, off, remove, secret, new-secret, or allow with the hash of the version you read.", input: input_of<TriggerAction>() },
+        PageTool { route: 105, name: "sync_save", about: "Set how a project's folder, or the worktree in place, is kept in sync with its git remote.", input: input_of<Sync>() },
+        PageTool { route: 106, name: "sync_run", about: "Sync now.", input: input_of<Place>() },
+        PageTool { route: 107, name: "automation_runs", about: "The last runs of a trigger or a sync (kind), with their output.", input: input_of<RunsOf>(), reads: true },
+        PageTool { route: 130, name: "service_list", about: "The services of all projects, with how each stands.", reads: true },
+        PageTool { route: 131, name: "service_save", about: "Add or replace a service. Its script is allowed by this.", input: input_of<PostedDaemon>() },
+        PageTool { route: 132, name: "service_action", about: "Do something with a service: start, stop, restart, remove, or approve with the digest of the version you read.", input: input_of<DaemonAction>() },
+        PageTool { route: 133, name: "service_logs", about: "A service's last output and starts.", input: input_of<DaemonAction>(), reads: true },
+        PageTool { route: 135, name: "lock_list", about: "Who holds or waits for named locks.", reads: true },
+        PageTool { route: 136, name: "lock_release", about: "Take a lock away from whoever holds it.", input: input_of<LockName>() },
+        PageTool { route: 137, name: "sweeper_get", about: "How the sweeper is set, and what it proposes.", reads: true },
+        PageTool { route: 138, name: "sweeper_save", about: "Set when the sweeper looks through old tasks, and how.", input: input_of<Sweeper>() },
+        PageTool { route: 139, name: "sweeper_run", about: "Sweep now." },
+        PageTool { route: 140, name: "sweeper_decide", about: "Accept or reject a proposal of the sweeper.", input: input_of<SweepDecision>() },
+        PageTool { route: 160, name: "template_list", about: "The prompt templates a project can use; id is the project.", input: input_of<ProjectName>(), reads: true },
+        PageTool { route: 161, name: "template_save", about: "Keep a prompt template; id 0 makes a new one.", input: input_of<TemplateForm>() },
+        PageTool { route: 162, name: "template_remove", about: "Remove a kept prompt template.", input: input_of<TemplateForm>() },
+        PageTool { route: 163, name: "plugin_list", about: "The plugins and what each brings.", reads: true },
+        PageTool { route: 164, name: "plugin_add", about: "Add a plugin: a git repository whose skills, rules and templates every task gets.", input: input_of<PluginForm>() },
+        PageTool { route: 165, name: "plugin_update", about: "Fetch a plugin again; without an id, all of them.", input: input_of<PluginForm>() },
+        PageTool { route: 166, name: "plugin_rules", about: "Set which of a plugin's rules are switched off.", input: input_of<PluginForm>() },
+        PageTool { route: 167, name: "plugin_remove", about: "Remove a plugin.", input: input_of<PluginForm>() },
+        PageTool { route: 168, name: "docs_list", about: "pleico's own documentation.", reads: true },
+        PageTool { route: 169, name: "docs_read", about: "Read a part of it.", of: "name", reads: true },
+        PageTool { route: 170, name: "design_start", about: "Have a task work out a prompt for a goal. It asks what isn't clear.", input: input_of<DesignForm>() },
+        PageTool { route: 171, name: "design_proposal", about: "What a design task proposes.", of: "task", reads: true },
+        PageTool { route: 191, name: "notification_list", about: "Notification channels and past notifications.", reads: true },
+        PageTool { route: 192, name: "channel_save", about: "Add a channel for the apprise program, or change one.", input: input_of<PostedChannel>() },
+        PageTool { route: 193, name: "channel_remove", about: "Remove a notification channel.", input: input_of<ChannelId>() },
+        PageTool { route: 194, name: "channel_test", about: "Send a test through a channel.", input: input_of<ChannelId>() },
+        PageTool { route: 196, name: "address_set", about: "Set the address of the page for links in notifications.", input: input_of<PageAddress>() },
+        PageTool { route: 200, name: "secret_list", about: "The names of the secrets.", reads: true },
+        PageTool { route: 201, name: "secret_set", about: "Keep or replace a secret of a project, or without one of every project.", input: input_of<PostedSecret>() },
+        PageTool { route: 202, name: "secret_remove", about: "Remove a secret.", input: input_of<PostedSecret>() },
+        PageTool { route: 203, name: "secret_show", about: "The value of a secret.", input: input_of<PostedSecret>(), reads: true },
+        PageTool { route: 222, name: "access_get", about: "Sessions of the page and API tokens.", reads: true },
+        PageTool { route: 223, name: "sessions_end", about: "Log everybody out of the page." },
+        PageTool { route: 224, name: "token_add", about: "Make another API token. It is shown only this once.", input: input_of<NewToken>() },
+        PageTool { route: 225, name: "token_revoke", about: "Make an API token useless.", input: input_of<NewToken>() },
+    ]
+}
+
+/// The schema of a tool: the body's, and what is a part of the path.
+fn PageTool.schema(t: PageTool) -> str {
+    let props: Vec<str> = []
+    let needed: Vec<str> = []
+    if !t.of.is_empty() {
+        props.push("${js(t.of)}:{\"type\":\"string\"}")
+        needed.push(t.of.clone())
+    }
+    if t.input.get_view("properties") is .Some(p) {
+        let text = p.encode()
+        let bytes = std.bytes.of_str(text)
+        let c = std.json.Cursor.new(bytes.view_of())
+        // The page says where it is (origin); for a tool that is this server.
+        while (c.next_field() catch { _ => break }) is .Some(f) { if !f.key_eq("origin") { props.push("${js(f.key_str() catch { _ => break })}:${std.text.from_utf8_lossy(f.value.raw() catch { _ => break })}") } }
+    }
+    if t.input.get_view("required") is .Some(r) { for i in 0..r.len() { if (r.at(i) catch { _ => continue }).as_str() is .Some(k) { if k != "origin" { needed.push(k.clone()) } } } }
+    "{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}},\"required\":${std.json.encode(needed)}}"
+}
+
+/// Every route there is, with what names it.
+fn page_router() -> http.Router fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    all_routes(mut b)?
+    b.compile()?
+}
+
+/// Calls a route as the page would. `None`: there is no such tool.
+fn run_page_tool(from: http.Request, name: str, input: str) -> Option<str> needs { World, Caller } fails { Fault, std.sys.IoError, std.Malformed } {
+    let t = page_tools().find({ t => t.name == name }) ?? return .None
+    let pattern: str = ((page_router() catch { _ => fail Fault { message: "the routes contradict each other" } }).route_pattern(t.route) ?? fail Fault { message: "the route of $name is gone" }).to_owned()
+    let path = pattern.clone()
+    let given = ""
+    if !t.of.is_empty() {
+        given = arg_str(input, t.of)?
+        if !is_id(given) { fail Fault { message: "${t.of} is not an id: ${clip(given, 80)}" } }
+        let open = pattern.find("{") ?? pattern.len()
+        path = "${pattern[0..open]}$given"
+        if (try pattern.find("}")) is .Ok(end) { path.push(pattern[end + 1..pattern.len()].clone()) }
+    }
+    let host = from.header("host") ?? ""
+    let secure = from.header("x-forwarded-proto") == .Some("https")
+    let body = patch(input, "origin", js("${if secure { "https" } else { "http" }}://$host")) catch { _ => fail Fault { message: "the arguments are not a JSON object" } }
+    let head = "POST $path HTTP/1.1\r\nhost: $host\r\n\r\n"
+    let rx = std.bytes.of_str("$head$body")
+    let parsed = http.parse_head(rx.view_of(), head.len()) catch { _ => fail Fault { message: "the request can't be made" } }
+    let req = http.Request.from_wire(http.WireRequest { head: parsed, body: std.bytes.Span { off: head.len().to_u32(), len: body.len().to_u32() } }, std.bytes.Bytes.from_vec(move rx))
+    req.route_id = t.route
+    if !given.is_empty() {
+        req.params[0] = std.bytes.Span { off: ("POST ".len() + (pattern.find("{") ?? 0)).to_u32(), len: given.len().to_u32() }
+        req.param_count = 1
+    }
+    let answer = route(req) catch { std.json.Bad { .. } => fail Fault { message: "a state file is damaged" }, _ => ? }
+    let text = match answer.body {
+        .Text(s) => s.clone(),
+        .Bytes(b) => std.text.from_utf8_lossy(b.view_of()),
+        _ => "{}",
+    }
+    if answer.status >= 400 { fail Fault { message: arg_str(text, "error") ?? text } }
+    .Some(text)
+}
+
+test "every route of the page is a tool, or is left out for a reason" {
+    provide { std.sys.Host } {
+    let router = page_router()?
+    let tools = page_tools()
+    for id in 0u32..400 {
+        if router.route_pattern(id) is .Some(p) {
+            let n: u64 = 0
+            for t in tools { if t.route == id { n += 1 } }
+            for x in NOT_TOOLS { if x.0 == id { n += 1 } }
+            if n != 1 { std.sys.Stdio.eprintln("route $id, $p, is there $n times") }
+            assert n == 1
+        }
+    }
+    let names: Vec<str> = []
+    for t in mcp_tools() {
+        assert !names.contains(t.name)
+        names.push(t.name.clone())
+    }
+    }
+}

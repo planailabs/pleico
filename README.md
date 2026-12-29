@@ -63,7 +63,7 @@ The inbox has what is new. To hear of it elsewhere, subscribe a browser in the s
 
 Set a password with `pleico passwd`. Then `PLEICO_LISTEN_ALL=1` listens on all addresses, `PLEICO_HOST` allows another host name, and `PLEICO_PROXY` is the address of your reverse proxy, so that login tries are counted per visitor. Use TLS: pleico itself speaks plain HTTP.
 
-`pleico token add NAME` makes a token for another agent of yours, which then uses `https://HOST/mcp`. What it writes counts as your words, and it may allow what tasks ask for.
+`pleico token add NAME` makes a token for another agent of yours, which then uses `https://HOST/mcp`. It can do everything the page can, so give it only to an agent you would let use the page: it can change rules and read secrets, and what it writes counts as your words.
 
 `pleico task --help` shows how to start and follow tasks from a shell.
 
@@ -82,7 +82,7 @@ API keys entered there are stored unencrypted in the state folder, readable only
 
 ## MCP servers
 
-Add MCP servers on the **MCP** page, for every project or for one: remote ones (Streamable HTTP) with an OAuth sign-in, a bearer token, a header with a secret, or no authentication, and programs on this computer, which run with your permissions. Their tools work with every provider and go through the same approval. For OAuth servers that can't register clients by themselves, create a client there with the redirect address `http://localhost:7717/oauth/callback` and enter its ID. Tokens entered there are stored unencrypted in the state folder, readable only by you. The old SSE transport is not supported.
+Add MCP servers on the **MCP** page, for every project or for one: remote ones (Streamable HTTP) with an OAuth sign-in, a bearer token, a header with a secret, or no authentication, and programs on this computer, which run with your permissions. Per server you choose whether tasks see its tools from the start or look for them when needed; by default that depends on whether there are many. Their tools work with every provider and go through the same approval. For OAuth servers that can't register clients by themselves, create a client there with the redirect address `http://localhost:7717/oauth/callback` and enter its ID. Tokens entered there are stored unencrypted in the state folder, readable only by you. The old SSE transport is not supported.
 
 ## Settings from the environment
 

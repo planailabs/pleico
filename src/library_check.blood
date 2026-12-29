@@ -4,8 +4,8 @@ namespace pleico
 
 /// Tools that only look. Those of MCP servers are judged by their names, which is good enough here:
 /// a wrong guess only skips these checks, never the approval.
-const LOOKS: [str; 28] = [
-    "read_*", "list_files", "search", "search_history", "load_skill",
+const LOOKS: [str; 29] = [
+    "read_*", "list_files", "search", "search_history", "load_skill", "mcp_find",
     "*_list", "*_read", "*_search", "*_status", "*_logs", "*_get", "*_wait", "*_output", "*_diff", "*_screen",
     "*__get*", "*__list*", "*__read*", "*__search*", "*__find*", "*__fetch*", "*__query*", "*__view*", "*__show*",
     "*_get_*", "*_list_*", "*_search_*", "*_read_*",
@@ -68,7 +68,7 @@ fn mistake(events: Vec<Event>, call: Call) -> str {
             continue(i - 1)
         }
         if at == 0 { continue }
-        let c = open.remove(at - 1) catch { _ => continue }
+        let c = meant(open.remove(at - 1) catch { _ => continue })
         if one_of(e.by, ["declined", "refused", "interrupted"]) || fits(ASIDE, c.name) { continue }
         if only_looks(c) { looked = true }
         recent.push(Made { same: c.name == call.name && c.input == call.input, ok: !e.error })

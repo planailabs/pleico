@@ -7,7 +7,7 @@ const SWEEPER: str = "sweeper"
 /// What one sweep looks at, at most; the rest is for the next.
 const MAX_OLD: u64 = 40
 
-@derive(std.Json)
+@derive(std.Json, std.JsonSchema)
 pub struct Sweeper {
     enabled: bool = false,
     /// When, as five cron fields in this machine's time zone.

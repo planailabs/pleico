@@ -141,10 +141,10 @@ pub fn services_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/sweeper/decide", 140)?
 }
 
-@derive(std.Json) struct PostedDaemon { project: str, service: NewDaemon }
-@derive(std.Json) struct DaemonAction { project: str, name: str, action: str = "", digest: str = "" }
-@derive(std.Json) struct LockName { project: str, name: str }
-@derive(std.Json) struct SweepDecision { id: i64, accept: bool, message: str = "" }
+@derive(std.Json, std.JsonSchema) struct PostedDaemon { project: str, service: NewDaemon }
+@derive(std.Json, std.JsonSchema) struct DaemonAction { project: str, name: str, action: str = "", digest: str = "" }
+@derive(std.Json, std.JsonSchema) struct LockName { project: str, name: str }
+@derive(std.Json, std.JsonSchema) struct SweepDecision { id: i64, accept: bool, message: str = "" }
 @derive(sql.Row, std.Json) struct DaemonRun { id: str, started: u64, up: u64, ended: u64, how: str }
 
 fn services_json() -> str needs { World } fails { Fault, std.sys.IoError } {

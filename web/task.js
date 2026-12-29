@@ -3,6 +3,7 @@ import { $, addPage, api, button, el, fill, go, keep, link, sleep, tabs } from "
 import { config, editItem } from "./settings.js";
 import { showJobs } from "./jobs.js";
 import { diffView } from "./diff.js";
+import { markdown } from "./markdown.js";
 import { openProposal } from "./library.js";
 import { projects } from "./projects.js";
 import { ago, count, glyph, loadTasks, money, nameOf, tasks, treeRows, WORDS } from "./tasks.js";
@@ -32,7 +33,7 @@ function firstLine(input) {
 function thoughts(text, open) {
   const d = el("details", "thoughts");
   d.open = open;
-  d.append(el("summary", "", "Thinking"), el("div", "message", text));
+  d.append(el("summary", "", "Thinking"), markdown(text));
   return d;
 }
 
@@ -67,7 +68,7 @@ function render(e) {
     case "user": return e.by ? fold(`Message from ${sender(e.by)}`, e.text) : el("div", "user", e.text);
     case "question": {
       const box = el("div", "ask"), form = el("form", "row-inline"), input = el("input");
-      box.append(el("p", "", e.text));
+      box.append(markdown(e.text));
       const answer = (text) => attempt(() => api(`/chats/${id}/answer`, { id: e.id, text }));
       input.setAttribute("aria-label", "Your answer"); input.placeholder = "Your answer";
       form.append(...JSON.parse(e.input || "[]").map((o) => button(o, () => answer(o))), input, el("button", "main", "Answer"));
@@ -82,7 +83,7 @@ function render(e) {
     case "assistant": {
       const box = el("div");
       if (e.thinking) box.append(thoughts(e.thinking, false));
-      if (e.text) box.append(el("div", "assistant", e.text));
+      if (e.text) box.append(markdown(e.text, "assistant"));
       for (const c of e.calls ?? []) box.append(fold(`${c.name} ${firstLine(c.input)}`, pretty(c.input)));
       return box.childNodes.length ? box : null;
     }
@@ -100,14 +101,18 @@ function render(e) {
     }
     case "merge_request": {
       const box = el("div", "ask");
-      box.append(el("p", "", `Merge ${e.name}?`), el("p", "message", e.text), diffView(e.input ?? ""), choices(e.id, [["allow", "Merge"], ["deny", "Send back"]]));
+      box.append(el("p", "", `Merge ${e.name}?`), markdown(e.text), diffView(e.input ?? ""), choices(e.id, [["allow", "Merge"], ["deny", "Send back"]]));
       return ask(e.id, box);
     }
     case "approval": {
       settle(e.id);
       return el("div", e.error ? "note bad" : "note", e.text);
     }
-    case "compact": return fold("Conversation compacted. The model now sees this summary and the most recent messages.", e.text);
+    case "compact": {
+      const d = el("details");
+      d.append(el("summary", "", "Conversation compacted. The model now sees this summary and the most recent messages."), markdown(e.text));
+      return d;
+    }
     case "context": return fold(e.text ? `Read: ${e.name}` : `No longer applies: ${e.name}`, e.text ?? "");
     case "profile": case "notice": return el("div", "note", e.text);
     case "error": {
@@ -152,7 +157,7 @@ async function poll(mine) {
         live = el("div");
         live.setAttribute("aria-live", "off");
         if (r.thinking) live.append(thoughts(r.thinking, !r.live));
-        if (r.live) live.append(el("div", "assistant", r.live));
+        if (r.live) live.append(markdown(r.live, "assistant"));
         log.append(live);
       }
       else if (r.running && !open.size) { live = el("div", "note", "Working…"); log.append(live); }
@@ -215,7 +220,7 @@ function draw() {
     part("reports").replaceChildren(el("h2", "", reports.length === 1 ? "Report" : `${reports.length} reports`), ...reports.map((e, i) => {
       const d = el("details", "report");
       d.open = i === reports.length - 1;
-      d.append(el("summary", "", `${reports.length > 1 ? `Number ${i + 1}, ` : ""}${new Date(e.at).toLocaleString()}`), el("div", "message", e.text));
+      d.append(el("summary", "", `${reports.length > 1 ? `Number ${i + 1}, ` : ""}${new Date(e.at).toLocaleString()}`), markdown(e.text));
       return d;
     }));
   }

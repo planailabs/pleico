@@ -135,9 +135,9 @@ test("the page of the outreach part", { concurrency: true, skip }, async (t) => 
       const kind = (v) => page.js(`{ const e = document.querySelector("#mcp-form [name=auth]"); e.value = "${v}"; e.dispatchEvent(new Event("change")); }`);
       const visible = () => page.js(`[...document.querySelectorAll("#mcp-form [name]")].filter((e) => e.checkVisibility()).map((e) => e.name)`);
       await kind("header");
-      assert.deepEqual(await visible(), ["name", "project", "description", "auth", "url", "header", "header_value"]);
+      assert.deepEqual(await visible(), ["name", "project", "description", "auth", "offer", "url", "header", "header_value"]);
       await kind("command");
-      assert.deepEqual(await visible(), ["name", "project", "description", "auth", "command", "args", "env"]);
+      assert.deepEqual(await visible(), ["name", "project", "description", "auth", "offer", "command", "args", "env"]);
       await page.type("#mcp-form [name=name]", "local");
       await page.type("#mcp-form [name=description]", "Knows itself");
       await page.js(`document.querySelector("#mcp-form [name=project]").value = "site"`);

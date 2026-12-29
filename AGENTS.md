@@ -32,6 +32,7 @@ What is easiest to break:
 - Command output goes through `mask` before a model, the log or the page gets it.
 - A committed migration never changes, and leaves the release before it working.
 - Nothing slow in the server's tick or a route.
-- Model output on the page is only ever `textContent`.
+- Text on the page is `textContent`, or goes through `markdown()`. Nothing else makes HTML of it.
+- A new route needs a tool in `src/access_api.blood`; a test says so.
 
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what came from reagent, and what was left out. `ponytail:` comments mark deliberate shortcuts and when to replace them.

@@ -3,7 +3,7 @@
 /// to a task. Off until the user switches it on; no task can.
 namespace pleico
 
-@derive(sql.Row, std.Json)
+@derive(sql.Row, std.Json, std.JsonSchema)
 struct Sync {
     project: str, place: str = "", enabled: bool = false, every: str = "15m",
     /// rebase, merge or ff-only

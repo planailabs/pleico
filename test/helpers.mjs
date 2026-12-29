@@ -159,5 +159,5 @@ export async function start(env, change, behindLogin = false) {
   };
   const idle = () => until("the turn to end", (r) => !r.running && r.events.length > 1 && r.events.at(-1).kind !== "user");
   const say = async (text) => { assert.equal((await post(`/api/chats/${id}/messages`, { text })).status, 202); };
-  return { base, get, post, configure, id, events, until, idle, say, workspace, root, child };
+  return { state, base, get, post, configure, id, events, until, idle, say, workspace, root, child };
 }

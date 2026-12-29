@@ -90,12 +90,12 @@ pub fn automation_is_free(chat: str, workspace: str, project: Project, call: Cal
 
 // --- The page ---
 
-@derive(std.Json) struct SavedCron { project: str, id: str = "", def: CronDef }
-@derive(std.Json) struct CronAction { project: str, id: str, action: str }
-@derive(std.Json) struct SavedTrigger { project: str, name: str, new: bool = false, def: TriggerDef }
-@derive(std.Json) struct TriggerAction { project: str, name: str, action: str, hash: str = "" }
-@derive(std.Json) struct Place { project: str, place: str = "" }
-@derive(std.Json) struct RunsOf { project: str, kind: str, name: str }
+@derive(std.Json, std.JsonSchema) struct SavedCron { project: str, id: str = "", def: CronDef }
+@derive(std.Json, std.JsonSchema) struct CronAction { project: str, id: str, action: str }
+@derive(std.Json, std.JsonSchema) struct SavedTrigger { project: str, name: str, new: bool = false, def: TriggerDef }
+@derive(std.Json, std.JsonSchema) struct TriggerAction { project: str, name: str, action: str, hash: str = "" }
+@derive(std.Json, std.JsonSchema) struct Place { project: str, place: str = "" }
+@derive(std.Json, std.JsonSchema) struct RunsOf { project: str, kind: str, name: str }
 
 /// Routes 100 to 129.
 pub fn automation_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {

@@ -3,7 +3,7 @@
 /// read them.
 namespace pleico
 
-@derive(std.Json)
+@derive(std.Json, std.JsonSchema)
 pub struct Provider {
     name: str,
     /// anthropic: Messages API. openai: Responses API. chat: Chat Completions, which nearly
@@ -15,7 +15,7 @@ pub struct Provider {
     key_env: str = "",
 }
 
-@derive(std.Json)
+@derive(std.Json, std.JsonSchema)
 pub struct Profile {
     name: str,
     provider: str,
@@ -38,7 +38,7 @@ pub struct Profile {
 }
 
 /// A role to start a chat in: its own instructions, tools and usual profile.
-@derive(std.Json)
+@derive(std.Json, std.JsonSchema)
 pub struct Kind {
     name: str,
     description: str = "",
@@ -48,7 +48,7 @@ pub struct Kind {
     tools: Vec<str> = [],
 }
 
-@derive(std.Json)
+@derive(std.Json, std.JsonSchema)
 pub struct Config {
     providers: Vec<Provider>,
     profiles: Vec<Profile>,

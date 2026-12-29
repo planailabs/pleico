@@ -110,3 +110,42 @@ test("the user's own instructions reach the approver and the reviewer of a merge
   assert.match(asked, /for every project:\nNEVER-ANYWHERE\n\nThe user adds, for this project:\nNEVER-HERE/);
   assert.match(review, /TEST-EVERYTHING[^]*DOCUMENT-HERE[^]*Change nothing/);
 });
+
+test("tools of a big MCP server are looked for, and called with the same approval", async () => {
+  const { fakeProvider, verdict, isReview, start, startService } = await import("./helpers.mjs");
+  const { fakeMcp } = await import("../claude-service/fakes.mjs");
+  const { DatabaseSync } = await import("node:sqlite");
+  const remote = await fakeMcp("bearer");
+  const plan = [use("mcp_find", { words: "echo" }), use("mcp_use", { tool: "srv__echo_item", input: { item: { tags: ["b"] } } }), use("mcp_use", { tool: "srv__nothing", input: {} })];
+  const p = await fakeProvider((b) => (isReview(b) ? verdict("allow") : plan[answers(b)] ?? anthropic({ text: "END" })));
+  const s = await start({ ...(await startService()), ANTHROPIC_BASE_URL: p.url });
+  try {
+    await s.post("/api/mcp", { name: "srv", url: remote.url, auth: "bearer", token: "sesame", origin: s.base, description: "Echoes" });
+    await wait("its tools", async () => (await s.get("/api/mcp"))[0]?.tools.length);
+    const names = (r) => r.body.tools.map((t) => t.name);
+    const run = async () => { const { id } = await s.post("/api/chats", { workspace: s.workspace, prompt: "go" }); await wait("the end", async () => (await s.get("/api/chats")).find((c) => c.id === id).state === "done"); return (await s.get(`/api/chats/${id}/events/0`)).events; };
+    assert.equal((await s.post("/api/mcp/action", { name: "srv", action: "offer", offer: "needed", origin: s.base })).status, 202);
+    const events = await run(), first = p.requests[0];
+    assert.ok(names(first).includes("mcp_find") && !names(first).some((n) => n.startsWith("srv__")));
+    assert.match(told(first.body), /- srv, 2 tools: Echoes/);
+    const results = events.filter((e) => e.kind === "tool_result");
+    assert.match(results[0].text, /^srv__echo_item: [^]*"tags"/);
+    assert.deepEqual([results[1].name, results[1].error, results[2].text], ["srv__echo_item", false, "There is no tool called srv__nothing here."]);
+    // The approver judges the tool that is meant, and hears which server it is.
+    assert.match(told(p.requests.find((r) => isReview(r.body)).body), /<mcp_tool server=[^]*<tool_call name="srv__echo_item">\n\{"item"/);
+    assert.equal(remote.log.calls.length, 1);
+
+    p.requests.length = 0;
+    await s.post("/api/mcp/action", { name: "srv", action: "offer", offer: "always", origin: s.base });
+    await run();
+    assert.ok(names(p.requests[0]).includes("srv__echo_item") && !names(p.requests[0]).includes("mcp_use"));
+    // By itself: many tools are looked for.
+    await s.post("/api/mcp/action", { name: "srv", action: "offer", offer: "auto", origin: s.base });
+    const db = new DatabaseSync(path.join(s.state, "pleico.db"));
+    for (let i = 0; i < 40; i++) db.prepare("INSERT INTO mcp_tools (name, server, tool, description, schema) VALUES (?, 'srv', ?, 'x', '{}')").run(`srv__t${i}`, `t${i}`);
+    db.close();
+    p.requests.length = 0;
+    await run();
+    assert.ok(names(p.requests[0]).includes("mcp_use") && !names(p.requests[0]).includes("srv__echo_item"));
+  } finally { remote.close(); }
+});

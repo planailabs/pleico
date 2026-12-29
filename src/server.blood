@@ -1,17 +1,17 @@
 /// The web server: serves the page, reads the logs, writes user messages and starts turns.
 namespace pleico
 
-@derive(std.Json) struct ProjectName { id: str }
-@derive(std.Json) struct MemoryFile { project: str = "", file: str = "", text: str = "", about: str = "" }
+@derive(std.Json, std.JsonSchema) struct ProjectName { id: str }
+@derive(std.Json, std.JsonSchema) struct MemoryFile { project: str = "", file: str = "", text: str = "", about: str = "" }
 @derive(std.Json) struct NewProfile { profile: str }
-@derive(std.Json) struct NewKey { provider: str, key: str }
-@derive(std.Json) struct NewMessage { text: str }
+@derive(std.Json, std.JsonSchema) struct NewKey { provider: str, key: str }
+@derive(std.Json, std.JsonSchema) struct NewMessage { text: str }
 @derive(std.Json) struct PostedDecision { id: str, decision: str, reason: str = "" }
 @derive(std.Json) struct PostedAnswer { id: str, text: str }
-@derive(std.Json) struct MessageId { id: str }
-@derive(std.Json) struct JobInput { text: str = "", close: bool = false }
-@derive(std.Json) struct WorktreeAction { project: str, name: str = "", path: str = "", branch: str = "", base: str = "", exclusive: bool = false, strategy: str = "merge", force: bool = false }
-@derive(std.Json) struct Size { rows: u64, cols: u64 }
+@derive(std.Json, std.JsonSchema) struct MessageId { id: str }
+@derive(std.Json, std.JsonSchema) struct JobInput { text: str = "", close: bool = false }
+@derive(std.Json, std.JsonSchema) struct WorktreeAction { project: str, name: str = "", path: str = "", branch: str = "", base: str = "", exclusive: bool = false, strategy: str = "merge", force: bool = false }
+@derive(std.Json, std.JsonSchema) struct Size { rows: u64, cols: u64 }
 
 fn json_response(status: u16, move body: str) -> http.Response {
     http.Response.text(status, body).with_content_type("application/json")
@@ -45,11 +45,13 @@ fn body<T: std.Json>(req: http.Request) -> T fails { Fault } {
     std.json.decode_bytes<T>(req.body_bytes()) catch { b => fail Fault { message: "bad request body: ${b.format()}" } }
 }
 
-@derive(std.Json) struct NewServer {
+@derive(std.Json, std.JsonSchema) struct NewServer {
     name: str, url: str = "", auth: str, token: str = "", client_id: str = "", client_secret: str = "", origin: str,
     project: str = "", description: str = "", scopes: str = "", header: str = "", header_value: str = "", command: str = "", args: Vec<str> = [], env: Vec<Variable> = [],
+    /// auto, always or needed
+    offer: str = "auto",
 }
-@derive(std.Json) struct ServerAction { name: str, action: str, origin: str }
+@derive(std.Json, std.JsonSchema) struct ServerAction { name: str, action: str, origin: str, offer: str = "" }
 
 /// Where a sign-in sends the browser back to: this server, as the page's address bar has it.
 pub fn redirect_for(origin: str, host: str) -> str fails { Fault } {
@@ -59,12 +61,20 @@ pub fn redirect_for(origin: str, host: str) -> str fails { Fault } {
 
 fn add_server(req: http.Request) needs { World } fails { Fault, std.sys.IoError } {
     let s = body<NewServer>(req)?
+    check_offer(s.offer)?
     let redirect = redirect_for(s.origin, host_seen(s.origin, req.header("host") ?? ""))?
-    let _ = service_ask("/mcp/add", "{\"name\":${js(s.name)},\"url\":${js(s.url)},\"auth\":${js(s.auth)},\"token\":${js(s.token)},\"clientId\":${js(s.client_id)},\"clientSecret\":${js(s.client_secret)},\"project\":${js(s.project)},\"description\":${js(s.description)},\"scopes\":${js(s.scopes)},\"header\":${js(s.header)},\"headerValue\":${js(s.header_value)},\"command\":${js(s.command)},\"args\":${std.json.encode(s.args)},\"env\":${std.json.encode(s.env)},\"redirect\":${js(redirect)}}")?
+    let _ = service_ask("/mcp/add", "{\"name\":${js(s.name)},\"url\":${js(s.url)},\"auth\":${js(s.auth)},\"token\":${js(s.token)},\"clientId\":${js(s.client_id)},\"clientSecret\":${js(s.client_secret)},\"project\":${js(s.project)},\"description\":${js(s.description)},\"scopes\":${js(s.scopes)},\"header\":${js(s.header)},\"headerValue\":${js(s.header_value)},\"command\":${js(s.command)},\"args\":${std.json.encode(s.args)},\"env\":${std.json.encode(s.env)},\"offer\":${js(s.offer)},\"redirect\":${js(redirect)}}")?
 }
+
+fn check_offer(offer: str) fails { Fault } { if !one_of(offer, ["auto", "always", "needed"]) { fail Fault { message: "tools are offered auto, always or needed" } } }
 
 fn act_on_server(req: http.Request) needs { World } fails { Fault, std.sys.IoError } {
     let a = body<ServerAction>(req)?
+    if a.action == "offer" {
+        check_offer(a.offer)?
+        if change(sql"UPDATE mcp_servers SET offer = ${a.offer} WHERE name = ${a.name}")? == 0 { fail Fault { message: "there is no server called ${a.name}" } }
+        return
+    }
     if !one_of(a.action, ["refresh", "remove", "sign-in", "enable", "disable"]) { fail Fault { message: "unknown action" } }
     let redirect = redirect_for(a.origin, host_seen(a.origin, req.header("host") ?? ""))?
     let _ = service_ask("/mcp/${a.action}", "{\"name\":${js(a.name)},\"redirect\":${js(redirect)}}")?
@@ -163,66 +173,68 @@ pub fn is_trusted(host: str, extra_host: str, is_get: bool, marker: str) -> bool
     known && (is_get || marker == "1")
 }
 
+pub fn all_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/", 0)?
+    b.add(.Get, "/healthz", 1)?
+    b.add(.Get, "/api/chats", 2)?
+    b.add(.Post, "/api/chats", 3)?
+    b.add(.Get, "/api/chats/{id}/events/{after}", 4)?
+    b.add(.Post, "/api/chats/{id}/messages", 5)?
+    b.add(.Post, "/api/chats/{id}/compact", 6)?
+    b.add(.Post, "/api/chats/{id}/stop", 7)?
+    b.add(.Post, "/api/chats/{id}/decisions", 8)?
+    b.add(.Get, "/api/config", 9)?
+    b.add(.Post, "/api/config", 10)?
+    b.add(.Post, "/api/chats/{id}/retry", 11)?
+    b.add(.Get, "/api/mcp", 12)?
+    b.add(.Post, "/api/mcp", 13)?
+    b.add(.Post, "/api/mcp/action", 14)?
+    b.add(.Get, "/oauth/callback", 15)?
+    b.add(.Post, "/api/keys", 16)?
+    b.add(.Post, "/api/chats/{id}/profile", 17)?
+    b.add(.Get, "/web/{file}", 18)?
+    b.add(.Get, "/api/projects", 19)?
+    b.add(.Post, "/api/projects", 20)?
+    b.add(.Post, "/api/projects/remove", 21)?
+    b.add(.Post, "/api/knowledge", 22)?
+    b.add(.Post, "/api/memory/read", 23)?
+    b.add(.Post, "/api/memory/write", 24)?
+    b.add(.Post, "/api/memory/remove", 25)?
+    b.add(.Get, "/api/starter-rules", 26)?
+    b.add(.Get, "/api/inbox", 27)?
+    b.add(.Post, "/api/notifications/seen", 28)?
+    b.add(.Post, "/api/search", 29)?
+    b.add(.Post, "/api/chats/{id}/pause", 40)?
+    b.add(.Post, "/api/chats/{id}/cancel", 41)?
+    b.add(.Post, "/api/chats/{id}/clone", 42)?
+    b.add(.Post, "/api/chats/{id}/budget", 43)?
+    b.add(.Post, "/api/chats/{id}/answer", 44)?
+    b.add(.Post, "/api/chats/{id}/unsend", 45)?
+    b.add(.Post, "/api/chats/{id}/title", 46)?
+    b.add(.Get, "/api/chats/{id}/notes", 47)?
+    b.add(.Get, "/api/chats/{id}/jobs", 48)?
+    b.add(.Post, "/api/chats/{id}/terminal", 49)?
+    b.add(.Get, "/api/chats/{id}/diff", 50)?
+    b.add(.Post, "/api/chats/{id}/discard", 51)?
+    b.add(.Get, "/api/jobs/{id}", 60)?
+    b.add(.Post, "/api/worktrees", 70)?
+    b.add(.Post, "/api/worktrees/add", 71)?
+    b.add(.Post, "/api/worktrees/merge", 72)?
+    b.add(.Post, "/api/worktrees/remove", 73)?
+    b.add(.Post, "/api/worktrees/diff", 74)?
+    automation_routes(mut b)?
+    services_routes(mut b)?
+    library_routes(mut b)?
+    outreach_routes(mut b)?
+    access_routes(mut b)?
+    b.add(.Post, "/api/jobs/{id}/input", 61)?
+    b.add(.Post, "/api/jobs/{id}/kill", 62)?
+    b.add(.Post, "/api/jobs/{id}/background", 63)?
+    b.add(.Post, "/api/jobs/{id}/resize", 64)?
+}
+
 pub layer Web: http.App needs { World, Caller } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(.Get, "/", 0)?
-        b.add(.Get, "/healthz", 1)?
-        b.add(.Get, "/api/chats", 2)?
-        b.add(.Post, "/api/chats", 3)?
-        b.add(.Get, "/api/chats/{id}/events/{after}", 4)?
-        b.add(.Post, "/api/chats/{id}/messages", 5)?
-        b.add(.Post, "/api/chats/{id}/compact", 6)?
-        b.add(.Post, "/api/chats/{id}/stop", 7)?
-        b.add(.Post, "/api/chats/{id}/decisions", 8)?
-        b.add(.Get, "/api/config", 9)?
-        b.add(.Post, "/api/config", 10)?
-        b.add(.Post, "/api/chats/{id}/retry", 11)?
-        b.add(.Get, "/api/mcp", 12)?
-        b.add(.Post, "/api/mcp", 13)?
-        b.add(.Post, "/api/mcp/action", 14)?
-        b.add(.Get, "/oauth/callback", 15)?
-        b.add(.Post, "/api/keys", 16)?
-        b.add(.Post, "/api/chats/{id}/profile", 17)?
-        b.add(.Get, "/web/{file}", 18)?
-        b.add(.Get, "/api/projects", 19)?
-        b.add(.Post, "/api/projects", 20)?
-        b.add(.Post, "/api/projects/remove", 21)?
-        b.add(.Post, "/api/knowledge", 22)?
-        b.add(.Post, "/api/memory/read", 23)?
-        b.add(.Post, "/api/memory/write", 24)?
-        b.add(.Post, "/api/memory/remove", 25)?
-        b.add(.Get, "/api/starter-rules", 26)?
-        b.add(.Get, "/api/inbox", 27)?
-        b.add(.Post, "/api/notifications/seen", 28)?
-        b.add(.Post, "/api/search", 29)?
-        b.add(.Post, "/api/chats/{id}/pause", 40)?
-        b.add(.Post, "/api/chats/{id}/cancel", 41)?
-        b.add(.Post, "/api/chats/{id}/clone", 42)?
-        b.add(.Post, "/api/chats/{id}/budget", 43)?
-        b.add(.Post, "/api/chats/{id}/answer", 44)?
-        b.add(.Post, "/api/chats/{id}/unsend", 45)?
-        b.add(.Post, "/api/chats/{id}/title", 46)?
-        b.add(.Get, "/api/chats/{id}/notes", 47)?
-        b.add(.Get, "/api/chats/{id}/jobs", 48)?
-        b.add(.Post, "/api/chats/{id}/terminal", 49)?
-        b.add(.Get, "/api/chats/{id}/diff", 50)?
-        b.add(.Post, "/api/chats/{id}/discard", 51)?
-        b.add(.Get, "/api/jobs/{id}", 60)?
-        b.add(.Post, "/api/worktrees", 70)?
-        b.add(.Post, "/api/worktrees/add", 71)?
-        b.add(.Post, "/api/worktrees/merge", 72)?
-        b.add(.Post, "/api/worktrees/remove", 73)?
-        b.add(.Post, "/api/worktrees/diff", 74)?
-        automation_routes(mut b)?
-        services_routes(mut b)?
-        library_routes(mut b)?
-        outreach_routes(mut b)?
-        access_routes(mut b)?
-        b.add(.Post, "/api/jobs/{id}/input", 61)?
-        b.add(.Post, "/api/jobs/{id}/kill", 62)?
-        b.add(.Post, "/api/jobs/{id}/background", 63)?
-        b.add(.Post, "/api/jobs/{id}/resize", 64)?
-    }
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { all_routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }

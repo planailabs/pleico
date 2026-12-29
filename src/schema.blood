@@ -245,6 +245,11 @@ ALTER TABLE projects ADD COLUMN approver_prompt TEXT NOT NULL DEFAULT '';
 ALTER TABLE projects ADD COLUMN reviewer_prompt TEXT NOT NULL DEFAULT '';
 "#
 
+const MCP_OFFER: str = r#"
+-- When tasks see a server's tools: always (from the start), needed (they look for them), auto (needed if there are many).
+ALTER TABLE mcp_servers ADD COLUMN offer TEXT NOT NULL DEFAULT 'auto';
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -257,6 +262,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 8, name: "overview", up: OVERVIEW },
         sql.Migration { version: 9, name: "thinking", up: THINKING },
         sql.Migration { version: 10, name: "instructions", up: INSTRUCTIONS },
+        sql.Migration { version: 11, name: "mcp offer", up: MCP_OFFER },
     ]
     let _ = sql.migrate(all.view_of()) catch {
         sql.Error.MigrationMismatch { version } => fail std.sys.IoError { kind: .Invalid, path: "pleico.db: migration $version is not the one that was applied" },

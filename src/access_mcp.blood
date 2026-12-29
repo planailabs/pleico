@@ -4,8 +4,8 @@
 ///
 /// **A token holder's words are the user's.** The user made the token for an agent of theirs, so a
 /// task's prompt and messages from here have the same standing as those typed into the page, also for
-/// the approver, and the holder may allow what a task asks for. Only `always` is left to the page: a
-/// token doesn't change a project's rules. The task's origin, `api:TOKEN`, shows where it came from.
+/// the approver, and the holder may allow what a task asks for. Whatever the
+/// page can do, a token can (`access_api.blood`). The task's origin, `api:TOKEN`, shows where it came from.
 ///
 /// **HeldCall** (`task_wait`) can't block, because the server has one thread. The response is begun
 /// and then left open; `Site` asks again twice a second whether there is an answer by now.
@@ -15,14 +15,14 @@ const WAIT_DEFAULT_S: u64 = 50
 const WAIT_MAX_S: u64 = 3600
 const MAX_WAITS: u64 = 100
 
-const MCP_HELP: str = "pleico runs coding tasks on the user's machine. task_start gives a task to an agent there; task_wait returns when it has ended or needs a decision. If its state is waiting, look at requests: use task_decide for an approval or a merge and task_answer for a question. A task that has ended goes on when it gets a message. config lists the profiles and kinds of work, project_list the projects."
+const MCP_HELP: str = "pleico runs coding tasks on the user's machine. task_start gives a task to an agent there; task_wait returns when it has ended or needs a decision. If its state is waiting, look at requests: use task_decide for an approval or a merge and task_answer for a question. A task that has ended goes on when it gets a message. config_get lists the profiles and kinds of work, project_list the projects. The other tools do what the user can do on the page."
 
 struct McpTool { name: str, description: str, schema: str, reads: bool = false }
 
 fn mcp_tools() -> Vec<McpTool> {
     let task = r#"{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}"#
     let budget = r#""tokens":{"type":"integer","minimum":0},"cost":{"type":"number","minimum":0,"description":"Dollars"},"minutes":{"type":"integer","minimum":0}"#
-    [
+    let all: Vec<McpTool> = [
         McpTool { name: "task_start", description: "Start a task: an agent works on the prompt by itself. Give a project, or a workspace folder without one. Returns the task's id.", schema: "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project\":{\"type\":\"string\",\"description\":\"An id from project_list\"},\"workspace\":{\"type\":\"string\",\"description\":\"An absolute folder, if there is no project\"},\"worktree\":{\"type\":\"string\",\"description\":\"A persistent worktree of the project\"},\"kind\":{\"type\":\"string\",\"description\":\"A kind of work from config\"},\"profile\":{\"type\":\"string\",\"description\":\"A model profile from config\"},\"skills\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"budget\":{\"type\":\"object\",\"description\":\"Limits; what is left out is the project's\",\"properties\":{$budget}}},\"required\":[\"prompt\"]}" },
         McpTool { name: "task_list", description: "List tasks, the newest first.", reads: true, schema: r#"{"type":"object","properties":{"project":{"type":"string"},"state":{"type":"string","enum":["new","running","waiting","queued","paused","done","failed","stopped","cancelled"]},"limit":{"type":"integer","minimum":1,"maximum":200}}}"# },
         McpTool { name: "task_get", description: "A task's state, report, budget and use, its subtasks, and the requests that wait for a decision.", schema: task.clone(), reads: true },
@@ -30,19 +30,17 @@ fn mcp_tools() -> Vec<McpTool> {
         McpTool { name: "task_wait", description: "Wait until a task has ended or it or a subtask needs a decision, and return it like task_get. If time runs out first, timed_out is true; just call it again.", reads: true, schema: r#"{"type":"object","properties":{"task":{"type":"string"},"timeout_s":{"type":"integer","minimum":1,"maximum":3600,"description":"Default 50. Many clients give up on a call after 60 seconds."}},"required":["task"]}"# },
         McpTool { name: "task_message", description: "Send a task a message. It reads it at its next step, or starts again if it has ended or is paused.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"text":{"type":"string"}},"required":["task","text"]}"# },
         McpTool { name: "task_answer", description: "Answer a question of a task.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"request":{"type":"string","description":"The id of the question in requests"},"text":{"type":"string"}},"required":["task","request","text"]}"# },
-        McpTool { name: "task_decide", description: "Allow or deny a call or a merge that a task asks for. Look at the request's input first: allowing it runs it with the user's permissions.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"request":{"type":"string","description":"Its id in requests"},"decision":{"type":"string","enum":["allow","deny"]},"reason":{"type":"string","description":"Told to the task"}},"required":["task","request","decision"]}"# },
+        McpTool { name: "task_decide", description: "Allow or deny a call or a merge that a task asks for; always adds a rule to the project that allows this call from now on. Look at the request's input first: allowing it runs it with the user's permissions.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"request":{"type":"string","description":"Its id in requests"},"decision":{"type":"string","enum":["allow","deny","always"]},"reason":{"type":"string","description":"Told to the task"}},"required":["task","request","decision"]}"# },
         McpTool { name: "task_stop", description: "Stop a task at once. A message or task_resume gets it going again.", schema: task.clone() },
         McpTool { name: "task_resume", description: "Go on with a stopped, paused or failed task, or start a queued one now.", schema: task.clone() },
         McpTool { name: "task_cancel", description: "End a task and its subtasks for good.", schema: task },
         McpTool { name: "task_budget", description: "Set a task's limits. 0 removes one; what is left out stays. A task that was paused by its budget needs task_resume afterwards.", schema: "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},$budget},\"required\":[\"task\"]}" },
         McpTool { name: "task_profile", description: "Move a task to another model profile.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"profile":{"type":"string"}},"required":["task","profile"]}"# },
-        McpTool { name: "project_list", description: "The projects.", reads: true, schema: r#"{"type":"object","properties":{}}"# },
-        McpTool { name: "memory_list", description: "The files of a project's memory, or of the global one without a project.", reads: true, schema: r#"{"type":"object","properties":{"project":{"type":"string"}}}"# },
-        McpTool { name: "memory_read", description: "Read a memory file; without a file, the index.", reads: true, schema: r#"{"type":"object","properties":{"project":{"type":"string"},"file":{"type":"string"}}}"# },
         McpTool { name: "job_list", description: "The commands, background jobs and terminals of a task.", reads: true, schema: r#"{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}"# },
         McpTool { name: "job_output", description: "The end of a job's output, or a terminal's screen.", reads: true, schema: r#"{"type":"object","properties":{"job":{"type":"string"},"bytes":{"type":"integer","minimum":1,"maximum":200000,"description":"Default 20000"}},"required":["job"]}"# },
-        McpTool { name: "config", description: "The model profiles and kinds of work there are, and the default profile.", reads: true, schema: r#"{"type":"object","properties":{}}"# },
     ]
+    for t in page_tools() { all.push(McpTool { name: t.name.clone(), description: t.about.clone(), schema: t.schema(), reads: t.reads }) }
+    all
 }
 
 // --- What a task looks like from outside ---
@@ -131,7 +129,7 @@ fn check_request(task: str, request: str, question: bool) needs { sql.Db } fails
 /// The answer of a tool, or for how many seconds to wait for it.
 enum ToolAnswer { Now(str), Later(u64) }
 
-fn run_mcp_tool(token: str, name: str, input: str, may_wait: bool) -> ToolAnswer needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+fn run_mcp_tool(from: http.Request, token: str, name: str, input: str, may_wait: bool) -> ToolAnswer needs { World, Caller } fails { Fault, std.sys.IoError, std.Malformed } {
     let text = match name {
         "task_start" => {
             let ask = mcp_args<NewTask>(input)?
@@ -190,9 +188,10 @@ fn run_mcp_tool(token: str, name: str, input: str, may_wait: bool) -> ToolAnswer
         }
         "task_decide" => {
             let a = mcp_args<McpDecideArgs>(input)?
-            if !one_of(a.decision, ["allow", "deny"]) { fail Fault { message: "the decision is allow or deny" } }
+            if !one_of(a.decision, ["allow", "deny", "always"]) { fail Fault { message: "the decision is allow, deny or always" } }
             check_request(known_task(a.task)?, a.request, false)?
-            decide_for_user(a.task, a.request, "${a.decision}\n${a.reason.trim()}")?
+            if a.decision == "always" { always_allow(a.task, a.request) catch { std.json.Bad { .. } => fail Fault { message: "the request is damaged" }, _ => ? } }
+            decide_for_user(a.task, a.request, "${if a.decision == "deny" { "deny" } else { "allow" }}\n${a.reason.trim()}")?
             "{\"decided\":${js(a.decision)}}"
         }
         "task_stop" => {
@@ -223,18 +222,6 @@ fn run_mcp_tool(token: str, name: str, input: str, may_wait: bool) -> ToolAnswer
             if a.profile != meta_of(known_task(a.task)?)?.profile { move_profile(a.task, a.profile, "The agent with the token $token switched this chat to ${a.profile}.")? }
             "{\"profile\":${js(a.profile)}}"
         }
-        // Not its environment, which may hold secrets.
-        "project_list" => "[${std.text.join(read_projects()?.map({ p => project_line(p) }), ",")}]",
-        "memory_list" => {
-            let p = read_project(mcp_args<McpMemoryArgs>(input)?.project)?
-            let files = markdown_under(memory_dir(p), "", 0)
-            files.retain({ f => f != "INDEX.md" && !(p.id.is_empty() && f.starts_with("projects/")) })
-            std.json.encode(files)
-        }
-        "memory_read" => {
-            let a = mcp_args<McpMemoryArgs>(input)?
-            memory_read(read_project(a.project)?, if a.project.is_empty() { "global" } else { "project" }, a.file)?
-        }
         "job_list" => "[${std.text.join(list_jobs(known_task(mcp_args<McpTaskArgs>(input)?.task)?)?.map({ j => "{\"id\":${js(j.id)},\"name\":${js(j.name)},\"script\":${js(clip(mask(j.project, j.script)?, 2000))},\"terminal\":${j.terminal},\"background\":${j.background},\"state\":${js(job_state(j))},\"created\":${j.created}}" }), ",")}]",
         "job_output" => {
             let a = mcp_args<McpJobArgs>(input)?
@@ -242,13 +229,7 @@ fn run_mcp_tool(token: str, name: str, input: str, may_wait: bool) -> ToolAnswer
             let out = if j.terminal { screen_of(j.id, j, 500)?.text } else { job_output(j.id, j.project, std.num.clamp(a.bytes, 1, 200000))? }
             "{\"state\":${js(job_state(j))},\"output\":${js(out)}}"
         }
-        "config" => {
-            let c = read_config()?
-            let profiles = c.profiles.map({ p => "{\"name\":${js(p.name)},\"model\":${js(p.model)}}" })
-            let kinds = c.kinds.map({ k => "{\"name\":${js(k.name)},\"description\":${js(k.description)}}" })
-            "{\"default_profile\":${js(c.default_profile)},\"profiles\":[${std.text.join(profiles, ",")}],\"kinds\":[${std.text.join(kinds, ",")}]}"
-        }
-        _ => fail Fault { message: "there is no tool $name" },
+        _ => run_page_tool(from, name, input)? ?? fail Fault { message: "there is no tool $name" },
     }
     .Now(text)
 }
@@ -268,7 +249,7 @@ fn mcp_session() -> mcp.Session fails { mcp.Error } {
 }
 
 /// Answers one message. An empty text means that it needs no answer.
-fn mcp_answer(token: str, version: mcp.Version, message: [u8], may_wait: bool) -> ToolAnswer needs { World } fails { Fault } {
+fn mcp_answer(from: http.Request, token: str, version: mcp.Version, message: [u8], may_wait: bool) -> ToolAnswer needs { World, Caller } fails { Fault } {
     let s = mcp_session() catch { mcp.Error { message, .. } => fail Fault { message: "the MCP API is broken: $message" } }
     // Clients of the older versions start with a handshake, which was in an earlier request.
     if (std.json.decode_bytes<McpMethod>(message) ?? McpMethod {}).method != "initialize" && version.era() is .Handshake {
@@ -277,7 +258,7 @@ fn mcp_answer(token: str, version: mcp.Version, message: [u8], may_wait: bool) -
     }
     if s.feed(message) is .Some(event) && event is .CallTool(call) {
         let result = try {
-            match run_mcp_tool(token, call.name, call.arguments_raw, may_wait)? {
+            match run_mcp_tool(from, token, call.name, call.arguments_raw, may_wait)? {
                 .Now(text) => mcp.Tool.Result.text(text),
                 .Later(seconds) => return .Later(seconds),
             }
@@ -301,12 +282,12 @@ fn mcp_version(req: http.Request) -> Option<mcp.Version> {
     mcp.Version.parse(named)
 }
 
-fn mcp_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError } {
+fn mcp_route(req: http.Request) -> http.Response needs { World, Caller } fails { Fault, std.sys.IoError } {
     // Programs send no Origin. A page would be somebody else's.
     if req.header("origin") is .Some(o) && !is_trusted(host_in(o), env_or("PLEICO_HOST", ""), true, "") { return error_response(403, "This API is not for web pages.") }
     let token = token_of(req)? ?? return error_response(401, "This needs an API token: `pleico token add NAME`, sent as `Authorization: Bearer TOKEN`.").with_header("WWW-Authenticate", "Bearer")
     let version = mcp_version(req) ?? return error_response(400, "unsupported MCP-Protocol-Version")
-    match mcp_answer(token, version, req.body_bytes(), true)? {
+    match mcp_answer(req, token, version, req.body_bytes(), true)? {
         .Now(text) => if text.is_empty() { http.Response.empty(202) } else { json_response(200, text) },
         .Later(seconds) => json_response(200, "").with_header(HOLD, "$seconds $token"),
     }
@@ -314,10 +295,10 @@ fn mcp_route(req: http.Request) -> http.Response needs { World } fails { Fault, 
 
 // --- Holding responses back ---
 
-struct HeldCall { conn: u64, token: str, version: mcp.Version, message: Vec<u8>, until: u64, next: u64, sign: u64 }
+struct HeldCall { from: http.Request, conn: u64, token: str, version: mcp.Version, message: Vec<u8>, until: u64, next: u64, sign: u64 }
 
 /// The page's server (`Web`), and the responses that wait for a task.
-pub layer Site: http.Exchange needs { http.App, World } {
+pub layer Site: http.Exchange needs { http.App, World, Caller } {
     let waits: std.sync.Mutex<Vec<HeldCall>> = std.sync.Mutex.new<Vec<HeldCall>>([])
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
@@ -331,7 +312,7 @@ pub layer Site: http.Exchange needs { http.App, World } {
         let hold = answer.header(HOLD) ?? return .Reply(answer)
         let now = now_ms()
         let cut = hold.find(" ") ?? 0
-        let w = HeldCall { conn: meta.conn_id.raw(), token: hold[cut + 1..hold.len()].clone(), version, message, until: now + (std.num.parse_u64(hold[0..cut]) ?? 1) * 1000, next: now + 400, sign: now + 20000 }
+        let w = HeldCall { from: req.clone(), conn: meta.conn_id.raw(), token: hold[cut + 1..hold.len()].clone(), version, message, until: now + (std.num.parse_u64(hold[0..cut]) ?? 1) * 1000, next: now + 400, sign: now + 20000 }
         let held = std.sync.Mutex.with<Vec<HeldCall>, bool>(waits, { mut all =>
             let room = all.len() < MAX_WAITS
             if room { all.push(w.clone()) }
@@ -357,7 +338,7 @@ pub layer Site: http.Exchange needs { http.App, World } {
         if (number_of(sql"SELECT count(*) AS value FROM api_tokens WHERE name = ${w.token}") ?? 0) == 0 { return .Abort }
         // Before a restart everybody gets the state as it is, and can ask the next server.
         let is_last = now >= w.until || (env_or("PLEICO_SUPERVISED", "") == "1" && !(get_setting("restart") ?? "").is_empty())
-        match mcp_answer(w.token, w.version, w.message.view_of(), !is_last) catch { Fault { .. } => return .Abort } {
+        match mcp_answer(w.from, w.token, w.version, w.message.view_of(), !is_last) catch { Fault { .. } => return .Abort } {
             .Now(text) => {
                 out.push_str(text)
                 .Done
@@ -380,15 +361,20 @@ pub layer Site: http.Exchange needs { http.App, World } {
     }
 }
 
+priv layer Nowhere: Caller { fn address() -> str { "test" } }
+
 test "the tools' schemas are valid, and a handshake is answered with the client's version" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Nowhere, Store(":memory:") } {
         migrate()?
+        let line = "POST /mcp HTTP/1.1\r\nhost: localhost\r\n\r\n"
+        let rx = std.bytes.of_str(line)
+        let req = http.Request.from_wire(http.WireRequest { head: http.parse_head(rx.view_of(), line.len())?, body: std.bytes.Span { off: 0, len: 0 } }, std.bytes.Bytes.from_vec(move rx))
         let ask = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
-        let hello = mcp_answer("t", mcp.Version.latest_handshake(), std.bytes.of_str(ask).view_of(), true)?
+        let hello = mcp_answer(req, "t", mcp.Version.latest_handshake(), std.bytes.of_str(ask).view_of(), true)?
         assert hello is .Now(text) && text.contains("\"protocolVersion\":\"2025-06-18\"") && text.contains("task_start")
-        let list = mcp_answer("t", mcp.Version.latest_handshake(), std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}").view_of(), true)?
+        let list = mcp_answer(req, "t", mcp.Version.latest_handshake(), std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}").view_of(), true)?
         assert list is .Now(text) && text.contains("task_wait")
-        let bad = mcp_answer("t", mcp.Version.latest_handshake(), std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"task_get\",\"arguments\":{\"task\":\"../x\"}}}").view_of(), true)?
+        let bad = mcp_answer(req, "t", mcp.Version.latest_handshake(), std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"task_get\",\"arguments\":{\"task\":\"../x\"}}}").view_of(), true)?
         assert bad is .Now(text) && text.contains("there is no task") && text.contains("isError")
     }
 }

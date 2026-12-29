@@ -1,10 +1,10 @@
 /// Projects: a folder with settings for the work in it.
 namespace pleico
 
-@derive(std.Json)
+@derive(std.Json, std.JsonSchema)
 pub struct Variable { name: str, value: str }
 
-@derive(std.Json)
+@derive(std.Json, std.JsonSchema)
 pub struct Project {
     /// Empty: no project, just a folder.
     id: str,

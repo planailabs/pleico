@@ -55,7 +55,7 @@ fn wait_for_service(at: Service) needs { World } fails { Fault } {
 fn service_body(ask: Ask, workspace: str, session: str, prompt: str) -> str {
     let tools: Vec<str> = []
     if !ask.tools.is_empty() {
-        for t in ask.tools { tools.push("{\"name\":${js(t.name)},\"description\":${js(t.description)},\"schema\":${t.schema}}") }
+        for t in offered(ask.tools) { tools.push("{\"name\":${js(t.name)},\"description\":${js(t.description)},\"schema\":${t.schema}}") }
     }
     "{\"model\":${js(ask.profile.model)},\"effort\":${js(if ask.profile.effort.is_empty() { "medium" } else { ask.profile.effort.clone() })},\"system\":${js(ask.system)},\"cwd\":${js(workspace)},\"session\":${js(session)},\"prompt\":${js(prompt)},\"noCalls\":${ask.no_calls},\"tools\":[${std.text.join(tools, ",")}]}"
 }

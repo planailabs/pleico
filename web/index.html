@@ -67,6 +67,7 @@
       <label>Kind
         <select name="auth"><option value="oauth">Remote, OAuth sign-in<option value="bearer">Remote, bearer token<option value="header">Remote, a header with a secret<option value="none">Remote, no sign-in<option value="command">A program on this computer</select>
       </label>
+      <label>Its tools are <select name="offer"><option value="auto">Offered from the start, or looked for if there are many<option value="always">Offered from the start<option value="needed">Looked for when needed</select></label>
       <label data-for="oauth bearer header none">URL <input name="url" type="url" required placeholder="https://example.com/mcp"></label>
       <label data-for="oauth">Scopes <input name="scopes" placeholder="Empty: what the server suggests"></label>
       <label data-for="header">Header <input name="header" required placeholder="X-Api-Key"></label>

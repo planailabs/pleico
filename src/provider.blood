@@ -38,7 +38,7 @@ pub struct Ask {
 /// or with a new MCP server, native replay would be refused, so the history has to go in as text.
 pub fn Ask.key(ask: Ask) -> str {
     let all = ask.system.clone()
-    for t in ask.tools { all.push("\n${t.name}\n${t.description}\n${t.schema}") }
+    for t in offered(ask.tools) { all.push("\n${t.name}\n${t.description}\n${t.schema}") }
     let digest = std.crypto.sha256(std.bytes.of_str(all).view_of())
     "${ask.profile.provider}/${ask.profile.model}#${std.text.to_hex(digest[0..6].to_vec())}"
 }
@@ -246,7 +246,7 @@ pub fn anthropic_body(ctx: Context, ask: Ask, model: str) -> str {
     b.push(",\"system\":[{\"type\":\"text\",\"text\":${js(ask.system)},\"cache_control\":{\"type\":\"ephemeral\"}}]")
     if !ask.tools.is_empty() {
         let tools: Vec<str> = []
-        for t in ask.tools {
+        for t in offered(ask.tools) {
             tools.push("{\"name\":${js(t.name)},\"description\":${js(t.description)},\"input_schema\":${t.schema},\"eager_input_streaming\":true}")
         }
         b.push(",\"tools\":[${std.text.join(tools, ",")}]")
@@ -364,7 +364,7 @@ pub fn openai_body(ctx: Context, ask: Ask, model: str, summary: bool) -> str {
     b.push(",\"max_output_tokens\":${ask.profile.max_output},\"instructions\":${js(ask.system)}")
     if !ask.tools.is_empty() {
         let tools: Vec<str> = []
-        for t in ask.tools {
+        for t in offered(ask.tools) {
             tools.push("{\"type\":\"function\",\"name\":${js(t.name)},\"description\":${js(t.description)},\"parameters\":${t.schema},\"strict\":false}")
         }
         b.push(",\"tools\":[${std.text.join(tools, ",")}]")
@@ -559,7 +559,7 @@ pub fn chat_body(ctx: Context, ask: Ask) -> str {
     if !ask.profile.effort.is_empty() { b.push(",\"reasoning_effort\":${js(ask.profile.effort)}") }
     if !ask.tools.is_empty() {
         let tools: Vec<str> = []
-        for t in ask.tools { tools.push("{\"type\":\"function\",\"function\":{\"name\":${js(t.name)},\"description\":${js(t.description)},\"parameters\":${t.schema}}}") }
+        for t in offered(ask.tools) { tools.push("{\"type\":\"function\",\"function\":{\"name\":${js(t.name)},\"description\":${js(t.description)},\"parameters\":${t.schema}}}") }
         b.push(",\"tools\":[${std.text.join(tools, ",")}]")
         if ask.no_calls { b.push(",\"tool_choice\":\"none\"") }
     }

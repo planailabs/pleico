@@ -29,7 +29,7 @@ pub fn inbox_json() -> str needs { World } fails { Fault, std.sys.IoError } {
     "{\"count\":$count,\"sweep\":$sweep,\"triggers\":[${std.text.join(triggers, ",")}],\"services\":[${std.text.join(services, ",")}],\"news\":${std.json.encode(news)}}"
 }
 
-@derive(std.Json) struct Seen { id: i64, all: bool = false }
+@derive(std.Json, std.JsonSchema) struct Seen { id: i64, all: bool = false }
 
 /// Marks one notification as seen, or it and all before it.
 pub fn mark_seen(req: http.Request) needs { sql.Db } fails { Fault, std.sys.IoError } {
@@ -37,7 +37,7 @@ pub fn mark_seen(req: http.Request) needs { sql.Db } fails { Fault, std.sys.IoEr
     let _ = change(if s.all { sql"UPDATE notifications SET seen = 1 WHERE id <= ${s.id}" } else { sql"UPDATE notifications SET seen = 1 WHERE id = ${s.id}" })?
 }
 
-@derive(std.Json) struct Wanted { text: str, task: str = "" }
+@derive(std.Json, std.JsonSchema) struct Wanted { text: str, task: str = "" }
 @derive(std.Json) struct FoundLine { kind: str, text: str }
 
 /// Searches what was said in every task, or in one; plain text in any case.

@@ -80,7 +80,7 @@ The matcher doesn't try to understand shell syntax: only a plain command line ca
 
 ## Secrets
 
-`outreach_secrets.blood`. Encrypted with AES-256-GCM under `secret.key`, each bound to its project and name. Commands get them as environment variables. Whatever shows command output to a model, the log, the page or `/mcp` goes through `mask`, before it is cut. `secret_get` is the one way for a value to reach a model.
+`outreach_secrets.blood`. Encrypted with AES-256-GCM under `secret.key`, each bound to its project and name. Commands get them as environment variables. Whatever shows command output to a model, the log, the page or `/mcp` goes through `mask`, before it is cut. `secret_get` is the one way for a value to reach a task's model; the page and `/mcp` can show one on request.
 
 ## The parts around tasks
 
@@ -90,20 +90,20 @@ The matcher doesn't try to understand shell syntax: only a plain command line ca
 - **Services** (`services_run.blood`), **locks** (`services_locks.blood`: held by the top task of a tree, taken all or none in one statement, freed by the tick when the tree is over), and the **sweeper** (`services_sweep.blood`), which must not get a tool that changes state.
 - **Library** (`library*.blood`): templates, plugins (files, `plugins/ID` and `plugins/ID.json`), the designer (a task with origin `design`), and `skills/pleico*`, which documents pleico for people and tasks.
 - **Knowledge** (`knowledge.blood`): skills, rules, memory. A file in the project that is a link leading out of it is not read.
-- **MCP servers** (`claude-service/mcp.mjs`): the Node service holds the credentials and makes the calls. The tool list comes from the `mcp_tools` table, which changes only when a server does. A server's "read-only" hints are not trusted.
+- **MCP servers** (`claude-service/mcp.mjs`): the Node service holds the credentials and makes the calls. The tool list comes from the `mcp_tools` table, which changes only when a server does. A server's "read-only" hints are not trusted. A server with many tools, or one the user chose, isn't in the list: a task looks with `mcp_find` and calls with `mcp_use`. Both are always the same, so finding tools doesn't change what is in front of the history. `meant` unwraps the call before anything judges, runs or logs it.
 - **Notifications** (`outreach_notify.blood`): `notify` only writes rows; `pleico notify` sends them.
 
 ## Access
 
 `access*.blood`. Without a password pleico only listens on its own machine. `refuse` guards every route; those without a session are in `OPEN`, and `/hook/`, which has the trigger's secret, is answered before it. Requests need a known Host, and the header `x-pleico` to change anything, so other web pages can't use the server.
 
-`/mcp` takes an API token. Its holder's words are the user's: the user made the token for an agent of theirs. `Site` holds the responses of waiting calls open and asks again, because the server has one thread. `http` doesn't say who is calling, so `Noting` records which connection a request came on.
+`/mcp` takes an API token, whose holder can do **everything the page can**, also change rules, read secrets and make more tokens. Their words are the user's: the user made the token for an agent of theirs. Tasks have tools made for agents (`access_mcp.blood`); every other route is a tool as it is (`access_api.blood`), with its schema from the type the route reads. A test fails for a route that is neither a tool nor left out for a reason. `Site` holds the responses of waiting calls open and asks again, because the server has one thread. `http` doesn't say who is calling, so `Noting` records which connection a request came on.
 
 The command line works on the database, and refuses to run in a task's shell.
 
 ## The page
 
-`web/` is plain ES modules without a build step. Model output is only ever set as `textContent`.
+`web/` is plain ES modules without a build step. Text is set as `textContent`, or goes through `markdown()` in `markdown.js`, the only place that makes HTML of it: raw HTML stays text, links only lead to the web, and pictures aren't loaded, because their address could carry something out. `markdown-it.js` is that library, unchanged.
 
 - `core.js` has the router: `addPage(name, draw)` draws `#/name/...` into `#page`, and `panel(draw)` makes a part that can be on any page. What a page leaves running stops when it is no longer shown (`keep`).
 - A task's page (`task.js`) asks for new events since the last; what waits for the user is pinned on top and moves into the conversation once it is settled. Going to another page and back keeps the page with its draft.

@@ -7,7 +7,7 @@
 namespace pleico
 
 /// 0: no limit.
-@derive(std.Json, Copy)
+@derive(std.Json, std.JsonSchema, Copy)
 pub struct Budget { tokens: u64 = 0, cost: f64 = 0.0, minutes: u64 = 0 }
 
 /// What a new task may say; the rest comes from its kind and project.

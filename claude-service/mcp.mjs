@@ -72,7 +72,7 @@ export function createMcp(dir) {
   // pleico makes the database and its tables; it may be a moment later than this service.
   let opened;
   const db = () => (opened ??= new DatabaseSync(path.join(dir, "pleico.db"), { timeout: 15000 }));
-  const COLUMNS = { url: "url", auth: "auth", token: "token", clientId: "client_id", clientSecret: "client_secret", registration: "registration", redirect: "redirect", tokens: "tokens", problem: "problem", project: "project", enabled: "enabled", description: "description", scopes: "scopes", header: "header", headerValue: "header_value", command: "command", args: "args", env: "env" };
+  const COLUMNS = { url: "url", auth: "auth", token: "token", clientId: "client_id", clientSecret: "client_secret", registration: "registration", redirect: "redirect", tokens: "tokens", problem: "problem", project: "project", enabled: "enabled", description: "description", offer: "offer", scopes: "scopes", header: "header", headerValue: "header_value", command: "command", args: "args", env: "env" };
   const JSON_FIELDS = ["registration", "tokens", "args", "env"];
   /** Fields that are empty or NULL in the database are undefined here. */
   const fromRow = (row) => Object.fromEntries(Object.entries(COLUMNS).map(([field, column]) => [field, row[column] === "" || row[column] === null ? undefined : JSON_FIELDS.includes(field) ? JSON.parse(row[column]) : row[column]]));
@@ -264,14 +264,14 @@ export function createMcp(dir) {
     list: () => {
       const tools = db().prepare("SELECT server, tool FROM mcp_tools ORDER BY name").all();
       return db().prepare("SELECT * FROM mcp_servers ORDER BY name").all().map((row) => [row.name, fromRow(row)]).map(([name, s]) => ({
-        name, url: s.url ?? "", auth: s.auth, project: s.project ?? "", enabled: !!s.enabled, description: s.description ?? "", scopes: s.scopes ?? "",
+        name, url: s.url ?? "", auth: s.auth, project: s.project ?? "", enabled: !!s.enabled, description: s.description ?? "", offer: s.offer, scopes: s.scopes ?? "",
         header: s.header ? `${s.header}: ${s.headerValue}` : "", command: s.command ? [s.command, ...s.args].join(" ") : "", env: (s.env ?? []).map((v) => v.name), signedIn: s.auth !== "oauth" || !!s.tokens, problem: s.problem ?? "", busy: busy.has(name), signInUrl: signInUrls.get(name) ?? "",
         tools: tools.filter((t) => t.server === name).map((t) => t.tool),
       }));
     },
 
     /** Checks and saves a server. */
-    save: ({ name, url, auth: kind, token, clientId, clientSecret, project, description, scopes, header, headerValue, command, args, env }) => {
+    save: ({ name, url, auth: kind, token, clientId, clientSecret, project, description, scopes, header, headerValue, command, args, env, offer }) => {
       if (!/^[a-z0-9][a-z0-9-]{0,19}$/.test(name ?? "")) throw new McpError("The name may have up to 20 lowercase letters, digits and dashes.");
       if (!["none", "bearer", "oauth", "header", "command"].includes(kind)) throw new McpError("Unknown kind of authentication.");
       if (kind === "bearer" && !/^[\x21-\x7e]+$/.test(token ?? "")) throw new McpError("Enter the token, without spaces.");
@@ -292,10 +292,10 @@ export function createMcp(dir) {
       }
       if (find(name)) throw new McpError(`There already is a server called ${name}.`);
       const own = kind === "oauth" && clientId;
-      db().prepare("INSERT INTO mcp_servers (name, url, auth, token, client_id, client_secret, project, description, scopes, header, header_value, command, args, env) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      db().prepare("INSERT INTO mcp_servers (name, url, auth, token, client_id, client_secret, project, description, scopes, header, header_value, command, args, env, offer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(name, kind === "command" ? "" : checkUrl(url), kind, kind === "bearer" ? token : "", own ? clientId : "", own ? clientSecret ?? "" : "", project || null, (description ?? "").replace(/\s+/g, " ").trim().slice(0, 500),
           kind === "oauth" ? (scopes ?? "").split(/\s+/).filter(Boolean).join(" ") : "", kind === "header" ? header : "", kind === "header" ? headerValue : "",
-          kind === "command" ? command.trim() : "", JSON.stringify(kind === "command" ? args : []), JSON.stringify(kind === "command" ? env : []));
+          kind === "command" ? command.trim() : "", JSON.stringify(kind === "command" ? args : []), JSON.stringify(kind === "command" ? env : []), offer ?? "auto");
     },
 
     /** The slow steps, for the page: they return at once. */

@@ -1,7 +1,7 @@
 /// Cron entries: a project's tasks that start by the clock.
 namespace pleico
 
-@derive(std.Json)
+@derive(std.Json, std.JsonSchema)
 pub struct CronDef {
     /// Five fields, read in the time zone `tz`.
     expr: str, tz: str = "UTC", title: str, prompt: str,

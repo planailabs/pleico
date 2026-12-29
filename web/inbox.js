@@ -1,6 +1,7 @@
 // The inbox: what waits for the user, what goes on, and what is new.
 import { $, addPage, api, button, el, go, keep, link, section } from "./core.js";
 import { ago, isActive, loadTasks, nameOf, taskRow } from "./tasks.js";
+import { markdown } from "./markdown.js";
 import { askTrigger } from "./automation.js";
 import { askService } from "./services.js";
 
@@ -47,7 +48,7 @@ addPage("inbox", async (box) => {
       d.open = unfolded.has(d.dataset.id);
       b.setAttribute("aria-label", `Mark "${n.title}" as seen`);
       s.append(el("span", "note", `${n.kind} · ${ago(n.at)} ago`), b);
-      d.append(s, el("div", "message", n.body));
+      d.append(s, markdown(n.body));
       if (n.task) d.append(link("Open the task", `task/${n.task}`));
       return d;
     }) : [el("p", "note", "Nothing new.")]));

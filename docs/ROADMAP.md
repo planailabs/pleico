@@ -29,6 +29,7 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 
 - [x] Cron, triggers and webhooks, services, git sync, locks, the sweeper
 - [ ] What happens when a lock is busy (wait, skip, fail), and locks held by merges, syncs and trigger scripts
+- [ ] The designer proposes cron entries, triggers and skills as well
 - [ ] Triggers that watch, and moving triggers and services between pleico and the repository
 - [x] Prompt templates, the designer, plugins
 - [x] Notifications: Web Push and Apprise
@@ -44,8 +45,4 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 
 - The approver decides by itself or asks; there is no mode in which it only advises. A project that wants to be asked has "Ask me" as its default.
 - No risk rules: the policy's rules say what may run, and the approver judges the rest.
-- `/mcp` is a chosen set of tools and not the whole web API. An outside agent works with tasks; it doesn't change projects, rules or scripts.
-- MCP tools are all offered from the start, instead of being loaded when needed.
-- Only the user allows a script; no rule can.
-- The designer proposes one prompt with its settings, not cron entries, triggers or skills.
-- Model output is shown as plain text, not as rendered markdown.
+- Only the user allows a script; no rule can. It runs later and unwatched, and a pattern can't judge what is in it.

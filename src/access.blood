@@ -6,7 +6,7 @@
 namespace pleico
 
 @derive(std.Json) struct Login { password: str }
-@derive(std.Json) struct NewToken { name: str }
+@derive(std.Json, std.JsonSchema) struct NewToken { name: str }
 
 const LOGIN: u32 = 220
 pub const MCP: u32 = 230

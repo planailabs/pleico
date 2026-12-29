@@ -42,7 +42,7 @@ pub struct Daemon {
 }
 
 /// What the page and the tools may say about a service.
-@derive(std.Json)
+@derive(std.Json, std.JsonSchema)
 pub struct NewDaemon {
     name: str, script: str, health: str = "", interval: u64 = 30, ready_timeout: u64 = 60, stop_timeout: u64 = 10,
     worktree: str = "", devshell: bool = true, description: str = "", notes: str = "",

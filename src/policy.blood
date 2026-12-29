@@ -2,7 +2,7 @@
 /// default does. Pure code.
 namespace pleico
 
-@derive(std.Json)
+@derive(std.Json, std.JsonSchema)
 pub struct Rule {
     /// allow; auto (the approver model decides); ask (the user decides); deny
     action: str,

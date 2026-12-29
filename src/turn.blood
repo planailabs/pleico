@@ -20,10 +20,11 @@ pub fn source_dir() -> str needs { std.sys.Env } { env_or("PLEICO_SOURCE", "") }
 pub struct Outcome { ok: bool, text: str, moved: bool = false }
 
 /// Judges and runs one call and logs the result.
-pub fn handle_call(chat: str, workspace: str, ask: Ask, call: Call) -> Outcome needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+pub fn handle_call(chat: str, workspace: str, ask: Ask, made: Call) -> Outcome needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let call = meant(made)
     let out = Outcome { ok: false, text: "The arguments were not a complete JSON object, so the call did not run. Send it again." }
     let by = ""
-    if find_tool(ask.tools, call.name) is .None {
+    if find_tool(ask.tools, call.name) is .None && !(call.name == "mcp_find" && find_tool(offered(ask.tools), call.name).is_some()) {
         out.text = "There is no tool called ${call.name} here."
     } else if call.name == "escalate" && !call.input.is_empty() {
         out = Outcome { ok: true, text: "Moved to a stronger model.", moved: true }
@@ -199,6 +200,8 @@ fn one_step(chat: str, start_in: str, ask: Ask, mut stand_in: str) -> bool needs
     for p in library_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
     for p in outreach_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
     for p in access_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
+    let later = later_servers(ask.tools)?
+    if !later.is_empty() { parts.push(Part { name: "More tools", text: "These MCP servers have tools that aren't in your list. Find them with mcp_find, and call them with mcp_use:\n$later" }) }
     let fresh = news(ctx.items, parts)
     if !fresh.is_empty() {
         for p in fresh { append_event(chat, Event { kind: "context", name: p.name.clone(), text: p.text.clone() })? }
