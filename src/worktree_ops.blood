@@ -17,7 +17,7 @@ struct TreeAsk {
     head: str = "", strategy: str = "", message: str = "",
     /// How much of the change to show: nothing, stat or full; and whether the commits.
     change: str = "", log: bool = false,
-    force: bool = false, exclusive: bool = false, adopted: bool = false,
+    force: bool = false, exclusive: bool = false, follows: bool = false, adopted: bool = false,
     /// It is a planner's, with a checkout for checks that goes along.
     planner: bool = false,
     /// For a check: the commit, and what to run there, if anything.
@@ -241,7 +241,7 @@ fn merge_tree(project: Project, a: TreeAsk, call: str) -> str needs { World } fa
     let commit = if begun.starts_with("merged ") { begun["merged ".len()..begun.len()].clone() } else {
         // What was begun has been looked at already, and may look different by now.
         let head = if begun.is_empty() { mergeable(w)?.head } else { begun[first_word(begun).len()..begun.len()].trim().clone() }
-        merge_branch(project.folder, w.path, w.branch, w.base, head, a.strategy, "Merge ${w.branch}", call)?
+        merge_branch(project.folder, w.path, w.branch, w.base, head, a.strategy, if a.message.is_empty() { "Merge ${w.branch}" } else { a.message.clone() }, call)?
     }
     note_call(call, "merged $commit")?
     if a.strategy == "squash" {
@@ -417,7 +417,7 @@ fn tree_apply(chat: str, machine: str, project: str, op: str, a: TreeAsk, r: Tre
         "tree_add" => {
             if number_of(sql"SELECT count(*) AS value FROM worktrees WHERE project = $project AND name = ${a.name} AND path = ${t.path} AND machine = $machine")? > 0 { return }
             if number_of(sql"SELECT count(*) AS value FROM worktrees WHERE project = $project AND name = ${a.name}")? > 0 { fail Fault { message: "there already is a worktree called ${a.name}" } }
-            let _ = change(sql"INSERT INTO worktrees (project, name, path, branch, base, exclusive, adopted, created, machine) VALUES ($project, ${a.name}, ${t.path}, ${t.branch}, ${t.base}, ${a.exclusive}, ${a.adopted}, ${now_ms()}, $machine)")?
+            let _ = change(sql"INSERT INTO worktrees (project, name, path, branch, base, exclusive, follows, adopted, created, machine) VALUES ($project, ${a.name}, ${t.path}, ${t.branch}, ${t.base}, CASE WHEN ${a.follows} THEN (SELECT exclusive_worktrees FROM projects WHERE id = $project) ELSE ${a.exclusive} END, ${a.follows}, ${a.adopted}, ${now_ms()}, $machine)")?
         }
         "tree_remove" => {
             // Its tasks can go on in the project's folder.

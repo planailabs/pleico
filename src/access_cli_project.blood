@@ -110,6 +110,7 @@ enum WorktreeCli {
         @cli.Command(help: "Its branch, made if it isn't there [default: the name]") branch: Option<str>,
         @cli.Command(help: "The branch it starts from and goes back to [default: the project folder's]") base: Option<str>,
         @cli.Command(help: "Only one task at a time may work in it") exclusive: bool,
+        @cli.Command(help: "Any number of tasks may. Without either, it is as the project says") shared: bool,
         @cli.Command(help: "One of your other machines, where it is to be") machine: Option<str>,
     },
     @cli.Command(help: "Keep one that git knows already")
@@ -119,6 +120,7 @@ enum WorktreeCli {
         @cli.Command(help: "Its project") project: str,
         @cli.Command(help: "The branch it goes back to [default: the project folder's]") base: Option<str>,
         @cli.Command(help: "Only one task at a time may work in it") exclusive: bool,
+        @cli.Command(help: "Any number of tasks may. Without either, it is as the project says") shared: bool,
         @cli.Command(help: "One of your other machines, where it is to be") machine: Option<str>,
     },
     @cli.Command(help: "Say whether only one task at a time may work in it")
@@ -126,6 +128,7 @@ enum WorktreeCli {
         @cli.Command(positional: true, help: "Its name") name: str,
         @cli.Command(help: "Its project") project: str,
         @cli.Command(help: "Only one task at a time; without this, any number") exclusive: bool,
+        @cli.Command(help: "As the project says, also when that changes") usual: bool,
     },
     @cli.Command(help: "Print what would be merged, and what isn't committed")
     Diff(NamedCli),
@@ -134,6 +137,7 @@ enum WorktreeCli {
         @cli.Command(positional: true, help: "Its name") name: str,
         @cli.Command(help: "Its project") project: str,
         @cli.Command(help: "merge, squash or rebase", default: "merge") strategy: str,
+        @cli.Command(help: "The commit's message [default: Merge and the branch's name]") message: Option<str>,
     },
     @cli.Command(help: "Forget it and delete its folder. An adopted one's folder and every branch stay")
     Remove {
@@ -157,6 +161,12 @@ fn worktree_line(w: Worktree, v: std.json.Value, all: Vec<Worktree>, far: Vec<(s
         how = if far.find({ f => f.0 == w.machine }) is .Some(f) && nth < f.1.len() { "${f.1[nth]}, on ${w.machine}" } else { "on ${w.machine}, which is away" }
     }
     "${w.name}  ${w.branch}  $how${if w.exclusive { ", one task at a time" } else { "" }}  ${w.path}"
+}
+
+/// Of two flags that exclude each other, whether the first is given; `.None`: it isn't.
+fn one_at_a_time(exclusive: bool, other: bool) -> Option<bool> fails { Fault } {
+    if exclusive && other { fail Fault { message: "say only one of the two" } }
+    if exclusive { .Some(true) } else { .None }
 }
 
 fn worktree_command(c: WorktreeCli) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
@@ -185,17 +195,17 @@ fn worktree_command(c: WorktreeCli) needs { World } fails { std.sys.IoError, std
             let tasks = v.get("tasks") ?? .Null
             for i in 0..tasks.len() { if tasks.at_view(i) is .Some(t) { put_line("  ${event_text(t, "id")}  ${event_text(t, "state")}  ${event_text(t, "title")}")? } }
         }
-        .Add { name, project, branch, base, exclusive, machine } => { let _ = awaited(project, add_worktree(own_project(project)?, Worktree { project: project.clone(), name: name.clone(), path: "", branch: branch.clone() ?? "", base: base.clone() ?? "", exclusive, machine: machine.clone() ?? "" })?)? }
-        .Adopt { name, path, project, base, exclusive, machine } => {
+        .Add { name, project, branch, base, exclusive, shared, machine } => { let _ = awaited(project, add_worktree(own_project(project)?, Worktree { project: project.clone(), name: name.clone(), path: "", branch: branch.clone() ?? "", base: base.clone() ?? "", exclusive: one_at_a_time(exclusive, shared)? ?? false, follows: !exclusive && !shared, machine: machine.clone() ?? "" })?)? }
+        .Adopt { name, path, project, base, exclusive, shared, machine } => {
             if path.is_empty() { fail Fault { message: "name the worktree's folder" } }
-            let _ = awaited(project, add_worktree(own_project(project)?, Worktree { project: project.clone(), name: name.clone(), path: path.clone(), branch: "", base: base.clone() ?? "", exclusive, machine: machine.clone() ?? "" })?)?
+            let _ = awaited(project, add_worktree(own_project(project)?, Worktree { project: project.clone(), name: name.clone(), path: path.clone(), branch: "", base: base.clone() ?? "", exclusive: one_at_a_time(exclusive, shared)? ?? false, follows: !exclusive && !shared, machine: machine.clone() ?? "" })?)?
         }
-        .Share { name, project, exclusive } => share_worktree(own_project(project)?, name, exclusive)?,
+        .Share { name, project, exclusive, usual } => share_worktree(own_project(project)?, name, if usual { one_at_a_time(exclusive, usual)? } else { .Some(exclusive) })?,
         .Diff(n) => {
             put_line(awaited(n.project, kept_diff(own_project(n.project)?, n.name)?)?.text)?
         }
-        .Merge { name, project, strategy } => {
-            let (commit, waits) = ask_merge(own_project(project)?, name, strategy)?
+        .Merge { name, project, strategy, message } => {
+            let (commit, waits) = ask_merge(own_project(project)?, name, strategy, message.clone() ?? "")?
             if !waits.is_empty() {
                 tell("It is merged once this is over: $waits")
                 mention_server()?
@@ -620,7 +630,7 @@ fn service_command(c: ServiceCli) -> u8 needs { World } fails { std.sys.IoError,
         .Stop(n) => stop_daemon(known_daemon(n.project, n.name)?)?,
         .Logs { name, project, lines } => put_line(daemon_logs(known_daemon(project, name)?, std.num.clamp(lines, 1, 100000))?)?,
         .Move(m) => move_daemon(own_project(m.project)?, known_daemon(m.project, m.name)?.name, m.target()?)?,
-        .Remove(n) => remove_daemon(known_daemon(n.project, n.name)?)?,
+        .Remove(n) => forget_daemon(known_daemon(n.project, n.name)?)?,
     }
     FINE
 }

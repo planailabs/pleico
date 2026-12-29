@@ -625,6 +625,13 @@ const TERMINALS: str = r#"
 CREATE TABLE terminals (name TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0) STRICT;
 "#
 
+const SHARING: str = r#"
+-- Whether only one task at a time works in a project's persistent worktrees, unless one says otherwise.
+ALTER TABLE projects ADD COLUMN exclusive_worktrees INTEGER NOT NULL DEFAULT 0;
+-- `exclusive` of this one is always what its project says.
+ALTER TABLE worktrees ADD COLUMN follows INTEGER NOT NULL DEFAULT 0;
+"#
+
 const JOB_TIMES: str = r#"
 -- When a job ended; 0 for one that an older release looked after.
 ALTER TABLE jobs ADD COLUMN ended_at INTEGER NOT NULL DEFAULT 0;
@@ -670,6 +677,7 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 36, name: "denied", up: DENIED },
         sql.Migration { version: 37, name: "asides", up: ASIDES },
         sql.Migration { version: 38, name: "job times", up: JOB_TIMES },
+        sql.Migration { version: 39, name: "sharing", up: SHARING },
     ]
 }
 

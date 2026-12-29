@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { sleep, fakeProvider, anthropic, verdict, isReview, start, startService } from "./helpers.mjs";
-import { endpoint, open, skip } from "./cdp.mjs";
+import { endpoint, open, shot, skip } from "./cdp.mjs";
 import { fakeMcp } from "../claude-service/fakes.mjs";
 
 test("the page", { concurrency: true, skip }, async (t) => {
@@ -136,7 +136,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.click("Save");
       await page.until("the new name", `!!document.querySelector('[aria-label="Edit profile renamed"]')`);
       assert.equal((await s.get("/api/config")).config.default_profile, "renamed");
-      await page.js(`document.querySelector('[aria-label="Remove profile renamed"]').click()`);
+      await page.sure("Remove profile renamed");
       await page.see("there is no profile called renamed");
       await page.visit(`task/${s.id}`);
       await page.type("#text", "who are you?");
@@ -178,10 +178,10 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.click("Add");
       await page.click("Policy");
       await page.click("Add a rule");
-      await page.js(`{ const r = [...document.querySelectorAll(".rule")].at(-1); r.querySelector("[name=action]").value = "ask"; r.querySelector("[name=command]").value = "touch *"; }`);
+      await page.js(`{ const r = document.querySelector(".rule"); r.querySelector("[name=action]").value = "ask"; r.querySelector("[name=command]").value = "touch *"; }`);
       await page.click("Save");
       await page.see("Saved.");
-      assert.deepEqual((await s.get("/api/projects"))[0].rules.at(-1), { action: "ask", tool: "shell", command: "touch *", target: "" });
+      assert.deepEqual((await s.get("/api/projects"))[0].rules[0], { action: "ask", tool: "shell", command: "touch *", target: "" });
       await page.click("Memory");
       await page.click("New memory file");
       await page.type("#edit-dialog [name=file]", "topics/tone.md");
@@ -226,7 +226,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.js(`[...document.querySelectorAll('[aria-label="Limit: Cost in $"] button')].find((b) => b.textContent === "No limit").click()`);
       await page.type("#page [name=prompt]", "do it");
       await page.click("Start");
-      await page.see("ok");
+      await page.until("its page", `location.hash.startsWith("#/task/")`);
       const [c] = await s.get("/api/chats");
       assert.deepEqual([c.kind, (await s.get(`/api/chats/${c.id}/events/0`)).task.budget], ["", { tokens: 5000000, cost: 0, minutes: 0 }]);
       page.close();
@@ -260,7 +260,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.see("and pauses after this turn");
       await page.click("Don't pause after this turn");
       await page.until("it to go on", `!document.querySelector("#facts").textContent.includes("pauses after")`);
-      await page.click("Take back");
+      await page.sure("Take back");
       await page.until("it to go", `!document.getElementById("unread").innerText.includes("never mind")`);
       await page.click("Blue");
       await page.see("You answered: Blue");
@@ -289,7 +289,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       for (const c of "echo $((6*7))x") await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: c, text: c });
       await page.enter();
       await page.until("the result", `[...document.querySelectorAll("#job-screen .xterm-rows > div")].some((l) => l.textContent.trim() === "42x")`);
-      await page.js(`document.querySelector('[aria-label="End bash"]').click()`);
+      await page.sure("End bash");
       await page.until("the end", `/bash: (killed|exit)/.test(document.getElementById("job-title").textContent)`);
       page.close();
     }),
@@ -340,7 +340,22 @@ test("the page", { concurrency: true, skip }, async (t) => {
       assert.ok(webSocketDebuggerUrl);
       await page.see("2 tools: echo.item, fail");
       assert.equal(new URL(oauth.log.registrations[0].redirect_uris[0]).origin, s.base);
-      await page.js(`document.querySelector('[aria-label="Remove tokens"]').click()`);
+      // Changed: what is kept stays, but not for another address.
+      await page.js(`document.querySelector('[aria-label="Edit tokens"]').click()`);
+      await page.see("Edit tokens");
+      assert.deepEqual(await page.js(`((f) => [f.name.value, f.name.readOnly, f.url.value, f.token.value, f.token.placeholder])(document.querySelector("#mcp-form").elements)`), ["tokens", true, bearer.url, "", "Stored. Empty: as it is"]);
+      await shot(page, "mcp");
+      await page.type("#mcp-form [name=url]", oauth.url);
+      await page.click("Save");
+      await page.see("Enter the token. The old one is only for the old address.");
+      await page.type("#mcp-form [name=url]", bearer.url);
+      await page.type("#mcp-form [name=token]", "sesame");
+      await page.type("#mcp-form [name=description]", "Echoes");
+      await page.click("Save");
+      await page.see("For every project · Echoes");
+      await page.see("Add a server");
+      await page.until("its tools", `[...document.querySelectorAll("#servers .server")].find((x) => x.innerText.includes("tokens")).innerText.includes("2 tools")`);
+      await page.sure("Remove tokens");
       await page.until("the server to go", `!document.getElementById("servers").innerText.includes("tokens")`);
       page.close();
     }),

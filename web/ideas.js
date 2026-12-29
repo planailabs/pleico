@@ -1,6 +1,6 @@
 // Ideas and components: what is being worked on right now, the pieces of work there are, and the ideas
 // behind them.
-import { addPage, api, button, el, fill, go, keep, link, section } from "./core.js";
+import { addPage, api, button, el, fill, go, isAsking, keep, link, section, sure } from "./core.js";
 import { markdown } from "./markdown.js";
 import { loadMachines, placesOf } from "./machines.js";
 import { projects } from "./projects.js";
@@ -94,16 +94,10 @@ addPage("ideas", async (box) => {
     if (!c.done) act("Split", () => change("/components/split", { id: c.id }));
     act("Edit", () => editComponent(c));
     act(c.done ? "Not done after all" : "Mark as done", () => change("/components/save", { id: c.id, done: !c.done }));
-    act("Remove", (ev) => sure(ev.target, () => change("/components/remove", { id: c.id })));
+    act("Remove");
+    sure(row.lastChild, () => change("/components/remove", { id: c.id }));
     card.append(row);
     return card;
-  }
-
-  /** The first click asks, the second one does it. */
-  function sure(b, f) {
-    if (b.dataset.sure) return f();
-    b.dataset.sure = "1"; b.textContent = "Remove for good";
-    setTimeout(() => { delete b.dataset.sure; b.textContent = "Remove"; }, 5000);
   }
 
   function drawIdea(i) {
@@ -113,7 +107,7 @@ addPage("ideas", async (box) => {
     more.append(el("summary", "", "Read it"), markdown(i.content));
     box.append(el("h3", "", i.title), el("p", "note", [`${i.id}`, `changed ${ago(i.updated)} ago`, out.length ? `${out.filter((c) => c.done).length} of ${out.length} components done` : "no components", parts.length && `with ${parts.map((p) => p.title).join(", ")}`].filter(Boolean).join(" · ")), more);
     row.append(named(button("Edit", () => editItem(`Edit idea ${i.id}`, [{ key: "title", label: "Title", required: true }, { key: "content", label: "Text, in markdown", type: "textarea", rows: 14 }], i, async (o) => { await api("/ideas/save", { id: i.id, title: o.title, content: o.content }); await load(); })), i.title),
-      named(button("Remove", (ev) => sure(ev.target, () => change("/ideas/remove", { id: i.id }))), i.title));
+      sure(named(button("Remove"), i.title), () => change("/ideas/remove", { id: i.id })));
     if (i.source) row.append(link("Where it was written down", `task/${i.source}`));
     box.append(row);
     return box;
@@ -122,9 +116,7 @@ addPage("ideas", async (box) => {
   function draw(forced) {
     // The age of things moves on by itself.
     const as = JSON.stringify([data, show, words, Math.floor(Date.now() / 60000)]);
-    if (as === drawn && !forced) return;
-    // Somebody is about to confirm something, or is reading with the keyboard in it.
-    if (!forced && box.querySelector("[data-sure]")) return;
+    if (!forced && (as === drawn || isAsking(box))) return;
     drawn = as;
     const focused = document.activeElement?.getAttribute("aria-label");
     const busy = data.components.flatMap((c) => c.runs.filter(going).map((r) => runRow(r, `on ${c.title}`)));

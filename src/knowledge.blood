@@ -140,6 +140,11 @@ pub fn find_skills(workspace: str, project: Project) -> Vec<Skill> needs { std.s
 /// So many of a skill's files are named.
 const SKILL_FILES: u64 = 200
 
+pub fn skill_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = files_under(dir, "", 0, false)
+    all.slice(0, std.num.min(all.len(), SKILL_FILES))
+}
+
 pub fn load_skill(workspace: str, project: Project, name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
     let s = find_skills(workspace, project).find({ s => s.name == name }) ?? fail Fault { message: "there is no skill called $name" }
     let out = "Skill $name, in ${s.dir}\n\n${read_front(read_or_empty(std.path.join(s.dir, "SKILL.md"))).body}\n"

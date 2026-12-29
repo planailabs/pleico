@@ -253,13 +253,13 @@ test("persistent worktrees there: made, worked in, merged, adopted, removed", as
   await s.ends(await s.task("two", { machine: "", worktree: "feature" }));
   // While the machine is away, the merge waits.
   await s.away();
-  await s.post("/api/worktrees/merge", { project: "p", name: "feature", strategy: "squash" });
+  await s.post("/api/worktrees/merge", { project: "p", name: "feature", strategy: "squash", message: "Two at last" });
   await wait("the note", async () => /is merged once laptop is back/.test((await s.kept("feature")).merge));
   assert.match((await pleico(s.state, ["worktree", "list", "--project", "p"], { env: { PLEICO_PORT: new URL(s.base).port } })).out, /on laptop, which is away/);
   await s.serve();
   await wait("the second merge", () => existsSync(path.join(s.folder, "two.txt")));
   await wait("the merge to be over", async () => (await s.kept("feature")).merge === "");
-  assert.equal(s.git("log", "--format=%s"), "Merge feature\nMerge feature\nfirst");
+  assert.equal(s.git("log", "--format=%s"), "Two at last\nMerge feature\nfirst");
   assert.equal((await s.post("/api/worktrees/share", { project: "p", name: "feature", exclusive: false })).status, 200);
   writeFileSync(path.join(w.path, "lost"), "x");
   await s.post("/api/worktrees/merge", { project: "p", name: "feature" });

@@ -106,7 +106,7 @@ test("jobs in the page", { concurrency: true, skip }, async (t) => {
       assert.deepEqual((await other.js(LINES)).filter((l) => l.startsWith("line-")).length, 200);
       other.close();
 
-      await page.js(`document.querySelector('[aria-label="End bash"]').click()`);
+      await page.sure("End bash");
       await page.until("the end", `/bash: (killed|exit)/.test(document.getElementById("job-title").textContent)`);
       page.close();
     }),

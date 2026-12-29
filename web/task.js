@@ -1,8 +1,9 @@
 // One task: what it waits for, how it stands, what one can do with it, and its conversation.
-import { $, addPage, api, button, el, fill, go, keep, link, pretty, sleep, tabs } from "./core.js";
-import { config, editItem } from "./settings.js";
+import { $, addPage, api, button, el, fill, go, isAsking, keep, link, pretty, redraw, sleep, sure, tabs } from "./core.js";
+import { config, editItem, profileOptions } from "./settings.js";
 import { drawGoals, isPlanner } from "./goals.js";
 import { showJobs } from "./jobs.js";
+import { showLog } from "./live.js";
 import { dictation } from "./dictate.js";
 import { diffView } from "./diff.js";
 import { markdown } from "./markdown.js";
@@ -11,7 +12,7 @@ import { ago, count, glyph, loadTasks, money, nameOf, tasks, treeRows, WORDS } f
 
 // The task that is shown, or was shown last: its page is kept, so that a draft and the place in it are
 // still there when one comes back.
-let view = null, id = "", next = 0, running = false, live = null, generation = 0, cost = 0, task = {}, todo = [], used = 0, drawn = "", listed = 0, reports = [], cut = false, design = null, designAt = "";
+let view = null, id = "", next = 0, running = false, live = null, generation = 0, cost = 0, task = {}, todo = [], used = 0, drawn = "", listed = 0, reports = [], cut = false, design = null, designAt = "", judged = [];
 // The contexts that a state machine made, by name, each with how much the model has in view there, the
 // profile that a state chose and what it was last in; where the task is now, and which one is shown
 // ("" for all). Without a state machine there is only `main`.
@@ -88,7 +89,7 @@ function render(e) {
   // Whoever asked died with its turn, and asks again if need be. A question still stands.
   if (e.name === "revived") for (const [asked, { box }] of [...open]) if (!box.dataset.question) settle(asked);
   switch (e.kind) {
-    case "user": return e.by ? fold(`Message from ${sender(e.by)}`, e.text) : el("div", "user", e.text);
+    case "user": return e.by ? fold(`Message from ${sender(e.by)}`, e.text) : markdown(e.text, "user");
     case "question": {
       const box = el("div", "ask"), form = el("form", "row-inline"), input = el("input");
       box.dataset.question = "yes";
@@ -210,6 +211,7 @@ function drawContexts() {
 }
 
 async function poll(mine) {
+  let looked = 0;
   while (mine === generation && view.isConnected) {
     try {
       const r = await api(`/chats/${id}/events/${next}`);
@@ -229,6 +231,9 @@ async function poll(mine) {
         }
         // A state machine may end a task with words of its own.
         if (e.kind === "notice" && e.name === "report") reports.push(e);
+        // Who decided about calls, other than a rule: the approver, or it was left to the user.
+        const word = e.kind === "approval_request" ? "Left to you" : e.kind === "approval" ? /^Auto-(approved|denied): /.exec(e.text)?.[0].slice(5, -2) : "";
+        if (word) judged.push({ word, name: e.name, why: word === "Left to you" ? e.text : e.text.replace(/^[^:]*: /, "") });
         cost += e.cost ?? 0;
         if (node) put(node, name);
       }
@@ -244,8 +249,11 @@ async function poll(mine) {
       if (!r.running) for (const request of [...open.keys()]) settle(request);
       running = r.running;
       if (Date.now() - listed > (running ? 3000 : 6000) || task.state !== current()?.state || r.events.some((e) => e.kind === "profile")) { listed = Date.now(); await loadTasks(); }
+      // Another machine says what runs there only when somebody asks.
+      if (running && task.machine && Date.now() - looked > 4000) { looked = Date.now(); api(`/chats/${id}/jobs`).catch(() => {}); }
       if (mine !== generation) return;
       draw();
+      drawCommand(r.running ? r.task.command : null);
       part("go").disabled = part("text").disabled = task.state === "cancelled";
       part("compact").disabled = running || task.state === "cancelled";
       document.title = `${task.title} · pleico`;
@@ -258,23 +266,25 @@ async function poll(mine) {
 function draw() {
   const t = current(), { state, view: seen } = contexts.get(at);
   drawContexts();
-  const now = JSON.stringify([id, task, todo, cost, used, t, state, at, seen, open.size, reports.length, tasks.filter((x) => x.parent === id), Math.floor(Date.now() / 60000)]);
-  if (now === drawn || !t) return;
+  const now = JSON.stringify([id, task, todo, cost, used, t, state, at, seen, open.size, reports.length, judged.length, tasks.filter((x) => x.parent === id), Math.floor(Date.now() / 60000)]);
+  if (now === drawn || !t || isAsking(view)) return;
   drawn = now;
-  const act = (label, path, body = {}) => button(label, () => attempt(async () => { const r = await api(`/chats/${id}/${path}`, body); if (r.id) go(`task/${r.id}`); else await loadTasks(); }));
+  const doing = (path, body = {}) => () => attempt(async () => { const r = await api(`/chats/${id}/${path}`, body); if (r.id) go(`task/${r.id}`); else await loadTasks(); });
+  const act = (label, path, body) => button(label, doing(path, body));
 
+  const waits = task.state === "paused" && budgetLines().some((b) => b.over);
   part("glyph").replaceChildren(glyph(task.state));
   part("title").textContent = task.title;
   Object.assign(part("project"), { textContent: t.project ? nameOf(t.project) : "", href: `#/project/${t.project}`, hidden: !t.project });
-  part("facts").textContent = [WORDS[task.state] + (task.why ? `: ${task.why}` : "") + (task.away ? `: waits for ${task.machine}, which is away` : "") + (task.pause_after ? ", and pauses after this turn" : ""), t.kind, used && `${count(used)} tokens used`, money(cost), state && `in the state ${state}, context ${at}`, seen, `${ago(t.created)} old`, t.origin && `from ${t.origin}`].filter(Boolean).join(" · ");
+  part("facts").textContent = [WORDS[task.state] + (task.why ? `: ${task.why}` : "") + (waits ? ", because its budget is used up" : "") + (task.away ? `: waits for ${task.machine}, which is away` : "") + (task.pause_after ? ", and pauses after this turn" : ""), t.kind, used && `${count(used)} tokens used`, money(cost), state && `in the state ${state}, context ${at}`, seen, `${ago(t.created)} old`, t.origin && `from ${t.origin}`].filter(Boolean).join(" · ");
   part("where").replaceChildren(`In ${task.workspace}${task.machine ? ` on ${task.machine}` : ""}${task.branch ? `, on ${task.branch}, for ${task.base}` : ""}`);
   if (task.parent) part("where").append(" · subtask of ", link(tasks.find((x) => x.id === task.parent)?.title ?? task.parent, `task/${task.parent}`));
 
-  const busy = ["running", "waiting"].includes(task.state), over = budgetLines().some((b) => b.over), actions = [];
+  const busy = ["running", "waiting"].includes(task.state), actions = [];
   if (busy) actions.push(act("Stop", "stop"), act("Pause", "pause"), task.pause_after ? act("Don't pause after this turn", "pause-after", { off: true }) : act("Pause after this turn", "pause-after"));
   if (task.state === "queued") actions.push(act("Start now", "retry"));
   if (["paused", "stopped", "failed"].includes(task.state)) actions.push(act("Resume", "retry"));
-  if (task.state !== "cancelled" && task.state !== "new") actions.push(act("Cancel", "cancel"));
+  if (task.state !== "cancelled" && task.state !== "new") actions.push(sure(button("Cancel"), doing("cancel")));
   if (["done", "failed", "cancelled", "paused", "stopped"].includes(task.state)) actions.push(act("Clone", "clone"));
   const designed = t.origin === "design" && task.state === "done" ? `${id} ${reports.length}` : "";
   if (designed && designAt !== designed) {
@@ -284,20 +294,24 @@ function draw() {
   }
   if (designed && design?.found) actions.push(button("Proposal", () => go(`proposal/${id}`), "main"));
   if (t.origin === "sweeper") actions.push(button("What it closed and proposes", () => go("settings/sweeper"), "main"));
-  actions.push(button("Budget", editBudget, over && task.state === "paused" ? "main" : ""), button("Rename", rename));
-  part("task-actions").replaceChildren(...actions);
+  actions.push(button("Budget", editBudget), button("Rename", rename));
+  redraw(part("task-actions"), ...actions);
   if (document.activeElement !== part("profile")) {
     const kind = config.kinds.find((k) => k.name === t.kind)?.profile;
-    fill(part("profile"), config.profiles.map((p) => p.name), t.profile || kind || projects.find((p) => p.id === t.project)?.profile || config.default_profile);
+    fill(part("profile"), profileOptions(), t.profile || kind || projects.find((p) => p.id === t.project)?.profile || config.default_profile);
   }
 
-  part("pinned").hidden = !open.size;
-  part("pinned-title").textContent = open.size > 1 ? `${open.size} things wait for you` : "Waits for you";
+  // The form stays the same one, so that what is typed there stays, too; but another budget is used up anew.
+  const raise = part("asks").querySelector(".raise"), things = open.size + (waits ? 1 : 0);
+  if (raise && (!waits || raise.dataset.of !== JSON.stringify(task.budget))) raise.remove();
+  if (waits && !raise?.isConnected) part("asks").prepend(raiseForm());
+  part("pinned").hidden = !things;
+  part("pinned-title").textContent = things > 1 ? `${things} things wait for you` : "Waits for you";
 
   const unread = budgetLines().length ? [el("p", "note", `Budget: ${budgetLines().map((b) => b.text).join(", ")}`)] : [];
   for (const m of task.messages ?? []) {
     const box = el("div", "from", `${m.from ? `From ${sender(m.from)}` : "Not read yet"}: ${m.text}`);
-    if (!m.from) box.append(" ", button("Edit", () => editItem("Edit the message", [{ key: "text", label: "Message", type: "textarea", rows: 8 }], { text: m.text }, (out) => api(`/chats/${id}/edit-message`, { id: m.id, text: out.text }))), " ", act("Take back", "unsend", { id: m.id }));
+    if (!m.from) box.append(" ", button("Edit", () => editItem("Edit the message", [{ key: "text", label: "Message", type: "textarea", rows: 8 }], { text: m.text }, (out) => api(`/chats/${id}/edit-message`, { id: m.id, text: out.text }))), " ", sure(button("Take back"), doing("unsend", { id: m.id })));
     unread.push(box);
   }
   if (designed && design && (!design.found || design.old)) {
@@ -305,7 +319,21 @@ function draw() {
     box.append(el("p", "", "Its last answer has no proposal that can be read."), act("Ask it to write it again", "messages", { text: "Your last answer has no proposal that can be read. Write the whole proposal again, as the last ```json block of your answer, in the form your instructions give." }));
     unread.push(box);
   }
-  part("unread").replaceChildren(...unread);
+  const mine = (task.messages ?? []).filter((m) => !m.from);
+  if (mine.length > 1) unread.push(sure(button("Take all of them back"), () => attempt(async () => {
+    // One that it has read meanwhile doesn't keep the others.
+    let failed = null;
+    for (const m of mine) try { await api(`/chats/${id}/unsend`, { id: m.id }); } catch (e) { failed = e; }
+    if (failed) throw failed;
+  })));
+  redraw(part("unread"), ...unread);
+
+  part("judged").hidden = !judged.length;
+  const n = (word) => judged.filter((j) => j.word === word).length, counts = [n("denied") && `${n("denied")} refused`, n("Left to you") && `${n("Left to you")} left to you`].filter(Boolean).join(", ");
+  if (part("judged").dataset.n !== String(judged.length)) {
+    part("judged").dataset.n = judged.length;
+    part("judged").replaceChildren(el("summary", "", `${judged.length} call${judged.length === 1 ? "" : "s"} judged${counts && `: ${counts}`}`), ...judged.map((j) => { const p = el("p", j.word === "denied" ? "bad" : ""); p.append(el("strong", "", { approved: "Approved", denied: "Refused" }[j.word] ?? j.word), ` ${j.name}`, el("span", "note", j.why && ` · ${j.why}`)); return p; }));
+  }
 
   part("reports").hidden = !reports.length || busy && reports.length < 2;
   if (part("reports").dataset.n !== String(reports.length)) {
@@ -328,12 +356,59 @@ function draw() {
   const below = [], collect = (parent) => { for (const x of tasks) if (x.parent === parent) { below.push(x); collect(x.id); } };
   collect(id);
   part("subtasks").hidden = !below.length;
-  part("subtasks").replaceChildren(el("h2", "", "Subtasks"), ...treeRows(below));
+  redraw(part("subtasks"), el("h2", "", "Subtasks"), ...treeRows(below));
 }
 
 function budgetLines() {
   const b = task.budget, minutes = task.started ? Math.floor((Date.now() - task.started) / 60000) : 0;
   return b ? [b.tokens && { text: `${used} of ${b.tokens} tokens`, over: used >= b.tokens }, b.cost && { text: `$${cost.toFixed(2)} of $${b.cost}`, over: cost >= b.cost }, b.minutes && { text: `${minutes} of ${b.minutes} minutes`, over: minutes >= b.minutes }].filter(Boolean) : [];
+}
+
+const LIMITS = { tokens: "More tokens", cost: "More $", minutes: "More minutes" };
+/** What a task over its budget waits for: how much more it may use. It then goes on. */
+function raiseForm() {
+  const box = el("div", "ask raise"), form = el("form", "row-inline"), own = Object.keys(LIMITS).filter((k) => task.budget[k]), inputs = {};
+  box.dataset.of = JSON.stringify(task.budget);
+  box.append(el("p", "", `Its budget is used up: ${budgetLines().map((b) => b.text).join(", ")}.`));
+  for (const k of own) {
+    const label = el("label", "", LIMITS[k]), input = Object.assign(el("input"), { type: "number", min: 0, step: k === "cost" ? "any" : 1, required: true, name: `more-${k}`, value: task.budget[k] });
+    label.append(input); form.append(label); inputs[k] = input;
+  }
+  form.append(el("button", "main", "Raise it and go on"));
+  form.onsubmit = (ev) => {
+    ev.preventDefault();
+    attempt(async () => {
+      const minutes = task.started ? Math.floor((Date.now() - task.started) / 60000) : 0, spent = { tokens: used, cost, minutes }, budget = { ...task.budget };
+      // On top of what it has used, or a small raise would change nothing.
+      for (const k of own) budget[k] = Math.max(budget[k], spent[k]) + Number(inputs[k].value);
+      await api(`/chats/${id}/budget`, budget);
+      await api(`/chats/${id}/retry`, {});
+    });
+  };
+  box.append(form);
+  return box;
+}
+
+let stopCommand = () => {};
+/** The command that the task waits for, with its last lines, if it takes longer than a moment. */
+function drawCommand(job) {
+  const box = part("command"), now = job && Date.now() - job.created > 2000 ? job : null;
+  if (now && box.dataset.id === now.id) {
+    const time = box.querySelector(".time"), text = `running for ${ago(now.created)}`;
+    if (time.textContent !== text) time.textContent = text;
+    return;
+  }
+  if (box.dataset.id === (now?.id ?? "")) return;
+  stopCommand();
+  stopCommand = () => {};
+  box.dataset.id = now?.id ?? "";
+  box.hidden = !now;
+  box.replaceChildren();
+  if (!now) return;
+  const row = el("div", "row-inline"), out = el("div"), act = (path) => () => attempt(() => api(`/jobs/${now.id}/${path}`, {}));
+  row.append(el("strong", "", "The task waits for a command"), el("span", "note time", `running for ${ago(now.created)}`), button("Move to background", act("background")), sure(button("End"), act("kill")));
+  box.append(row, el("pre", "", now.script), out);
+  stopCommand = showLog(out, now.id, { attempt, title: () => {}, ended: () => {} });
 }
 
 function editBudget() {
@@ -372,14 +447,14 @@ function findings(box) {
   const row = el("div", "row-inline"), who = el("select"), list = el("div");
   let drawn = "";
   who.setAttribute("aria-label", "Who looks");
-  fill(who, [["", "The usual critic"], ...config.profiles.map((p) => p.name)], "");
+  fill(who, profileOptions("The usual critic"), "");
   row.append(who, button("Ask a critic", () => attempt(async () => { await api(`/chats/${id}/critics`, { profiles: who.value ? [who.value] : [] }); await loadTasks(); }), "main"));
   box.append(el("p", "note", "Another model looks for what is wrong with the work. The task asks it and has to answer each finding."), row, list);
   return async () => {
     const all = await api(`/chats/${id}/critics`), now = JSON.stringify(all);
     if (now === drawn) return;
     drawn = now;
-    list.replaceChildren(...(all.length ? all.map((f) => {
+    redraw(list, ...(all.length ? all.map((f) => {
       const d = el("section", `goal ${f.how === "fixed" ? "proven" : f.how ? "dropped" : f.severity === "serious" ? "blocked" : ""}`);
       d.append(el("h3", "", f.title), el("p", f.severity === "serious" ? "bad" : "note", [f.severity, f.place, `by ${f.profile}`].filter(Boolean).join(" · ")));
       if (f.why) d.append(el("p", "", f.why));
@@ -408,7 +483,10 @@ async function drawChanges(box) {
 }
 
 async function drawNotes(box) {
-  const notes = Object.entries(await api(`/chats/${id}/notes`));
+  const notes = Object.entries(await api(`/chats/${id}/notes`)), now = JSON.stringify(notes);
+  // Only what is new, or it would take away what somebody marks, and the place in a long one.
+  if (box.dataset.drawn === now) return;
+  box.dataset.drawn = now;
   const table = el("table");
   table.append(...notes.map(([name, value]) => { const tr = el("tr"), td = el("td"); td.append(el("pre", "", value)); tr.append(el("th", "", name), td); return tr; }));
   box.replaceChildren(notes.length ? table : el("p", "note", "Nothing in its working memory."));
@@ -417,7 +495,7 @@ async function drawNotes(box) {
 // --- The page ---
 
 function fresh(wanted) {
-  id = wanted; next = 0; running = false; live = null; cost = 0; todo = []; used = 0; task = {}; contexts = new Map([["main", {}]]); at = "main"; shown = ""; drawn = ""; reports = []; cut = false; design = null; designAt = ""; open.clear();
+  id = wanted; next = 0; running = false; live = null; cost = 0; todo = []; used = 0; task = {}; contexts = new Map([["main", {}]]); at = "main"; shown = ""; drawn = ""; reports = []; cut = false; design = null; designAt = ""; judged = []; open.clear();
   view = el("div");
   view.append($("task-view").content.cloneNode(true));
   part("send").onsubmit = async (ev) => {
@@ -447,6 +525,8 @@ addPage("task", async (box, wanted, tab = "transcript") => {
   if (!box.isConnected) return;
   if (!tasks.some((t) => t.id === wanted)) throw new Error("There is no such task.");
   if (wanted !== id || !view) fresh(wanted);
+  // Its stream ended when the page was left.
+  part("command").dataset.id = "-";
   box.append(view);
   poll(++generation);
   await drawTab(tabsOf().some(([t]) => t === tab) ? tab : "transcript");

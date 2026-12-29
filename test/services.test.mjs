@@ -104,8 +104,14 @@ test("services", { concurrency: true }, async (t) => {
       assert.equal(changed.run, "");
       await sleep(600);
       assert.ok(!existsSync(s.file("two")));
-      assert.match((await s.act("web", "remove")).error, /defined in the repository/);
-      assert.match((await s.post("/api/services", { project: "p", service: { name: "web", script: "x" } })).error, /defined in the repository/);
+      // What the user makes of it is written into its files, and is allowed by that.
+      const save = (more, was) => s.post("/api/services", { project: "p", was, service: { name: "web", script: "touch three; sleep 60", notes: "Changed: \"here\"", ...more } });
+      assert.match((await save({}, found.digest)).error, /changed since you opened it/);
+      assert.match((await s.post("/api/services", { project: "p", new: true, service: { name: "web", script: "x" } })).error, /already is a service/);
+      assert.equal((await save({}, changed.digest)).status, 200);
+      const edited = await s.reach("web", "up");
+      assert.deepEqual([edited.source, edited.notes, s.read(".agents/services/web/serve"), existsSync(s.file("three"))], ["repo", "Changed: \"here\"", "touch three; sleep 60", true]);
+      assert.match(s.read(".agents/services/web/SERVICE.md"), /script: "serve"/);
       writeFileSync(path.join(dir, "SERVICE.md"), "---\nport: 80\n---\n");
       assert.match((await s.list()).problems[0], /"port", which services don't have/);
       writeFileSync(path.join(dir, "SERVICE.md"), "---\nscript: ../../../secret\n---\n");

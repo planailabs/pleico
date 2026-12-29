@@ -1,6 +1,6 @@
 // Providers, profiles, kinds and roles. Every change is sent as the whole configuration, which the
 // server checks as a whole.
-import { $, api, button, dialog, el, fill, panel, readObject, section } from "./core.js";
+import { $, api, button, dialog, el, fill, keep, panel, readObject, section, sure } from "./core.js";
 
 export let config = null;
 let keys = {}, machines = [];
@@ -20,6 +20,8 @@ async function save(change) {
   await Promise.all([general.refresh(), models.refresh()]);
 }
 
+/** The profiles for a select, each with its model; `first` is what an empty choice means. */
+export const profileOptions = (first) => [...(first === undefined ? [] : [["", first]]), ...config.profiles.map((p) => [p.name, p.model === p.name ? p.name : `${p.name} (${p.model})`])];
 const names = (list) => config[list].map((x) => x.name);
 const EFFORTS = [["", "Don't send"], "low", "medium", "high", "xhigh", "max"];
 const KINDS = [["anthropic", "Anthropic API"], ["openai", "OpenAI API (Responses)"], ["chat", "OpenAI-compatible (Chat Completions)"], ["claude", "Claude subscription"]];
@@ -41,8 +43,8 @@ const LISTS = {
       { key: "price_output", label: "Output, $ per million", type: "price" },
       { key: "price_cached", label: "Cached input, $ per million", type: "price", hint: "0: as input" },
       { key: "price_written", label: "Cache writes, $ per million", type: "price", hint: "0: as input" },
-      { key: "fallback", label: "If the provider fails, use", type: "select", options: [["", "Nothing"], ...names("profiles")], hint: "For the rest of the turn" },
-      { key: "escalate", label: "When stuck, move up to", type: "select", options: [["", "Nothing"], ...names("profiles")], hint: "For good; the model may ask for it" },
+      { key: "fallback", label: "If the provider fails, use", type: "select", options: profileOptions("Nothing"), hint: "For the rest of the turn" },
+      { key: "escalate", label: "When stuck, move up to", type: "select", options: profileOptions("Nothing"), hint: "For good; the model may ask for it" },
       { key: "escalate_after", label: "Move up after failed calls in a row", type: "number", hint: "0: only when the model asks" },
       { key: "result_limit", label: "Longest result shown whole, bytes", type: "number", hint: "Longer ones are cut, and the model reads the rest if it needs it. 0: 30000" },
       { key: "params", label: "Other settings, as JSON", type: "textarea", rows: 3, hint: 'Sent with each request as they are, such as {"temperature": 0.2}. Claude models refuse temperature, top_p and top_k; the subscription takes none' },
@@ -67,7 +69,7 @@ const LISTS = {
     fields: () => [
       { key: "name", label: "Name", required: true },
       { key: "description", label: "Description" },
-      { key: "profile", label: "Profile", type: "select", options: [["", "The default"], ...names("profiles")] },
+      { key: "profile", label: "Profile", type: "select", options: profileOptions("The default") },
       { key: "state_machine", label: "State machine", type: "select", options: [["", "None: the model works until it is done"], ...machines.map((m) => [m.name, m.allowed ? m.name : `${m.name} (waits for you to allow it)`])], hint: "It decides how the tasks go on. They are written on the page State machines" },
       { key: "planner", label: "Planner", type: "select", options: [["no", "No"], ["yes", "Yes: its tasks set goals, and others work on them"]] },
       { key: "prompt", label: "Instructions", type: "textarea" },
@@ -110,7 +112,7 @@ const MULTILINE = ["textarea", "code", "json", "lines", "env"];
 function rulesField(f, rules) {
   const box = el("fieldset", "full rules");
   box.append(el("legend", "", f.label));
-  const add = (r) => {
+  const add = (r, place = (row) => more.before(row)) => {
     const row = el("div", "rule"), action = el("select");
     action.setAttribute("aria-label", "Action");
     action.name = "action";
@@ -122,13 +124,18 @@ function rulesField(f, rules) {
       input.setAttribute("aria-label", hint);
       row.append(input);
     }
-    row.append(button("×", () => row.remove()));
-    row.lastChild.setAttribute("aria-label", "Remove this rule");
-    more.before(row);
+    const acts = el("span", "rule-acts"), act = (sign, label, f) => acts.append(named(button(sign, f), label));
+    act("↑", "Move this rule up", (ev) => { const before = row.previousElementSibling; if (before?.classList.contains("rule")) { before.before(row); ev.target.focus(); } });
+    act("↓", "Move this rule down", (ev) => { const after = row.nextElementSibling; if (after?.classList.contains("rule")) { after.after(row); ev.target.focus(); } });
+    act("×", "Remove this rule", () => row.remove());
+    row.append(acts);
+    place(row);
+    return row;
   };
-  const more = button("Add a rule", () => add({ action: "allow", tool: "shell", command: "", target: "" }));
-  box.append(more);
-  rules.forEach(add);
+  const more = el("span");
+  // On top, where it counts before all others.
+  box.append(button("Add a rule", (ev) => add({ action: "allow", tool: "shell", command: "", target: "" }, (row) => ev.target.after(row)).querySelector("select").focus()), more);
+  rules.forEach((r) => add(r));
   box.append(el("span", "hint", f.hint));
   return box;
 }
@@ -207,7 +214,7 @@ const editDialog = dialog("edit-dialog", (form) => editing.submit(read(form, edi
 
 /**
  * Opens the editor for any object. `extra` is one more button, such as Remove; its `run` gets a function
- * that reads the form. `extra.save` is another word for Save.
+ * that reads the form. `final`: it can't be undone, so it asks first. `extra.save` is another word for Save.
  */
 export function editItem(title, fields, item, submit, extra) {
   editing = { fields, item, submit };
@@ -215,7 +222,8 @@ export function editItem(title, fields, item, submit, extra) {
   $("edit-fields").replaceChildren(...fields.map((f) => field(f, f.key === "$key" ? "" : at(item, f.key))));
   const alert = editDialog.querySelector("[role=alert]");
   alert.textContent = "";
-  $("edit-extra").replaceChildren(...(extra?.label ? [button(extra.label, async () => { try { await extra.run(() => read(editDialog.querySelector("form"), editing)); editDialog.close(); } catch (e) { alert.textContent = e.message; } })] : []));
+  const run = async () => { try { await extra.run(() => read(editDialog.querySelector("form"), editing)); editDialog.close(); } catch (e) { alert.textContent = e.message; } };
+  $("edit-extra").replaceChildren(...(extra?.label ? [extra.final ? sure(button(extra.label), run) : button(extra.label, run)] : []));
   editDialog.querySelector("button[value=ok]").textContent = extra?.save ?? "Save";
   editDialog.showModal();
 }
@@ -297,7 +305,7 @@ export const models = panel((body) => {
       const set = (name) => save((c) => { c.default_profile = name; });
       row.append(text);
       if (!used && list !== "kinds") row.append(act("Set as default", () => models.attempt(() => (list === "profiles" ? set(item.name) : chooseDefault(item.name, set)))));
-      row.append(act("Edit", () => models.attempt(() => edit(list, i))), act("Remove", () => models.attempt(() => save((c) => c[list].splice(i, 1)))));
+      row.append(act("Edit", () => models.attempt(() => edit(list, i))), sure(act("Remove"), () => models.attempt(() => save((c) => c[list].splice(i, 1)))));
       return row;
     }));
     return s;
@@ -314,14 +322,18 @@ export const general = panel((body) => {
     l.querySelector("select").onchange = (ev) => change((c) => { c[key] = ev.target.value; });
     return l;
   };
-  const same = [["", "The one doing the work"], ...names("profiles")];
+  const same = profileOptions("The one doing the work");
   const auto = el("label", "full"), box = el("input");
   box.type = "checkbox"; box.name = "auto_approve"; box.checked = config.auto_approve;
   box.onchange = () => change((c) => { c.auto_approve = box.checked; });
   auto.append(box, " Let a model approve safe calls and ask me about the rest");
   const limit = field({ key: "max_tasks", label: "Tasks at once", type: "number", hint: "0: no limit. Subtasks don't count" }, config.max_tasks);
+  // How it stands to the limit, as long as this is shown. Subtasks are left out, as they are of the limit.
+  const now = limit.querySelector(".hint").appendChild(el("span")), count = async () => { const top = (await api("/chats")).filter((t) => !t.parent), n = (...states) => top.filter((t) => states.includes(t.state)).length, text = `. Now ${n("running", "waiting")} at work, ${n("queued")} in the queue`; if (now.textContent !== text) now.textContent = text; };
+  count().catch(() => {});
+  keep(s, 3000, count);
   limit.querySelector("input").onchange = (ev) => change((c) => { c.max_tasks = Number(ev.target.value); });
-  grid.append(role("default_profile", "Default profile", names("profiles")), role("approver_profile", "Approver", same), role("compaction_profile", "Compaction", same), role("design_profile", "Designer of prompts", [["", "The default"], ...names("profiles")]), limit, auto);
+  grid.append(role("default_profile", "Default profile", profileOptions()), role("approver_profile", "Approver", same), role("compaction_profile", "Compaction", same), role("design_profile", "Designer of prompts", [["", "The default"], ...profileOptions()]), limit, auto);
   s.append(grid);
   const critics = section("Critics");
   critics.append(el("p", "note", "Another model that looks for what is wrong with a task's work, when the task or you ask for it. The first one that isn't the author's own model is taken."), editForm([

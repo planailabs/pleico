@@ -88,7 +88,7 @@ test("state machines on the page", { concurrency: true, skip }, async (t) => {
       await page.see("by the state machine loop");
       await page.visit("state-machines");
       await page.see("The kind looped goes by it");
-      await label("Remove loop");
+      await page.sure("Remove loop");
       await has("[role=alert]", "give it another one first");
 
       // state.json can be given where there is use for it.
@@ -175,7 +175,7 @@ test("state machines on the page", { concurrency: true, skip }, async (t) => {
       await page.visit("state-machines/edit/loop");
       await has(".warning", "Saving allows it");
       await page.visit("state-machines");
-      await page.click("Keep the one before");
+      await page.sure("Keep the one before");
       await page.until("the question to go", `!document.querySelector(".ask")`);
       const [m] = await s.get("/api/state-machines");
       assert.deepEqual([m.script, m.waits], [script("first"), false]);

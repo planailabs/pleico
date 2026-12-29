@@ -12,7 +12,13 @@ namespace pleico
 @derive(std.Json, std.JsonSchema) struct JobInput { text: str = "", close: bool = false }
 @derive(std.Json, std.JsonSchema) struct PauseAfterTurn { off: bool = false }
 @derive(std.Json, std.JsonSchema) struct EditedMessage { id: str, text: str }
-@derive(std.Json, std.JsonSchema) struct WorktreeAction { project: str, name: str = "", path: str = "", branch: str = "", base: str = "", exclusive: bool = false, strategy: str = "merge", force: bool = false, machine: str = "" }
+@derive(std.Json, std.JsonSchema) struct WorktreeAction {
+    project: str, name: str = "", path: str = "", branch: str = "", base: str = "", strategy: str = "merge", force: bool = false, machine: str = "",
+    /// Only one task at a time in it, or any number; left out: as the project says.
+    exclusive: Option<bool> = .None,
+    /// For the commit of a merge; empty: the usual words.
+    message: str = "",
+}
 @derive(std.Json, std.JsonSchema) struct Size { rows: u64, cols: u64 }
 
 fn json_response(status: u16, move body: str) -> http.Response {
@@ -39,8 +45,18 @@ fn events_since(chat: str, after: i64) -> str needs { World } fails { std.sys.Io
     }
     let live = if running { mask_texts(hidden, text_of(sql"SELECT live AS value FROM tasks WHERE id = $chat")? ?? "") } else { "" }
     let thinking = if running { mask_texts(hidden, text_of(sql"SELECT live_thinking AS value FROM tasks WHERE id = $chat")? ?? "") } else { "" }
-    let task = "{\"state\":${js(state_of(m))},\"pause_after\":${m.pause_after},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"branch\":${js(m.branch)},\"base\":${js(m.base)},\"workspace\":${js(m.workspace)},\"machine\":${js(m.machine)},\"away\":${!m.machine.is_empty() && held_up()?.contains(chat)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
+    // The command that the task waits for. Its output comes by the way of every job's (live.blood).
+    let command = if running { waited_for(chat, hidden)? } else { "null" }
+    let task = "{\"command\":$command,\"state\":${js(state_of(m))},\"pause_after\":${m.pause_after},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"branch\":${js(m.branch)},\"base\":${js(m.base)},\"workspace\":${js(m.workspace)},\"machine\":${js(m.machine)},\"away\":${!m.machine.is_empty() && held_up()?.contains(chat)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
     "{\"running\":$running,\"task\":$task,\"next\":$next,\"live\":${js(live)},\"thinking\":${js(thinking)},\"events\":[${std.text.join(events, ",")}]}"
+}
+
+@derive(sql.Row) struct RunningCommand { id: str, name: str, script: str, created: u64 }
+
+fn waited_for(chat: str, hidden: Vec<str>) -> str needs { sql.Db } fails { std.sys.IoError } {
+    let of = sql"task = $chat AND ended = '' AND background = 0 AND terminal = 0"
+    let j = row<RunningCommand>(sql"SELECT id, name, script, created FROM jobs WHERE $of UNION ALL SELECT id, name, script, created FROM machine_jobs WHERE $of ORDER BY created DESC LIMIT 1")? ?? return "null"
+    "{\"id\":${js(j.id)},\"name\":${js(mask_texts(hidden, j.name))},\"script\":${js(clip(mask_texts(hidden, j.script), 20000))},\"created\":${j.created}}"
 }
 
 fn body<T: std.Json>(req: http.Request) -> T fails { Fault } {
@@ -52,6 +68,9 @@ fn body<T: std.Json>(req: http.Request) -> T fails { Fault } {
     project: str = "", description: str = "", scopes: str = "", header: str = "", header_value: str = "", command: str = "", args: Vec<str> = [], env: Vec<Variable> = [],
     /// auto, always or needed
     offer: str = "auto",
+    /// It is there already and gets these settings. A token, client_secret or value of `env` that is left out
+    /// stays, unless the address or the program is another one; keep_env names such variables.
+    change: bool = false, keep_env: Vec<str> = [],
 }
 @derive(std.Json, std.JsonSchema) struct ServerAction { name: str, action: str, origin: str, offer: str = "" }
 
@@ -61,10 +80,10 @@ pub fn redirect_for(origin: str, host: str) -> str fails { Fault } {
     "$origin/oauth/callback"
 }
 
-/// Adds an MCP server. `redirect` is where a sign-in sends the browser.
+/// Adds an MCP server, or changes one. `redirect` is where a sign-in sends the browser.
 pub fn add_server(s: NewServer, redirect: str) needs { World } fails { Fault, std.sys.IoError } {
     check_offer(s.offer)?
-    let _ = service_ask("/mcp/add", "{\"name\":${js(s.name)},\"url\":${js(s.url)},\"auth\":${js(s.auth)},\"token\":${js(s.token)},\"clientId\":${js(s.client_id)},\"clientSecret\":${js(s.client_secret)},\"project\":${js(s.project)},\"description\":${js(s.description)},\"scopes\":${js(s.scopes)},\"header\":${js(s.header)},\"headerValue\":${js(s.header_value)},\"command\":${js(s.command)},\"args\":${std.json.encode(s.args)},\"env\":${std.json.encode(s.env)},\"offer\":${js(s.offer)},\"redirect\":${js(redirect)}}")?
+    let _ = service_ask(if s.change { "/mcp/change" } else { "/mcp/add" }, "{\"name\":${js(s.name)},\"url\":${js(s.url)},\"auth\":${js(s.auth)},\"token\":${js(s.token)},\"clientId\":${js(s.client_id)},\"clientSecret\":${js(s.client_secret)},\"project\":${js(s.project)},\"description\":${js(s.description)},\"scopes\":${js(s.scopes)},\"header\":${js(s.header)},\"headerValue\":${js(s.header_value)},\"command\":${js(s.command)},\"args\":${std.json.encode(s.args)},\"env\":${std.json.encode(s.env)},\"keepEnv\":${std.json.encode(s.keep_env)},\"offer\":${js(s.offer)},\"redirect\":${js(redirect)}}")?
 }
 
 fn check_offer(offer: str) fails { Fault } { if !one_of(offer, ["auto", "always", "needed"]) { fail Fault { message: "tools are offered auto, always or needed" } } }
@@ -151,10 +170,12 @@ fn always_allow(chat: str, request: str) needs { World } fails { Fault, std.sys.
 fn knowledge(project: Project) -> str needs { World } {
     let found = find_skills(project.folder, project)
     found.retain({ s => !s.own })
-    let skills = found.map({ s => "{\"name\":${js(s.name)},\"description\":${js(s.description)},\"dir\":${js(s.dir)}}" })
-    let rules = find_agent_rules(project.folder, project).map({ r => "{\"name\":${js(r.name)},\"path\":${js(r.path)},\"when\":${js(if r.always { "always" } else if r.globs.is_empty() { r.description.clone() } else { std.text.join(r.globs, ", ") })}}" })
+    let skills = found.map({ s => "{\"name\":${js(s.name)},\"description\":${js(s.description)},\"dir\":${js(s.dir)},\"files\":${std.json.encode(skill_files(s.dir))}}" })
+    let rules = find_agent_rules(project.folder, project).map({ r => "{\"name\":${js(r.name)},\"path\":${js(r.path)},\"when\":${js(if r.always { "always" } else if r.globs.is_empty() { r.description.clone() } else { std.text.join(r.globs, ", ") })},\"body\":${js(clip(r.body, 100000))}}" })
     let files = memory_files(project)
-    "{\"skills\":[${std.text.join(skills, ",")}],\"rules\":[${std.text.join(rules, ",")}],\"memory\":${std.json.encode(files)}}"
+    // One that leads out of the repository isn't read.
+    let index = memory_read(project, if project.id.is_empty() { "global" } else { "project" }, "") ?? ""
+    "{\"skills\":[${std.text.join(skills, ",")}],\"rules\":[${std.text.join(rules, ",")}],\"memory\":${std.json.encode(files)},\"folder\":${js(memory_dir(project))},\"index\":${js(index)}}"
 }
 
 /// Fails if the turn that asked is gone: its question went with it, and nobody would read an answer.
@@ -405,7 +426,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
             mark_seen(req)?
             json_response(200, "{}")
         }
-        29 => json_response(200, search_all(body<Wanted>(req)?)?),
+        29 => if search_soon(body<Wanted>(req)?)? is .Some(text) { json_response(200, text) } else { json_response(202, "{\"again\":true}") },
         40 => {
             // Running calls finish; the turn looks before its next step.
             pause_task(chat)?
@@ -468,7 +489,8 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         }
         48 => {
             ask_jobs(chat)?
-            let all = list_jobs(chat)?.map({ j => "{\"id\":${js(j.id)},\"name\":${js(j.name)},\"terminal\":${j.terminal},\"background\":${j.background},\"state\":${js(job_state(j))},\"created\":${j.created}}" })
+            let hidden = hidden_texts(meta_of(chat)?.project) catch { Fault { .. } => [], _ => ? }
+            let all = list_jobs(chat)?.map({ j => "{\"id\":${js(j.id)},\"name\":${js(j.name)},\"script\":${js(clip(mask_texts(hidden, j.script), 20000))},\"terminal\":${j.terminal},\"background\":${j.background},\"state\":${js(job_state(j))},\"created\":${j.created}}" })
             json_response(200, "[${std.text.join(all, ",")}]")
         }
         49 => {
@@ -501,11 +523,11 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         }
         71 => {
             let a = body<WorktreeAction>(req)?
-            soon_response("tree_add", add_worktree(read_project(a.project)?, Worktree { project: a.project.clone(), name: a.name.clone(), path: a.path.clone(), branch: a.branch.clone(), base: a.base.clone(), exclusive: a.exclusive, machine: a.machine.clone() })?)?
+            soon_response("tree_add", add_worktree(read_project(a.project)?, Worktree { project: a.project.clone(), name: a.name.clone(), path: a.path.clone(), branch: a.branch.clone(), base: a.base.clone(), exclusive: a.exclusive ?? false, follows: a.exclusive.is_none(), machine: a.machine.clone() })?)?
         }
         72 => {
             let a = body<WorktreeAction>(req)?
-            let (commit, waits) = ask_merge(read_project(a.project)?, a.name, a.strategy)?
+            let (commit, waits) = ask_merge(read_project(a.project)?, a.name, a.strategy, a.message)?
             json_response(200, "{\"commit\":${js(commit)},\"waits\":${js(waits)}}")
         }
         73 => {

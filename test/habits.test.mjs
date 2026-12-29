@@ -180,5 +180,18 @@ test("a persistent worktree is shared or not, and lists the tasks that worked in
   assert.deepEqual([(await w()).exclusive, (await w()).tasks], [true, [{ id, title: "Do it", state: "done" }]]);
   const run = await pleico(path.join(s.root, "state"), ["worktree", "share", "w", "--project", "p"]);
   assert.deepEqual([run.code, (await w()).exclusive], [0, false]);
+  // One that doesn't say goes by its project, also when that changes; the others don't.
+  const rule = async (exclusive_worktrees) => { const [p] = await s.get("/api/projects"); assert.equal((await s.post("/api/projects", { ...p, exclusive_worktrees })).status, 200); };
+  assert.equal((await act("add", { name: "usual" })).status, 200);
+  const all = async () => Object.fromEntries((await s.post("/api/worktrees", { project: "p" })).worktrees.map((x) => [x.name, [x.exclusive, x.follows]]));
+  assert.deepEqual(await all(), { usual: [false, true], w: [false, false] });
+  await rule(true);
+  assert.deepEqual(await all(), { usual: [true, true], w: [false, false] });
+  assert.equal((await act("add", { name: "later" })).status, 200);
+  assert.equal((await act("share", {})).status, 200);
+  assert.deepEqual(await all(), { later: [true, true], usual: [true, true], w: [true, true] });
+  assert.equal((await act("share", { exclusive: false })).status, 200);
+  await rule(false);
+  assert.deepEqual(await all(), { later: [false, true], usual: [false, true], w: [false, false] });
   assert.match((await act("share", { name: "x" })).error, /no worktree called x/);
 });

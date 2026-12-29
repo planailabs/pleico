@@ -24,7 +24,7 @@ Use one for any change of size in a git repository; small fixes the user watches
 
 ## Persistent ones
 
-The user can give a project worktrees that stay, for longer lines of work, with a name, a branch and the branch they go back to. One that exists already can be taken on by its path. Tasks can be started in one, by the user, a template, or for a subtask by a task of the same project (`worktree` in `task_spawn`). A branch that begins in one goes back into it. An exclusive one takes one task at a time; others wait in the queue.
+The user can give a project worktrees that stay, for longer lines of work, with a name, a branch and the branch they go back to. One that exists already can be taken on by its path. Tasks can be started in one, by the user, a template, or for a subtask by a task of the same project (`worktree` in `task_spawn`). A branch that begins in one goes back into it. An exclusive one takes one task at a time; others wait in the queue. Unless one says so itself, the project's settings say whether they are. Merging one (on the page or with `pleico worktree merge`) can have a message of its own.
 
 One can also be on another machine of yours; tasks started in it work there (`pleico-machines`). Git sync and services only use those on the server.
 

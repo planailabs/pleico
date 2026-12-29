@@ -15,13 +15,13 @@ struct PageTool {
 fn input_of<T: std.JsonSchema>() -> std.json.Value { T.json_schema() }
 
 /// Routes without a tool here, and why.
-const NOT_TOOLS: [(u32, str); 39] = [
+const NOT_TOOLS: [(u32, str); 40] = [
     (TERMINAL, "for the terminal interface, with a token of its own"),
     (MACHINE_NEXT, "for the user's other machines, with a token of their own"), (MACHINE_ANSWER, "the same"), (MACHINE_OUTPUT, "the same"), (DOWNLOAD, "a program, not text"),
     (290, "graph_read"), (291, "graph_read"), (292, "graph_read"), (293, "graph_write"), (294, "graph_types"),
     (0, "the page"), (1, "health"), (18, "the page's files"), (190, "the page's service worker"), (195, "for a browser that subscribes"),
     (15, "where a sign-in comes back to"), (HOOK_ROUTE, "for webhooks, with a secret of its own"), (LOGIN, "a token is the login"), (221, "a token has no session"), (PRESS, "for the buttons of notifications, with tokens of their own"), (MCP, "this API"),
-    (134, "inbox has it"), (PIECE_IN, "audio from the page's microphone"), (PIECE_OUT, "its text"),
+    (108, "automation_list has it"), (134, "inbox has it"), (PIECE_IN, "audio from the page's microphone"), (PIECE_OUT, "its text"),
     (2, "task_list"), (3, "task_start"), (4, "task_transcript"), (5, "task_message"), (7, "task_stop"), (8, "task_decide"), (11, "task_resume"), (17, "task_profile"),
     (41, "task_cancel"), (43, "task_budget"), (44, "task_answer"), (48, "job_list"), (60, "job_output"), (LIVE, "a stream for the page; job_output has it"), (EARLIER, "job_output"),
 ]
@@ -49,7 +49,7 @@ fn page_tools() -> Vec<PageTool> {
         PageTool { route: 64, name: "terminal_resize", about: "Give a terminal another size.", of: "job", input: input_of<Size>() },
         PageTool { route: 27, name: "inbox", about: "What waits for the user, besides tasks: scripts to allow, proposals of the sweeper, and new notifications.", reads: true },
         PageTool { route: 28, name: "notification_seen", about: "Mark a notification as seen; with all, those before it too.", input: input_of<Seen>() },
-        PageTool { route: 29, name: "search", about: "Search what was said in all tasks, or in one.", input: input_of<Wanted>(), reads: true },
+        PageTool { route: 29, name: "search", about: "Search what was said in all tasks, a few lines of each, or in one, all of them; plain text or a regular expression, a page at a time.", input: input_of<Wanted>(), reads: true },
         PageTool { route: 19, name: "project_list", about: "The projects with all their settings.", reads: true },
         PageTool { route: 20, name: "project_save", about: "Add a project, or replace all settings of the one with this id. Start from what project_list has.", input: input_of<Project>() },
         PageTool { route: 21, name: "project_remove", about: "Forget a project and its secrets, services, triggers and cron entries. Its folder, tasks and memory stay.", input: input_of<ProjectName>() },
@@ -62,7 +62,7 @@ fn page_tools() -> Vec<PageTool> {
         PageTool { route: 10, name: "config_save", about: "Replace that configuration as a whole. Start from what config_get has.", input: input_of<Config>() },
         PageTool { route: 16, name: "key_set", about: "Keep a provider's API key; an empty one forgets it.", input: input_of<NewKey>() },
         PageTool { route: 12, name: "mcp_list", about: "The MCP servers that tasks can use.", reads: true },
-        PageTool { route: 13, name: "mcp_add", about: "Add an MCP server: auth is none, bearer, oauth, header or command.", input: input_of<NewServer>() },
+        PageTool { route: 13, name: "mcp_add", about: "Add an MCP server: auth is none, bearer, oauth, header or command. With change, one that is there gets these settings, all of them; a token, client_secret or variable (keep_env) that is left out stays while its address does.", input: input_of<NewServer>() },
         PageTool { route: 14, name: "mcp_action", about: "Do something with an MCP server: refresh, sign-in, enable, disable, remove, or offer with when tasks see its tools: always, needed (they look for them) or auto.", input: input_of<ServerAction>() },
         PageTool { route: 70, name: "worktree_list", about: "A project's persistent worktrees, and those of git it could adopt.", input: input_of<WorktreeAction>(), reads: true },
         PageTool { route: 76, name: "worktree_there", about: "How a project's persistent worktrees on another machine stand, in the order of worktree_list, and those it could adopt there. machine_call has the answer.", input: input_of<WorktreeAction>(), reads: true },
@@ -82,7 +82,7 @@ fn page_tools() -> Vec<PageTool> {
         PageTool { route: 130, name: "service_list", about: "The services of all projects, with how each stands.", reads: true },
         PageTool { route: 131, name: "service_save", about: "Add or replace a service. Its script is allowed by this.", input: input_of<PostedDaemon>() },
         PageTool { route: 132, name: "service_action", about: "Do something with a service: start, stop, restart, remove, repo or db (move it there), or approve or deny with the digest of the version you read; a changed one asks again.", input: input_of<DaemonAction>() },
-        PageTool { route: 133, name: "service_logs", about: "A service's last output and starts.", input: input_of<DaemonAction>(), reads: true },
+        PageTool { route: 133, name: "service_logs", about: "A service's last starts and output; run is the id of one of them, for its output.", input: input_of<DaemonLogs>(), reads: true },
         PageTool { route: 135, name: "lock_list", about: "Who holds or waits for named locks.", reads: true },
         PageTool { route: 136, name: "lock_release", about: "Take a lock away from whoever holds it.", input: input_of<LockName>() },
         PageTool { route: 137, name: "sweeper_get", about: "How the sweeper is set, what it proposes, and what the last sweep closed by itself.", reads: true },

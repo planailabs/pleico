@@ -10,6 +10,7 @@ The user connects servers on the MCP page, for every project or for one: remote 
 - A server's tools are called `server__tool` and are there for every chat (or every chat of its project) and every model, unless the chat's kind of work leaves them out.
 - Every call is approved like any other that changes something. Whether a server calls its tool read-only makes no difference for that; but such calls run at the same time if a reply has several (refresh a server that was added before this was so). A project's rule can allow them: tool `github__*`, or the server's URL as the target.
 - A server with many tools, or one the user chose, isn't in the list of tools. The context names it; `mcp_find` looks for its tools by words, and `mcp_use` calls one. Approval is the same.
+- The user can change a server (Edit, or `pleico mcp add --replace`). What pleico only keeps, such as a token, isn't shown and stays; another address or program doesn't get it, nor the sign-in, and it has to be entered again.
 - They act on outside services in the user's name.
 - Adding, refreshing or removing a server changes the tools of all chats. Their next request then sends the history as text once.
 

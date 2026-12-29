@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHmac } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { sleep, fakeProvider, anthropic, verdict, isReview, start } from "./helpers.mjs";
@@ -268,7 +268,47 @@ test("triggers", { concurrency: true }, async (t) => {
       await wait("the changed prompt", async () => (await x.trigger("theirs")).waits);
       writeFileSync(path.join(dir, "TRIGGER.md"), "---\nevery: 1h\nsecret: x\n---\n");
       await wait("the complaint", async () => /theirs: "secret" can't be set here/.test((await x.state()).problems[0]));
-      assert.match((await x.save({ script: "true" }, "theirs")).error, /comes from the repository/);
+      // What the user makes of it goes into its files, and is allowed by that.
+      writeFileSync(path.join(dir, "TRIGGER.md"), "---\n# a comment\nscript: look\nevery: 1h\ntitle: From the repo\n---\nDo it");
+      writeFileSync(path.join(dir, "look"), "touch ran-look", { mode: 0o755 });
+      writeFileSync(path.join(dir, "notes.txt"), "mine");
+      const shown = await wait("the other script", async () => { const t = await x.trigger("theirs"); return t.def.script === "touch ran-look" && t; });
+      assert.equal(shown.waits, true);
+      const kept = () => ["TRIGGER.md", "look", "run"].map((f) => readFileSync(path.join(dir, f), "utf8")), before = kept();
+      const edit = (def, was) => x.s.post("/api/triggers", { project: "p", name: "theirs", def: { ...shown.def, ...def }, was });
+      assert.match((await edit({ title: "New" }, theirs.hash)).error, /changed since you opened it/);
+      assert.match((await edit({ every: "1s" }, shown.hash)).error, /every 10 seconds/);
+      assert.deepEqual(kept(), before);
+      assert.equal((await edit({ title: "Theirs: \"new\"", script: "touch ran-look ran-edited" }, shown.hash)).status, 200);
+      const edited = await x.trigger("theirs");
+      assert.deepEqual([edited.source, edited.waits, edited.def.title], ["repo", false, "Theirs: \"new\""]);
+      assert.equal(readFileSync(path.join(dir, "look"), "utf8"), "touch ran-look ran-edited");
+      assert.ok(statSync(path.join(dir, "look")).mode & 0o100);
+      await wait("the edited one", () => ran("edited"));
+      // Whoever changes the file afterwards has to be allowed again.
+      writeFileSync(path.join(dir, "look"), "touch ran-again");
+      await wait("the change", async () => (await x.trigger("theirs")).waits);
+      // A folder that leads elsewhere is left alone, and so is what isn't the trigger's.
+      const away = path.join(x.s.root, "away"), linked = path.join(x.s.workspace, ".agents/triggers/linked");
+      mkdirSync(away);
+      writeFileSync(path.join(away, "TRIGGER.md"), "---\nevery: 1h\ntitle: Away\n---\nDo it");
+      writeFileSync(path.join(away, "run"), "true");
+      symlinkSync(away, linked);
+      const far = await wait("the linked one", () => x.trigger("linked"));
+      assert.match((await x.s.post("/api/triggers", { project: "p", name: "linked", def: { ...far.def, title: "Z" } })).error, /is a link/);
+      assert.match((await x.act("remove", "linked")).error, /is a link/);
+      assert.match(readFileSync(path.join(away, "TRIGGER.md"), "utf8"), /title: Away/);
+      // So is a script that is a link, wherever that leads.
+      const outside = path.join(x.s.root, "outside.sh");
+      writeFileSync(outside, "touch ran-again");
+      rmSync(path.join(dir, "look"));
+      symlinkSync(outside, path.join(dir, "look"));
+      await x.s.get("/api/automation/p");
+      assert.match((await edit({ script: "true" })).error, /look is a link/);
+      assert.equal(readFileSync(outside, "utf8"), "touch ran-again");
+      assert.equal((await x.act("remove", "theirs")).status, 200);
+      assert.ok(existsSync(outside));
+      assert.deepEqual([await x.trigger("theirs"), readdirSync(dir).sort()], [undefined, ["notes.txt", "run"]]);
       // A task can run what was allowed, and gets to see it.
       const chat = (await x.ok("/api/chats", { project: "p" })).id;
       await x.ok(`/api/chats/${chat}/messages`, { text: "run it" });

@@ -3,7 +3,7 @@
 import { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { accessSync, constants, mkdtempSync, rmSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { sleep } from "./helpers.mjs";
@@ -44,6 +44,15 @@ after(async () => {
   rmSync(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 });
 
+/** Pictures of the page, wide and narrow, if SHOTS names a folder for them. */
+export const shot = async (page, name) => {
+  if (process.env.SHOTS) for (const width of [1200, 390]) {
+    await page.send("Emulation.setDeviceMetricsOverride", { width, height: 1000, deviceScaleFactor: 1, mobile: false });
+    writeFileSync(`${process.env.SHOTS}/${name}-${width}.png`, Buffer.from((await page.send("Page.captureScreenshot", { captureBeyondViewport: true })).data, "base64"));
+  }
+  await page.send("Emulation.clearDeviceMetricsOverride");
+};
+
 /** Opens a tab. Its helpers fail loudly when an element is missing or the page throws. */
 export async function open(url) {
   const { webSocketDebuggerUrl } = await (await fetch(`http://${address}/json/new?about:blank`, { method: "PUT" })).json();
@@ -81,6 +90,14 @@ export async function open(url) {
     // While a page loads, as after a login, there is no body for a moment.
     see: (text) => until(JSON.stringify(text), `document.body?.innerText.includes(${JSON.stringify(text)})`),
     click: async (label) => { await until(`a button or link "${label}"`, `!!${button(label)}`); await js(`${button(label)}.click()`); },
+    /** Something that can't be undone: presses the button with this name, checks that it asks, and presses it again. */
+    sure: async (name) => {
+      const b = `[...([...document.querySelectorAll("dialog[open]")].at(-1) ?? document).querySelectorAll("button")].find((b) => (b.getAttribute("aria-label") ?? b.textContent) === ${JSON.stringify(name)} && b.checkVisibility() && !b.disabled)`;
+      await until(`the button "${name}"`, `!!${b}`);
+      await js(`${b}.click()`);
+      await until("the question", `!!document.querySelector("[data-sure] + [role=alert]")`);
+      await js(`document.querySelector("[data-sure]").click()`);
+    },
     type: async (selector, text) => {
       const field = `document.querySelector(${JSON.stringify(selector)})`;
       await until(selector, `!!${field} && ${field}.checkVisibility() && !${field}.disabled`);

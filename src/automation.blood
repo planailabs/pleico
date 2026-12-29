@@ -104,7 +104,11 @@ pub fn automation_is_free(chat: str, workspace: str, project: Project, call: Cal
 
 @derive(std.Json, std.JsonSchema) struct SavedCron { project: str, id: str = "", def: CronDef }
 @derive(std.Json, std.JsonSchema) struct CronAction { project: str, id: str, action: str }
-@derive(std.Json, std.JsonSchema) struct SavedTrigger { project: str, name: str, new: bool = false, def: TriggerDef }
+@derive(std.Json, std.JsonSchema) struct SavedTrigger {
+    project: str, name: str, new: bool = false, def: TriggerDef,
+    /// The hash of the definition that was changed, so that nobody else's change gets lost.
+    was: str = "",
+}
 @derive(std.Json, std.JsonSchema) struct TriggerAction { project: str, name: str, action: str, hash: str = "", secret: str = "" }
 @derive(std.Json, std.JsonSchema) struct Place { project: str, place: str = "" }
 @derive(std.Json, std.JsonSchema) struct RunsOf { project: str, kind: str, name: str }
@@ -119,12 +123,14 @@ pub fn automation_routes(mut b: http.RouterBuilder) fails { http.RouteConflict }
     b.add(.Post, "/api/syncs", 105)?
     b.add(.Post, "/api/syncs/run", 106)?
     b.add(.Post, "/api/automation/runs", 107)?
+    b.add(.Get, "/api/automation/{project}", 108)?
     b.add(.Post, "/hook/{project}/{name}", HOOK_ROUTE)?
 }
 
 pub fn automation_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
     match req.route_id() {
         100 => json_response(200, automation_json()?),
+        108 => json_response(200, automation_of(read_project(req.param(0) ?? "")?)?),
         101 => {
             let c = body<SavedCron>(req)?
             let id = save_cron(read_project(c.project)?, c.id, c.def, "")?
@@ -137,6 +143,7 @@ pub fn automation_route(req: http.Request) -> http.Response needs { World } fail
         103 => {
             let t = body<SavedTrigger>(req)?
             if t.new && find_trigger(t.project, t.name)?.is_some() { fail Fault { message: "there already is a trigger called ${t.name}" } }
+            if !t.was.is_empty() && hash_of(read_trigger(t.project, t.name)?.def) != t.was { fail Fault { message: "${t.name} changed since you opened it; open it again" } }
             save_trigger(read_project(t.project)?, t.name, t.def, "")?
             json_response(200, "{}")
         }
@@ -153,7 +160,7 @@ pub fn automation_route(req: http.Request) -> http.Response needs { World } fail
         107 => {
             let of = body<RunsOf>(req)?
             let all = rows<AutomationRun>(sql"SELECT * FROM automation_runs WHERE project = ${of.project} AND kind = ${of.kind} AND name = ${of.name} ORDER BY id DESC LIMIT 20")?
-                .map({ r => "{\"started\":${r.started},\"ended\":${r.ended},\"error\":${js(r.error)},\"output\":${js(r.output)},\"waits\":${js(waits_words(r))}}" })
+                .map({ r => "{\"id\":${js(r.id)},\"started\":${r.started},\"ended\":${r.ended},\"error\":${js(r.error)},\"output\":${js(r.output)},\"waits\":${js(waits_words(r))}}" })
             json_response(200, "[${std.text.join(all, ",")}]")
         }
         _ => error_response(404, "not found"),
@@ -187,7 +194,13 @@ fn act_on_trigger(a: TriggerAction) -> str needs { World } fails { Fault, std.sy
         "repo" | "db" => move_trigger(read_project(t.project)?, t.name, a.action)?,
         "allow" => approve_trigger(t, a.hash)?,
         "deny" => deny_trigger(t, a.hash)?,
-        "remove" => remove_trigger(t)?,
+        "remove" => {
+            if t.source == "repo" {
+                drop_definition(read_project(t.project)?, "triggers", t.name, "TRIGGER.md")?
+                t.source = "db"
+            }
+            remove_trigger(t)?
+        }
         "secret" => return "{\"secret\":${js(t.secret)}}",
         "new-secret" => {
             if t.secret.is_empty() { fail Fault { message: "only a webhook has a secret" } }
@@ -204,17 +217,19 @@ fn act_on_trigger(a: TriggerAction) -> str needs { World } fails { Fault, std.sy
 
 fn automation_json() -> str needs { World } fails { Fault, std.sys.IoError } {
     let out: Vec<str> = []
-    for p in read_projects()? {
-        let problems = scan_repo(p)?
-        let crons: Vec<str> = []
-        for c in read_crons(sql"project = ${p.id}")? { crons.push(cron_json(c)?) }
-        let triggers = list_triggers(p.id)?.map({ t => trigger_json(t) })
-        let syncs: Vec<str> = []
-        // A folder without git has nothing to sync.
-        if git(p.folder, ["rev-parse", "--git-dir"])?.ok { for s in list_syncs(p)? { syncs.push(sync_json(s, p)?) } }
-        out.push("{\"id\":${js(p.id)},\"name\":${js(p.name)},\"problems\":${std.json.encode(problems)},\"crons\":[${std.text.join(crons, ",")}],\"triggers\":[${std.text.join(triggers, ",")}],\"syncs\":[${std.text.join(syncs, ",")}]}")
-    }
+    for p in read_projects()? { out.push(automation_of(p)?) }
     "[${std.text.join(out, ",")}]"
+}
+
+fn automation_of(p: Project) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let problems = scan_repo(p)?
+    let crons: Vec<str> = []
+    for c in read_crons(sql"project = ${p.id}")? { crons.push(cron_json(c)?) }
+    let triggers = list_triggers(p.id)?.map({ t => trigger_json(t) })
+    let syncs: Vec<str> = []
+    // A folder without git has nothing to sync.
+    if git(p.folder, ["rev-parse", "--git-dir"])?.ok { for s in list_syncs(p)? { syncs.push(sync_json(s, p)?) } }
+    "{\"id\":${js(p.id)},\"name\":${js(p.name)},\"problems\":${std.json.encode(problems)},\"crons\":[${std.text.join(crons, ",")}],\"triggers\":[${std.text.join(triggers, ",")}],\"syncs\":[${std.text.join(syncs, ",")}]}"
 }
 
 // --- The clockwork ---

@@ -1,6 +1,6 @@
 // The recorder: say what you have in mind, or type it, and send it off. There is a microphone or a keyboard,
 // the text, and a button to send it; whatever comes of it happens in the background, and asks in the inbox.
-import { addPage, api, button, el, link } from "./core.js";
+import { addPage, api, button, el, link, sure } from "./core.js";
 import { microphone, speechSetup } from "./speech.js";
 
 const SVG = "http://www.w3.org/2000/svg";
@@ -45,7 +45,7 @@ addPage("recorder", async (box) => {
       begin();
     } catch (e) { draw(e.message, true); } finally { send.disabled = false; }
   }, "main");
-  const again = button("Try again", () => m.retry()), anew = button("Start over", () => { m.clear(); words.value = ""; draw(); begin(); });
+  const again = button("Try again", () => m.retry()), anew = sure(button("Start over"), () => { m.clear(); words.value = ""; draw(); begin(); }, "Forget all of it?");
   const begin = () => (typing ? words : mic).focus();
   // What is there already stays, so one can speak first and go on by hand.
   const other = button("Type instead", () => {

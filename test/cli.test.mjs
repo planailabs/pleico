@@ -195,8 +195,8 @@ test("without a server", { concurrency: true }, async (t) => {
       assert.notEqual((await service()).approved, (await service()).digest);
       assert.match((await c.run(["trigger", "on", "ci", ...at])).err, /pleico trigger allow ci/);
       assert.match((await c.run(["service", "start", "web", ...at])).err, /pleico service allow web/);
-      await c.no(["trigger", "remove", "ci", ...at], /comes from the repository/);
-      await c.no(["service", "remove", "web", ...at], /defined in the repository/);
+      await c.ok(["trigger", "add", "ci", "--replace", ...at], { every: "2h", title: "CI", prompt: "Fix it.", script: "echo three" });
+      assert.deepEqual([(await trigger()).waits, (await trigger()).source, readFileSync(path.join(c.work, ".agents/triggers/ci/run"), "utf8")], [false, "repo", "echo three"]);
 
       const hook = { mode: "webhook", title: "Hook", prompt: "Look" };
       await c.ok(["trigger", "add", "hook", ...at], hook);
@@ -243,6 +243,9 @@ test("without a server", { concurrency: true }, async (t) => {
         c.no(["service", "add", ...at], /no definition/, 1, { name: "y" }),
         c.no(["service", "list", "--project", "q"], /no project called q/),
       ]);
+      await c.ok(["trigger", "remove", "ci", ...at]);
+      await c.ok(["service", "remove", "web", ...at]);
+      assert.deepEqual([await trigger(), await service(), existsSync(path.join(c.work, ".agents/triggers/ci")), existsSync(path.join(c.work, ".agents/services/web"))], [undefined, undefined, false, false]);
     }),
 
     t.test("worktrees", async () => {
@@ -261,7 +264,12 @@ test("without a server", { concurrency: true }, async (t) => {
       assert.equal((await c.json("worktree", "status", "long", ...at)).tasks[0].id, worker);
       await c.ok(["task", "cancel", worker]);
       await c.no(["worktree", "merge", "long", "--strategy", "magic", ...at], /merge, squash or rebase/);
-      assert.equal(await c.ok(["worktree", "merge", "long", ...at]), git(c.work, "rev-parse", "--short", "HEAD"));
+      assert.equal(await c.ok(["worktree", "merge", "long", "--message", "Take the second\n\nWith its reasons", ...at]), git(c.work, "rev-parse", "--short", "HEAD"));
+      assert.equal(git(c.work, "log", "-1", "--format=%B").trim(), "Take the second\n\nWith its reasons");
+      await c.no(["worktree", "share", "long", "--exclusive", "--usual", ...at], /only one of the two/);
+      await c.ok(["worktree", "share", "long", "--usual", ...at]);
+      await c.ok(["project", "set", "p", "exclusive_worktrees=true"]);
+      assert.deepEqual((await c.json("worktree", "list", ...at)).map((x) => [x.exclusive, x.follows]), [[true, true]]);
       assert.ok(existsSync(path.join(c.work, "b.txt")));
       put(w.path, "c.txt", "three\n");
       await c.no(["worktree", "remove", "long", ...at], /c\.txt[^]*--force/);
@@ -360,7 +368,7 @@ test("with a server", { concurrency: true }, async (t) => {
       assert.ok(all.some((e) => e.text.includes("Hold it well.")) && all.some((e) => e.kind === "user" && e.text === "Paint the shed = big."));
       assert.match(await s.ok(["task", "transcript", id]), /\[answer\] blue[^]*You: deny\. not today[^]*\[assistant\] The end\./);
       assert.match(await s.ok(["search", "THE END"]), new RegExp(`^${id} {2}done {2}Paint shed = big {2}\\[p\\]\\n {4}assistant: The end\\.`));
-      assert.equal((await s.json("search", "user answered: BLUE", "--task", id))[0].id, id);
+      assert.equal((await s.json("search", "user answered: BLUE", "--task", id)).tasks[0].id, id);
       await Promise.all([
         s.no(["task", "transcript", "c1"], /no task c1/),
         s.no(["task", "deny", id], /doesn't wait/),
@@ -511,6 +519,12 @@ test("MCP servers, through the Node service", async () => {
   assert.deepEqual((await s.json("mcp", "list")).map((x) => [x.name, x.auth, x.project, x.tools.length]), [["head", "header", "", 2], ["local", "command", "", 1], ["open", "none", "", 2], ["token", "bearer", "p", 2]]);
   assert.match((await server("local")).command, /--project of its own$/);
   assert.match(await s.ok(["mcp", "list", "--project", "p"]), /token {2}http.* {2}2 tools {2}\[p\]/);
+
+  // Changed, it keeps the token that nobody types, but only for its address.
+  await s.ok(["mcp", "add", "token", "--replace", "--url", remote.bearer.url, "--bearer", "--description", "Mine", "--project", "p"], "\n");
+  assert.deepEqual([(await server("token")).description, (await server("token")).phase], ["Mine", "ready"]);
+  await s.no(["mcp", "add", "token", "--replace", "--url", remote.none.url, "--bearer"], /only for the old address/, 1, "\n");
+  await s.no(["mcp", "add", "nobody", "--replace", "--url", remote.none.url], /no MCP server called nobody/);
 
   // The page to open comes at once; the command ends when the user is back.
   const signIn = async (...args) => {

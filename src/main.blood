@@ -353,6 +353,10 @@ fn with_database(verb: str, args: Vec<str>) -> u8 needs { std.sys.Host, http.Hos
         "up" => up()?,
         "serve" => serve(port()?, env_or("PLEICO_SUPERVISED", "") == "1")?,
         "send" => notify_main()?,
+        "seek" => {
+            if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "seek needs the key of a search" } }
+            seek_main(args[1])?
+        }
         "feed" => feed_main(false)?,
         "local" => local_main(args[1..args.len()].to_vec())?,
         "job" => {
@@ -399,7 +403,7 @@ pub fn main() -> u8 {
                     std.sys.Stdio.write_out(USAGE)?
                     0
                 }
-                "up" | "serve" | "turn" | "job" | "aside" | "fetch" | "attend" | "automation" | "send" | "command" | "local" | "feed" => {
+                "up" | "serve" | "turn" | "job" | "aside" | "fetch" | "attend" | "automation" | "send" | "seek" | "command" | "local" | "feed" => {
                     open_data_dir()?
                     provide { Store(database_file()) } { with_database(verb, args)? }
                 }

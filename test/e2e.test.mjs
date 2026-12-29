@@ -527,8 +527,7 @@ test("tasks", { concurrency: true }, async (t) => {
       });
       const s = await start({ ANTHROPIC_BASE_URL: p.url });
       await s.say("go");
-      const asked = (await s.until("the question", (r) => r.events.at(-1).kind === "question")).at(-1);
-      assert.equal(await state(s, s.id), "waiting");
+      const asked = (await s.until("the question", (r) => r.events.at(-1).kind === "question" && r.task.state === "waiting")).at(-1);
       await s.post(`/api/chats/${s.id}/answer`, { id: asked.id, text: "green" });
       const events = await s.idle();
       const results = events.filter((e) => e.kind === "tool_result").map((e) => e.text);

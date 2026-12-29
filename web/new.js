@@ -1,6 +1,6 @@
 // Starting a task: the quick prompt, and the New task tab of a project.
 import { addPage, api, button, el, fill, go, readObject } from "./core.js";
-import { config } from "./settings.js";
+import { config, profileOptions } from "./settings.js";
 import { projects } from "./projects.js";
 import { listWorktrees } from "./worktrees.js";
 import { BUSY } from "./services.js";
@@ -54,7 +54,7 @@ function skillPicker() {
   find.oninput = draw;
   find.onkeydown = (ev) => { if (ev.key === "Enter") { ev.preventDefault(); list.querySelector("button")?.click(); } };
   box.append(labeled("Skills", find), chips, list);
-  return { box, get: () => chosen, set: (skills) => { all = skills; chosen = chosen.filter((c) => all.some((s) => s.name === c)); box.hidden = !all.length; draw(); } };
+  return { box, get: () => chosen, choose: (names) => { chosen = [...names]; box.hidden = !all.length && !chosen.length; draw(); }, set: (skills) => { all = skills; chosen = chosen.filter((c) => all.some((s) => s.name === c)); box.hidden = !all.length; draw(); } };
 }
 
 /** The form for a new task. `fixed` is the project it is for; without one it can be chosen, starting from `project`. */
@@ -74,8 +74,8 @@ export async function newTask(box, { fixed, project: first, template }) {
   fill(kind, [["", ""], ["-", "Any work"], ...config.kinds.map((k) => [k.name, k.description ? `${k.name}: ${k.description}` : k.name])]);
   fill(busy, BUSY);
   const named = () => locks.value.split(",").map((l) => l.trim()).filter(Boolean);
-  fill(profile, [["", ""], ...config.profiles.map((p) => p.name)]);
-  fill(review, [["", "The usual ones"], ...config.profiles.map((p) => p.name)]);
+  fill(profile, profileOptions(""));
+  fill(review, profileOptions("The usual ones"));
 
   const own = () => projects.find((p) => p.id === project.value), budget = limits(fixed ? {} : kept.budget, (key) => own()?.budget[key]), skills = skillPicker();
   const rows = { project: labeled("Project", project), folder: labeled("Folder to work in", folder), worktree: labeled("Works in", worktree), computer: labeled("Works on", computer), prompt: labeled("What to do", prompt), busy: labeled("When one of them is busy", busy) };
@@ -86,9 +86,9 @@ export async function newTask(box, { fixed, project: first, template }) {
   let templates = [], filled = () => ({});
   const usual = () => own()?.kind || config.default_kind;
   const name = () => { kind.options[0].textContent = `The usual one (${usual() || "any work"})`; profile.options[0].textContent = `The default (${config.kinds.find((k) => k.name === (kind.value || usual()))?.profile || own()?.profile || config.default_profile})`;
-    okLabel.hidden = !isPlanner(kind.value || templates[from.value]?.kind || usual());
+    okLabel.hidden = !isPlanner(kind.value || usual());
     // Only a state machine has a use for it.
-    const machine = machineOf(kind.value || templates[from.value]?.kind || usual());
+    const machine = machineOf(kind.value || usual());
     jsonLabel.hidden = !machine;
     jsonHint.textContent = `A JSON object for the state machine ${machine}`;
   };
@@ -96,12 +96,30 @@ export async function newTask(box, { fixed, project: first, template }) {
   // A worktree is on its machine already.
   const place = () => { rows.worktree.hidden = worktree.options.length < 2 || !!computer.value; rows.computer.hidden = computer.options.length < 2 || (!rows.worktree.hidden && !!worktree.value); };
   worktree.onchange = place;
+  const NO_TITLE = title.placeholder, some = (select, value) => { if (![...select.options].some((o) => o.value === value)) { const o = el("option", "", `${value} (gone)`); o.value = value; select.append(o); } select.value = value; };
+  // What a template brings, each with how to read and set it in the form. There one can change it, and
+  // what then stands there counts.
+  const PARTS = {
+    kind: [() => kind.value, (v) => some(kind, v)], profile: [() => profile.value, (v) => some(profile, v)],
+    skills: [() => skills.get(), (v) => skills.choose(v)], locks: [() => named(), (v) => { locks.value = v.join(", "); locks.oninput(); }], on_busy: [() => busy.value, (v) => some(busy, v)],
+    worktree: [() => worktree.value, (v) => { if (v || worktree.options.length) some(worktree, v); }], machine: [() => computer.value, (v) => some(computer, v)],
+    ...Object.fromEntries(["tokens", "cost", "minutes"].map((k) => [k, [() => budget.out[k], (v) => { budget.out[k] = v; budget.draw(); }]])),
+  };
+  let brought = {};
+  const bring = (t) => {
+    // What the last one brought and nobody changed goes with it.
+    for (const [k, v] of Object.entries(brought)) if (JSON.stringify(PARTS[k][0]()) === JSON.stringify(v)) PARTS[k][1](Array.isArray(v) ? [] : typeof v === "number" ? 0 : "");
+    brought = {};
+    if (!t || t.problem) return;
+    for (const [k, [read, set]] of Object.entries(PARTS)) { const v = t[k] ?? t.budget[k]; if (Array.isArray(v) ? v.length : v) { set(v); brought[k] = read(); } }
+  };
   const choose = async () => {
     const t = templates[from.value];
     // One that is for another project means that project.
     if (t?.project && t.project !== project.value && !fixed) { project.value = t.project; await load(t.name); return; }
-    filled = templateForm(fields, t);
-    if (t?.machine && [...computer.options].some((o) => o.value === t.machine)) computer.value = t.machine;
+    title.placeholder = NO_TITLE;
+    filled = templateForm(fields, t, (text) => { title.placeholder = text ? `Empty: ${text}` : NO_TITLE; });
+    bring(t);
     place();
     rows.prompt.hidden = !!t; prompt.required = !t; name();
   };
@@ -147,7 +165,7 @@ export async function newTask(box, { fixed, project: first, template }) {
     try {
       const state_json = jsonLabel.hidden ? null : readObject(json.value, "state.json");
       const { id } = await api("/chats", {
-        prompt: prompt.value, ...filled(), title: title.value, project: project.value, workspace: folder.value, worktree: rows.worktree.hidden ? "" : worktree.value, machine: rows.computer.hidden ? "" : computer.value, kind: kind.value, profile: profile.value, review_profile: review.value,
+        prompt: rows.prompt.hidden ? "" : prompt.value, ...filled(), settled: !!templates[from.value], title: title.value, project: project.value, workspace: folder.value, worktree: rows.worktree.hidden ? "" : worktree.value, machine: rows.computer.hidden ? "" : computer.value, kind: kind.value, profile: profile.value, review_profile: review.value,
         locks: named(), on_busy: busy.value, skills: skills.get(), state_json, goals_ok: !okLabel.hidden && ok.checked, budget: Object.fromEntries(Object.entries(budget.out).map(([k, v]) => [k, Math.max(v, 0)])), unlimited: Object.keys(budget.out).filter((k) => budget.out[k] < 0),
       });
       if (!fixed) try { localStorage.setItem(KEPT, JSON.stringify({ project: project.value, budget: budget.out })); } catch { /* only a convenience */ }

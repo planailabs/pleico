@@ -48,6 +48,8 @@
   </form>
   <div id="dictation"></div>
   <div id="unread" aria-live="polite"></div>
+  <section id="command" class="command" aria-label="The command that the task waits for" hidden></section>
+  <details id="judged" hidden></details>
   <section id="todo" hidden></section>
   <section id="subtasks" hidden></section>
   <nav class="tabs" id="task-tabs" aria-label="Parts of this task"></nav>
@@ -65,7 +67,8 @@
 <template id="mcp-view">
   <div id="servers" aria-live="polite"></div>
   <form id="mcp-form" class="card">
-    <h3>Add a server</h3>
+    <h3 id="mcp-title">Add a server</h3>
+    <p class="note" id="mcp-kept" hidden>With another address or program, the token, the sign-in and other values that are only kept here have to be entered again: the new one doesn't get them. A variable that stands there without a value keeps the one it has.</p>
     <div class="grid">
       <label>Name <input name="name" required maxlength="20" placeholder="lowercase, like github"></label>
       <label id="mcp-for">For <select name="project"></select></label>
@@ -87,7 +90,7 @@
       <label>Client ID <input name="client_id" autocomplete="off"></label>
       <label>Client secret <input name="client_secret" type="password" autocomplete="off"></label>
     </details>
-    <button class="main">Add</button>
+    <button class="main" id="mcp-save">Add</button> <button type="button" id="mcp-back" hidden>Cancel</button>
   </form>
 </template>
 

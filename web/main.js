@@ -31,6 +31,10 @@ new ResizeObserver(() => { if (following) scrollTo({ top: document.documentEleme
 for (const kind of ["wheel", "touchmove"]) addEventListener(kind, () => { if (following) follow(false); }, { passive: true });
 addEventListener("keydown", (ev) => { if (following && ["ArrowUp", "PageUp", "Home"].includes(ev.key) && !ev.target.matches("input, textarea, select, #job-screen")) follow(false); });
 
+// By the scrollbar or any other way: going up is what ends it. What only grows or shrinks keeps one at the end.
+let was = 0;
+addEventListener("scroll", () => { const up = scrollY < was - 1, end = scrollY + innerHeight >= document.documentElement.scrollHeight - 2; was = scrollY; if (following && up && !end) follow(false); }, { passive: true });
+
 addEventListener("hashchange", () => { follow(false); showPage(); });
 try {
   await Promise.all([loadConfig(), loadProjects(), loadMachines()]);
