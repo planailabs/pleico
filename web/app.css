@@ -67,3 +67,5 @@ nav .chat .state { color: var(--accent); }
 #jobs-dialog { width: min(1000px, 96vw); }
 .places { margin-top: auto; padding-top: 12px; display: flex; flex-wrap: wrap; gap: 6px; }
 .places button { font-size: 13.5px; padding: 4px 9px; }
+dialog label.check { margin: 0; }
+dialog section > header select { width: auto; margin: 0; }

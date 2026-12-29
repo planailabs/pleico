@@ -145,20 +145,25 @@ const at = (o, key) => key.split(".").reduce((x, k) => x?.[k], o);
 const put = (o, key, value) => { const path = key.split("."), last = path.pop(); path.reduce((x, k) => x[k], o)[last] = value; };
 
 let editing = null;
-const editDialog = dialog("edit-dialog", async (form) => {
+function edited(form) {
   const out = structuredClone(editing.item);
   for (const f of editing.fields) if (f.key !== "$key") put(out, f.key, readField(f, form.elements[f.key]));
-  await editing.submit(out, form);
-});
+  return out;
+}
+const editDialog = dialog("edit-dialog", (form) => editing.submit(edited(form), form));
 
-/** Opens the editor for any object. `extra` is one more button, such as Remove. */
+/**
+ * Opens the editor for any object. `extra` is one more button, such as Remove; its `run` gets a function
+ * that reads the form. `extra.save` is another word for Save.
+ */
 export function editItem(title, fields, item, submit, extra) {
   editing = { fields, item, submit };
   $("edit-title").textContent = title;
   $("edit-fields").replaceChildren(...fields.map((f) => field(f, f.key === "$key" ? "" : at(item, f.key))));
   const alert = editDialog.querySelector("[role=alert]");
   alert.textContent = "";
-  $("edit-extra").replaceChildren(...(extra ? [button(extra.label, async () => { try { await extra.run(); editDialog.close(); } catch (e) { alert.textContent = e.message; } })] : []));
+  $("edit-extra").replaceChildren(...(extra?.label ? [button(extra.label, async () => { try { await extra.run(() => edited(editDialog.querySelector("form"))); editDialog.close(); } catch (e) { alert.textContent = e.message; } })] : []));
+  editDialog.querySelector("button[value=ok]").textContent = extra?.save ?? "Save";
   editDialog.showModal();
 }
 

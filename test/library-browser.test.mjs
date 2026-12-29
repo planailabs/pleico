@@ -1,0 +1,97 @@
+// The Library, starting from a template, and the designer's proposal, in a real browser.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { fakeProvider, anthropic, start } from "./helpers.mjs";
+import { skip, open } from "./cdp.mjs";
+
+test("the library", { concurrency: true, skip }, async (t) => {
+  await Promise.all([
+    t.test("a template is written, found broken, fixed, started from, and removed", async () => {
+      const p = await fakeProvider(() => anthropic({ text: "Understood." }));
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      await s.post("/api/projects", { id: "site", name: "My site", folder: s.workspace });
+      const page = await open(s.base);
+      const label = async (text) => { const b = `document.querySelector('[aria-label="${text}"]')`; await page.until(text, `!!${b} && ${b}.checkVisibility()`); await page.js(`${b}.click()`); };
+      await page.click("Library");
+      await page.click("New template");
+      await page.type("#edit-dialog [name=name]", "greet");
+      await page.type("#edit-dialog [name=text]", "---\nfields: [{name: who, type: radio}]\n---\nx");
+      await page.js(`document.querySelector("#edit-dialog [name=project]").value = "site"`);
+      await page.click("Save");
+      await page.see("unknown type radio");
+      await page.type("#edit-dialog [name=text]", "---\ndescription: Greets\nfields: [{name: who, label: Who, required: true}, {name: how, type: select, options: [loud, soft]}, {name: now, type: checkbox, default: yes}]\n---\nGreet {{who}}, {{how}}, {{now}}.");
+      await page.click("Save");
+      await page.see("only for site");
+      await label("Start template greet");
+      // It is for the project, so that one is chosen.
+      await page.until("the form", `document.querySelector("#new-dialog [data-field=who]")?.checkVisibility() && document.querySelector("#new-dialog [name=project]").value === "site"`);
+      await page.click("Create");
+      assert.equal(await page.js(`document.getElementById("new-dialog").open`), true);
+      await page.type("[data-field=who]", "<b>Ann</b>");
+      await page.click("Create");
+      await page.see("Greet <b>Ann</b>, , yes.");
+      await page.see("Understood.");
+      assert.equal((await s.get("/api/chats"))[0].project, "site");
+      // The next new chat starts from nothing again.
+      await page.click("New chat");
+      assert.equal(await page.js(`document.querySelectorAll("#template-fields *").length`), 0);
+      await page.click("Cancel");
+      await page.click("Library");
+      await label("Remove template greet");
+      await page.see("None yet. Keep one here");
+      page.close();
+    }),
+
+    t.test("a plugin is added and a rule switched off; the docs can be read", async () => {
+      const s = await start({});
+      const repo = path.join(s.root, "tools");
+      mkdirSync(path.join(repo, "rules"), { recursive: true });
+      writeFileSync(path.join(repo, "rules/tone.md"), "Be brief.");
+      for (const args of [["init", "-q", "-b", "main"], ["add", "-A"], ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "first"]]) execFileSync("git", args, { cwd: repo });
+      const page = await open(s.base);
+      await page.click("Library");
+      await page.click("Add a plugin");
+      await page.type("#edit-dialog [name=url]", "tools");
+      await page.click("Add");
+      await page.see("a plugin needs the URL of a git repository");
+      await page.type("#edit-dialog [name=url]", repo);
+      await page.click("Add");
+      await page.see("Rule tone");
+      await page.see("first");
+      await page.js(`document.querySelector("dialog[open] .check input").click()`);
+      await page.until("the rule to be off", `fetch("/api/plugins").then((r) => r.json()).then((p) => p[0].rules_off[0] === "tone")`);
+      await page.js(`document.querySelector('[aria-label="Remove plugin tools"]').click()`);
+      await page.until("it to go", `!document.querySelector('[aria-label="Remove plugin tools"]')`);
+      await page.js(`document.querySelector('[aria-label="Read pleico-worktrees"]').click()`);
+      await page.see("`worktree_start` makes a worktree");
+      await page.click("Back");
+      await page.see("Prompt templates");
+      page.close();
+    }),
+
+    t.test("a goal is designed, and the proposal started and kept", async () => {
+      const p = await fakeProvider((body) => (body.system[0].text.includes("You are the designer") ? anthropic({ text: "```json\n" + JSON.stringify({ title: "Fix: the \"footer\"", prompt: "Make it blue." }) + "\n```" }) : anthropic({ text: "Working on it." })));
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      const page = await open(s.base);
+      await page.click("New chat");
+      await page.type("#new-dialog [name=workspace]", s.workspace);
+      await page.click("Design a prompt");
+      await page.type("#edit-dialog [name=goal]", "a better footer");
+      await page.click("Start");
+      await page.click("Proposal");
+      await page.click("Keep as a template");
+      await page.until("it to close", `!document.getElementById("edit-dialog").open`);
+      await page.click("Proposal");
+      await page.type("#edit-dialog [name=prompt]", "Make it green.");
+      await page.click("Start");
+      await page.see("Make it green.");
+      await page.see("Working on it.");
+      const kept = await page.js(`fetch("/api/templates", { method: "POST", headers: { "x-pleico": "1" }, body: JSON.stringify({ id: "" }) }).then((r) => r.json())`);
+      assert.deepEqual(kept.map((t) => [t.name, t.title, t.prompt, t.problem]), [["fix-the-footer", "Fix: the \"footer\"", "Make it blue.", ""]]);
+      page.close();
+    }),
+  ]);
+});

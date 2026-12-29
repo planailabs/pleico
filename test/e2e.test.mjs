@@ -674,7 +674,7 @@ test("the other providers", { concurrency: true }, async (t) => {
       await s.say("compute");
       const events = await s.idle();
       assert.equal(events.at(-1).text, "openai done");
-      const input = openai.requests.at(-1).body.input.slice(1);
+      const sent = openai.requests.at(-1).body.input, input = sent.slice(sent.findIndex((i) => i.type === "reasoning") - 1);
       assert.equal(input[1].encrypted_content, "ENC");
       assert.deepEqual([input[3].call_id, input[3].output.startsWith("42\n")], ["c1", true]);
       assert.equal(openai.requests[0].headers.authorization, "Bearer secret-o");

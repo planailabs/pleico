@@ -1,0 +1,37 @@
+---
+name: pleico-tasks
+description: How a pleico task lives - states, messages, subtasks, the queue, budgets, pausing, questions, todo lists, notes, compaction and reports.
+---
+
+# Tasks
+
+A task works in turns. A turn starts with a message and ends when the agent answers without calling a tool. The task is then `done`, and any message starts it again.
+
+**States:** new, running, waiting (for the user: an approval, a question, a merge), queued, paused, stopped, failed, done, cancelled. Only cancelled is for good; clone such a task to go on.
+
+## The user's side
+
+- **Messages** sent during a turn are read before the next step, and can be taken back until then.
+- **Pause** lets running calls finish. **Stop** kills them. **Cancel** ends the task and its subtasks, with their jobs. **Resume** starts a turn without a message. **Clone** makes a new task with the same first message and settings.
+- **Queue:** the settings and each project may limit how many tasks run at once. The rest wait, oldest first; Start now skips the queue. Subtasks don't count and never wait.
+- **Budgets:** tokens, dollars, or minutes since the start. A task over one is paused; raising it lets it go on. A project may also have a price per day.
+
+## Subtasks
+
+`task_spawn` hands a piece of work to a subtask that runs beside its parent, in the same folder, or in another project if one is named. It sees nothing of the parent's conversation, so its prompt has to say everything (`pleico-prompts`). A prompt template can take the prompt's place: `template` and `values`.
+
+- Its report comes to the parent as a message, or as the result of `task_wait`.
+- `task_message` writes to it, `task_raise_budget` gives it more, `task_cancel` ends it.
+- At most 12 at work at a time, and four levels deep.
+- Its calls are judged by what the *user* asked for, not by what the parent says.
+
+Subtasks in the same folder see each other's changes. For changes side by side, have each start its own worktree.
+
+## For the agent
+
+- `ask` for what only the user can decide, with likely answers as options.
+- `todo` for work with several steps: the user sees it, and it survives compaction.
+- `note_set` for ids, decisions and results you will need later; `note_get` after a compaction.
+- At 80% of the model's window the conversation is compacted into a summary and the last messages. `search_history` still finds everything from before, and with `all` in every task of the project.
+- A result that was cut names an id: `read_result` reads the rest.
+- End with a short report: what you did, what you checked, what is left.

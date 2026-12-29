@@ -143,7 +143,11 @@ pub fn find_templates(project: Project) -> Vec<Template> needs { std.sys.Fs, std
     for d in [std.path.join(home(), ".agents/templates"), std.path.join(data_dir(), "templates")] { for t in templates_in(d, "global") { all.push(t.clone()) } }
     for t in plugin_templates() { all.push(t.clone()) }
     let out: Vec<Template> = []
-    for t in all { if out.find_index({ o => o.name == t.name && o.project == t.project }).is_none() { out.push(t.clone()) } }
+    for t in all {
+        // One for this project and one for all are the same choice here.
+        let here = t.project.is_empty() || t.project == project.id
+        if out.find_index({ o => o.name == t.name && (o.project == t.project || (here && (o.project.is_empty() || o.project == project.id))) }).is_none() { out.push(t.clone()) }
+    }
     out
 }
 

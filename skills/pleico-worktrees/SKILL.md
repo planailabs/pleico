@@ -1,0 +1,27 @@
+---
+name: pleico-worktrees
+description: Git worktrees in pleico - a task's own worktree and branch, how it is reviewed and merged back, conflicts, dropping it, and a project's persistent worktrees.
+---
+
+# Worktrees
+
+## A task's own
+
+1. `worktree_start` makes a worktree on a new branch from the branch the folder is on, and moves the task there. Uncommitted changes in the folder stay behind.
+2. Work and commit there. `worktree_status` and `worktree_diff` show how it stands.
+3. `worktree_merge` asks for the merge, with a message that says what the change does, and as `merge` (default), `squash` or `rebase`. Everything has to be committed.
+4. The project decides who looks: a **review** task (default), the **user**, or nobody. Without a project it is the user.
+5. Merged: the worktree and its branch are gone, and the task is back in its folder. Sent back: the result says why. Change it, commit, and ask again.
+
+- **Conflicts** are taken back and named. Merge the base into the branch, resolve them there, commit, ask again.
+- The checkout that has the base branch must have no uncommitted changes, or nothing is merged into it.
+- A task that ends with unmerged work is reminded of it once.
+- `worktree_drop` gives the worktree up. With unmerged work it needs `discard`, and the user has to agree.
+
+Use one for any change of size in a git repository; small fixes the user watches can go into the folder directly.
+
+## Persistent ones
+
+The user can give a project worktrees that stay, for longer lines of work, with a name, a branch and the branch they go back to. One that exists already can be taken on by its path. Tasks can be started in one (`worktree` in `task_spawn` and in templates). An exclusive one takes one task at a time; others wait in the queue.
+
+Worktrees are in the state folder, or in the project's `.worktrees`, as the project says.
