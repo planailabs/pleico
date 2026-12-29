@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, symlinkSync, readlinkSync, renameSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { freePort } from "./helpers.mjs";
 
 const bin = path.resolve(process.env.PLEICO_BIN ?? assert.fail("set PLEICO_BIN to a built pleico"));
@@ -60,7 +61,8 @@ test("crash, bad release, rollback, clean exit", async () => {
     await sleep(500);
     point("previous", "good");
     point("current", "bad");
-    writeFileSync(path.join(root, "restart"), "");
+    // What a deploy leaves for the server.
+    new DatabaseSync(path.join(root, "pleico.db"), { timeout: 5000 }).exec("INSERT INTO settings (name, value) VALUES ('restart', 'test')");
     // A release that exits at once is replaced too fast to notice an outage, so look at the link.
     const current = () => readlinkSync(path.join(releases, "current"));
     for (let i = 0; i < 300 && current().endsWith("bad"); i++) await sleep(100);

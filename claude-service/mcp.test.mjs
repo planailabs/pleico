@@ -1,18 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createMcp, resultText, toolNames } from "./mcp.mjs";
-import { ECHO_SCHEMA, fakeMcp } from "./fakes.mjs";
+import { createDatabase, ECHO_SCHEMA, fakeMcp } from "./fakes.mjs";
 
 const REDIRECT = "http://localhost:7717/oauth/callback";
 
 async function setup(t, kind) {
   const dir = mkdtempSync(path.join(tmpdir(), "pleico-mcp-"));
+  const db = createDatabase(dir);
   const remote = await fakeMcp(kind);
   t.after(() => { remote.close(); rmSync(dir, { recursive: true, force: true }); });
-  return { dir, remote, mcp: createMcp(dir) };
+  return { dir, db, remote, mcp: createMcp(dir) };
 }
 
 const add = async (mcp, s) => { mcp.save(s); if (s.auth !== "oauth") await mcp.refresh(s.name); };
@@ -26,22 +27,21 @@ async function approve(url) {
 }
 
 test("no auth: tools of all pages are kept, calls and tool errors come through", async (t) => {
-  const { dir, remote, mcp } = await setup(t, "none");
+  const { db, remote, mcp } = await setup(t, "none");
   await add(mcp, { name: "plain", url: remote.url, auth: "none" });
-  const tools = JSON.parse(readFileSync(path.join(dir, "mcp-tools.json"), "utf8"));
+  const tools = db.prepare("SELECT * FROM mcp_tools ORDER BY name").all();
   assert.deepEqual(tools.map((x) => [x.name, x.tool]), [["plain__echo_item", "echo.item"], ["plain__fail", "fail"]]);
   assert.deepEqual(JSON.parse(tools[0].schema), ECHO_SCHEMA);
   assert.deepEqual(await mcp.call({ server: "plain", tool: "echo.item", input: { item: { tags: ["a"] } } }), { text: 'echo {"item":{"tags":["a"]}}', error: false });
   assert.deepEqual(await mcp.call({ server: "plain", tool: "fail", input: {} }), { text: "it failed", error: true });
   mcp.remove("plain");
-  assert.deepEqual([mcp.list(), readFileSync(path.join(dir, "mcp-tools.json"), "utf8")], [[], "[]"]);
+  assert.deepEqual([mcp.list(), db.prepare("SELECT * FROM mcp_tools").all()], [[], []]);
 });
 
-test("bearer: a right token works and is stored privately, a wrong one is reported", async (t) => {
-  const { dir, remote, mcp } = await setup(t, "bearer");
+test("bearer: a right token works and is never shown, a wrong one is reported", async (t) => {
+  const { remote, mcp } = await setup(t, "bearer");
   await add(mcp, { name: "good", url: remote.url, auth: "bearer", token: "sesame" });
   assert.equal(mcp.list()[0].tools.length, 2);
-  assert.equal(statSync(path.join(dir, "mcp.json")).mode & 0o777, 0o600);
   assert.ok(!JSON.stringify(mcp.list()).includes("sesame"));
   await assert.rejects(add(mcp, { name: "bad", url: remote.url, auth: "bearer", token: "wrong" }), /bad refused the credentials/);
   assert.match(mcp.list().find((s) => s.name === "bad").problem, /refused/);

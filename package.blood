@@ -2,12 +2,13 @@ Package {
     name: "pleico"
     src: "src"
     entry: "pleico.main"
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["sqlite3_*", "pleico_*"], common: Link { c_sources: ["native/sqlite.c"], libs: ["sqlite3"] } }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "yaml", source: .Blood, caps: [] }
         Dep { name: "vt", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "pty", allow_ffi: true }
     ]
 }

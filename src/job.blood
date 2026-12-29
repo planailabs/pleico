@@ -1,36 +1,38 @@
 /// Commands and terminals. Each runs under a small process of its own (`pleico job ID`), detached
-/// like a turn, so restarts of the server don't touch it. All its state is in `jobs/ID/`:
-///
-/// spec.json   what to run      output.log  what it printed     pid   its process group
-/// exit        how it ended     background  nobody waits for it: its end becomes a message
-/// in/         input to pass on, in order; a file called resize sets a terminal's size
+/// like a turn, so restarts of the server don't touch it. What it is and how it ended is in the
+/// `jobs` table, input for it in `job_inputs`; its output is a file, `jobs/ID.log`.
 namespace pleico
 
-@derive(std.Json)
+@derive(sql.Row)
 pub struct Job {
-    chat: str,
+    id: str = "",
+    @sql.Row(column: "task") chat: str,
     name: str,
     script: str,
     cwd: str,
     project: str = "",
     devshell: bool = true,
     terminal: bool = false,
-    rows: u64 = 30,
+    @sql.Row(column: "lines") rows: u64 = 30,
     cols: u64 = 110,
     created: u64 = 0,
     /// The user opened it; its end interests no task.
     personal: bool = false,
+    /// Nobody waits for it, so its end becomes a message, unless somebody has seen the end.
+    background: bool = false,
+    seen: bool = false,
+    pid: u64 = 0,
+    /// How it ended; empty while it runs.
+    ended: str = "",
 }
 
-pub fn job_file(id: str, name: str) -> str needs { std.sys.Env } { std.path.join(std.path.join(std.path.join(data_dir(), "jobs"), id), name) }
+pub fn job_log(id: str) -> str needs { std.sys.Env } { std.path.join(data_dir(), "jobs/$id.log") }
 
-fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
 
-pub fn read_job(id: str) -> Job needs { std.sys.Fs, std.sys.Env } fails { Fault } {
-    if !is_id(id) { fail Fault { message: "there is no job $id" } }
-    let text = std.sys.Fs.read_text(job_file(id, "spec.json")) catch { _ => fail Fault { message: "there is no job $id" } }
-    std.json.decode<Job>(text) catch { _ => fail Fault { message: "the record of job $id is damaged" } }
-}
+pub fn read_job(id: str) -> Job needs { sql.Db } fails { std.sys.IoError, Fault } { row<Job>(sql"SELECT * FROM jobs WHERE id = $id")? ?? fail Fault { message: "there is no job $id" } }
+
+fn set_job(id: str, columns: sql.Query) needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"UPDATE jobs SET $columns WHERE id = $id")? }
 
 /// Whether a process holds a lock file. The kernel frees it when that process dies.
 pub fn is_locked(path: str) -> bool needs { std.sys.Fs } {
@@ -40,71 +42,58 @@ pub fn is_locked(path: str) -> bool needs { std.sys.Fs } {
 }
 
 /// `running`, or how it ended.
-pub fn job_state(id: str, j: Job) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if exists(job_file(id, "exit")) { return std.sys.Fs.read_text(job_file(id, "exit")) ?? "ended" }
+pub fn job_state(j: Job) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if !j.ended.is_empty() { return j.ended.clone() }
     // Its runner needs a moment to take the lock.
-    if is_locked(job_file(id, "lock")) || now_ms() < j.created + 5000 { "running" } else { "lost" }
+    if is_locked(run_file(j.id, "lock")) || now_ms() < j.created + 5000 { "running" } else { "lost" }
 }
 
-pub fn list_jobs(chat: str) -> Vec<(str, Job)> needs { std.sys.Fs, std.sys.Env } {
-    let out: Vec<(str, Job)> = []
-    let ids: Vec<str> = []
-    for e in std.sys.Fs.list(std.path.join(data_dir(), "jobs")) catch { _ => return out } { ids.push(e.name.clone()) }
-    ids.sort()
-    for id in ids {
-        let j = read_job(id) catch { _ => continue }
-        if chat.is_empty() || j.chat == chat { out.push((id.clone(), j)) }
-    }
-    out
-}
+pub fn list_jobs(chat: str) -> Vec<Job> needs { sql.Db } fails { std.sys.IoError } { rows<Job>(sql"SELECT * FROM jobs WHERE task = $chat ORDER BY id")? }
 
 pub fn start_job(move j: Job, background: bool) -> str needs { World } fails { Fault, std.sys.IoError } {
     let id = new_id("j")?
-    j.created = now_ms()
-    std.sys.Fs.make_dir_all(job_file(id, "in"))?
-    std.sys.write_text(job_file(id, "output.log"), "")?
-    if background { std.sys.write_text(job_file(id, "background"), "")? }
-    write_atomic(job_file(id, "spec.json"), std.json.encode(j))?
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: job_file(id, "runner.log"), append: true }, stderr: .MergeStdout, own_group: false, reset_sigpipe: true, detached: true }
+    std.sys.write_text(job_log(id), "")?
+    let _ = change(sql"INSERT INTO jobs (id, task, name, script, cwd, project, devshell, terminal, lines, cols, created, personal, background) VALUES ($id, ${j.chat}, ${j.name}, ${j.script}, ${j.cwd}, ${j.project}, ${j.devshell}, ${j.terminal}, ${j.rows}, ${j.cols}, ${now_ms()}, ${j.personal}, $background)")?
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: run_file(id, "log"), append: true }, stderr: .MergeStdout, own_group: false, reset_sigpipe: true, detached: true }
     let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "job", id.clone()]), options)?
     let _ = bash.wait()?
     id
 }
 
-/// Passes input on to a job. The runner takes the files in the order of their names.
+fn send_input(id: str, kind: str, text: str) needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"INSERT INTO job_inputs (job, kind, text) VALUES ($id, $kind, $text)")? }
+
+/// Passes input on to a job.
 pub fn job_input(id: str, text: str, close: bool) needs { World } fails { Fault, std.sys.IoError } {
-    let j = read_job(id)?
-    if job_state(id, j) != "running" { fail Fault { message: "job $id has ended" } }
-    if !text.is_empty() { write_atomic(job_file(id, "in/${new_id("i")?}"), text)? }
-    if close { std.sys.write_text(job_file(id, "in/z-close"), "")? }
+    if job_state(read_job(id)?) != "running" { fail Fault { message: "job $id has ended" } }
+    if !text.is_empty() { send_input(id, "text", text)? }
+    if close { send_input(id, "close", "")? }
 }
 
 pub fn kill_job(id: str) needs { World } fails { Fault, std.sys.IoError } {
     let j = read_job(id)?
-    if job_state(id, j) != "running" { return }
-    // It may not have noted itself yet.
+    // It may not have noted its process group yet.
     for _ in 0..50 {
-        if exists(job_file(id, "pid")) || exists(job_file(id, "exit")) { break }
+        if job_state(j) != "running" { return }
+        if exists(run_file(id, "pid")) { break }
         std.sys.Clock.sleep(std.time.millis(20))
+        j = read_job(id)?
     }
-    let pid = std.num.parse_u64((std.sys.Fs.read_text(job_file(id, "pid")) ?? "").trim()) ?? 0
+    let pid = std.num.parse_u64((std.sys.Fs.read_text(run_file(id, "pid")) ?? "").trim()) ?? 0
     kill_group(pid, "TERM")
     for _ in 0..40 {
-        if exists(job_file(id, "exit")) { return }
+        if !read_job(id)?.ended.is_empty() { return }
         std.sys.Clock.sleep(std.time.millis(50))
     }
     kill_group(pid, "KILL")
 }
 
 /// Ends what a stopped turn was waiting for; with `all`, its background jobs and terminals too.
-pub fn kill_jobs_of(chat: str, all: bool) needs { World } fails { std.sys.IoError } {
-    for x in list_jobs(chat) {
-        if job_state(x.0, x.1) == "running" && (all || !exists(job_file(x.0, "background"))) { kill_job(x.0) catch { Fault { .. } => {}, _ => ? } }
-    }
+pub fn kill_jobs_of(chat: str, all: bool) needs { World } fails { Fault, std.sys.IoError } {
+    for j in rows<Job>(sql"SELECT * FROM jobs WHERE task = $chat AND ended = '' AND background <= $all")? { if job_state(j) == "running" { kill_job(j.id)? } }
 }
 
 pub fn job_output(id: str, limit: u64) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(job_file(id, "output.log"), .Read)?
+    let fd = std.sys.Fs.open(job_log(id), .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let size = std.sys.Fs.size(fd)?
     let from = if size > limit { size - limit } else { 0 }
@@ -117,32 +106,34 @@ pub fn job_output(id: str, limit: u64) -> str needs { std.sys.Fs, std.sys.Env } 
 
 // --- The runner ---
 
-/// Files that are still being written have other names, with a dot in them.
-fn next_inputs(id: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
-    let out: Vec<str> = []
-    for e in std.sys.Fs.list(job_file(id, "in")) catch { _ => return out } { if is_id(e.name) { out.push(e.name.clone()) } }
-    out.sort()
-    out
+@derive(sql.Row) struct Input { id: i64, kind: str, text: str }
+
+/// Takes what was sent to a job, in order.
+fn next_inputs(id: str) -> Vec<Input> needs { sql.Db } fails { std.sys.IoError } {
+    let all = rows<Input>(sql"SELECT id, kind, text FROM job_inputs WHERE job = $id ORDER BY id")?
+    if !all.is_empty() { let _ = change(sql"DELETE FROM job_inputs WHERE job = $id AND id <= ${all[all.len() - 1].id}")? }
+    all
 }
 
 /// `pleico job ID`
 pub fn job_main(id: str) -> u8 needs { World, pty.PtySys, std.os.Libc } fails { Fault, std.sys.IoError, std.Malformed } {
     let j = read_job(id)?
-    let lock = std.sys.Fs.open(job_file(id, "lock"), .ReadWriteCreate)?
+    let lock = std.sys.Fs.open(run_file(id, "lock"), .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move lock)
     for _ in 0..100 {
         if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Ok(_) { break }
         std.sys.Clock.sleep(std.time.millis(10))
     }
     let project = read_project(j.project) catch { Fault { .. } => Project { id: "" }, _ => ? }
-    let cmd = project_shell(project, if j.chat.is_empty() { "" } else { scratch_dir(j.chat) }, j.cwd, j.script, j.devshell)
+    let cmd = project_shell(project, scratch_dir(j.chat), j.cwd, j.script, j.devshell)
     // The command notes its own process group before it does anything, so none runs unrecorded.
-    let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; exec \"$$@\"", "bash", job_file(id, "pid"), cmd.program.clone()]
+    let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; exec \"$$@\"", "bash", run_file(id, "pid"), cmd.program.clone()]
     for a in cmd.args { args.push(a.clone()) }
     let how = if j.terminal { run_terminal(id, j, cmd, args)? } else { run_command(id, cmd, args)? }
-    forget(job_file(id, "pid"))?
-    write_atomic(job_file(id, "exit"), how)?
-    if j.personal || j.chat.is_empty() || !exists(job_file(id, "background")) || exists(job_file(id, "seen")) { return 0 }
+    set_job(id, sql"ended = $how")?
+    for f in ["pid", "lock", "log"] { forget(run_file(id, f))? }
+    let now = read_job(id)?
+    if now.personal || !now.background || now.seen { return 0 }
     let what = if j.terminal { "Terminal" } else { "Job" }
     post_message(j.chat, "$what \"${j.name}\" ($id) ended: $how. The end of its output:\n\n${clip(job_output(id, 4000)?, 3000)}", "job:$id") catch { Fault { .. } => return 0, _ => ? }
     0
@@ -151,18 +142,12 @@ pub fn job_main(id: str) -> u8 needs { World, pty.PtySys, std.os.Libc } fails { 
 fn run_command(id: str, move cmd: std.sys.Command, args: Vec<str>) -> str needs { World } fails { std.sys.IoError } {
     cmd.program = "bash"
     cmd.args = args.clone()
-    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .File { path: job_file(id, "output.log"), append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .File { path: job_log(id), append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, options)?
     while true {
         let done = child.wait_within(60000000) catch { _ => .Some(std.sys.Exit.Unknown) }
         if done is .Some(_) { break }
-        for name in next_inputs(id) {
-            if name == "z-close" { child.close_stdin() } else {
-                let text = std.sys.Fs.read(job_file(id, "in/$name")) ?? []
-                child.write_all(text) ?? ()
-            }
-            std.sys.Fs.remove(job_file(id, "in/$name")) ?? ()
-        }
+        for i in next_inputs(id) ?? [] { if i.kind == "close" { child.close_stdin() } else { child.write_all(std.bytes.of_str(i.text)) ?? () } }
     }
     match child.close_exit()? {
         .Code(c) => "exit status $c",
@@ -186,21 +171,19 @@ fn run_terminal(id: str, j: Job, cmd: std.sys.Command, args: Vec<str>) -> str ne
     while true {
         buffer.clear()
         let got: Option<u64> = try t.read_within(mut buffer, std.time.millis(40))
-        if buffer.len() > 0 { append_bytes(job_file(id, "output.log"), buffer.view_of()) ?? () }
+        if buffer.len() > 0 { append_bytes(job_log(id), buffer.view_of()) ?? () }
         if got is .Some(n) && n == 0 { break }
         if buffer.len() == 0 {
             status = t.try_wait()
             if status.is_some() { break }
         }
-        for name in next_inputs(id) {
-            let text = std.sys.Fs.read_text(job_file(id, "in/$name")) ?? ""
-            if name == "resize" {
-                let parts = text.split(" ")
-                let rows = std.num.parse_u64(parts[0]) ?? j.rows
+        for i in next_inputs(id) ?? [] {
+            if i.kind == "resize" {
+                let parts = i.text.split(" ")
+                let lines = std.num.parse_u64(parts[0]) ?? j.rows
                 let cols = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? j.cols } else { j.cols }
-                t.resize(pty.WinSize.new(rows.to_u16(), cols.to_u16())) ?? ()
-            } else if name != "z-close" { t.write_all(std.bytes.of_str(text)) ?? () }
-            std.sys.Fs.remove(job_file(id, "in/$name")) ?? ()
+                t.resize(pty.WinSize.new(lines.to_u16(), cols.to_u16())) ?? ()
+            } else if i.kind == "text" { t.write_all(std.bytes.of_str(i.text)) ?? () }
         }
     }
     match t.close() {
@@ -218,13 +201,13 @@ fn append_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoE
 
 // --- Terminals ---
 
-pub fn resize_terminal(id: str, rows: u64, cols: u64) needs { World } fails { Fault, std.sys.IoError } {
+pub fn resize_terminal(id: str, lines: u64, cols: u64) needs { World } fails { Fault, std.sys.IoError } {
     let j = read_job(id)?
     if !j.terminal { fail Fault { message: "$id is not a terminal" } }
-    j.rows = std.num.clamp(rows, 5, 200)
-    j.cols = std.num.clamp(cols, 20, 400)
-    write_atomic(job_file(id, "spec.json"), std.json.encode(j))?
-    std.sys.write_text(job_file(id, "in/resize"), "${j.rows} ${j.cols}")?
+    let l = std.num.clamp(lines, 5, 200)
+    let c = std.num.clamp(cols, 20, 400)
+    set_job(id, sql"lines = $l, cols = $c")?
+    send_input(id, "resize", "$l $c")?
 }
 
 pub struct Screen { text: str, row: u64, col: u64 }
@@ -274,25 +257,25 @@ pub fn keys_to_bytes(keys: str) -> str {
 
 /// The screen once nothing has been printed for a moment.
 pub fn quiet_screen(id: str, quiet_ms: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
-    let j = read_job(id)?
+    let _ = read_job(id)?
     let size: u64 = 0
     let since = now_ms()
     let end = now_ms() + 15000
     while now_ms() < end && now_ms() < since + std.num.clamp(quiet_ms, 50, 10000) {
         std.sys.Clock.sleep(std.time.millis(50))
-        let now = std.sys.Fs.stat(job_file(id, "output.log"))?.len
+        let now = std.sys.Fs.stat(job_log(id))?.len
         if now != size {
             size = now
             since = now_ms()
         }
     }
     let s = screen_of(id, read_job(id)?, 0)?
-    "${s.text.trim_end()}\n[cursor at row ${s.row + 1}, column ${s.col + 1}; ${job_state(id, j)}]"
+    "${s.text.trim_end()}\n[cursor at row ${s.row + 1}, column ${s.col + 1}; ${job_state(read_job(id)?)}]"
 }
 
 // --- Tools ---
 
-fn own_job(chat: str, id: str) -> Job needs { World } fails { Fault } {
+fn own_job(chat: str, id: str) -> Job needs { World } fails { Fault, std.sys.IoError } {
     let j = read_job(id)?
     if j.chat != chat { fail Fault { message: "$id belongs to another task" } }
     j
@@ -305,15 +288,18 @@ pub fn shell_tool(chat: str, workspace: str, project: Project, script: str, time
     let end = now_ms() + timeout_s * 1000
     let pause: i64 = 15
     while true {
-        let state = job_state(id, read_job(id)?)
+        let j = read_job(id)?
+        let state = job_state(j)
         if state != "running" {
             let out = job_output(id, 20000000)?
-            std.sys.Fs.remove_tree(std.path.join(std.path.join(data_dir(), "jobs"), id))?
+            // The log has the result; the job itself is of no more use.
+            let _ = change(sql"DELETE FROM jobs WHERE id = $id")?
+            forget(job_log(id))?
             return (state == "exit status 0", "${keep_result(chat, out, 30000)?}\n[$state]")
         }
-        let moved = exists(job_file(id, "background"))
+        let moved = j.background
         if moved || now_ms() > end {
-            std.sys.write_text(job_file(id, "background"), "")?
+            set_job(id, sql"background = 1")?
             let why = if moved { "The user moved it to the background; it may be stuck or waiting for input" } else { "It is still running after $timeout_s seconds and goes on in the background" }
             return (true, "$why, as job $id. job_output, job_wait, job_input and job_kill take it from here, and its end comes as a message. So far:\n\n${clip(job_output(id, 20000)?, 10000)}")
         }
@@ -323,9 +309,9 @@ pub fn shell_tool(chat: str, workspace: str, project: Project, script: str, time
     (false, "")
 }
 
-pub fn job_list_text(chat: str) -> str needs { World } {
+pub fn job_list_text(chat: str) -> str needs { World } fails { std.sys.IoError } {
     let out = ""
-    for x in list_jobs(chat) { out.push("${x.0}  ${if x.1.terminal { "terminal  " } else { "" }}${job_state(x.0, x.1)}  ${x.1.name}\n") }
+    for j in list_jobs(chat)? { out.push("${j.id}  ${if j.terminal { "terminal  " } else { "" }}${job_state(j)}  ${j.name}\n") }
     if out.is_empty() { "No jobs." } else { out }
 }
 
@@ -334,29 +320,29 @@ pub fn job_read(chat: str, id: str, pattern: str, tail: u64) -> str needs { Worl
     let lines = job_output(id, 4000000)?.split("\n")
     if !pattern.is_empty() { lines.retain({ l => std.text.lower(l).contains(std.text.lower(pattern)) }) }
     let from = if lines.len() > tail { lines.len() - tail } else { 0 }
-    "${clip(std.text.join(lines.slice(from, lines.len()), "\n"), 30000)}\n[${job_state(id, j)}]"
+    "${clip(std.text.join(lines.slice(from, lines.len()), "\n"), 30000)}\n[${job_state(j)}]"
 }
 
 pub fn job_wait(chat: str, id: str, timeout_s: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
-    let j = own_job(chat, id)?
+    let _ = own_job(chat, id)?
     let end = now_ms() + std.num.clamp(timeout_s, 1, 86400) * 1000
     // Whoever waits for the end needn't be told of it again.
-    std.sys.write_text(job_file(id, "seen"), "")?
-    while now_ms() < end && job_state(id, j) == "running" {
-        if read_inbox(chat).find_index({ x => x.1.from.is_empty() }).is_some() { break }
+    set_job(id, sql"seen = 1")?
+    while now_ms() < end && job_state(read_job(id)?) == "running" {
+        if user_wrote(chat)? { break }
         std.sys.Clock.sleep(std.time.millis(200))
     }
-    if job_state(id, j) == "running" { forget(job_file(id, "seen"))? }
-    for x in read_inbox(chat) { if x.1.from == "job:$id" { forget(chat_file(chat, "inbox/${x.0}"))? } }
+    if job_state(read_job(id)?) == "running" { set_job(id, sql"seen = 0")? }
+    for x in read_inbox(chat)? { if x.1.from == "job:$id" { drop_message(x.0)? } }
     job_read(chat, id, "", 200)?
 }
 
 /// Waits for time to pass. A message to the task ends it early.
-pub fn sleep_tool(chat: str, seconds: u64) -> str needs { World } {
+pub fn sleep_tool(chat: str, seconds: u64) -> str needs { World } fails { std.sys.IoError } {
     let start = now_ms()
     let end = start + std.num.min(seconds, 604800) * 1000
     while now_ms() < end {
-        if !read_inbox(chat).is_empty() { return "Woken by a message after ${(now_ms() - start) / 1000} seconds." }
+        if !read_inbox(chat)?.is_empty() { return "Woken by a message after ${(now_ms() - start) / 1000} seconds." }
         std.sys.Clock.sleep(std.time.millis(300))
     }
     "Slept $seconds seconds."
@@ -370,10 +356,13 @@ pub fn terminal_open(chat: str, workspace: str, project: Project, script: str, r
     }, true)?
 }
 
-/// Removes the records of jobs that ended two weeks ago.
-pub fn prune_jobs() needs { World } {
-    for x in list_jobs("") {
-        if now_ms() > x.1.created + 1209600000 && job_state(x.0, x.1) != "running" { std.sys.Fs.remove_tree(std.path.join(std.path.join(data_dir(), "jobs"), x.0)) ?? () }
+/// Removes jobs that ended two weeks ago, with their output.
+pub fn prune_jobs() needs { World } fails { std.sys.IoError } {
+    let old = if now_ms() > 1209600000 { now_ms() - 1209600000 } else { 0 }
+    for j in rows<Job>(sql"SELECT * FROM jobs WHERE created < $old")? {
+        if job_state(j) == "running" { continue }
+        forget(job_log(j.id))?
+        let _ = change(sql"DELETE FROM jobs WHERE id = ${j.id}")?
     }
 }
 
@@ -384,7 +373,7 @@ test "keys" {
 
 test "a screen is what is left after all the escapes" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(in_test_home()?) } {
-        put("/d/jobs/j1/output.log", "one\r\ntwo\u{1b}[1A\rONE\u{1b}[31m!")?
+        put("/d/jobs/j1.log", "one\r\ntwo\u{1b}[1A\rONE\u{1b}[31m!")?
         let s = screen_of("j1", Job { chat: "", name: "", script: "", cwd: "", rows: 5, cols: 20 }, 0)?
         assert s.text.starts_with("ONE!\ntwo") && s.row == 0 && s.col == 4
     }

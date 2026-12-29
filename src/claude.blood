@@ -7,12 +7,11 @@ namespace pleico
 @derive(std.Json)
 pub struct Service { url: str, token: str }
 
-pub fn service_file() -> str needs { std.sys.Env } { std.path.join(data_dir(), "service.json") }
-
-pub fn find_service() -> Service needs { World } fails { Fault } {
+pub fn find_service() -> Service needs { World } fails { Fault, std.sys.IoError } {
     if std.sys.Env.var_non_empty("PLEICO_CLAUDE_URL") is .Some(url) { return Service { url: url.clone(), token: env_or("PLEICO_CLAUDE_TOKEN", "") } }
-    let text = std.sys.Fs.read_text(service_file()) catch { _ => fail Fault { message: "the Node service is not running; start pleico with `pleico up`", fallback: true } }
-    std.json.decode<Service>(text) catch { _ => fail Fault { message: "service.json is damaged; restart `pleico up`" } }
+    let text = get_setting("service")?
+    if text.is_empty() { fail Fault { message: "the Node service is not running; start pleico with `pleico up`", fallback: true } }
+    std.json.decode<Service>(text) catch { _ => fail Fault { message: "the service's address is damaged; restart `pleico up`" } }
 }
 
 fn service_request(at: Service, path: str, body: str) -> http.ClientRequest fails { Fault } {
@@ -20,7 +19,7 @@ fn service_request(at: Service, path: str, body: str) -> http.ClientRequest fail
 }
 
 /// Asks the service something and returns its JSON answer.
-pub fn service_ask(path: str, body: str) -> str needs { World } fails { Fault } {
+pub fn service_ask(path: str, body: str) -> str needs { World } fails { Fault, std.sys.IoError } {
     let s = stream_open(service_request(find_service()?, path, body)?)?
     defer http.HttpStream.close(move s)
     let ok = s.is_ok()
@@ -31,7 +30,7 @@ pub fn service_ask(path: str, body: str) -> str needs { World } fails { Fault } 
 }
 
 /// Runs a tool of an MCP server.
-pub fn mcp_call(t: ToolSpec, input: str) -> (bool, str) needs { World } fails { Fault } {
+pub fn mcp_call(t: ToolSpec, input: str) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
     let answer = service_ask("/mcp/call", "{\"server\":${js(t.server)},\"tool\":${js(t.tool)},\"input\":$input}")?
     let bytes = std.bytes.of_str(answer)
     let c = std.json.Cursor.new(bytes.view_of())
@@ -111,13 +110,13 @@ pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, limit: u64
                     let t = c.str_or("text", "")?
                     text.push(t)
                     all.push(t)
-                    say(ask.live, t)?
+                    say(ask, t)?
                 }
                 "usage" => tokens = c.u64_or("tokens", 0)?,
                 "tool_call" => {
                     let call = Call { id: c.str_or("id", "")?, name: c.str_or("name", "")?, input: std.text.from_utf8_lossy(c.field("input")?.raw()?) }
                     append_event(chat, Event { kind: "assistant", by: key.clone(), text: std.mem.take(mut text), calls: [call.clone()], tokens })?
-                    if !ask.live.is_empty() { std.sys.write_text(ask.live, "")? }
+                    if ask.live { set_task(chat, sql"live = ''")? }
                     let r = handle_call(chat, workspace, ask, call)?
                     if r.moved { return ClaudeEnd { text: all, tokens, moved: true } }
                     if limit > 0 && tokens + r.text.len() / 3 > limit { return ClaudeEnd { text: all, tokens, over_limit: true } }

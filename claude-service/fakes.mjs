@@ -1,12 +1,23 @@
 // Stand-ins for the tests: the Agent SDK's side of the tool server, and a remote MCP server that
 // can want nothing, a bearer token, or OAuth with registration, PKCE and short-lived tokens.
 import http from "node:http";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+
+/** Makes a database the way pleico does, from the migrations in its source. */
+export function createDatabase(dir) {
+  const source = readFileSync(new URL("../src/schema.blood", import.meta.url), "utf8");
+  const db = new DatabaseSync(path.join(dir, "pleico.db"));
+  for (const [, sql] of source.matchAll(/^const [A-Z_0-9]+: str = r#"(.*?)"#/gms)) db.exec(sql);
+  return db;
+}
 
 /** Connects to the tools in Agent SDK options the way the SDK does. */
 export async function sdkClient(options) {

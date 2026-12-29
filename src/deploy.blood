@@ -42,7 +42,7 @@ pub fn deploy(chat: str) -> (bool, str) needs { World } fails { std.sys.IoError,
     if (try std.sys.Fs.read_link(current)) is .Ok(old) { relink(std.path.join(dir, "previous"), old)? }
     relink(current, release)?
     prune_releases(dir)?
-    std.sys.write_text(std.path.join(data_dir(), "restart"), "")?
+    set_setting("restart", "deploy")?
     (true, "Built and tested $release. The server is restarting into it; `pleico up` rolls back if it doesn't come up healthy.")
 }
 

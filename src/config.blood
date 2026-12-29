@@ -1,5 +1,6 @@
-/// Which models there are and who uses them: `config.json`, edited on the settings page.
-/// API keys live apart from it in `keys.json`, which the page can write but never read.
+/// Which models there are and who uses them, edited on the settings page and kept as one document,
+/// because it is only valid as a whole. API keys are apart from it: the page can write them, but never
+/// read them.
 namespace pleico
 
 @derive(std.Json)
@@ -61,19 +62,7 @@ pub struct Config {
     max_tasks: u64 = 0,
 }
 
-/// The settings file from before there were profiles.
-@derive(std.Json)
-struct OldSettings {
-    provider: str = "anthropic",
-    anthropic_model: str = "claude-opus-5-6",
-    openai_model: str = "gpt-6.3-astra",
-    claude_model: str = "claude-opus-5-6",
-    effort: str = "medium",
-    auto_approve: bool = true,
-    context_window: u64 = 1000000,
-}
-
-fn default_config(old: OldSettings) -> Config {
+fn default_config() -> Config {
     let look: Vec<str> = ["read_file", "list_files", "search", "shell", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_title"]
     let research: Vec<str> = ["read_file", "list_files", "search", "*__*", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_title"]
     Config {
@@ -84,11 +73,11 @@ fn default_config(old: OldSettings) -> Config {
         ],
         profiles: [
             Profile {
-                name: "anthropic", provider: "anthropic", model: old.anthropic_model.clone(), effort: old.effort.clone(), context_window: old.context_window,
+                name: "anthropic", provider: "anthropic", model: "claude-opus-5-6",
                 price_input: 4.0, price_cached: 0.2, price_written: 5.0, price_output: 20.0,
             },
-            Profile { name: "openai", provider: "openai", model: old.openai_model.clone(), effort: old.effort.clone(), context_window: old.context_window, price_input: 8.0, price_output: 40.0 },
-            Profile { name: "claude", provider: "claude-subscription", model: old.claude_model.clone(), effort: old.effort.clone(), context_window: old.context_window },
+            Profile { name: "openai", provider: "openai", model: "gpt-6.3-astra", price_input: 8.0, price_output: 40.0 },
+            Profile { name: "claude", provider: "claude-subscription", model: "claude-opus-5-6" },
         ],
         kinds: [
             Kind { name: "explore", description: "Find and read; change nothing", tools: look.clone(), prompt: "You explore. Find and read the code, configuration and history that answer the question, and answer with file:line references. Don't change any file." },
@@ -96,20 +85,19 @@ fn default_config(old: OldSettings) -> Config {
             Kind { name: "code", description: "Make a change with its tests", prompt: "You implement. Make the change completely, with its tests, following the conventions of the code around it." },
             Kind { name: "research", description: "Look things up with the MCP servers", tools: research, prompt: "You research. Look things up with the MCP servers you have, compare sources, and cite where each fact comes from." },
         ],
-        default_profile: old.provider.clone(),
-        auto_approve: old.auto_approve,
+        default_profile: "anthropic",
     }
 }
 
-pub fn read_config() -> Config needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
-    let path = std.path.join(data_dir(), "config.json")
-    if std.sys.Fs.exists(path)? {
-        let text = std.sys.Fs.read_text(path)?
-        return std.json.decode<Config>(text) catch { b => fail Fault { message: "config.json is damaged: ${b.format()}" } }
-    }
-    let before = std.path.join(data_dir(), "settings.json")
-    let text = if std.sys.Fs.exists(before)? { std.sys.Fs.read_text(before)? } else { "{}" }
-    default_config(std.json.decode<OldSettings>(text) catch { b => fail Fault { message: "settings.json is damaged: ${b.format()}" } })
+pub fn read_config() -> Config needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let text = get_setting("config")?
+    if text.is_empty() { return default_config() }
+    std.json.decode<Config>(text) catch { b => fail Fault { message: "the stored configuration is damaged: ${b.format()}" } }
+}
+
+pub fn save_config(c: Config) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    c.validate()?
+    set_setting("config", std.json.encode(c))?
 }
 
 pub fn Config.profile(c: Config, name: str) -> Profile fails { Fault } {
@@ -217,41 +205,38 @@ pub fn default_key_env(kind: str) -> str {
 
 fn key_env(p: Provider) -> str { if p.key_env.is_empty() { default_key_env(p.kind) } else { p.key_env.clone() } }
 
-fn read_keys() -> Map<str, str> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
-    let path = std.path.join(data_dir(), "keys.json")
-    if !std.sys.Fs.exists(path)? { return Map.new() }
-    let text = std.sys.Fs.read_text(path)?
-    std.json.decode<Map<str, str>>(text) catch { _ => fail Fault { message: "keys.json is damaged; enter the keys again" } }
+/// Stores a provider's key; an empty one forgets it.
+pub fn store_key(provider: str, key: str) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    for i in 0..key.len() { if key.byte(i) <= ' ' || key.byte(i) > '~' { fail Fault { message: "a key has no spaces, line breaks or special characters" } } }
+    let _ = if key.is_empty() {
+        change(sql"DELETE FROM api_keys WHERE provider = $provider")?
+    } else {
+        change(sql"INSERT INTO api_keys (provider, key) VALUES ($provider, $key) ON CONFLICT (provider) DO UPDATE SET key = excluded.key")?
+    }
 }
 
-/// Stores a provider's key; an empty one forgets it.
-pub fn store_key(provider: str, key: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
-    for i in 0..key.len() { if key.byte(i) <= ' ' || key.byte(i) > '~' { fail Fault { message: "a key has no spaces, line breaks or special characters" } } }
-    let keys = read_keys()?
-    if key.is_empty() { let _ = keys.remove(provider) } else { keys.insert(provider.clone(), key.clone()) }
-    write_private(std.path.join(data_dir(), "keys.json"), std.json.encode(keys))?
-}
+fn stored_key(provider: str) -> str needs { sql.Db } fails { std.sys.IoError } { text_of(sql"SELECT key AS value FROM api_keys WHERE provider = $provider")? ?? "" }
 
 /// The key for a provider: the stored one, else the environment's. Empty if there is none.
-pub fn find_key(p: Provider) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
-    if read_keys()?.lookup(p.name) is .Some(k) { return k.clone() }
+pub fn find_key(p: Provider) -> str needs { sql.Db, std.sys.Env } fails { std.sys.IoError } {
+    let own = stored_key(p.name)?
+    if !own.is_empty() { return own }
     let name = key_env(p)
     if name.is_empty() { "" } else { env_or(name, "") }
 }
 
 /// For the page: where each provider's key comes from, never the key.
-pub fn key_states(c: Config) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
-    let keys = read_keys()?
+pub fn key_states(c: Config) -> str needs { sql.Db, std.sys.Env } fails { std.sys.IoError } {
     let out: Vec<str> = []
     for p in c.providers {
-        let state = if p.kind == "claude" { "subscription" } else if keys.contains(p.name) { "stored" } else if !key_env(p).is_empty() && !env_or(key_env(p), "").is_empty() { "environment" } else { "missing" }
+        let state = if p.kind == "claude" { "subscription" } else if !stored_key(p.name)?.is_empty() { "stored" } else if !key_env(p).is_empty() && !env_or(key_env(p), "").is_empty() { "environment" } else { "missing" }
         out.push("${js(p.name)}:${js(state)}")
     }
     "{${std.text.join(out, ",")}}"
 }
 
 /// Variables that hold keys; tools must not see them.
-pub fn key_variables() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+pub fn key_variables() -> Vec<str> needs { sql.Db } {
     let out: Vec<str> = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "PLEICO_CLAUDE_TOKEN"]
     let c = read_config() catch { _ => return out }
     for p in c.providers { if !p.key_env.is_empty() { out.push(p.key_env.clone()) } }
@@ -273,16 +258,9 @@ pub fn Profile.cost(p: Profile, u: Usage) -> f64 {
     (u.input.to_f64() * p.price_input + u.cached.to_f64() * cached + u.written.to_f64() * written + u.output.to_f64() * p.price_output) / 1000000.0
 }
 
-priv fn test_config() -> Config {
-    default_config(std.json.decode<OldSettings>("{}") ?? OldSettings {})
-}
+priv fn test_config() -> Config { default_config() }
 
-test "the defaults are valid, and old settings carry over" {
-    test_config().validate()?
-    let c = default_config(std.json.decode<OldSettings>(r#"{"provider":"openai","openai_model":"m","effort":"high","auto_approve":false}"#)?)
-    c.validate()?
-    assert c.default_profile == "openai" && c.profile("openai")?.model == "m" && c.profile("openai")?.effort == "high" && !c.auto_approve
-}
+test "the defaults are valid" { default_config().validate()? }
 
 priv fn bad(c: Config) -> bool { (try c.validate()) is .Err(_) }
 
@@ -334,8 +312,8 @@ test "costs count cached input at its own price" {
 }
 
 test "keys are stored, replaced and forgotten" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("PLEICO_DATA", "/d"), ("OPENAI_API_KEY", "from-env")])?) } {
-        std.sys.Fs.make_dir_all("/d")?
+    provide { std.sys.Clock.Live, std.sys.Stdio.Null, std.sys.Env.Fixed(std.sys.EnvMap.from([("OPENAI_API_KEY", "from-env")])?), Lite, Store(":memory:") } {
+        migrate()?
         let p = Provider { name: "openai", kind: "openai" }
         assert find_key(p)? == "from-env"
         store_key("openai", "mine")?

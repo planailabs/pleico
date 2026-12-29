@@ -1,0 +1,107 @@
+/// The database's structure, as migrations.
+///
+/// Never edit one that was released; add another. A deploy migrates while turns of the release before
+/// it still run, and may be rolled back, so a migration must leave the old code working: add tables
+/// and columns with defaults, and remove things only a release after nothing uses them any more.
+namespace pleico
+
+const INITIAL: str = r#"
+CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+CREATE TABLE api_keys (provider TEXT PRIMARY KEY, key TEXT NOT NULL) STRICT;
+
+CREATE TABLE projects (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, folder TEXT NOT NULL UNIQUE,
+    profile TEXT NOT NULL DEFAULT '', default_action TEXT NOT NULL DEFAULT 'auto',
+    rules TEXT NOT NULL DEFAULT '[]', env TEXT NOT NULL DEFAULT '[]',
+    devshell TEXT NOT NULL DEFAULT 'auto', devshell_attr TEXT NOT NULL DEFAULT '', memory TEXT NOT NULL DEFAULT 'central',
+    budget_tokens INTEGER NOT NULL DEFAULT 0, budget_cost REAL NOT NULL DEFAULT 0, budget_minutes INTEGER NOT NULL DEFAULT 0,
+    daily_cost REAL NOT NULL DEFAULT 0, max_tasks INTEGER NOT NULL DEFAULT 0
+) STRICT;
+
+-- project isn't a foreign key: a task keeps the name of a project that was removed.
+CREATE TABLE tasks (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace TEXT NOT NULL, created INTEGER NOT NULL,
+    profile TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '', project TEXT NOT NULL DEFAULT '',
+    origin TEXT NOT NULL DEFAULT '', parent TEXT REFERENCES tasks (id) ON DELETE SET NULL,
+    budget_tokens INTEGER NOT NULL DEFAULT 0, budget_cost REAL NOT NULL DEFAULT 0, budget_minutes INTEGER NOT NULL DEFAULT 0,
+    state TEXT NOT NULL DEFAULT '', queued TEXT NOT NULL DEFAULT '', start_now INTEGER NOT NULL DEFAULT 0,
+    outcome TEXT NOT NULL DEFAULT '', report TEXT NOT NULL DEFAULT '', started INTEGER NOT NULL DEFAULT 0,
+    -- 1: look whether it has to start; 2: start it even without a message
+    wake INTEGER NOT NULL DEFAULT 0,
+    -- a turn is at work; what it waits for, if for the user; its process group; what it is writing
+    active INTEGER NOT NULL DEFAULT 0, waiting TEXT NOT NULL DEFAULT '', pid INTEGER NOT NULL DEFAULT 0, live TEXT NOT NULL DEFAULT ''
+) STRICT;
+CREATE INDEX tasks_parent ON tasks (parent);
+CREATE INDEX tasks_project ON tasks (project, created);
+CREATE INDEX tasks_busy ON tasks (wake, active) WHERE wake > 0 OR active > 0;
+
+CREATE TABLE events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+    kind TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', raw TEXT NOT NULL DEFAULT '', author TEXT NOT NULL DEFAULT '',
+    calls TEXT NOT NULL DEFAULT '[]', ref TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', input TEXT NOT NULL DEFAULT '',
+    error INTEGER NOT NULL DEFAULT 0, tokens INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0, at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX events_task ON events (task, id);
+CREATE INDEX events_cost ON events (at) WHERE cost > 0;
+
+CREATE TABLE messages (
+    id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+    text TEXT NOT NULL, sender TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX messages_task ON messages (task, id);
+
+-- What the user decided or answered, by the id of the question.
+CREATE TABLE decisions (id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, answer TEXT NOT NULL) STRICT;
+CREATE TABLE notes (task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, name TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (task, name)) STRICT;
+CREATE TABLE results (id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, text TEXT NOT NULL) STRICT;
+
+CREATE TABLE jobs (
+    id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, name TEXT NOT NULL, script TEXT NOT NULL,
+    cwd TEXT NOT NULL, project TEXT NOT NULL DEFAULT '', devshell INTEGER NOT NULL DEFAULT 1, terminal INTEGER NOT NULL DEFAULT 0,
+    lines INTEGER NOT NULL DEFAULT 30, cols INTEGER NOT NULL DEFAULT 110, created INTEGER NOT NULL, personal INTEGER NOT NULL DEFAULT 0,
+    -- nobody waits for it, so its end becomes a message; unless somebody has seen the end
+    background INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0, pid INTEGER NOT NULL DEFAULT 0, ended TEXT NOT NULL DEFAULT ''
+) STRICT;
+CREATE INDEX jobs_task ON jobs (task, id);
+-- kind: text, close, or resize with "LINES COLS"
+CREATE TABLE job_inputs (id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL REFERENCES jobs (id) ON DELETE CASCADE, kind TEXT NOT NULL, text TEXT NOT NULL) STRICT;
+CREATE INDEX job_inputs_job ON job_inputs (job, id);
+
+-- The Node service writes these two.
+CREATE TABLE mcp_servers (
+    name TEXT PRIMARY KEY, url TEXT NOT NULL, auth TEXT NOT NULL, token TEXT NOT NULL DEFAULT '',
+    client_id TEXT NOT NULL DEFAULT '', client_secret TEXT NOT NULL DEFAULT '', registration TEXT NOT NULL DEFAULT '',
+    redirect TEXT NOT NULL DEFAULT '', tokens TEXT NOT NULL DEFAULT '', problem TEXT NOT NULL DEFAULT ''
+) STRICT;
+CREATE TABLE mcp_tools (
+    name TEXT PRIMARY KEY, server TEXT NOT NULL REFERENCES mcp_servers (name) ON DELETE CASCADE,
+    tool TEXT NOT NULL, description TEXT NOT NULL, schema TEXT NOT NULL
+) STRICT;
+"#
+
+pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
+    let all: Vec<sql.Migration> = [
+        sql.Migration { version: 1, name: "initial", up: INITIAL },
+    ]
+    let _ = sql.migrate(all.view_of()) catch {
+        sql.Error.MigrationMismatch { version } => fail std.sys.IoError { kind: .Invalid, path: "pleico.db: migration $version is not the one that was applied" },
+        e => fail std.sys.IoError { kind: .Invalid, path: "pleico.db: the migration failed: $e" },
+    }
+}
+
+test "the schema applies, twice without harm, and guards what belongs together" {
+    provide { std.sys.Host, Lite, Store(":memory:") } {
+        migrate()?
+        migrate()?
+        let _ = change(sql"INSERT INTO tasks (id, title, workspace, created) VALUES ('a', 'A', '/', 1)")?
+        let _ = change(sql"INSERT INTO events (task, kind, text, at) VALUES ('a', 'user', ${"ü\u{0}x"}, 1)")?
+        let orphan: Option<i64> = try change(sql"INSERT INTO events (task, kind, at) VALUES ('nobody', 'user', 1)")
+        assert orphan.is_none()
+        assert text_of(sql"SELECT text AS value FROM events")? == .Some("ü\u{0}x")
+        let _ = change(sql"DELETE FROM tasks")?
+        assert number_of(sql"SELECT count(*) AS value FROM events")? == 0
+        set_setting("a", "1")?
+        set_setting("a", "2")?
+        assert get_setting("a")? == "2" && get_setting("b")? == ""
+    }
+}

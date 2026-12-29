@@ -1,5 +1,4 @@
-/// Projects: a folder with settings for the work in it. Kept in `projects.json`; only the server
-/// writes it.
+/// Projects: a folder with settings for the work in it.
 namespace pleico
 
 @derive(std.Json)
@@ -30,18 +29,32 @@ pub struct Project {
     max_tasks: u64 = 0,
 }
 
-fn projects_file() -> str needs { std.sys.Env } { std.path.join(data_dir(), "projects.json") }
+@derive(sql.Row)
+struct ProjectRow {
+    id: str, name: str, folder: str, profile: str, default_action: str, rules: str, env: str, devshell: str, devshell_attr: str, memory: str,
+    budget_tokens: u64, budget_cost: f64, budget_minutes: u64, daily_cost: f64, max_tasks: u64,
+}
 
-pub fn read_projects() -> Vec<Project> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
-    if !std.sys.Fs.exists(projects_file())? { return [] }
-    let text = std.sys.Fs.read_text(projects_file())?
-    std.json.decode<Vec<Project>>(text) catch { b => fail Fault { message: "projects.json is damaged: ${b.format()}" } }
+fn to_project(r: ProjectRow) -> Project fails { Fault } {
+    Project {
+        id: r.id.clone(), name: r.name.clone(), folder: r.folder.clone(), profile: r.profile.clone(), default_action: r.default_action.clone(),
+        rules: std.json.decode<Vec<Rule>>(r.rules) catch { _ => fail Fault { message: "the rules of project ${r.id} are damaged" } },
+        env: std.json.decode<Vec<Variable>>(r.env) catch { _ => fail Fault { message: "the environment of project ${r.id} is damaged" } },
+        devshell: r.devshell.clone(), devshell_attr: r.devshell_attr.clone(), memory: r.memory.clone(),
+        budget: Budget { tokens: r.budget_tokens, cost: r.budget_cost, minutes: r.budget_minutes }, daily_cost: r.daily_cost, max_tasks: r.max_tasks,
+    }
+}
+
+pub fn read_projects() -> Vec<Project> needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let out: Vec<Project> = []
+    for r in rows<ProjectRow>(sql"SELECT * FROM projects ORDER BY name, id")? { out.push(to_project(r)?) }
+    out
 }
 
 /// The project with an id; the empty id is no project.
-pub fn read_project(id: str) -> Project needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
+pub fn read_project(id: str) -> Project needs { sql.Db } fails { std.sys.IoError, Fault } {
     if id.is_empty() { return Project { id: "" } }
-    read_projects()?.find({ p => p.id == id }) ?? fail Fault { message: "there is no project called $id" }
+    to_project(row<ProjectRow>(sql"SELECT * FROM projects WHERE id = $id")? ?? fail Fault { message: "there is no project called $id" })?
 }
 
 pub fn Project.validate(p: Project, c: Config) fails { Fault } {
@@ -60,29 +73,19 @@ pub fn Project.validate(p: Project, c: Config) fails { Fault } {
 }
 
 /// Adds or replaces a project. `folder` is resolved, and may belong to one project only.
-pub fn save_project(move p: Project) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
+pub fn save_project(move p: Project) needs { std.sys.Fs, sql.Db } fails { std.sys.IoError, Fault } {
     p.validate(read_config()?)?
     let typed = p.folder.clone()
     p.folder = std.sys.Fs.resolve(typed) catch { _ => fail Fault { message: "there is no folder $typed" } }
     let found = std.sys.Fs.stat(p.folder) catch { _ => fail Fault { message: "there is no folder $typed" } }
     if !(found.kind is .Dir) { fail Fault { message: "$typed is not a folder" } }
     if p.name.trim().is_empty() { p.name = p.id.clone() }
-    let all = read_projects()?
-    for other in all { if other.id != p.id && other.folder == p.folder { fail Fault { message: "${p.folder} already belongs to ${other.name}" } } }
-    let at = all.find_index({ o => o.id == p.id })
-    match at {
-        .Some(i) => all[i] = p,
-        .None => all.push(move p),
-    }
-    write_atomic(projects_file(), std.json.encode(all))?
+    if text_of(sql"SELECT name AS value FROM projects WHERE folder = ${p.folder} AND id <> ${p.id}")? is .Some(other) { fail Fault { message: "${p.folder} already belongs to $other" } }
+    let _ = change(sql"INSERT INTO projects (id, name, folder, profile, default_action, rules, env, devshell, devshell_attr, memory, budget_tokens, budget_cost, budget_minutes, daily_cost, max_tasks) VALUES (${p.id}, ${p.name}, ${p.folder}, ${p.profile}, ${p.default_action}, ${std.json.encode(p.rules)}, ${std.json.encode(p.env)}, ${p.devshell}, ${p.devshell_attr}, ${p.memory}, ${p.budget.tokens}, ${p.budget.cost}, ${p.budget.minutes}, ${p.daily_cost}, ${p.max_tasks}) ON CONFLICT (id) DO UPDATE SET name = excluded.name, folder = excluded.folder, profile = excluded.profile, default_action = excluded.default_action, rules = excluded.rules, env = excluded.env, devshell = excluded.devshell, devshell_attr = excluded.devshell_attr, memory = excluded.memory, budget_tokens = excluded.budget_tokens, budget_cost = excluded.budget_cost, budget_minutes = excluded.budget_minutes, daily_cost = excluded.daily_cost, max_tasks = excluded.max_tasks")?
 }
 
 /// Forgets a project. Its folder, chats and memory stay.
-pub fn remove_project(id: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
-    let all = read_projects()?
-    all.retain({ p => p.id != id })
-    write_atomic(projects_file(), std.json.encode(all))?
-}
+pub fn remove_project(id: str) needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"DELETE FROM projects WHERE id = $id")? }
 
 /// A task's own temporary folder, made when it is missing.
 pub fn scratch_dir(chat: str) -> str needs { std.sys.Fs, std.sys.Env } {
@@ -96,7 +99,7 @@ pub fn scratch_dir(chat: str) -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// A bash command in a project's surroundings: its variables, and its dev shell if it has one.
-pub fn project_shell(p: Project, scratch: str, dir: str, script: str, devshell: bool) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
+pub fn project_shell(p: Project, scratch: str, dir: str, script: str, devshell: bool) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, sql.Db } {
     let has_flake = std.sys.Fs.exists(std.path.join(p.folder, "flake.nix")) ?? false
     let inside = devshell && !p.id.is_empty() && (p.devshell == "on" || (p.devshell == "auto" && has_flake))
     let flake = if p.devshell_attr.is_empty() { p.folder.clone() } else { "${p.folder}#${p.devshell_attr}" }

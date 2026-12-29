@@ -1,12 +1,12 @@
 // Remote MCP servers (Streamable HTTP) with no auth, a bearer token, or OAuth. The official SDK
 // does the protocol and all of OAuth: discovery, client registration, PKCE and token refresh.
 //
-// mcp.json        servers and their credentials; only this service reads it
-// mcp-tools.json  the tools as of the last connect or refresh; pleico builds its requests from it,
-//                 so a server that is down for a moment doesn't change the prompt
+// Servers with their credentials are in `mcp_servers`; only this service reads those. `mcp_tools` has
+// the tools as of the last connect or refresh. pleico builds its requests from it, so a server that
+// is down for a moment doesn't change the prompt.
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { auth, UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
@@ -54,34 +54,35 @@ export function resultText(result) {
 }
 
 export function createMcp(dir) {
-  const file = path.join(dir, "mcp.json");
-  const toolsFile = path.join(dir, "mcp-tools.json");
   const clients = new Map(); // name -> Promise<Client>
   const signIns = new Map(); // state -> {name, provider, expires}
   const busy = new Set();
   const signInUrls = new Map(); // name -> the page the user has to open
 
+  // pleico makes the database and its tables; it may be a moment later than this service.
+  let opened;
+  const db = () => (opened ??= new DatabaseSync(path.join(dir, "pleico.db"), { timeout: 15000 }));
+  const COLUMNS = { url: "url", auth: "auth", token: "token", clientId: "client_id", clientSecret: "client_secret", registration: "registration", redirect: "redirect", tokens: "tokens", problem: "problem" };
+  const JSON_FIELDS = ["registration", "tokens"];
+  /** Fields that are empty in the database are undefined here. */
+  const fromRow = (row) => Object.fromEntries(Object.entries(COLUMNS).map(([field, column]) => [field, row[column] === "" ? undefined : JSON_FIELDS.includes(field) ? JSON.parse(row[column]) : row[column]]));
   // Read every time: during a deploy, two of these services run side by side.
-  const read = (f, empty) => {
-    let text;
-    try { text = readFileSync(f, "utf8"); } catch (e) { if (e.code === "ENOENT") return empty; throw e; }
-    return JSON.parse(text);
-  };
-  const write = (f, data) => {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = `${f}.${randomUUID()}`;
-    writeFileSync(tmp, JSON.stringify(data, null, 1), { mode: 0o600 });
-    renameSync(tmp, f);
-  };
-  const servers = () => read(file, {});
-  const server = (name) => servers()[name] ?? (() => { throw new McpError(`There is no MCP server called ${name}.`); })();
+  const find = (name) => { const row = db().prepare("SELECT * FROM mcp_servers WHERE name = ?").get(name ?? ""); return row && fromRow(row); };
+  const server = (name) => find(name) ?? (() => { throw new McpError(`There is no MCP server called ${name}.`); })();
   const update = (name, change) => {
-    const all = servers();
-    if (!all[name]) return;
-    all[name] = { ...all[name], ...change };
-    write(file, all);
+    for (const [field, value] of Object.entries(change)) {
+      db().prepare(`UPDATE mcp_servers SET ${COLUMNS[field]} = ? WHERE name = ?`).run(value === undefined ? "" : JSON_FIELDS.includes(field) ? JSON.stringify(value) : value, name);
+    }
   };
-  const saveTools = (name, tools) => write(toolsFile, [...read(toolsFile, []).filter((t) => t.server !== name), ...tools].sort((a, b) => (a.name < b.name ? -1 : 1)));
+  const saveTools = (name, tools) => {
+    db().exec("BEGIN IMMEDIATE");
+    try {
+      db().prepare("DELETE FROM mcp_tools WHERE server = ?").run(name);
+      const add = db().prepare("INSERT INTO mcp_tools (name, server, tool, description, schema) VALUES (?, ?, ?, ?, ?)");
+      for (const t of tools) add.run(t.name, name, t.tool, t.description, t.schema);
+      db().exec("COMMIT");
+    } catch (e) { db().exec("ROLLBACK"); throw e; }
+  };
 
   /** The SDK's view of one server's OAuth state. `redirect` is set only while the user signs in. */
   function provider(name, redirect) {
@@ -162,7 +163,7 @@ export function createMcp(dir) {
   }
 
   async function refresh(name) {
-    const s = server(name);
+    server(name);
     try {
       const found = await withClient(name, async (c) => {
         const all = [];
@@ -175,7 +176,7 @@ export function createMcp(dir) {
         return all;
       });
       const names = toolNames(name, found.map((t) => t.name));
-      saveTools(name, found.map((t, i) => ({ name: names[i], description: (t.description ?? t.title ?? t.name).slice(0, 4000), schema: JSON.stringify(t.inputSchema), server: name, tool: t.name, url: s.url })));
+      saveTools(name, found.map((t, i) => ({ name: names[i], description: (t.description ?? t.title ?? t.name).slice(0, 4000), schema: JSON.stringify(t.inputSchema), tool: t.name })));
       update(name, { problem: undefined });
     } catch (e) {
       update(name, { problem: e.message });
@@ -197,8 +198,8 @@ export function createMcp(dir) {
 
   const api = {
     list: () => {
-      const tools = read(toolsFile, []);
-      return Object.entries(servers()).map(([name, s]) => ({
+      const tools = db().prepare("SELECT server, tool FROM mcp_tools ORDER BY name").all();
+      return db().prepare("SELECT * FROM mcp_servers ORDER BY name").all().map((row) => [row.name, fromRow(row)]).map(([name, s]) => ({
         name, url: s.url, auth: s.auth, signedIn: s.auth !== "oauth" || !!s.tokens, problem: s.problem ?? "", busy: busy.has(name), signInUrl: signInUrls.get(name) ?? "",
         tools: tools.filter((t) => t.server === name).map((t) => t.tool),
       }));
@@ -209,12 +210,10 @@ export function createMcp(dir) {
       if (!/^[a-z0-9][a-z0-9-]{0,19}$/.test(name ?? "")) throw new McpError("The name may have up to 20 lowercase letters, digits and dashes.");
       if (!["none", "bearer", "oauth"].includes(kind)) throw new McpError("Unknown kind of authentication.");
       if (kind === "bearer" && !/^[\x21-\x7e]+$/.test(token ?? "")) throw new McpError("Enter the token, without spaces.");
-      const all = servers();
-      if (all[name]) throw new McpError(`There already is a server called ${name}.`);
-      all[name] = { url: checkUrl(url), auth: kind };
-      if (kind === "bearer") all[name].token = token;
-      if (kind === "oauth" && clientId) Object.assign(all[name], { clientId, clientSecret: clientSecret || undefined });
-      write(file, all);
+      if (find(name)) throw new McpError(`There already is a server called ${name}.`);
+      const own = kind === "oauth" && clientId;
+      db().prepare("INSERT INTO mcp_servers (name, url, auth, token, client_id, client_secret) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(name, checkUrl(url), kind, kind === "bearer" ? token : "", own ? clientId : "", own ? clientSecret ?? "" : "");
     },
 
     /** The slow steps, for the page: they return at once. */
@@ -237,11 +236,9 @@ export function createMcp(dir) {
     },
 
     remove: (name) => {
-      const all = servers();
-      delete all[name];
+      // Its tools go with it.
+      db().prepare("DELETE FROM mcp_servers WHERE name = ?").run(name ?? "");
       signInUrls.delete(name);
-      write(file, all);
-      saveTools(name, []);
       drop(name);
     },
 

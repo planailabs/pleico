@@ -81,11 +81,9 @@ export async function startService(query) {
 
 /** Ends the turns and jobs of a state folder; they outlive their server by design. */
 function endAll(state) {
-  for (const kind of ["chats", "jobs"]) {
-    let names = [];
-    try { names = readdirSync(path.join(state, kind)); } catch {}
-    for (const n of names) try { process.kill(-Number(readFileSync(path.join(state, kind, n, "pid"), "utf8")), "SIGKILL"); } catch {}
-  }
+  let names = [];
+  try { names = readdirSync(path.join(state, "run")); } catch {}
+  for (const n of names) if (n.endsWith(".pid")) try { process.kill(-Number(readFileSync(path.join(state, "run", n), "utf8")), "SIGKILL"); } catch {}
 }
 
 /** Starts `pleico serve` with its own state and workspace. `change` edits its configuration first. */

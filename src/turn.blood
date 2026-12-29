@@ -61,13 +61,13 @@ pub fn failures_in_a_row(events: Vec<Event>) -> u64 {
 
 /// Gives a chat another profile for good.
 pub fn move_profile(chat: str, to: str, why: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
-    change_meta(chat, { mut m => m.profile = to.clone() })?
+    set_task(chat, sql"profile = $to")?
     append_event(chat, Event { kind: "profile", name: to.clone(), text: why.clone() })?
 }
 
 /// Answers the calls that a crashed or stopped turn left open. This has to happen before the next
 /// user message is logged: providers want the results right after the calls.
-pub fn close_calls(chat: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed, Fault } {
+pub fn close_calls(chat: str) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError, Fault } {
     for c in dangling_calls(read_events(chat)?) {
         append_event(chat, Event { kind: "tool_result", id: c.id.clone(), name: c.name.clone(), text: "Interrupted before it finished. It may have run in part.", error: true })?
     }
@@ -133,10 +133,9 @@ fn compact(chat: str, workspace: str, config: Config, project: Project, kind: Ki
     }
 }
 
-fn work(chat: str, compact_only: bool) needs { World } fails { std.sys.IoError, std.Malformed, std.json.Bad, Fault } {
-    let workspace = read_meta(chat)?.workspace
+fn work(chat: str, compact_only: bool) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let workspace = meta_of(chat)?.workspace
     close_calls(chat)?
-    let live = chat_file(chat, "live.txt")
     // A profile that took over from a failing one, for the rest of this turn.
     let stand_in = ""
     let tried: Vec<str> = []
@@ -147,7 +146,7 @@ fn work(chat: str, compact_only: bool) needs { World } fails { std.sys.IoError, 
         }
         // Read each time, so that a change on the page applies to the next step.
         let config = read_config()?
-        let meta = read_meta(chat)?
+        let meta = meta_of(chat)?
         let kind = config.kind(meta.kind)
         let project = read_project(meta.project)?
         let profile = if stand_in.is_empty() { config.profile_for(meta, project)? } else { config.profile(stand_in)? }
@@ -157,7 +156,7 @@ fn work(chat: str, compact_only: bool) needs { World } fails { std.sys.IoError, 
                 false
             } else {
                 if needs_compaction(read_events(chat)?, profile.context_window) { compact(chat, workspace, config, project, kind, profile)? }
-                let ask = Ask { config: config.clone(), profile: profile.clone(), project: project.clone(), chat: chat.clone(), system: system_prompt(source_dir(), kind), tools: tools_for(kind, profile)?, live: live.clone() }
+                let ask = Ask { config: config.clone(), profile: profile.clone(), project: project.clone(), chat: chat.clone(), system: system_prompt(source_dir(), kind), tools: tools_for(kind, profile)?, live: true }
                 one_step(chat, workspace, ask, mut stand_in)?
             }
         } catch {
@@ -173,7 +172,7 @@ fn work(chat: str, compact_only: bool) needs { World } fails { std.sys.IoError, 
             std.Malformed { at } => fail std.Malformed { at },
         }
         // Somebody may have written while the last reply was being made.
-        if !go_on && (compact_only || read_inbox(chat).is_empty()) { return }
+        if !go_on && (compact_only || read_inbox(chat)?.is_empty()) { return }
     }
 }
 
@@ -193,7 +192,7 @@ fn one_step(chat: str, workspace: str, ask: Ask, mut stand_in: str) -> bool need
     }
     let r = step(ctx, ask)?
     append_event(chat, Event { kind: "assistant", by: ask.key(), text: r.text.clone(), raw: r.raw.clone(), calls: r.calls.clone(), tokens: r.usage.total(), cost: ask.profile.cost(r.usage) })?
-    std.sys.write_text(ask.live, "")?
+    set_task(chat, sql"live = ''")?
     if !r.cut_short.is_empty() { append_event(chat, Event { kind: "notice", text: r.cut_short.clone() })? }
     let moved = false
     for c in r.calls {
@@ -220,7 +219,7 @@ fn finish(chat: str, problem: str) needs { World } fails { std.sys.IoError, std.
 /// `pleico turn CHAT [--compact]`
 pub fn turn_main(chat: str, compact_only: bool) -> u8 needs { World } {
     try {
-        let lock = std.sys.Fs.open(chat_file(chat, "lock"), .ReadWriteCreate)?
+        let lock = std.sys.Fs.open(run_file(chat, "lock"), .ReadWriteCreate)?
         defer std.sys.Fs.close_quiet(move lock)
         // The server takes this lock for an instant whenever it checks for a running turn, so one
         // refusal means nothing.
@@ -235,7 +234,7 @@ pub fn turn_main(chat: str, compact_only: bool) -> u8 needs { World } {
             return 3
         }
         // Left by a turn that crashed; its number may belong to another process by now.
-        forget(chat_file(chat, "child"))?
+        forget(run_file(chat, "child"))?
         let problem = try {
             begin_turn(chat)?
             work(chat, compact_only)?
@@ -244,9 +243,7 @@ pub fn turn_main(chat: str, compact_only: bool) -> u8 needs { World } {
             Fault { message, .. } => message,
             std.sys.IoError { kind, path } => "${kind.message()}: $path",
             std.Malformed { .. } => "a file of this chat is not valid UTF-8",
-            std.json.Bad { .. } => "meta.json is damaged",
         }
-        std.sys.write_text(chat_file(chat, "live.txt"), "")?
         if !problem.is_empty() { append_event(chat, Event { kind: "error", text: problem.clone(), error: true })? }
         finish(chat, problem)?
         if problem.is_empty() { 0 } else { 1 }

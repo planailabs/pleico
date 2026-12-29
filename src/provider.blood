@@ -27,8 +27,8 @@ pub struct Ask {
     tools: Vec<ToolSpec> = [],
     /// Keep the tools in the request (for the cache) but forbid calling them.
     no_calls: bool = false,
-    /// Where to stream text to; empty for nowhere.
-    live: str = "",
+    /// Show the text on the page while it arrives.
+    live: bool = false,
 }
 
 /// Names the writer of a history: provider, model, and a digest of the system prompt and tools.
@@ -62,8 +62,8 @@ fn is_json_object(text: str) -> bool {
     doc.root().is_object()
 }
 
-fn say(live: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !live.is_empty() && !text.is_empty() { append_text(live, text)? }
+fn say(ask: Ask, text: str) needs { sql.Db } fails { std.sys.IoError } {
+    if ask.live && !text.is_empty() { set_task(ask.chat, sql"live = live || $text")? }
 }
 
 /// Sets a header without ever repeating its value in an error.
@@ -257,7 +257,7 @@ fn anthropic_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs
     expect_ok(mut s)?
     let p = http.SseParser.new()
     let a = AnthropicStream {}
-    while next_event(mut s, mut p)? is .Some(ev) { say(ask.live, a.feed(ev.data)?)? }
+    while next_event(mut s, mut p)? is .Some(ev) { say(ask, a.feed(ev.data)?)? }
     a.finish()?
 }
 
@@ -362,7 +362,7 @@ fn openai_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs { 
     let o = OpenAIStream {}
     while next_event(mut s, mut p)? is .Some(ev) {
         if ev.data == "[DONE]" { break }
-        say(ask.live, o.feed(ev.data)?)?
+        say(ask, o.feed(ev.data)?)?
     }
     o.finish()?
 }
@@ -501,7 +501,7 @@ fn chat_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs { Wo
     let c = ChatStream {}
     while next_event(mut s, mut p)? is .Some(ev) {
         if ev.data == "[DONE]" { break }
-        say(ask.live, c.feed(ev.data)?)?
+        say(ask, c.feed(ev.data)?)?
     }
     c.finish_reply()?
 }
@@ -515,7 +515,7 @@ pub fn step(raw: Context, ask: Ask) -> Reply needs { World } fails { Fault, std.
     let key = find_key(at) catch { _ => fail Fault { message: "the stored API keys can't be read" } }
     if key.is_empty() && at.kind != "chat" { fail Fault { message: "there is no API key for ${at.name}: enter one in the settings", fallback: true } }
     loop (attempt: u64 = 0) {
-        if !ask.live.is_empty() { std.sys.write_text(ask.live, "")? }
+        if ask.live { set_task(ask.chat, sql"live = ''")? }
         let result = try {
             match at.kind {
                 "openai" => openai_step(ctx, ask, at, key)?,

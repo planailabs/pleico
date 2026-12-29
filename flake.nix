@@ -10,7 +10,8 @@
     in {
       packages = each (pkgs: rec {
         blood = pkgs.callPackage ./nix/blood.nix { };
-        pleico = pkgs.callPackage ./nix/pleico.nix { inherit blood; };
+        sqliteStatic = pkgs.callPackage ./nix/sqlite-static.nix { };
+        pleico = pkgs.callPackage ./nix/pleico.nix { inherit blood sqliteStatic; };
         default = pleico;
       });
       checks = each (pkgs:
@@ -20,6 +21,8 @@
         });
       devShells = each (pkgs: {
         default = pkgs.mkShell {
+          # Blood finds SQLite here.
+          LIBRARY_PATH = "${self.packages.${pkgs.stdenv.hostPlatform.system}.sqliteStatic}/lib";
           packages = [
             self.packages.${pkgs.stdenv.hostPlatform.system}.blood
             pkgs.llvmPackages_19.clang
@@ -27,6 +30,7 @@
             pkgs.nodejs_22
             pkgs.git
             pkgs.ripgrep
+            pkgs.sqlite
           ];
         };
       });

@@ -51,7 +51,7 @@ Add remote MCP servers (Streamable HTTP) under **MCP servers**: with an OAuth si
 | Variable | Meaning |
 |---|---|
 | `PLEICO_PORT` | Port, default 7717 |
-| `PLEICO_DATA` | State folder, default `~/.local/state/pleico` |
+| `PLEICO_DATA` | State folder, default `~/.local/state/pleico`. Everything but memory files and job output is in `pleico.db`, a SQLite database |
 | `PLEICO_SOURCE` | The checkout to deploy from; set by itself when started inside one |
 | `PLEICO_CLAUDE_BIN` | Path of `claude` if it isn't on `PATH` |
 | `PLEICO_LISTEN_ALL=1`, `PLEICO_HOST` | Listen on all interfaces, and the host name to accept. **There is no login**: only do this behind something that has one |

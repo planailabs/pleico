@@ -3,8 +3,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { symlinkSync, mkdirSync, readFileSync, existsSync, writeFileSync } from "node:fs";
+import { symlinkSync, mkdirSync, readFileSync, existsSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fakeMcp, sdkClient } from "../claude-service/fakes.mjs";
 import { cleanups, sleep, REVIEWER, fakeProvider, anthropic, verdict, isReview, start, startService } from "./helpers.mjs";
 
@@ -137,9 +138,11 @@ test("Anthropic and the page", { concurrency: true }, async (t) => {
       await s.say("go");
       for (let i = 0; i < 100 && !existsSync(path.join(s.workspace, "started")); i++) await sleep(50);
       s.child.kill("SIGTERM");
-      const log = path.join(s.root, "state/chats", s.id, "events.jsonl");
-      for (let i = 0; i < 100 && !readFileSync(log, "utf8").includes("survived"); i++) await sleep(50);
-      assert.match(readFileSync(log, "utf8"), /survived/);
+      const db = new DatabaseSync(path.join(s.root, "state/pleico.db"));
+      const report = () => db.prepare("SELECT report FROM tasks WHERE id = ?").get(s.id).report;
+      for (let i = 0; i < 100 && report() !== "survived"; i++) await sleep(50);
+      assert.equal(report(), "survived");
+      assert.equal(statSync(path.join(s.root, "state")).mode & 0o777, 0o700);
     }),
 
     t.test("a link out of the workspace is no free pass", async () => {
@@ -589,8 +592,7 @@ test("tasks", { concurrency: true }, async (t) => {
       const s = await start({ ANTHROPIC_BASE_URL: p.url });
       await s.say("go");
       await s.until("the shell", (r) => r.events.at(-1).kind === "approval");
-      const dir = path.join(s.root, "state/chats", s.id);
-      process.kill(-Number(readFileSync(path.join(dir, "pid"), "utf8")), "SIGKILL");
+      process.kill(-Number(readFileSync(path.join(s.root, "state/run", `${s.id}.pid`), "utf8")), "SIGKILL");
       const events = await s.until("the error", (r) => r.events.at(-1).kind === "error");
       assert.equal(events.at(-1).text, "The turn ended unexpectedly.");
       assert.equal(await state(s, s.id), "failed");

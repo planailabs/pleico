@@ -1,4 +1,4 @@
-{ lib, stdenv, stdenvNoCC, blood, buildNpmPackage, importNpmLock, nodejs_22, cacert, git, bash, coreutils, gnugrep, ripgrep }:
+{ lib, stdenv, stdenvNoCC, blood, sqliteStatic, buildNpmPackage, importNpmLock, nodejs_22, cacert, git, bash, coreutils, gnugrep, ripgrep }:
 let
   fs = lib.fileset;
   root = ../.;
@@ -18,7 +18,7 @@ let
     dontInstall = true;
     dontFixup = true;
     outputHashMode = "recursive";
-    outputHash = "sha256-dQuQ062w0vvW0IF1Wy+I9PzebLyJVqRLogMC7YXvUtk=";
+    outputHash = "sha256-sk//Js4MH2xj9ixp4NIQ2KG52QzRhP86EbPRcrYCWPQ=";
   };
 
   # Without the SDK's own copies of Claude Code (300 MB per platform); see findClaude in server.mjs.
@@ -32,7 +32,9 @@ let
   claudeService = buildNpmPackage {
     pname = "pleico-claude-service";
     version = "0.1.0";
-    src = fs.toSource { root = ../claude-service; fileset = fs.fileFilter (f: f.hasExt "mjs" || f.hasExt "json") ../claude-service; };
+    # The schema is for the tests.
+    src = fs.toSource { inherit root; fileset = fs.union ../src/schema.blood (fs.fileFilter (f: f.hasExt "mjs" || f.hasExt "json") ../claude-service); };
+    sourceRoot = "source/claude-service";
     nodejs = nodejs_22;
     npmDeps = importNpmLock { package = lib.importJSON ../claude-service/package.json; packageLock = lock; };
     npmConfigHook = importNpmLock.npmConfigHook;
@@ -50,9 +52,10 @@ in
 stdenv.mkDerivation {
   pname = "pleico";
   version = "0.1.0";
-  src = fs.toSource { inherit root; fileset = fs.unions [ ../package.blood ../package.lock ../workspace.blood ../vendor ../src ../web ../test ]; };
+  src = fs.toSource { inherit root; fileset = fs.unions [ ../package.blood ../package.lock ../workspace.blood ../vendor ../native ../src ../web ../test ]; };
   nativeBuildInputs = [ blood ];
   nativeCheckInputs = [ nodejs_22 ripgrep ];
+  env.LIBRARY_PATH = "${sqliteStatic}/lib";
 
   buildPhase = ''
     runHook preBuild

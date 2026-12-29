@@ -18,27 +18,28 @@ fn json_response(status: u16, move body: str) -> http.Response {
 
 fn error_response(status: u16, message: str) -> http.Response { json_response(status, "{\"error\":${js(message)}}") }
 
-fn list_chats() -> str needs { World } {
-    let rows = list_tasks("", "").map({ t =>
+fn list_chats() -> str needs { World } fails { std.sys.IoError } {
+    let all = tasks_where(sql"1 = 1")?.map({ t =>
         let m = t.1
         "{\"id\":${js(t.0)},\"title\":${js(m.title)},\"workspace\":${js(m.workspace)},\"profile\":${js(m.profile)},\"kind\":${js(m.kind)},\"project\":${js(m.project)},\"parent\":${js(m.parent)},\"origin\":${js(m.origin)},\"state\":${js(state_of(t.0, m))}}"
     })
-    "[${std.text.join(rows, ",")}]"
+    "[${std.text.join(all, ",")}]"
 }
 
-/// New log lines from line `after` on, plus the text being written right now.
-/// ponytail: reads the whole log each time; keep byte offsets if chats grow past some 10 MB.
-fn events_since(chat: str, after: u64) -> str needs { World } fails { std.sys.IoError, std.Malformed } {
+/// What is new in the log after event `after`, plus the text being written right now.
+fn events_since(chat: str, after: i64) -> str needs { World } fails { std.sys.IoError, Fault } {
     let running = is_running(chat)
-    let path = chat_file(chat, "events.jsonl")
-    let lines = if std.sys.Fs.exists(path)? { log_lines(std.sys.Fs.read_text(path)?) } else { [] }
-    let from = std.num.min(after, lines.len())
-    let m = meta_of(chat) catch { Fault { .. } => fail std.sys.IoError { kind: .Invalid, path: chat.clone() }, std.sys.IoError { kind, path: p } => fail std.sys.IoError { kind, path: p } }
-    let waiting = read_inbox(chat).map({ x => "{\"id\":${js(x.0)},\"text\":${js(x.1.text)},\"from\":${js(x.1.from)}}" })
+    let next = after
+    let events: Vec<str> = []
+    for e in events_after(chat, after)? {
+        next = e.0
+        events.push(std.json.encode(e.1))
+    }
+    let m = meta_of(chat)?
+    let live = if running { text_of(sql"SELECT live AS value FROM tasks WHERE id = $chat")? ?? "" } else { "" }
+    let waiting = read_inbox(chat)?.map({ x => "{\"id\":${js(x.0)},\"text\":${js(x.1.text)},\"from\":${js(x.1.from)}}" })
     let task = "{\"state\":${js(state_of(chat, m))},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
-    let live_path = chat_file(chat, "live.txt")
-    let live = if running && std.sys.Fs.exists(live_path)? { std.text.from_utf8_lossy(std.sys.Fs.read(live_path)?) } else { "" }
-    "{\"running\":$running,\"task\":$task,\"next\":${lines.len()},\"live\":${js(live)},\"events\":[${std.text.join(lines.slice(from, lines.len()), ",")}]}"
+    "{\"running\":$running,\"task\":$task,\"next\":$next,\"live\":${js(live)},\"events\":[${std.text.join(events, ",")}]}"
 }
 
 fn body<T: std.Json>(req: http.Request) -> T fails { Fault } {
@@ -54,13 +55,13 @@ pub fn redirect_for(origin: str, host: str) -> str fails { Fault } {
     "$origin/oauth/callback"
 }
 
-fn add_server(req: http.Request) needs { World } fails { Fault } {
+fn add_server(req: http.Request) needs { World } fails { Fault, std.sys.IoError } {
     let s = body<NewServer>(req)?
     let redirect = redirect_for(s.origin, req.header("host") ?? "")?
     let _ = service_ask("/mcp/add", "{\"name\":${js(s.name)},\"url\":${js(s.url)},\"auth\":${js(s.auth)},\"token\":${js(s.token)},\"clientId\":${js(s.client_id)},\"clientSecret\":${js(s.client_secret)},\"redirect\":${js(redirect)}}")?
 }
 
-fn act_on_server(req: http.Request) needs { World } fails { Fault } {
+fn act_on_server(req: http.Request) needs { World } fails { Fault, std.sys.IoError } {
     let a = body<ServerAction>(req)?
     if !one_of(a.action, ["refresh", "remove", "sign-in"]) { fail Fault { message: "unknown action" } }
     let redirect = redirect_for(a.origin, req.header("host") ?? "")?
@@ -68,12 +69,12 @@ fn act_on_server(req: http.Request) needs { World } fails { Fault } {
 }
 
 /// The browser comes back from a sign-in. The service checks the one-time `state`.
-fn finish_sign_in(req: http.Request) -> http.Response needs { World } {
+fn finish_sign_in(req: http.Request) -> http.Response needs { World } fails { std.sys.IoError } {
     let query = std.text.from_utf8_lossy(req.query())
     let message = try {
         let _ = service_ask("/mcp/finish", "{\"query\":${js(query)}}")?
         "Thank you. You can close this tab; pleico shows whether the sign-in worked."
-    } catch { Fault { message, .. } => message }
+    } catch { Fault { message, .. } => message, _ => ? }
     http.Response.text(200, "$message\n").with_header("Referrer-Policy", "no-referrer")
 }
 
@@ -96,7 +97,7 @@ fn clone_task(chat: str) -> str needs { World } fails { Fault, std.sys.IoError, 
 
 /// Puts rules that allow just this call in front of the project's others.
 fn always_allow(chat: str, request: str) needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let meta = read_meta(chat)?
+    let meta = meta_of(chat)?
     let project = read_project(meta.project)?
     if project.id.is_empty() { fail Fault { message: "only a project can keep a rule; this chat has none" } }
     let events = read_events(chat)?
@@ -123,7 +124,7 @@ fn post_decision(chat: str, req: http.Request) needs { World } fails { Fault, st
     let a = body<PostedDecision>(req)?
     if !is_id(a.id) || !one_of(a.decision, ["allow", "deny", "always"]) { fail Fault { message: "bad decision" } }
     if a.decision == "always" { always_allow(chat, a.id)? }
-    write_atomic(chat_file(chat, "decisions/${a.id}"), "${if a.decision == "deny" { "deny" } else { "allow" }}\n${a.reason.trim()}")?
+    decide_for_user(chat, a.id, "${if a.decision == "deny" { "deny" } else { "allow" }}\n${a.reason.trim()}")?
 }
 
 /// Only this machine's own pages may talk to the server. The Host check stops DNS rebinding.
@@ -205,7 +206,7 @@ fn asset(file: str) -> http.Response needs { World } fails { std.sys.IoError, st
 fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
     let chat = if is_chat_route(req.route_id()) { req.param(0) ?? "" } else { "" }
     if is_chat_route(req.route_id()) {
-        if !is_id(chat) || !std.sys.Fs.exists(chat_file(chat, "meta.json"))? { return error_response(404, "there is no such chat") }
+        if !is_id(chat) || !task_exists(chat)? { return error_response(404, "there is no such chat") }
         let starts = req.route_id() == 6 || req.route_id() == 11
         if starts && is_running(chat) { return error_response(409, "a turn is still running") }
     }
@@ -215,13 +216,13 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
                 .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         }
         1 => http.Response.text(200, "ok ${std.sys.Process.self_path()?}\n"),
-        2 => json_response(200, list_chats()),
+        2 => json_response(200, list_chats()?),
         3 => {
             let id = create_task(body<NewTask>(req)?, "", "")?
             tend_now()
             json_response(201, "{\"id\":${js(id)}}")
         }
-        4 => json_response(200, events_since(chat, std.num.parse_u64(req.param(1) ?? "0") ?? 0)?),
+        4 => json_response(200, events_since(chat, std.num.parse_i64(req.param(1) ?? "0") ?? 0)?),
         5 => {
             post_message(chat, body<NewMessage>(req)?.text, "")?
             tend_now()
@@ -245,8 +246,7 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
         }
         10 => {
             let c = body<Config>(req)?
-            c.validate()?
-            write_atomic(std.path.join(data_dir(), "config.json"), std.json.encode(c))?
+            save_config(c)?
             json_response(200, "{}")
         }
         11 => {
@@ -263,7 +263,7 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
             act_on_server(req)?
             json_response(202, "{}")
         }
-        15 => finish_sign_in(req),
+        15 => finish_sign_in(req)?,
         16 => {
             let k = body<NewKey>(req)?
             let _ = read_config()?.provider(k.provider)?
@@ -273,7 +273,7 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
         17 => {
             let wanted = body<NewProfile>(req)?.profile
             let _ = read_config()?.profile(wanted)?
-            if wanted != read_meta(chat)?.profile { move_profile(chat, wanted, "You switched this chat to $wanted.")? }
+            if wanted != meta_of(chat)?.profile { move_profile(chat, wanted, "You switched this chat to $wanted.")? }
             json_response(200, "{}")
         }
         19 => json_response(200, std.json.encode(read_projects()?)),
@@ -299,7 +299,7 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
         26 => json_response(200, std.json.encode(starter_rules())),
         40 => {
             // Running calls finish; the turn looks before its next step.
-            change_meta(chat, { mut m => m.state = "paused" })?
+            set_task(chat, sql"state = 'paused'")?
             json_response(200, "{}")
         }
         41 => {
@@ -314,31 +314,30 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
         43 => {
             let b = body<Budget>(req)?
             if b.cost < 0.0 { fail Fault { message: "a budget can't be negative" } }
-            change_meta(chat, { mut m => m.budget = b })?
+            set_task(chat, sql"budget_tokens = ${b.tokens}, budget_cost = ${b.cost}, budget_minutes = ${b.minutes}")?
             json_response(200, "{}")
         }
         44 => {
             let a = body<PostedAnswer>(req)?
             if !is_id(a.id) || a.text.trim().is_empty() { fail Fault { message: "the answer is empty" } }
-            write_atomic(chat_file(chat, "decisions/${a.id}"), a.text.trim())?
+            decide_for_user(chat, a.id, a.text.trim())?
             json_response(200, "{}")
         }
         45 => {
             let id = body<MessageId>(req)?.id
-            if !is_id(id) || read_inbox(chat).find_index({ x => x.0 == id && x.1.from.is_empty() }).is_none() { fail Fault { message: "the task has read this message already" } }
-            forget(chat_file(chat, "inbox/$id"))?
+            if change(sql"DELETE FROM messages WHERE id = $id AND task = $chat AND sender = ''")? == 0 { fail Fault { message: "the task has read this message already" } }
             json_response(200, "{}")
         }
         46 => {
             let title = one_line(body<NewMessage>(req)?.text, 120)
             if title.is_empty() { fail Fault { message: "the title is empty" } }
-            change_meta(chat, { mut m => m.title = title.clone() })?
+            set_task(chat, sql"title = $title")?
             json_response(200, "{}")
         }
         47 => json_response(200, notes_text(chat)?),
         48 => {
-            let rows = list_jobs(chat).map({ x => "{\"id\":${js(x.0)},\"name\":${js(x.1.name)},\"terminal\":${x.1.terminal},\"background\":${exists(job_file(x.0, "background"))},\"state\":${js(job_state(x.0, x.1))},\"created\":${x.1.created}}" })
-            json_response(200, "[${std.text.join(rows, ",")}]")
+            let all = list_jobs(chat)?.map({ j => "{\"id\":${js(j.id)},\"name\":${js(j.name)},\"terminal\":${j.terminal},\"background\":${j.background},\"state\":${js(job_state(j))},\"created\":${j.created}}" })
+            json_response(200, "[${std.text.join(all, ",")}]")
         }
         49 => {
             let m = meta_of(chat)?
@@ -350,9 +349,9 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
             let j = read_job(id)?
             if j.terminal {
                 let s = screen_of(id, j, 500)?
-                json_response(200, "{\"state\":${js(job_state(id, j))},\"name\":${js(j.name)},\"terminal\":true,\"rows\":${j.rows},\"cols\":${j.cols},\"text\":${js(s.text)},\"row\":${s.row},\"col\":${s.col}}")
+                json_response(200, "{\"state\":${js(job_state(j))},\"name\":${js(j.name)},\"terminal\":true,\"rows\":${j.rows},\"cols\":${j.cols},\"text\":${js(s.text)},\"row\":${s.row},\"col\":${s.col}}")
             } else {
-                json_response(200, "{\"state\":${js(job_state(id, j))},\"name\":${js(j.name)},\"terminal\":false,\"script\":${js(j.script)},\"text\":${js(job_output(id, 200000)?)}}")
+                json_response(200, "{\"state\":${js(job_state(j))},\"name\":${js(j.name)},\"terminal\":false,\"script\":${js(j.script)},\"text\":${js(job_output(id, 200000)?)}}")
             }
         }
         61 => {
@@ -367,7 +366,7 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
         63 => {
             let id = req.param(0) ?? ""
             let _ = read_job(id)?
-            std.sys.write_text(job_file(id, "background"), "")?
+            set_job(id, sql"background = 1")?
             json_response(200, "{}")
         }
         64 => {

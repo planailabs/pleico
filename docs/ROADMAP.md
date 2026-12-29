@@ -17,7 +17,7 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 - [x] Budgets: tokens, cost, minutes per task; cost per day and project
 - [x] Policy: allow, ask or deny by tool, command and target, in front of the approver
 - [x] Asking the user; todo lists; working memory
-- [ ] Everything in one SQLite database, with migrations
+- [x] Everything in one SQLite database, with migrations
 - [x] Jobs in the background and terminals that outlive restarts
 - [ ] Worktrees: per task and persistent; merge by review, approval or automatically
 - [x] Memory, global and per project; skills

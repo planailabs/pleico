@@ -24,11 +24,9 @@ fn port() -> u16 needs { std.sys.Env } fails { Fault } {
     n.to_u16()
 }
 
-fn restart_file() -> str needs { std.sys.Env } { std.path.join(data_dir(), "restart") }
-
 fn serve(p: u16, honor_restart: bool) -> u8 needs { World, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
-    open_data_dir()?
-    prune_jobs()
+    migrate()?
+    prune_jobs()?
     let addr = if env_or("PLEICO_LISTEN_ALL", "") == "1" { http.ANY_ADDR } else { http.LOOPBACK }
     let listener = http.listen_on(addr, p)?
     defer std.sys.Net.close(move listener) ?? ()
@@ -36,12 +34,11 @@ fn serve(p: u16, honor_restart: bool) -> u8 needs { World, std.sys.Signals } fai
     defer signals.close() ?? ()
     std.sys.Stdio.eprintln("pleico: http://127.0.0.1:$p")
     let restart = false
-    let flag = restart_file()
     provide { Web } {
         let options = http.ServeOptions { addr, tick_ms: .Some(500), drain_ms: 2000, config: http.Config { max_body: 8 * 1024 * 1024 } }
         http.serve_on_signals(listener, signals, options, { _ =>
             tend_now()
-            if honor_restart && (std.sys.Fs.exists(flag) ?? false) {
+            if honor_restart && !(get_setting("restart") ?? "").is_empty() {
                 restart = true
                 http.TickAction.Stop
             } else {
@@ -53,7 +50,7 @@ fn serve(p: u16, honor_restart: bool) -> u8 needs { World, std.sys.Signals } fai
 }
 
 /// GETs a path of a local server; `None` if it doesn't answer with a 200.
-fn probe(p: u16, path: str) -> Option<str> needs { World } {
+fn probe(p: u16, path: str) -> Option<str> needs { Machine } {
     try {
         let s = http.HttpStream.open(
             http.ClientRequest.get("http://127.0.0.1:$p$path").with_timeout(http.ClientTimeout { connect_ms: 1000, headers_ms: 2000, total_ms: 4000 }),
@@ -65,7 +62,7 @@ fn probe(p: u16, path: str) -> Option<str> needs { World } {
 }
 
 /// A random port nobody listens on right now.
-fn free_port() -> u16 needs { World } fails { Fault } {
+fn free_port() -> u16 needs { Machine } fails { Fault } {
     for _ in 0..200 {
         let r = std.sys.Random.bytes(2) catch { _ => fail Fault { message: "no random numbers available" } }
         let p = (20000 + (r[0].to_u64() * 256 + r[1].to_u64()) % 12000).to_u16()
@@ -76,7 +73,7 @@ fn free_port() -> u16 needs { World } fails { Fault } {
     fail Fault { message: "found no free port" }
 }
 
-fn spawn_self(exe: str, move args: Vec<str>, extra_env: Vec<str>) -> std.sys.IoChild needs { World } fails { std.sys.IoError } {
+fn spawn_self(exe: str, move args: Vec<str>, extra_env: Vec<str>) -> std.sys.IoChild needs { Machine } fails { std.sys.IoError } {
     let cmd = command(exe, args)
     let env: Vec<str> = []
     for kv in std.sys.Env.vars() {
@@ -91,7 +88,7 @@ fn spawn_self(exe: str, move args: Vec<str>, extra_env: Vec<str>) -> std.sys.IoC
 
 /// Runs the Node service from the checkout. An installed pleico never gets here: its wrapper
 /// script starts the packaged service itself.
-fn claude_service() -> u8 needs { World } fails { std.sys.IoError } {
+fn claude_service() -> u8 needs { Machine } fails { std.sys.IoError } {
     let dir = std.path.join(env_or("PLEICO_SHARE", "."), "claude-service")
     if !std.sys.Fs.exists(std.path.join(dir, "node_modules"))? {
         std.sys.Stdio.eprintln("pleico: no Claude service in $dir, so the Claude subscription is unavailable. Start pleico from its checkout after `npm ci --omit=optional` in claude-service, or use `nix run . -- up`.")
@@ -104,7 +101,7 @@ fn claude_service() -> u8 needs { World } fails { std.sys.IoError } {
 }
 
 /// Starts this build's server on a spare port with an empty state folder and fetches its page.
-fn smoke() -> u8 needs { World } fails { Fault, std.sys.IoError } {
+fn smoke() -> u8 needs { Machine } fails { Fault, std.sys.IoError } {
     let p = free_port()?
     let dir = std.path.join(env_or("TMPDIR", "/tmp"), "pleico-smoke-${std.sys.Process.pid()}-${now_ms()}")
     std.sys.Fs.make_dir_all(dir)?
@@ -137,8 +134,8 @@ fn random_token() -> str needs { std.sys.Random } fails { Fault } {
 }
 
 /// Creates the state folder and closes it to other users: chats and credentials are in there.
-fn open_data_dir() needs { World } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(chats_dir())?
+fn open_data_dir() needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    for d in ["run", "jobs"] { std.sys.Fs.make_dir_all(std.path.join(data_dir(), d))? }
     let _ = std.sys.Process.run_status(command("chmod", ["700", data_dir()]))?
 }
 
@@ -162,12 +159,12 @@ fn roll_back() -> bool needs { World } fails { std.sys.IoError } {
 /// The Claude service gets a new port each time and the old one finishes its open turns before
 /// it exits, so a turn that deploys keeps its connection.
 fn run_release(signals: std.sys.SignalWatcher, p: u16, after_deploy: bool) -> bool needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } {
-    if std.sys.Fs.exists(restart_file())? { std.sys.Fs.remove(restart_file())? }
+    set_setting("restart", "")?
     let exe = current_exe()?
     let claude_port = free_port()?
     let token = random_token()?
     let service_env: Vec<str> = ["PLEICO_CLAUDE_PORT=$claude_port", "PLEICO_CLAUDE_TOKEN=$token", "PLEICO_DATA=${data_dir()}"]
-    write_private(service_file(), std.json.encode(Service { url: "http://127.0.0.1:$claude_port", token: token.clone() }))?
+    set_setting("service", std.json.encode(Service { url: "http://127.0.0.1:$claude_port", token: token.clone() }))?
     let service = spawn_self(exe, ["claude-service"], service_env)?
     let service_started = now_ms()
     let service_off = false
@@ -229,7 +226,7 @@ fn run_release(signals: std.sys.SignalWatcher, p: u16, after_deploy: bool) -> bo
 }
 
 fn up() -> u8 needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } {
-    open_data_dir()?
+    migrate()?
     let p = port()?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
@@ -243,23 +240,34 @@ fn up() -> u8 needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } 
     0
 }
 
+/// Runs a command that works on the database.
+fn with_database(verb: str, args: Vec<str>) -> u8 needs { std.sys.Host, http.HostLookup, http.Tls, sql.Db, pty.PtySys, std.os.Libc } fails { Fault, std.sys.IoError, std.Malformed, http.RouteConflict } {
+    match verb {
+        "up" => up()?,
+        "serve" => serve(port()?, env_or("PLEICO_SUPERVISED", "") == "1")?,
+        "job" => {
+            if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "job needs an id" } }
+            job_main(args[1])?
+        }
+        _ => {
+            if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "turn needs a chat id" } }
+            turn_main(args[1], args.len() > 2 && args[2] == "--compact")
+        }
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, pty.PtySys, std.os.Libc } {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, pty.PtySys, std.os.Libc, Lite } {
         let args = std.os.args()
         let verb = if args.is_empty() { "" } else { args[0].clone() }
         try {
             match verb {
-                "up" => up()?,
-                "serve" => serve(port()?, env_or("PLEICO_SUPERVISED", "") == "1")?,
+                // These two must leave the database alone: `smoke` tries out a build that isn't live yet.
                 "claude-service" => claude_service()?,
                 "smoke" => smoke()?,
-                "job" => {
-                    if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "job needs an id" } }
-                    job_main(args[1])?
-                }
-                "turn" => {
-                    if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "turn needs a chat id" } }
-                    turn_main(args[1], args.len() > 2 && args[2] == "--compact")
+                "up" | "serve" | "turn" | "job" => {
+                    open_data_dir()?
+                    provide { Store(database_file()) } { with_database(verb, args)? }
                 }
                 _ => {
                     std.sys.Stdio.eprintln(USAGE)
