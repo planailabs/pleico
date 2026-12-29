@@ -154,7 +154,8 @@ test("the terminal is as it was, however the interface ends", async () => {
     await t.sees("Enter open");
     assert.ok(t.raw().slice(mark).includes("\x1b[?1049h"));
     if (name === "q") await t.type("q"); else process.kill(Number(readFileSync(path.join(s.workspace, "child"), "utf8")), `SIG${name}`);
-    await t.sees(/LEFT \d/);
+    // In what came since: the last round's may still stand on the screen.
+    await t.sees(() => /LEFT \d/.test(t.raw().slice(mark)));
     // The shell has modes of its own again once it is back.
     const all = t.raw().slice(mark), said = all.slice(0, all.search(/LEFT \d/));
     for (const off of ["\x1b[?1049l", "\x1b[?2004l", "\x1b[?25h", "\x1b[?1004l"]) assert.ok(said.lastIndexOf(off) > said.lastIndexOf(off.slice(0, -1) + (off.endsWith("l") ? "h" : "l")), `${name} leaves ${JSON.stringify(off)} out`);
