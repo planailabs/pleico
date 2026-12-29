@@ -33,7 +33,7 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 
 ## 4. Remote use
 
-- [ ] Password login and sessions; API tokens
-- [ ] pleico's own MCP API
+- [x] Password login and sessions; API tokens
+- [x] pleico's own MCP API
 - [x] Secrets per project, masked in what models see
-- [ ] Command line for all of it
+- [x] Command line for all of it

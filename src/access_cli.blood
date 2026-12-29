@@ -1,0 +1,248 @@
+/// The command line for people and scripts. It works on the database; the running server notices
+/// within half a second. Everything done here is the user's own doing, so a task may not use it.
+namespace pleico
+
+const FINE: u8 = 0
+/// Exit statuses besides 1 (it went wrong) and 2 (wrong usage).
+const NEEDS_YOU: u8 = 3
+const ENDED_BADLY: u8 = 4
+const TIMED_OUT: u8 = 5
+
+@derive(cli.Command)
+enum Cli {
+    @cli.Command(help: "Set the password of the web page, and end all sessions")
+    Passwd,
+    @cli.Command(help: "API tokens for other agents, for the MCP API at /mcp")
+    Token(TokenCli),
+    @cli.Command(help: "Tasks")
+    Task(TaskCli),
+    @cli.Command(help: "Projects")
+    Project(ProjectCli),
+    @cli.Command(help: "Print the configuration as JSON, without keys")
+    Config,
+    @cli.Command(help: "Show whether the server runs and what the tasks do. Exit status 3: it doesn't run")
+    Status { @cli.Command(help: "Print JSON") json: bool },
+}
+
+@derive(cli.Command)
+enum TokenCli {
+    @cli.Command(help: "Make a token and print it. It is shown only this once")
+    Add { @cli.Command(positional: true, help: "Lowercase letters, digits and dashes") name: str },
+    @cli.Command(help: "List the tokens")
+    List { @cli.Command(help: "Print JSON") json: bool },
+    @cli.Command(help: "Make a token useless")
+    Revoke { @cli.Command(positional: true, help: "The token's name") name: str },
+}
+
+@derive(cli.Command)
+struct TaskStart {
+    @cli.Command(positional: true, help: "What to do; - reads it from standard input")
+    prompt: str,
+    @cli.Command(help: "The project to work in")
+    project: Option<str>,
+    @cli.Command(help: "The folder to work in, without a project [default: the current one]")
+    folder: Option<str>,
+    @cli.Command(help: "A persistent worktree of the project")
+    worktree: Option<str>,
+    @cli.Command(help: "A kind of work")
+    kind: Option<str>,
+    @cli.Command(help: "A model profile")
+    profile: Option<str>,
+    @cli.Command(help: "A title")
+    title: Option<str>,
+    @cli.Command(help: "Limit: tokens read and written", default: "0")
+    tokens: u64,
+    @cli.Command(help: "Limit: dollars", default: "0")
+    cost: f64,
+    @cli.Command(help: "Limit: minutes", default: "0")
+    minutes: u64,
+    @cli.Command(help: "Print JSON")
+    json: bool,
+}
+
+@derive(cli.Command)
+enum TaskCli {
+    @cli.Command(help: "Start a task and print its id")
+    Start(TaskStart),
+    @cli.Command(help: "List the tasks, the newest first")
+    List {
+        @cli.Command(help: "Only this project's") project: Option<str>,
+        @cli.Command(help: "At most this many", default: "50") limit: u64,
+        @cli.Command(help: "Print JSON") json: bool,
+    },
+    @cli.Command(help: "Show a task, what it waits for and its report")
+    Show { @cli.Command(positional: true, help: "Its id") task: str, @cli.Command(help: "Print JSON") json: bool },
+    @cli.Command(help: "Send a task a message")
+    Message { @cli.Command(positional: true, help: "Its id") task: str, @cli.Command(positional: true, help: "The message; - reads it from standard input") text: str },
+    @cli.Command(help: "Stop a task; a message gets it going again")
+    Stop { @cli.Command(positional: true, help: "Its id") task: str },
+    @cli.Command(help: "End a task and its subtasks for good")
+    Cancel { @cli.Command(positional: true, help: "Its id") task: str },
+    @cli.Command(help: "Wait until a task has ended or needs you, and show it. Exit status 3: it needs you; 4: it failed or was stopped; 5: time ran out")
+    Wait {
+        @cli.Command(positional: true, help: "Its id") task: str,
+        @cli.Command(help: "Give up after so many seconds; 0: never", default: "0") timeout: u64,
+        @cli.Command(help: "Print JSON") json: bool,
+    },
+}
+
+@derive(cli.Command)
+enum ProjectCli {
+    @cli.Command(help: "List the projects")
+    List { @cli.Command(help: "Print JSON") json: bool },
+    @cli.Command(help: "Add a project")
+    Add {
+        @cli.Command(positional: true, help: "Its id: lowercase letters, digits and dashes") id: str,
+        @cli.Command(positional: true, help: "Its folder") folder: str,
+        @cli.Command(help: "A name to show") name: Option<str>,
+        @cli.Command(help: "A model profile") profile: Option<str>,
+    },
+    @cli.Command(help: "Forget a project. Its folder, chats and memory stay")
+    Remove { @cli.Command(positional: true, help: "Its id") id: str },
+}
+
+pub const CLI_VERBS: [str; 6] = ["passwd", "token", "task", "project", "config", "status"]
+
+fn put_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+/// The first `pleico passwd` may come before the first start of the server. An older database is left
+/// to `up`, which knows how to go back.
+fn ready_database() needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'settings'")? == 0 { migrate()? }
+    if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'api_tokens'")? == 0 { fail Fault { message: "the database belongs to an older pleico; start this one's server first" } }
+}
+
+fn stdin_text(max: u64) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Fault } {
+    let bytes = std.sys.Stdio.read_all_bytes(max)?
+    std.text.from_utf8(bytes.view_of().to_vec()) catch { _ => fail Fault { message: "the input is not valid UTF-8" } }
+}
+
+fn text_or_stdin(given: str) -> str needs { std.sys.Stdio } fails { std.sys.IoError, Fault } { if given == "-" { stdin_text(1000000)? } else { given.clone() } }
+
+fn ask_password() needs { World, std.sys.Tty } fails { std.sys.IoError, Fault } {
+    let one = ""
+    if std.sys.Stdio.is_tty(0) {
+        one = std.text.from_utf8_lossy(std.sys.Tty.prompt_no_echo("New password: ", 2000)?.view_of())
+        let two = std.text.from_utf8_lossy(std.sys.Tty.prompt_no_echo("Again: ", 2000)?.view_of())
+        if one != two { fail Fault { message: "these were two different passwords" } }
+    } else {
+        // The line break that `echo` adds isn't meant.
+        one = stdin_text(2000)?
+        if one.ends_with("\n") { one = one[0..one.len() - 1].clone() }
+        if one.ends_with("\r") { one = one[0..one.len() - 1].clone() }
+    }
+    set_password(one)?
+    std.sys.Stdio.eprintln("The password is set, and all sessions have ended.")
+}
+
+fn show_task(t: TaskView) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    put_line("${t.id}  ${t.state}  ${t.title}")?
+    if !t.why.is_empty() { put_line("Waits, because ${t.why}")? }
+    put_line("In ${t.workspace}${if t.project.is_empty() { "" } else { " (${t.project})" }}, used ${t.used.tokens} tokens and $$${t.used.cost}")?
+    for s in t.subtasks { put_line("  ${s.id}  ${s.state}  ${s.title}")? }
+    for r in t.requests { put_line("\nNeeds you: ${r.kind} ${r.name}\n${r.text}\n${clip(r.input, 4000)}")? }
+    if !t.report.is_empty() { put_line("\n${t.report}")? }
+}
+
+fn outcome_status(state: str) -> u8 { if state == "waiting" { NEEDS_YOU } else if one_of(state, ["failed", "stopped", "cancelled", "paused"]) { ENDED_BADLY } else { FINE } }
+
+fn wait_task(id: str, timeout_s: u64, json: bool) -> u8 needs { World } fails { std.sys.IoError, Fault } {
+    let end = now_ms() + timeout_s * 1000
+    let settled = loop {
+        if is_settled(id)? { break true }
+        if timeout_s > 0 && now_ms() >= end { break false }
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+    let t = view_task(id)?
+    if json { put_line(std.json.encode(t))? } else { show_task(t)? }
+    if !settled { return TIMED_OUT }
+    // A subtask may be what needs a decision.
+    if one_of(t.state, ["running", "queued"]) { NEEDS_YOU } else { outcome_status(t.state) }
+}
+
+fn task_command(c: TaskCli) -> u8 needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    match c {
+        .Start(s) => {
+            if s.project.is_some() && s.folder.is_some() { fail Fault { message: "give a project or a folder, not both" } }
+            let prompt = text_or_stdin(s.prompt)?
+            if prompt.trim().is_empty() { fail Fault { message: "the task needs a prompt" } }
+            let folder = s.folder.clone() ?? "."
+            let id = create_task(NewTask {
+                prompt, project: s.project.clone() ?? "", workspace: folder, worktree: s.worktree.clone() ?? "", kind: s.kind.clone() ?? "",
+                profile: s.profile.clone() ?? "", title: s.title.clone() ?? "", budget: Budget { tokens: s.tokens, cost: s.cost, minutes: s.minutes },
+            }, "cli", "")?
+            put_line(if s.json { "{\"task\":${js(id)}}" } else { id })?
+        }
+        .List { project, limit, json } => {
+            let all: Vec<TaskLine> = []
+            for t in tasks_where(if project is .Some(p) { sql"project = $p" } else { sql"1 = 1" })? { if all.len() < limit { all.push(task_line(t.0, t.1)) } }
+            if json { put_line(std.json.encode(all))? } else { for t in all { put_line("${t.id}  ${t.state}  ${t.title}${if t.project.is_empty() { "" } else { "  [${t.project}]" }}")? } }
+        }
+        .Show { task, json } => {
+            let t = view_task(known_task(task)?)?
+            if json { put_line(std.json.encode(t))? } else { show_task(t)? }
+        }
+        .Message { task, text } => post_message(known_task(task)?, text_or_stdin(text)?, "")?,
+        .Stop { task } => stop_turn(known_task(task)?, "paused")?,
+        .Cancel { task } => cancel_task(known_task(task)?)?,
+        .Wait { task, timeout, json } => return wait_task(known_task(task)?, timeout, json)?,
+    }
+    FINE
+}
+
+fn show_status(json: bool) -> u8 needs { World } fails { std.sys.IoError, Fault } {
+    let p = port()?
+    let up = probe(p, "/healthz").is_some()
+    let counts: Map<str, u64> = Map.new()
+    for t in tasks_where(sql"1 = 1")? {
+        let state = state_of(t.0, t.1)
+        counts.insert(state.clone(), (counts.get(state) ?? 0) + 1)
+    }
+    if json {
+        put_line("{\"running\":$up,\"port\":$p,\"data\":${js(data_dir())},\"password\":${has_password()?},\"tasks\":${std.json.encode(counts)}}")?
+    } else {
+        put_line(if up { "The server runs at http://127.0.0.1:$p" } else { "No server answers at http://127.0.0.1:$p" })?
+        put_line("State in ${data_dir()}; ${if has_password()? { "a password is set" } else { "no password, so only this machine may connect" }}")?
+        for state in ["running", "waiting", "queued", "paused", "new", "done", "failed", "stopped", "cancelled"] { let n = counts.get(state) ?? 0; if n > 0 { put_line("$n $state")? } }
+    }
+    if up { FINE } else { NEEDS_YOU }
+}
+
+/// Runs one of `CLI_VERBS`.
+pub fn cli_main(args: Vec<str>) -> u8 needs { World, std.sys.Tty } fails { std.sys.IoError, std.Malformed, Fault } {
+    let c = cli.parse_versioned<Cli>("pleico", "0.1.0", args) catch { u => return cli.report(u) }
+    if !env_or("PLEICO_TASK", "").is_empty() { fail Fault { message: "this is a task's shell; pleico's command line is for the user" } }
+    ready_database()?
+    match c {
+        .Passwd => ask_password()?,
+        .Token(.Add { name }) => put_line(add_token(name)?)?,
+        .Token(.List { json }) => {
+            let all = list_tokens()?
+            if json { put_line(std.json.encode(all))? } else { for t in all { put_line("${t.name}  ${if t.used == 0 { "never used" } else { "used ${(now_ms() - t.used) / 60000} minutes ago" }}")? } }
+        }
+        .Token(.Revoke { name }) => revoke_token(name)?,
+        .Task(t) => return task_command(t)?,
+        .Project(.List { json }) => {
+            let all = read_projects()?
+            if json { put_line("[${std.text.join(all.map({ p => project_line(p) }), ",")}]")? } else { for p in all { put_line("${p.id}  ${p.folder}")? } }
+        }
+        .Project(.Add { id, folder, name, profile }) => {
+            if number_of(sql"SELECT count(*) AS value FROM projects WHERE id = $id")? > 0 { fail Fault { message: "there already is a project called $id" } }
+            save_project(Project { id: id.clone(), folder: folder.clone(), name: name.clone() ?? "", profile: profile.clone() ?? "" })?
+        }
+        .Project(.Remove { id }) => {
+            let _ = read_project(id)?
+            remove_project(id)?
+        }
+        .Config => put_line(std.json.encode_pretty(read_config()?))?,
+        .Status { json } => return show_status(json)?,
+    }
+    FINE
+}
+
+test "commands are read as they are documented" {
+    assert cli.parse<Cli>(["task", "start", "do it", "--project", "p", "--cost", "1.5"])? is .Task(.Start(s)) && s.prompt == "do it" && s.project == .Some("p") && s.cost == 1.5 && !s.json
+    assert cli.parse<Cli>(["task", "wait", "c1", "--timeout", "5", "--json"])? is .Task(.Wait { task, timeout, json }) && task == "c1" && timeout == 5 && json
+    let none: Option<Cli> = try cli.parse<Cli>(["token"])
+    assert none.is_none()
+}

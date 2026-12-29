@@ -1,0 +1,394 @@
+/// pleico as an MCP server (`/mcp`, Streamable HTTP) for agents outside: they start tasks, follow
+/// them and decide what the tasks ask. Each request carries an API token and stands by itself, so
+/// there are no protocol sessions, and a restart of the server loses nothing.
+///
+/// **A token holder's words are the user's.** The user made the token for an agent of theirs, so a
+/// task's prompt and messages from here have the same standing as those typed into the page, also for
+/// the approver, and the holder may allow what a task asks for. Only `always` is left to the page: a
+/// token doesn't change a project's rules. The task's origin, `api:TOKEN`, shows where it came from.
+///
+/// **HeldCall** (`task_wait`) can't block, because the server has one thread. The response is begun
+/// and then left open; `Site` asks again twice a second whether there is an answer by now.
+namespace pleico
+
+const WAIT_DEFAULT_S: u64 = 50
+const WAIT_MAX_S: u64 = 3600
+const MAX_WAITS: u64 = 100
+
+const MCP_HELP: str = "pleico runs coding tasks on the user's machine. task_start gives a task to an agent there; task_wait returns when it has ended or needs a decision. If its state is waiting, look at requests: use task_decide for an approval or a merge and task_answer for a question. A task that has ended goes on when it gets a message. config lists the profiles and kinds of work, project_list the projects."
+
+struct McpTool { name: str, description: str, schema: str, reads: bool = false }
+
+fn mcp_tools() -> Vec<McpTool> {
+    let task = r#"{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}"#
+    let budget = r#""tokens":{"type":"integer","minimum":0},"cost":{"type":"number","minimum":0,"description":"Dollars"},"minutes":{"type":"integer","minimum":0}"#
+    [
+        McpTool { name: "task_start", description: "Start a task: an agent works on the prompt by itself. Give a project, or a workspace folder without one. Returns the task's id.", schema: "{\"type\":\"object\",\"properties\":{\"prompt\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"project\":{\"type\":\"string\",\"description\":\"An id from project_list\"},\"workspace\":{\"type\":\"string\",\"description\":\"An absolute folder, if there is no project\"},\"worktree\":{\"type\":\"string\",\"description\":\"A persistent worktree of the project\"},\"kind\":{\"type\":\"string\",\"description\":\"A kind of work from config\"},\"profile\":{\"type\":\"string\",\"description\":\"A model profile from config\"},\"skills\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"budget\":{\"type\":\"object\",\"description\":\"Limits; what is left out is the project's\",\"properties\":{$budget}}},\"required\":[\"prompt\"]}" },
+        McpTool { name: "task_list", description: "List tasks, the newest first.", reads: true, schema: r#"{"type":"object","properties":{"project":{"type":"string"},"state":{"type":"string","enum":["new","running","waiting","queued","paused","done","failed","stopped","cancelled"]},"limit":{"type":"integer","minimum":1,"maximum":200}}}"# },
+        McpTool { name: "task_get", description: "A task's state, report, budget and use, its subtasks, and the requests that wait for a decision.", schema: task.clone(), reads: true },
+        McpTool { name: "task_transcript", description: "What happened in a task, oldest first. Continue with after = next.", reads: true, schema: r#"{"type":"object","properties":{"task":{"type":"string"},"after":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}},"required":["task"]}"# },
+        McpTool { name: "task_wait", description: "Wait until a task has ended or it or a subtask needs a decision, and return it like task_get. If time runs out first, timed_out is true; just call it again.", reads: true, schema: r#"{"type":"object","properties":{"task":{"type":"string"},"timeout_s":{"type":"integer","minimum":1,"maximum":3600,"description":"Default 50. Many clients give up on a call after 60 seconds."}},"required":["task"]}"# },
+        McpTool { name: "task_message", description: "Send a task a message. It reads it at its next step, or starts again if it has ended or is paused.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"text":{"type":"string"}},"required":["task","text"]}"# },
+        McpTool { name: "task_answer", description: "Answer a question of a task.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"request":{"type":"string","description":"The id of the question in requests"},"text":{"type":"string"}},"required":["task","request","text"]}"# },
+        McpTool { name: "task_decide", description: "Allow or deny a call or a merge that a task asks for. Look at the request's input first: allowing it runs it with the user's permissions.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"request":{"type":"string","description":"Its id in requests"},"decision":{"type":"string","enum":["allow","deny"]},"reason":{"type":"string","description":"Told to the task"}},"required":["task","request","decision"]}"# },
+        McpTool { name: "task_stop", description: "Stop a task at once. A message or task_resume gets it going again.", schema: task.clone() },
+        McpTool { name: "task_resume", description: "Go on with a stopped, paused or failed task, or start a queued one now.", schema: task.clone() },
+        McpTool { name: "task_cancel", description: "End a task and its subtasks for good.", schema: task },
+        McpTool { name: "task_budget", description: "Set a task's limits. 0 removes one; what is left out stays. A task that was paused by its budget needs task_resume afterwards.", schema: "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},$budget},\"required\":[\"task\"]}" },
+        McpTool { name: "task_profile", description: "Move a task to another model profile.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"profile":{"type":"string"}},"required":["task","profile"]}"# },
+        McpTool { name: "project_list", description: "The projects.", reads: true, schema: r#"{"type":"object","properties":{}}"# },
+        McpTool { name: "memory_list", description: "The files of a project's memory, or of the global one without a project.", reads: true, schema: r#"{"type":"object","properties":{"project":{"type":"string"}}}"# },
+        McpTool { name: "memory_read", description: "Read a memory file; without a file, the index.", reads: true, schema: r#"{"type":"object","properties":{"project":{"type":"string"},"file":{"type":"string"}}}"# },
+        McpTool { name: "job_list", description: "The commands, background jobs and terminals of a task.", reads: true, schema: r#"{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}"# },
+        McpTool { name: "job_output", description: "The end of a job's output, or a terminal's screen.", reads: true, schema: r#"{"type":"object","properties":{"job":{"type":"string"},"bytes":{"type":"integer","minimum":1,"maximum":200000,"description":"Default 20000"}},"required":["job"]}"# },
+        McpTool { name: "config", description: "The model profiles and kinds of work there are, and the default profile.", reads: true, schema: r#"{"type":"object","properties":{}}"# },
+    ]
+}
+
+// --- What a task looks like from outside ---
+
+@derive(std.Json) struct OpenRequest { id: str, kind: str, name: str, text: str, input: str }
+@derive(std.Json) struct TaskLine { id: str, title: str, state: str, project: str, parent: str, origin: str, created: u64 }
+@derive(std.Json)
+struct TaskView {
+    id: str, title: str, state: str, project: str, workspace: str, profile: str, kind: str, origin: str, parent: str,
+    /// Why it is queued.
+    why: str, requests: Vec<OpenRequest>, subtasks: Vec<TaskLine>, budget: Budget, used: Budget, report: str,
+}
+
+@derive(sql.Row) struct RequestRow { ref: str, kind: str, name: str, text: str, input: str }
+
+/// What a task waits for the user to decide. A turn that was stopped leaves requests behind that
+/// nobody waits for any more, so only those after its end count.
+pub fn open_requests(id: str) -> Vec<OpenRequest> needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let m = meta_of(id)?
+    if !m.active || m.waiting.is_empty() { return [] }
+    let found = rows<RequestRow>(sql"SELECT ref, kind, name, text, input FROM events WHERE task = $id AND kind IN ('approval_request', 'merge_request', 'question') AND ref NOT IN (SELECT id FROM decisions WHERE task = $id) AND id > (SELECT coalesce(max(id), 0) FROM events WHERE task = $id AND (kind IN ('user', 'error') OR (kind = 'notice' AND text IN ('Stopped.', 'Cancelled.')))) ORDER BY id")?
+    found.map({ r => OpenRequest { id: r.ref.clone(), kind: if r.kind == "question" { "question" } else if r.kind == "merge_request" { "merge" } else { "approval" }, name: r.name.clone(), text: r.text.clone(), input: clip(r.input, 60000) } })
+}
+
+fn task_line(id: str, m: Meta) -> TaskLine needs { sql.Db } { TaskLine { id: id.clone(), title: m.title.clone(), state: state_of(id, m), project: m.project.clone(), parent: m.parent.clone(), origin: m.origin.clone(), created: m.created } }
+
+/// Everything under a task.
+fn subtasks_of(id: str) -> Vec<TaskLine> needs { sql.Db } fails { std.sys.IoError } {
+    tasks_where(sql"id IN (WITH RECURSIVE below (id) AS (SELECT id FROM tasks WHERE parent = $id UNION SELECT t.id FROM tasks t JOIN below b ON t.parent = b.id) SELECT id FROM below)")?.map({ t => task_line(t.0, t.1) })
+}
+
+pub fn view_task(id: str) -> TaskView needs { World } fails { std.sys.IoError, Fault } {
+    let m = meta_of(id)?
+    let hidden = hidden_texts(m.project)?
+    let requests = open_requests(id)?
+    for r in mut requests {
+        r.text = mask_texts(hidden, r.text)
+        r.input = mask_texts(hidden, r.input)
+    }
+    TaskView {
+        id: id.clone(), title: m.title.clone(), state: state_of(id, m), project: m.project.clone(), workspace: m.workspace.clone(), profile: m.profile.clone(), kind: m.kind.clone(), origin: m.origin.clone(), parent: m.parent.clone(),
+        why: m.queued.clone(), requests, subtasks: subtasks_of(id)?, budget: m.budget, used: spent(read_events(id)?, m.started, now_ms()), report: mask_texts(hidden, m.report),
+    }
+}
+
+/// Whether there is nothing to wait for: the task has ended, or somebody has to decide something.
+pub fn is_settled(id: str) -> bool needs { World } fails { std.sys.IoError, Fault } {
+    let state = state_of(id, meta_of(id)?)
+    // A decision was made and the task is about to go on.
+    if state == "waiting" { return !open_requests(id)?.is_empty() }
+    if !one_of(state, ["running", "queued"]) { return true }
+    for t in subtasks_of(id)? { if t.state == "waiting" && !open_requests(t.id)?.is_empty() { return true } }
+    false
+}
+
+// --- Running a tool ---
+
+@derive(std.Json) struct McpTaskArgs { task: str }
+@derive(std.Json) struct McpListArgs { project: Option<str> = .None, state: str = "", limit: u64 = 50 }
+@derive(std.Json) struct McpTranscriptArgs { task: str, after: i64 = 0, limit: u64 = 50 }
+@derive(std.Json) struct McpWaitArgs { task: str, timeout_s: u64 = WAIT_DEFAULT_S }
+@derive(std.Json) struct McpMessageArgs { task: str, text: str }
+@derive(std.Json) struct McpAnswerArgs { task: str, request: str, text: str }
+@derive(std.Json) struct McpDecideArgs { task: str, request: str, decision: str, reason: str = "" }
+@derive(std.Json) struct McpBudgetArgs { task: str, tokens: Option<u64> = .None, cost: Option<f64> = .None, minutes: Option<u64> = .None }
+@derive(std.Json) struct McpProfileArgs { task: str, profile: str }
+@derive(std.Json) struct McpMemoryArgs { project: str = "", file: str = "" }
+@derive(std.Json) struct McpJobArgs { job: str, bytes: u64 = 20000 }
+@derive(std.Json) struct McpEvent { n: i64, kind: str, text: str, name: str, input: str, error: bool, at: u64 }
+
+fn mcp_args<T: std.Json>(input: str) -> T fails { Fault } { std.json.decode<T>(input) catch { b => fail Fault { message: "bad arguments: ${b.format()}" } } }
+
+/// A task by its id, if there is one.
+pub fn known_task(id: str) -> str needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if !is_id(id) || !task_exists(id)? { fail Fault { message: "there is no task $id" } }
+    id.clone()
+}
+
+fn check_request(task: str, request: str, question: bool) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let all = open_requests(task)?
+    let r = all.find({ r => r.id == request }) ?? fail Fault { message: "the task doesn't wait for a decision on $request; look at its requests" }
+    if question && r.kind != "question" { fail Fault { message: "$request is not a question; use task_decide" } }
+    if !question && r.kind == "question" { fail Fault { message: "$request is a question; use task_answer" } }
+}
+
+/// The answer of a tool, or for how many seconds to wait for it.
+enum ToolAnswer { Now(str), Later(u64) }
+
+fn run_mcp_tool(token: str, name: str, input: str, may_wait: bool) -> ToolAnswer needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let text = match name {
+        "task_start" => {
+            let ask = mcp_args<NewTask>(input)?
+            if ask.prompt.trim().is_empty() { fail Fault { message: "the task needs a prompt" } }
+            if ask.project.is_empty() && ask.workspace.trim().is_empty() { fail Fault { message: "give a project or a workspace" } }
+            "{\"task\":${js(create_task(ask, "api:$token", "")?)}}"
+        }
+        "task_list" => {
+            let a = mcp_args<McpListArgs>(input)?
+            let out: Vec<TaskLine> = []
+            for t in tasks_where(if a.project is .Some(p) { sql"project = $p" } else { sql"1 = 1" })? {
+                if out.len() >= std.num.clamp(a.limit, 1, 200) { break }
+                let line = task_line(t.0, t.1)
+                if a.state.is_empty() || line.state == a.state { out.push(line) }
+            }
+            std.json.encode(out)
+        }
+        "task_get" => std.json.encode(view_task(known_task(mcp_args<McpTaskArgs>(input)?.task)?)?),
+        "task_wait" => {
+            let a = mcp_args<McpWaitArgs>(input)?
+            let id = known_task(a.task)?
+            let settled = is_settled(id)?
+            if !settled && may_wait { return .Later(std.num.clamp(a.timeout_s, 1, WAIT_MAX_S)) }
+            let seen = std.json.encode(view_task(id)?)
+            "{\"timed_out\":${!settled},${seen[1..seen.len()]}"
+        }
+        "task_transcript" => {
+            let a = mcp_args<McpTranscriptArgs>(input)?
+            let out: Vec<str> = []
+            let next = a.after
+            let size: u64 = 0
+            let hidden = hidden_texts(meta_of(known_task(a.task)?)?.project)?
+            for x in events_after(a.task, a.after)? {
+                let e = (x.0, without_secrets(hidden, x.1))
+                if out.len() >= std.num.clamp(a.limit, 1, 200) || size > 100000 { break }
+                next = e.0
+                if one_of(e.1.kind, ["session", "context"]) { continue }
+                let calls = e.1.calls.map({ c => "${c.name} ${clip(c.input, 2000)}" })
+                let one = std.json.encode(McpEvent { n: e.0, kind: e.1.kind.clone(), text: clip(e.1.text, 8000), name: e.1.name.clone(), input: if calls.is_empty() { clip(e.1.input, 4000) } else { std.text.join(calls, "\n") }, error: e.1.error, at: e.1.at })
+                size += one.len()
+                out.push(one)
+            }
+            "{\"next\":$next,\"events\":[${std.text.join(out, ",")}]}"
+        }
+        "task_message" => {
+            let a = mcp_args<McpMessageArgs>(input)?
+            post_message(known_task(a.task)?, a.text, "")?
+            "{\"sent\":true}"
+        }
+        "task_answer" => {
+            let a = mcp_args<McpAnswerArgs>(input)?
+            if a.text.trim().is_empty() { fail Fault { message: "the answer is empty" } }
+            check_request(known_task(a.task)?, a.request, true)?
+            decide_for_user(a.task, a.request, a.text.trim())?
+            "{\"answered\":true}"
+        }
+        "task_decide" => {
+            let a = mcp_args<McpDecideArgs>(input)?
+            if !one_of(a.decision, ["allow", "deny"]) { fail Fault { message: "the decision is allow or deny" } }
+            check_request(known_task(a.task)?, a.request, false)?
+            decide_for_user(a.task, a.request, "${a.decision}\n${a.reason.trim()}")?
+            "{\"decided\":${js(a.decision)}}"
+        }
+        "task_stop" => {
+            stop_turn(known_task(mcp_args<McpTaskArgs>(input)?.task)?, "paused")?
+            "{\"stopped\":true}"
+        }
+        "task_resume" => {
+            let id = known_task(mcp_args<McpTaskArgs>(input)?.task)?
+            if is_running(id) { fail Fault { message: "the task is running" } }
+            resume_task(id)?
+            "{\"resumed\":true}"
+        }
+        "task_cancel" => {
+            cancel_task(known_task(mcp_args<McpTaskArgs>(input)?.task)?)?
+            "{\"cancelled\":true}"
+        }
+        "task_budget" => {
+            let a = mcp_args<McpBudgetArgs>(input)?
+            let old = meta_of(known_task(a.task)?)?.budget
+            let b = Budget { tokens: a.tokens ?? old.tokens, cost: a.cost ?? old.cost, minutes: a.minutes ?? old.minutes }
+            if b.cost < 0.0 { fail Fault { message: "a budget can't be negative" } }
+            set_task(a.task, sql"budget_tokens = ${b.tokens}, budget_cost = ${b.cost}, budget_minutes = ${b.minutes}")?
+            std.json.encode(b)
+        }
+        "task_profile" => {
+            let a = mcp_args<McpProfileArgs>(input)?
+            let _ = read_config()?.profile(a.profile)?
+            if a.profile != meta_of(known_task(a.task)?)?.profile { move_profile(a.task, a.profile, "The agent with the token $token switched this chat to ${a.profile}.")? }
+            "{\"profile\":${js(a.profile)}}"
+        }
+        // Not its environment, which may hold secrets.
+        "project_list" => "[${std.text.join(read_projects()?.map({ p => project_line(p) }), ",")}]",
+        "memory_list" => {
+            let p = read_project(mcp_args<McpMemoryArgs>(input)?.project)?
+            let files = markdown_under(memory_dir(p), "", 0)
+            files.retain({ f => f != "INDEX.md" && !(p.id.is_empty() && f.starts_with("projects/")) })
+            std.json.encode(files)
+        }
+        "memory_read" => {
+            let a = mcp_args<McpMemoryArgs>(input)?
+            memory_read(read_project(a.project)?, if a.project.is_empty() { "global" } else { "project" }, a.file)?
+        }
+        "job_list" => "[${std.text.join(list_jobs(known_task(mcp_args<McpTaskArgs>(input)?.task)?)?.map({ j => "{\"id\":${js(j.id)},\"name\":${js(j.name)},\"script\":${js(clip(mask(j.project, j.script)?, 2000))},\"terminal\":${j.terminal},\"background\":${j.background},\"state\":${js(job_state(j))},\"created\":${j.created}}" }), ",")}]",
+        "job_output" => {
+            let a = mcp_args<McpJobArgs>(input)?
+            let j = read_job(a.job)?
+            let out = if j.terminal { screen_of(j.id, j, 500)?.text } else { job_output(j.id, j.project, std.num.clamp(a.bytes, 1, 200000))? }
+            "{\"state\":${js(job_state(j))},\"output\":${js(out)}}"
+        }
+        "config" => {
+            let c = read_config()?
+            let profiles = c.profiles.map({ p => "{\"name\":${js(p.name)},\"model\":${js(p.model)}}" })
+            let kinds = c.kinds.map({ k => "{\"name\":${js(k.name)},\"description\":${js(k.description)}}" })
+            "{\"default_profile\":${js(c.default_profile)},\"profiles\":[${std.text.join(profiles, ",")}],\"kinds\":[${std.text.join(kinds, ",")}]}"
+        }
+        _ => fail Fault { message: "there is no tool $name" },
+    }
+    .Now(text)
+}
+
+pub fn project_line(p: Project) -> str { "{\"id\":${js(p.id)},\"name\":${js(p.name)},\"folder\":${js(p.folder)},\"profile\":${js(p.profile)},\"default_action\":${js(p.default_action)}}" }
+
+// --- The protocol ---
+
+@derive(std.Json) struct McpMethod { method: str = "" }
+
+fn mcp_session() -> mcp.Session fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = []
+    for t in mcp_tools() { tools.push(mcp.Tool.new(t.name.clone(), t.description.clone(), mcp.Schema.parse(t.schema)?).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(t.reads) })) }
+    let config = mcp.Session.Config.new("pleico", "0.1.0")
+    config.instructions = .Some(MCP_HELP)
+    mcp.Session.new(move config, mcp.Catalog.new(tools: move tools)?)?
+}
+
+/// Answers one message. An empty text means that it needs no answer.
+fn mcp_answer(token: str, version: mcp.Version, message: [u8], may_wait: bool) -> ToolAnswer needs { World } fails { Fault } {
+    let s = mcp_session() catch { mcp.Error { message, .. } => fail Fault { message: "the MCP API is broken: $message" } }
+    // Clients of the older versions start with a handshake, which was in an earlier request.
+    if (std.json.decode_bytes<McpMethod>(message) ?? McpMethod {}).method != "initialize" && version.era() is .Handshake {
+        let _ = s.feed(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":${js(version.to_str())},\"capabilities\":{},\"clientInfo\":{\"name\":\"client\",\"version\":\"0\"}}}").view_of())
+        let _ = s.take_outbound()
+    }
+    if s.feed(message) is .Some(event) && event is .CallTool(call) {
+        let result = try {
+            match run_mcp_tool(token, call.name, call.arguments_raw, may_wait)? {
+                .Now(text) => mcp.Tool.Result.text(text),
+                .Later(seconds) => return .Later(seconds),
+            }
+        } catch {
+            Fault { message, .. } => mcp.Tool.Result.error(message),
+            std.sys.IoError { kind, path } => mcp.Tool.Result.error("${kind.message()}: $path"),
+            std.Malformed { .. } => mcp.Tool.Result.error("a file is not valid UTF-8"),
+        }
+        let _ = s.reply_tool(call.id, move result)
+    }
+    let out = ""
+    for o in s.take_outbound() { out.push(std.text.from_utf8_lossy(o.bytes.view_of())) }
+    .Now(out)
+}
+
+/// The header by which `mcp_route` tells `Site` to hold a response back. It never gets out.
+const HOLD: str = "x-pleico-hold"
+
+fn mcp_version(req: http.Request) -> Option<mcp.Version> {
+    let named = req.header("mcp-protocol-version") ?? return .Some(mcp.Version.latest_handshake())
+    mcp.Version.parse(named)
+}
+
+fn mcp_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError } {
+    // Programs send no Origin. A page would be somebody else's.
+    if req.header("origin") is .Some(o) && !is_trusted(host_in(o), env_or("PLEICO_HOST", ""), true, "") { return error_response(403, "This API is not for web pages.") }
+    let token = token_of(req)? ?? return error_response(401, "This needs an API token: `pleico token add NAME`, sent as `Authorization: Bearer TOKEN`.").with_header("WWW-Authenticate", "Bearer")
+    let version = mcp_version(req) ?? return error_response(400, "unsupported MCP-Protocol-Version")
+    match mcp_answer(token, version, req.body_bytes(), true)? {
+        .Now(text) => if text.is_empty() { http.Response.empty(202) } else { json_response(200, text) },
+        .Later(seconds) => json_response(200, "").with_header(HOLD, "$seconds $token"),
+    }
+}
+
+// --- Holding responses back ---
+
+struct HeldCall { conn: u64, token: str, version: mcp.Version, message: Vec<u8>, until: u64, next: u64, sign: u64 }
+
+/// The page's server (`Web`), and the responses that wait for a task.
+pub layer Site: http.Exchange needs { http.App, World } {
+    let waits: std.sync.Mutex<Vec<HeldCall>> = std.sync.Mutex.new<Vec<HeldCall>>([])
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let _ = body
+        if req.route_id() != MCP { return .Reply(http.App.handle(mut req)) }
+        let message = req.body_bytes().to_vec()
+        let version = mcp_version(req) ?? mcp.Version.latest_handshake()
+        let answer = http.App.handle(mut req)
+        let hold = answer.header(HOLD) ?? return .Reply(answer)
+        let now = now_ms()
+        let cut = hold.find(" ") ?? 0
+        let w = HeldCall { conn: meta.conn_id.raw(), token: hold[cut + 1..hold.len()].clone(), version, message, until: now + (std.num.parse_u64(hold[0..cut]) ?? 1) * 1000, next: now + 400, sign: now + 20000 }
+        let held = std.sync.Mutex.with<Vec<HeldCall>, bool>(waits, { mut all =>
+            let room = all.len() < MAX_WAITS
+            if room { all.push(w.clone()) }
+            room
+        })
+        if !held { return .Reply(error_response(503, "Too many calls are waiting already.")) }
+        .Pull { head: http.ResponseHead.new(200).with_content_type("application/json") ?? http.ResponseHead.new(200) }
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let _ = flight
+        let conn = meta.conn_id.raw()
+        let now = now_ms()
+        let found = std.sync.Mutex.with<Vec<HeldCall>, Option<HeldCall>>(waits, { mut all =>
+            let i = all.find_index({ w => w.conn == conn }) ?? return .None
+            if now < all[i].next { return .Some(HeldCall { message: [], ..all[i].clone() }) }
+            all[i].next = now + 400
+            .Some(all[i].clone())
+        })
+        let w = found ?? return .Abort
+        if w.message.is_empty() { return .Wait }
+        // Revoked while it waited.
+        if (number_of(sql"SELECT count(*) AS value FROM api_tokens WHERE name = ${w.token}") ?? 0) == 0 { return .Abort }
+        // Before a restart everybody gets the state as it is, and can ask the next server.
+        let is_last = now >= w.until || (env_or("PLEICO_SUPERVISED", "") == "1" && !(get_setting("restart") ?? "").is_empty())
+        match mcp_answer(w.token, w.version, w.message.view_of(), !is_last) catch { Fault { .. } => return .Abort } {
+            .Now(text) => {
+                out.push_str(text)
+                .Done
+            }
+            .Later(_) => {
+                if now >= w.sign {
+                    // A space in front of the JSON, so that no proxy takes the connection for dead.
+                    out.push_str(" ")
+                    std.sync.Mutex.with<Vec<HeldCall>, ()>(waits, { mut all => if all.find_index({ x => x.conn == conn }) is .Some(i) { all[i].sign = now + 20000 } })
+                }
+                .Wait
+            }
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        let _ = reason
+        let conn = meta.conn_id.raw()
+        std.sync.Mutex.with<Vec<HeldCall>, ()>(waits, { mut all => all.retain({ w => w.conn != conn }) })
+    }
+}
+
+test "the tools' schemas are valid, and a handshake is answered with the client's version" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+        migrate()?
+        let ask = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+        let hello = mcp_answer("t", mcp.Version.latest_handshake(), std.bytes.of_str(ask).view_of(), true)?
+        assert hello is .Now(text) && text.contains("\"protocolVersion\":\"2025-06-18\"") && text.contains("task_start")
+        let list = mcp_answer("t", mcp.Version.latest_handshake(), std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}").view_of(), true)?
+        assert list is .Now(text) && text.contains("task_wait")
+        let bad = mcp_answer("t", mcp.Version.latest_handshake(), std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"task_get\",\"arguments\":{\"task\":\"../x\"}}}").view_of(), true)?
+        assert bad is .Now(text) && text.contains("there is no task") && text.contains("isError")
+    }
+}

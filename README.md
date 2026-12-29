@@ -50,6 +50,14 @@ Subscribe a browser under **Notifications** (needs https or localhost), or add [
 
 **Secrets** are tokens that commands get as environment variables, for one project or all. They are encrypted with `secret.key` in the state folder; back it up separately from `pleico.db`. Their values are hidden in results, logs and messages, unless the agent asks for one with `secret_get`, which needs no approval.
 
+## From elsewhere
+
+Set a password with `pleico passwd`. Then `PLEICO_LISTEN_ALL=1` listens on all addresses, `PLEICO_HOST` allows another host name, and `PLEICO_PROXY` is the address of your reverse proxy, so that login tries are counted per visitor. Use TLS: pleico itself speaks plain HTTP.
+
+`pleico token add NAME` makes a token for another agent of yours, which then uses `https://HOST/mcp`. What it writes counts as your words, and it may allow what tasks ask for.
+
+`pleico task --help` shows how to start and follow tasks from a shell.
+
 ## LLM profiles
 
 Under **Settings** you define providers (Anthropic, OpenAI, a Claude subscription, or anything that speaks Chat Completions: DeepSeek, OpenRouter, Ollama, vLLM and so on) and profiles on them: model, effort, context window, prices. Each chat has a profile, which you can change at any time in its header.
@@ -73,7 +81,7 @@ Add MCP servers under **MCP servers**, for every project or for one: remote ones
 | `PLEICO_DATA` | State folder, default `~/.local/state/pleico`. Everything but memory files and job output is in `pleico.db`, a SQLite database |
 | `PLEICO_SOURCE` | The checkout to deploy from; set by itself when started inside one |
 | `PLEICO_CLAUDE_BIN` | Path of `claude` if it isn't on `PATH` |
-| `PLEICO_LISTEN_ALL=1`, `PLEICO_HOST` | Listen on all interfaces, and the host name to accept. **There is no login**: only do this behind something that has one |
+| `PLEICO_LISTEN_ALL=1`, `PLEICO_HOST`, `PLEICO_PROXY` | Listen on all interfaces, the host name to accept, and the address of a reverse proxy. The first two need a password |
 | `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` | Other endpoints |
 
 Blood and its TLS are pre-alpha and unaudited. API keys for Anthropic and OpenAI travel over that TLS.

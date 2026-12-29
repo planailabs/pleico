@@ -79,3 +79,8 @@ nav .chat .state { color: var(--accent); }
 dialog label.check { margin: 0; }
 dialog section > header select { width: auto; margin: 0; }
 dialog section > header h3 { flex: 1; }
+.login { display: grid; grid-template-columns: 1fr; place-content: center; justify-items: center; }
+.login form { width: min(320px, 90vw); display: grid; gap: 12px; }
+.login h1 { font-size: 20px; margin: 0; }
+.login input { display: block; width: 100%; margin-top: 3px; }
+.login p { margin: 0; }

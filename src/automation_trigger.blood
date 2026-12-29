@@ -62,7 +62,8 @@ fn check_trigger(project: Project, name: str, d: TriggerDef) needs { World } fai
 }
 
 /// What the user allows is all of this: the script, and also the prompt, which then counts as their own.
-fn hash_of(def: str) -> str { std.text.to_hex(std.crypto.sha256(std.bytes.of_str(def).view_of()).to_vec()) }
+/// SHA-256 in hex. Sessions and API tokens are kept as this too: they are random enough to need no slow hash.
+fn hash_of(text: str) -> str { std.text.to_hex(std.crypto.sha256(std.bytes.of_str(text).view_of()).to_vec()) }
 
 /// When a poll runs next; 0 for a webhook.
 fn next_poll(d: TriggerDef, after: u64) -> u64 needs { std.sys.Fs, std.sys.Env } fails { Fault } {

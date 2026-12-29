@@ -76,7 +76,11 @@ pub fn needs_person(state_dir: str, workspace: str, call: Call) -> bool {
         let full = full_path(workspace, path)
         if !path.is_empty() && full.starts_with("$state_dir/") && !"$full/".starts_with("$own/") { return true }
     }
-    input.contains(state_dir) || input.contains("PLEICO_DATA") || input.contains("/decisions/") || input.contains("/api/secrets") || input.contains("/api/mcp") || command_of(call).contains("pleico.db")
+    let command = std.text.lower(command_of(call))
+    // The header is what lets a program use the page's own routes, such as those that change rules or make tokens.
+    if command.contains("pleico.db") || command.contains("x-pleico") { return true }
+    for name in ["PLEICO_DATA", "PLEICO_TASK", "/decisions/", "/api/secrets", "/api/mcp"] { if input.contains(name) { return true } }
+    input.contains(state_dir)
 }
 
 /// `STATE/worktrees/PROJECT/NAME`, if the workspace is in such a folder.
@@ -204,6 +208,7 @@ priv fn names_state(workspace: str, tool: str, key: str, value: str) -> bool { n
 test "a task's own worktree is not the state folder, but what is beside it is" {
     let w = "/s/worktrees/p/c1/web"
     assert !names_state(w, "shell", "script", "cd /s/worktrees/p/c1 && make")
+    assert names_state("/w", "shell", "script", "curl -H 'X-Pleico: 1' -d '{}' localhost:7717/api/access/tokens") && names_state("/w", "shell", "script", "env -u PLEICO_TASK pleico token add x") && !names_state("/w", "shell", "script", "curl localhost:7717")
     for bad in ["cat /s/worktrees/p/c1/../../../config", "ls /s/worktrees/p/c2", "cat ../../../../pleico.db", "cat /s/memory/x"] { assert names_state(w, "shell", "script", bad) }
     assert !names_state(w, "write_file", "path", "a/b") && !names_state(w, "write_file", "path", "/s/worktrees/p/c1/a") && names_state(w, "write_file", "path", "../../../../memory/x.md")
 }
