@@ -20,7 +20,7 @@ function act(label, about, f, cls) {
 }
 const openTask = (id) => { location.hash = id; location.reload(); };
 const change = (f) => here.attempt(async () => { await f(); await load(); });
-const section = (title, ...rest) => { const s = el("section"), h = el("header"); h.append(el("h3", "", title), ...rest); s.append(h); return s; };
+const section = (title, ...rest) => { const s = el("section"), h = el("header"); h.append(el("h3", "", title), ...rest); h.firstChild.style.flex = "1"; s.append(h); return s; };
 
 function script(s) {
   const box = el("div");

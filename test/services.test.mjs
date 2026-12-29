@@ -3,40 +3,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { sleep, fakeProvider, anthropic, verdict, isReview, start, cleanups } from "./helpers.mjs";
-import { skip, open } from "./cdp.mjs";
-
-/** What a task was told, without the results of its tools, which name other tasks. */
-const told = (body) => body.messages.flatMap((m) => (typeof m.content === "string" ? [m.content] : m.content.filter((c) => c.type === "text").map((c) => c.text))).join("\n");
-const answers = (body) => body.messages.filter((m) => m.role === "assistant").length;
-const use = (name, input, id = "t") => anthropic({ tool: { id: `${id}${Math.random().toString(36).slice(2)}`, name, input } });
-
-async function wait(what, f, tries = 200) {
-  for (let i = 0; i < tries; i++) { const r = await f(); if (r) return r; await sleep(60); }
-  assert.fail(`timed out waiting for ${what}`);
-}
-
-async function setup(script = () => anthropic({ text: "ok" }), project = {}) {
-  const p = await fakeProvider((body) => (isReview(body) ? verdict("allow") : script(body)));
-  const s = await start({ ANTHROPIC_BASE_URL: p.url });
-  assert.equal((await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", ...project })).status, 200);
-  const db = (sql, ...args) => { const d = new DatabaseSync(path.join(s.root, "state/pleico.db")); try { d.exec("PRAGMA busy_timeout = 10000"); return d.prepare(sql).all(...args); } finally { d.close(); } };
-  const list = () => s.get("/api/services");
-  const service = async (name) => { const x = (await list()).services.find((x) => x.service.name === name); return x && { ...x.service, digest: x.digest }; };
-  const reach = (name, status) => wait(`${name} to be ${status}`, async () => { const d = await service(name); return d?.status === status && d; });
-  const act = (name, action, digest) => s.post("/api/services/action", { project: "p", name, action, digest });
-  const save = async (service) => { const r = await s.post("/api/services", { project: "p", service }); assert.equal(r.status, 200, r.error); };
-  const file = (name) => path.join(s.workspace, name);
-  const read = (name) => (existsSync(file(name)) ? readFileSync(file(name), "utf8") : "");
-  const task = async (prompt, more = {}) => { const r = await s.post("/api/chats", { project: "p", prompt, ...more }); assert.equal(r.status, 201, r.error); return r.id; };
-  const state = async (id) => (await s.get(`/api/chats/${id}/events/0`)).task;
-  const ends = (id, wanted = "done") => wait(`${id} to be ${wanted}`, async () => (await state(id)).state === wanted);
-  const results = async (id) => (await s.get(`/api/chats/${id}/events/0`)).events.filter((e) => e.kind === "tool_result").map((e) => e.text);
-  return { ...s, requests: p.requests, db, list, service, reach, act, save, file, read, task, state, ends, results };
-}
+import { sleep, anthropic, cleanups } from "./helpers.mjs";
+import { age, answers, setup, told, use, wait } from "./services-setup.mjs";
 
 const alive = (pid) => { try { process.kill(Number(pid), 0); return true; } catch { return false; } };
 const RUNS = 'echo "$$ $PPID" > pids; echo "hello from $PLEICO_SERVICE"; trap "echo bye > bye; exit 0" TERM; while :; do sleep 0.05; done';
@@ -110,7 +80,7 @@ test("services", { concurrency: true }, async (t) => {
       const dir = s.file(".agents/services/web");
       mkdirSync(dir, { recursive: true });
       writeFileSync(path.join(dir, "SERVICE.md"), "---\ndescription: the site\nscript: serve\nready_timeout: 1m\n---\nLook at the config first.\n");
-      writeFileSync(path.join(dir, "serve"), "#!/usr/bin/env node\nrequire('fs').writeFileSync('one', process.env.PLEICO_SERVICE); setInterval(() => {}, 1000);\n");
+      writeFileSync(path.join(dir, "serve"), `#!${process.execPath}\nrequire('fs').writeFileSync('one', process.env.PLEICO_SERVICE); setInterval(() => {}, 1000);\n`);
       const found = await s.reach("web", "approval");
       assert.deepEqual([found.source, found.description, found.ready_timeout, found.notes], ["repo", "the site", 60, "Look at the config first."]);
       const id = await s.task("add it");
@@ -128,7 +98,7 @@ test("services", { concurrency: true }, async (t) => {
       await s.reach("web", "up");
       assert.equal(s.read("one"), "web");
       // Other text stops it and has to be approved anew.
-      writeFileSync(path.join(dir, "serve"), "#!/usr/bin/env node\nrequire('fs').writeFileSync('two', '');\n");
+      writeFileSync(path.join(dir, "serve"), `#!${process.execPath}\nrequire('fs').writeFileSync('two', '');\n`);
       const changed = await s.reach("web", "approval");
       assert.notEqual(changed.digest, found.digest);
       assert.equal(changed.run, "");
@@ -241,13 +211,6 @@ test("locks", { concurrency: true }, async (t) => {
   ]);
 });
 
-/** Makes a task look untouched for ten days. */
-function age(s, id) {
-  const then = Date.now() - 10 * 86400000;
-  s.db("UPDATE tasks SET created = ? WHERE id = ?", then, id);
-  s.db("UPDATE events SET at = ? WHERE task = ?", then, id);
-}
-
 test("the sweeper proposes, on its schedule, and the user decides", async () => {
   let items = [];
   const s = await setup((body) => {
@@ -312,60 +275,4 @@ test("the sweeper proposes, on its schedule, and the user decides", async () => 
   assert.equal((await decide(branch, true)).status, 200);
   assert.ok(!existsSync(folder));
   assert.deepEqual((await s.get("/api/sweeper")).items, []);
-});
-
-test("the page for services, locks and the sweeper", { skip }, async () => {
-  const s = await setup((body) => {
-    const all = told(body), n = answers(body);
-    if (all.includes("# The old tasks")) return n ? anthropic({ text: "swept" }) : use("sweep_propose", { items: [{ task: /- (c\S+) /.exec(all.split("# The old tasks")[1])[1], action: "resume", message: "go on", why: "still of use" }] });
-    if (all.includes("HOLDER")) return n === 0 ? use("lock_acquire", { name: "deploy" }) : n === 1 ? use("shell", { script: "while ! test -e go; do sleep 0.05; done" }) : anthropic({ text: "end" });
-    return anthropic({ text: "fine" });
-  });
-  mkdirSync(s.file(".agents/services/repo"), { recursive: true });
-  writeFileSync(s.file(".agents/services/repo/SERVICE.md"), "Just notes, <b>bold</b>.");
-  writeFileSync(s.file(".agents/services/repo/run"), "echo SCRIPT-TO-READ > ran; sleep 60\n");
-  const old = await s.task("OLD");
-  await s.ends(old);
-  await s.post(`/api/chats/${old}/stop`);
-  age(s, old);
-  await s.reach("repo", "approval");
-  await s.task("HOLDER");
-  const page = await open(s.base);
-  const press = async (label) => { const b = `[...document.querySelectorAll("button")].find((b) => b.getAttribute("aria-label") === ${JSON.stringify(label)} && b.checkVisibility())`; await page.until(`the button ${label}`, `!!${b}`); await page.js(`${b}.click()`); };
-  await page.click("Services (1)");
-  await page.see("Let repo run?");
-  await page.see("echo SCRIPT-TO-READ > ran");
-  await page.see("Just notes, <b>bold</b>.");
-  assert.ok(!existsSync(s.file("ran")));
-  await press("Allow this script repo in p");
-  await wait("it to run", () => s.read("ran"));
-  await press("Stop repo in p");
-  await press("Start repo in p");
-
-  await page.click("New service");
-  await page.type("#edit-fields [name=name]", "Bad Name");
-  await page.type("#edit-fields [name=script]", "echo hello-out; sleep 60");
-  await page.click("Save");
-  await page.see("a service's name may have lowercase letters");
-  await page.type("#edit-fields [name=name]", "mine");
-  await page.click("Save");
-  await press("Output mine in p");
-  await page.see("hello-out");
-
-  await page.see("deploy in p");
-  await press("Release the lock deploy in p");
-  await page.see("Nobody holds one.");
-  writeFileSync(s.file("go"), "");
-
-  await page.click("Sweep now");
-  await page.see(`Resume "OLD"?`);
-  await page.type("dialog[open] .ask textarea", "go on, but gently");
-  await press(`Do it Resume "OLD"`);
-  await wait("the message", async () => (await s.get(`/api/chats/${old}/events/0`)).events.some((e) => e.kind === "user" && e.text === "go on, but gently" && !e.by));
-  await page.click("Settings of the sweeper");
-  await page.js(`document.querySelector("#edit-fields [name=enabled]").value = "yes"`);
-  await page.click("Save");
-  await page.see("Next: ");
-  await page.until("the count to go", `[...document.querySelectorAll("#places button")].some((b) => b.textContent === "Services")`);
-  page.close();
 });
