@@ -3,7 +3,7 @@
 import { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { accessSync, constants, mkdtempSync, rmSync } from "node:fs";
+import { accessSync, constants, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { sleep } from "./helpers.mjs";
@@ -43,6 +43,15 @@ after(async () => {
   await gone;
   rmSync(profile, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 });
+
+/** Pictures of the page, wide and narrow, if SHOTS names a folder for them. */
+export const shot = async (page, name) => {
+  if (process.env.SHOTS) for (const width of [1200, 390]) {
+    await page.send("Emulation.setDeviceMetricsOverride", { width, height: 1000, deviceScaleFactor: 1, mobile: false });
+    writeFileSync(`${process.env.SHOTS}/${name}-${width}.png`, Buffer.from((await page.send("Page.captureScreenshot", { captureBeyondViewport: true })).data, "base64"));
+  }
+  await page.send("Emulation.clearDeviceMetricsOverride");
+};
 
 /** Opens a tab. Its helpers fail loudly when an element is missing or the page throws. */
 export async function open(url) {

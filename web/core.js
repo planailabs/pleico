@@ -163,6 +163,43 @@ export function panel(draw) {
   return p;
 }
 
+const nameIn = (e) => e.getAttribute("aria-label") ?? e.getAttribute("href") ?? e.closest("[data-id]")?.dataset.id ?? e.textContent;
+/** Puts `nodes` into `box` instead of what is there, and gives the focus to what had it before, by its name. */
+export function redraw(box, ...nodes) {
+  const at = document.activeElement, had = box.contains(at) && at !== box, alike = () => [...box.querySelectorAll(at.tagName)].filter((e) => nameIn(e) === name);
+  const name = had && nameIn(at), nth = had ? alike().indexOf(at) : 0;
+  box.replaceChildren(...nodes);
+  if (had) alike().at(nth)?.focus();
+}
+
+/** Whether somebody types, chooses or marks something in there, which drawing anew would take away. */
+export const isBusy = (box) => { const at = document.activeElement, marked = getSelection(); return (box.contains(at) && at.matches("textarea, select, input:not([type=checkbox])")) || (!marked.isCollapsed && box.contains(marked.anchorNode)); };
+
+/**
+ * A panel that follows what happens. `draw(data, project)` makes a node of what `load(project)` brings, again
+ * only when that is new, and not while somebody types in it, is asked something, or has a dialog open.
+ * `clock`: how many ms may pass until ages on it are written anew; 0 if it has none.
+ */
+export function following(load, draw, ms = 1000, clock = 5000) {
+  let running = null, shown = "";
+  const p = panel(async (body, project) => {
+    if (running !== body) {
+      running = body;
+      keep(body, ms, async () => { if (!document.querySelector("dialog[open]") && !isBusy(body)) await update(body, project, false); });
+    }
+    await update(body, project, true);
+  });
+  async function update(body, project, forced) {
+    const data = await load(project);
+    const now = JSON.stringify([data, clock && Math.floor(Date.now() / clock)]);
+    // While it loaded, somebody may have begun something.
+    if (!forced && (now === shown || isAsking(body) || isBusy(body))) return;
+    shown = now;
+    redraw(body, draw(data, project));
+  }
+  return p;
+}
+
 export function section(title, ...buttons) {
   const s = el("section"), head = el("header");
   head.append(el("h2", "", title), ...buttons);

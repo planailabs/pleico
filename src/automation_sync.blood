@@ -60,7 +60,8 @@ fn list_syncs(project: Project) -> Vec<Sync> needs { sql.Db } fails { std.sys.Io
     out
 }
 
-struct FromRepo { notes: str = "", problem: str = "" }
+/// `sets`: which settings the file has, so that the page can say where they come from.
+struct FromRepo { notes: str = "", problem: str = "", sets: Vec<str> = [] }
 
 /// The checkout's own `.agents/sync.md` may set how, but neither whether nor where to: a task can
 /// write that file, and mustn't be able to push with it.
@@ -70,7 +71,8 @@ fn apply_sync_file(mut s: Sync, folder: str) -> FromRepo needs { std.sys.Fs } {
     try {
         let text = small_text(path)?
         let f = read_front(text)
-        if text.starts_with("---") { only_keys(f, ["every", "strategy", "locks", "on_busy"])? }
+        let known = ["every", "strategy", "locks", "on_busy"]
+        if text.starts_with("---") { only_keys(f, known.to_vec())? }
         let changed = s.clone()
         changed.every = text_or(f, "every", s.every)
         changed.strategy = text_or(f, "strategy", s.strategy)
@@ -78,7 +80,9 @@ fn apply_sync_file(mut s: Sync, folder: str) -> FromRepo needs { std.sys.Fs } {
         changed.on_busy = text_or(f, "on_busy", s.on_busy)
         check_sync(changed)?
         s = changed
-        FromRepo { notes: f.body.clone() }
+        let sets: Vec<str> = []
+        for k in known { if f.has(k) { sets.push(k.clone()) } }
+        FromRepo { notes: f.body.clone(), sets }
     } catch { Fault { message, .. } => FromRepo { problem: ".agents/sync.md is ignored: $message" } }
 }
 
@@ -279,12 +283,17 @@ fn sync_tick() needs { World } fails { Fault, std.sys.IoError } {
 fn sync_json(s: Sync, project: Project) -> str needs { World } fails { std.sys.IoError } {
     let branch = ""
     let problem = ""
+    let now = s.clone()
+    let sets: Vec<str> = []
     try {
         let dir = sync_folder(project, s.place)?
         branch = branch_of(dir)?
-        problem = apply_sync_file(mut s.clone(), dir).problem
+        let file = apply_sync_file(mut now, dir)
+        problem = file.problem.clone()
+        for k in file.sets { sets.push("${js(k)}:${js(match k { "every" => now.every.clone(), "strategy" => now.strategy.clone(), "locks" => now.locks.clone(), _ => now.on_busy.clone() })}") }
+        if !file.notes.is_empty() { sets.push("\"notes\":${js(clip(file.notes, 2000))}") }
     } catch { Fault { message, .. } => { problem = message }, _ => ? }
-    "{\"settings\":${std.json.encode(s)},\"branch\":${js(branch)},\"problem\":${js(problem)},\"running\":${open_runs("sync", s.project, s.place)? > 0}}"
+    "{\"settings\":${std.json.encode(s)},\"branch\":${js(branch)},\"problem\":${js(problem)},\"from_repo\":{${std.text.join(sets, ",")}},\"running\":${open_runs("sync", s.project, s.place)? > 0}}"
 }
 
 test "a file in the repository can say how, not whether or where to" {

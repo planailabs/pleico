@@ -514,7 +514,7 @@ fn service_command(c: ServiceCli) -> u8 needs { World } fails { std.sys.IoError,
         .Stop(n) => stop_daemon(known_daemon(n.project, n.name)?)?,
         .Logs { name, project, lines } => put_line(daemon_logs(known_daemon(project, name)?, std.num.clamp(lines, 1, 100000))?)?,
         .Move(m) => move_daemon(own_project(m.project)?, known_daemon(m.project, m.name)?.name, m.target()?)?,
-        .Remove(n) => remove_daemon(known_daemon(n.project, n.name)?)?,
+        .Remove(n) => forget_daemon(known_daemon(n.project, n.name)?)?,
     }
     FINE
 }

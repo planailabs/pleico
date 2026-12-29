@@ -1,19 +1,9 @@
 // What the page has in common everywhere, and the smaller things on a task's and a project's pages.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
 import { anthropic, fakeProvider, isReview, start, verdict } from "./helpers.mjs";
 import { answers, told, use, wait } from "./services-setup.mjs";
-import { open, skip } from "./cdp.mjs";
-
-/** A picture of the page, if SHOTS names a folder for them. */
-const shot = async (page, name) => {
-  if (process.env.SHOTS) for (const width of [1200, 390]) {
-    await page.send("Emulation.setDeviceMetricsOverride", { width, height: 1000, deviceScaleFactor: 1, mobile: false });
-    writeFileSync(`${process.env.SHOTS}/${name}-${width}.png`, Buffer.from((await page.send("Page.captureScreenshot", { captureBeyondViewport: true })).data, "base64"));
-  }
-  await page.send("Emulation.clearDeviceMetricsOverride");
-};
+import { open, shot, skip } from "./cdp.mjs";
 
 async function site(answer = () => anthropic({ text: "ok" })) {
   const p = await fakeProvider((b) => (isReview(b) ? verdict("allow") : answer(b, told(b), answers(b))));

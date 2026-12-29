@@ -2,10 +2,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fakeProvider, anthropic, start } from "./helpers.mjs";
-import { skip, open } from "./cdp.mjs";
+import { open, shot, skip } from "./cdp.mjs";
 
 test("the pages of automation", { concurrency: true, skip }, async (t) => {
   async function site() {
@@ -63,7 +63,25 @@ test("the pages of automation", { concurrency: true, skip }, async (t) => {
       await page.see("next");
       for (let i = 0; i < 100 && !existsSync(path.join(s.workspace, "ran")); i++) await new Promise((r) => setTimeout(r, 50));
       assert.ok(existsSync(path.join(s.workspace, "ran")));
-      await page.until("its output", `(document.querySelector('[aria-label="Runs watch"]').click(), document.body.innerText.includes("<b>markup</b>"))`);
+      await label(page, "Runs watch");
+      await page.see("<b>markup</b>");
+      // It is in the repository, and what is changed here is written there.
+      await label(page, "Edit watch");
+      await page.see("saving writes .agents/triggers/watch");
+      await page.type(field("title"), "Watched closely");
+      await page.click("Save");
+      await page.until("the end of the form", `!document.querySelector("dialog[open]")`);
+      assert.match(readFileSync(path.join(dir, "TRIGGER.md"), "utf8"), /title: "Watched closely"/);
+      await page.see("<b>markup</b>");
+      // What happens is shown by itself, and whoever has the keyboard on something keeps it.
+      await page.js(`document.querySelector('[aria-label="Edit watch"]').focus()`);
+      writeFileSync(path.join(dir, "run"), "echo another");
+      await page.see("Allow watch to run?");
+      assert.equal(await page.js(`document.activeElement.getAttribute("aria-label")`), "Edit watch");
+      await shot(page, "triggers");
+      await page.sure("Remove watch");
+      await page.until("it to go", `!document.querySelector('[aria-label="Edit watch"]')`);
+      assert.equal(existsSync(dir), false);
       await page.click("New trigger");
       await page.type(field("name"), "ci");
       await page.type(field("title"), "Build {{key}}");
@@ -97,7 +115,8 @@ test("the pages of automation", { concurrency: true, skip }, async (t) => {
       await choose(page, "on_busy", "wait");
       await page.click("Save");
       await page.see("watches all the time · on");
-      await page.until("its output", `(document.querySelector('[aria-label="Runs feed"]').click(), document.body.innerText.includes("listening"))`);
+      await label(page, "Runs feed");
+      await page.see("listening");
       const { def } = (await s.get("/api/automation"))[0].triggers.find((t) => t.name === "feed");
       assert.deepEqual([def.mode, def.locks, def.on_busy], ["watch", ["deploy"], "wait"]);
       await label(page, "Edit feed");

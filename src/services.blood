@@ -153,8 +153,19 @@ pub fn services_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/sweeper/reopen", 141)?
 }
 
-@derive(std.Json, std.JsonSchema) struct PostedDaemon { project: str, service: NewDaemon }
+@derive(std.Json, std.JsonSchema) struct PostedDaemon {
+    project: str, service: NewDaemon,
+    /// There must be none of this name yet.
+    new: bool = false,
+    /// The digest of the one that was changed, so that nobody else's change gets lost.
+    was: str = "",
+}
 @derive(std.Json, std.JsonSchema) struct DaemonAction { project: str, name: str, action: str = "", digest: str = "" }
+@derive(std.Json, std.JsonSchema) struct DaemonLogs {
+    project: str, name: str,
+    /// One of its starts; without it, the newest that printed anything.
+    run: str = "",
+}
 @derive(std.Json, std.JsonSchema) struct LockName { project: str, name: str }
 @derive(std.Json, std.JsonSchema) struct SweepDecision { id: i64, accept: bool, message: str = "" }
 @derive(std.Json, std.JsonSchema) struct SweptIds { ids: Vec<i64> }
@@ -167,13 +178,23 @@ fn services_json() -> str needs { World } fails { Fault, std.sys.IoError } {
     "{\"services\":[${std.text.join(all, ",")}],\"problems\":${std.json.encode(problems)}}"
 }
 
+/// Removes a service for the user, with its files if it comes from the repository.
+pub fn forget_daemon(of: Daemon) needs { World } fails { Fault, std.sys.IoError } {
+    let d = of.clone()
+    if d.source == "repo" {
+        drop_definition(read_project(d.project)?, "services", d.name, "SERVICE.md")?
+        d.source = "db"
+    }
+    remove_daemon(d)?
+}
+
 fn act_on_daemon(a: DaemonAction) needs { World } fails { Fault, std.sys.IoError } {
     let d = find_daemon(a.project, a.name)?
     match a.action {
         "start" => start_daemon(d, false)?,
         "restart" => start_daemon(d, true)?,
         "stop" => stop_daemon(d)?,
-        "remove" => remove_daemon(d)?,
+        "remove" => forget_daemon(d)?,
         "approve" => approve_daemon(d, a.digest)?,
         "repo" | "db" => move_daemon(read_project(d.project)?, d.name, a.action)?,
         _ => fail Fault { message: "unknown action" },
@@ -185,14 +206,17 @@ pub fn services_route(req: http.Request) -> http.Response needs { World } fails 
         130 => return json_response(200, services_json()?),
         131 => {
             let s = body<PostedDaemon>(req)?
+            let old = daemons_of(s.project)?.find({ d => d.name == s.service.name })
+            if s.new && old.is_some() { fail Fault { message: "there already is a service called ${s.service.name}" } }
+            if !s.was.is_empty() && (old.is_none() || old is .Some(d) && daemon_digest(d) != s.was) { fail Fault { message: "${s.service.name} changed since you opened it; open it again" } }
             save_daemon(read_project(s.project)?, s.service, "")?
         }
         132 => act_on_daemon(body<DaemonAction>(req)?)?,
         133 => {
-            let a = body<DaemonAction>(req)?
+            let a = body<DaemonLogs>(req)?
             let d = find_daemon(a.project, a.name)?
             let runs = rows<DaemonRun>(sql"SELECT id, started, up, ended, how FROM service_runs WHERE project = ${d.project} AND name = ${d.name} ORDER BY id DESC")?
-            return json_response(200, "{\"text\":${js(clip(daemon_logs(d, 500)?, 200000))},\"runs\":${std.json.encode(runs)}}")
+            return json_response(200, "{\"text\":${js(clip(daemon_logs(d, 500, a.run)?, 200000))},\"runs\":${std.json.encode(runs)}}")
         }
         // How many things here wait for the user.
         134 => return json_response(200, "{\"count\":${number_of(sql"SELECT (SELECT count(*) FROM services WHERE status = 'approval') + (SELECT count(*) FROM sweep_items WHERE decided = '') AS value")?}}"),

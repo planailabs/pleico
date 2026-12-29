@@ -134,12 +134,18 @@ fn set_trigger(t: TriggerRow, columns: sql.Query) needs { sql.Db } fails { std.s
 fn usual_pause(mut d: TriggerDef) { if d.mode == "watch" && d.every.is_empty() { d.every = "5s" } }
 
 /// Adds or replaces a trigger. What the user saves is allowed by that; anybody else's has to wait for them.
+/// One from the repository is changed in its files, which a task can do by itself.
 fn save_trigger(project: Project, name: str, asked: TriggerDef, by: str) needs { World } fails { Fault, std.sys.IoError } {
     let d = asked.clone()
     usual_pause(mut d)
     d.state_json = first_json(d.state_json)?
     check_trigger(project, name, d)?
     let old = find_trigger(project.id, name)?
+    if old is .Some(o) && o.source == "repo" && by.is_empty() {
+        rewrite_trigger(project, name, d)?
+        put_trigger(project.id, name, "repo", "repo", d, hash_of(std.json.encode(d)))?
+        return
+    }
     if old is .Some(o) && o.source == "repo" { fail Fault { message: "$name comes from the repository; change its files in .agents/triggers/$name, or move it to pleico" } }
     put_trigger(project.id, name, "db", by, d, if by.is_empty() { hash_of(std.json.encode(d)) } else if old is .Some(o) { o.approved.clone() } else { "" })?
 }

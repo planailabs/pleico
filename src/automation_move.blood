@@ -1,4 +1,4 @@
-/// Moving a trigger or a service between pleico and the repository. In the repository it is a folder
+/// Triggers and services in the repository: moving them there and back, changing and removing them. In the repository it is a folder
 /// with a markdown file and the script beside it. Written there, it has to read back as exactly what it
 /// was: then the user's approval, which is for the exact text, and a webhook's secret stay with it.
 namespace pleico
@@ -52,6 +52,74 @@ fn write_files(project: Project, what: str, name: str, files: Vec<(str, str)>) -
     dir
 }
 
+/// Changes the definition in `dir` to `files`, the markdown file last, and removes what belonged to it
+/// before and is no part of it now. Returns what the files had in them, for `put_back`.
+fn change_files(project: Project, dir: str, about: str, files: Vec<(str, str)>) -> Vec<(str, str)> needs { World } fails { Fault, std.sys.IoError } {
+    no_links(project, dir)?
+    let before: Vec<(str, str)> = []
+    for f in own_files(dir, about)? { before.push((f.clone(), small_text(std.path.join(dir, f))?)) }
+    for f in files {
+        // A script may bear another name than before, and somebody else's file may have that.
+        if before.find({ b => b.0 == f.0 }).is_none() && is_taken(std.path.join(dir, f.0)) { fail Fault { message: "there is ${std.path.join(dir, f.0)} already, which is not overwritten" } }
+    }
+    try {
+        for b in before { if files.find({ f => f.0 == b.0 }).is_none() { std.sys.Fs.remove(std.path.join(dir, b.0))? } }
+        for f in files { replace_file(std.path.join(dir, f.0), f.1)? }
+    } catch { std.sys.IoError { kind, path } => {
+        put_back(dir, files, before)?
+        fail Fault { message: "${kind.message()}: $path" }
+    } }
+    before
+}
+
+/// Replaces a file as a whole. A link is replaced, not followed, and a script that can be run by hand stays so.
+fn replace_file(path: str, text: str) needs { World } fails { std.sys.IoError } {
+    let old: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+    if old is .Ok(s) && s.kind is .File && (s.mode & 64u16) != 0u16 { let _ = std.sys.Process.run_status(command("chmod", ["+x", path.clone()]))? }
+}
+
+fn put_back(dir: str, files: Vec<(str, str)>, before: Vec<(str, str)>) needs { World } fails { std.sys.IoError } {
+    for f in files { if before.find({ b => b.0 == f.0 }).is_none() { forget(std.path.join(dir, f.0))? } }
+    for b in before { replace_file(std.path.join(dir, b.0), b.1)? }
+}
+
+/// The name of a definition's script; what isn't the name of a file beside it is refused.
+fn script_name(dir: str, about: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let name = text_or(read_front(small_text(std.path.join(dir, about))?), "script", "run")
+    if name.is_empty() || name.contains("/") || name.starts_with(".") || name == about { fail Fault { message: "script is the name of a file beside $about" } }
+    name
+}
+
+/// Writes what the user made of a trigger from the repository into its files.
+fn rewrite_trigger(project: Project, name: str, d: TriggerDef) needs { World } fails { Fault, std.sys.IoError } {
+    let dir = defined_in(project, "triggers", name, "TRIGGER.md") ?? fail Fault { message: MEANWHILE }
+    let files = trigger_files(d, script_name(dir, "TRIGGER.md")?)
+    let before = change_files(project, dir, "TRIGGER.md", files)?
+    if (try read_repo_trigger(dir)) is .Ok(back) && std.json.encode(back) == std.json.encode(d) { return }
+    put_back(dir, files, before)?
+    fail Fault { message: UNLIKE }
+}
+
+/// The same for a service.
+fn rewrite_daemon(project: Project, d: Daemon) needs { World } fails { Fault, std.sys.IoError } {
+    let dir = defined_in(project, "services", d.name, "SERVICE.md") ?? fail Fault { message: MEANWHILE }
+    let files = daemon_files(d, script_name(dir, "SERVICE.md")?)
+    let before = change_files(project, dir, "SERVICE.md", files)?
+    let found: Option<Daemon> = try read_repo_daemon(project, dir, d.name)
+    if found is .Some(back) && same_text(back, d) { return }
+    put_back(dir, files, before)?
+    fail Fault { message: UNLIKE }
+}
+
+/// Removes the files that define something, for the user who removes it. Others in the folder stay.
+fn drop_definition(project: Project, what: str, name: str, about: str) needs { World } fails { Fault, std.sys.IoError } {
+    // Gone already is what was wanted.
+    let dir = defined_in(project, what, name, about) ?? return
+    no_links(project, dir)?
+    drop_files(dir, own_files(dir, about)?)?
+}
+
 /// A line of front matter. JSON's strings are YAML's as well, so any text comes back as it was.
 fn front_line(key: str, value: str, usual: str) -> str { if value == usual { "" } else { "$key: ${js(value)}\n" } }
 
@@ -64,29 +132,29 @@ fn front_file(head: str, key: str, body: str) -> str {
     if read_front(plain).body == body { plain } else { "---\n$head$key: ${js(body)}\n---\n" }
 }
 
-fn trigger_files(d: TriggerDef) -> Vec<(str, str)> {
+fn trigger_files(d: TriggerDef, script: str = "run") -> Vec<(str, str)> {
     let b = d.budget
     let budget: Vec<str> = []
     if b.tokens > 0 { budget.push("tokens: ${b.tokens}") }
     if b.cost > 0.0 { budget.push("cost: ${b.cost}") }
     if b.minutes > 0 { budget.push("minutes: ${b.minutes}") }
-    let head = "${front_line("description", d.description, "")}${front_line("mode", d.mode, "poll")}${front_line("every", d.every, "")}${front_line("cron", d.cron, "")}${front_line("tz", d.tz, "UTC")}${if d.timeout == 60 { "" } else { "timeout: ${d.timeout}\n" }}${if d.devshell { "" } else { "devshell: false\n" }}${front_line("title", d.title, "")}${front_line("profile", d.profile, "")}${front_line("kind", d.kind, "")}${if budget.is_empty() { "" } else { "budget: { ${std.text.join(budget, ", ")} }\n" }}${front_list("skills", d.skills)}${front_line("overlap", d.overlap, "skip")}${front_list("locks", d.locks)}${front_line("on_busy", d.on_busy, "")}${if d.state_json is .Some(v) { front_line("state_json", v.encode(), "") } else { "" }}${front_line("machine", d.machine, "")}"
+    let head = "${front_line("script", script, "run")}${front_line("description", d.description, "")}${front_line("mode", d.mode, "poll")}${front_line("every", d.every, "")}${front_line("cron", d.cron, "")}${front_line("tz", d.tz, "UTC")}${if d.timeout == 60 { "" } else { "timeout: ${d.timeout}\n" }}${if d.devshell { "" } else { "devshell: false\n" }}${front_line("title", d.title, "")}${front_line("profile", d.profile, "")}${front_line("kind", d.kind, "")}${if budget.is_empty() { "" } else { "budget: { ${std.text.join(budget, ", ")} }\n" }}${front_list("skills", d.skills)}${front_line("overlap", d.overlap, "skip")}${front_list("locks", d.locks)}${front_line("on_busy", d.on_busy, "")}${if d.state_json is .Some(v) { front_line("state_json", v.encode(), "") } else { "" }}${front_line("machine", d.machine, "")}"
     // The markdown file last: only with it the folder is a trigger.
     let out: Vec<(str, str)> = []
-    if !d.script.is_empty() { out.push(("run", d.script.clone())) }
+    if !d.script.is_empty() { out.push((script.clone(), d.script.clone())) }
     out.push(("TRIGGER.md", front_file(head, "prompt", d.prompt)))
     out
 }
 
-fn daemon_files(d: Daemon) -> Vec<(str, str)> {
+fn daemon_files(d: Daemon, script: str = "run") -> Vec<(str, str)> {
     let times = "${if d.interval == 30 { "" } else { "interval: ${d.interval}\n" }}${if d.ready_timeout == 60 { "" } else { "ready_timeout: ${d.ready_timeout}\n" }}${if d.stop_timeout == 10 { "" } else { "stop_timeout: ${d.stop_timeout}\n" }}"
-    let head = "${front_line("description", d.description, "")}${front_line("health", d.health, "")}$times${front_line("worktree", d.worktree, "")}${if d.devshell { "" } else { "devshell: false\n" }}"
-    [("run", d.script.clone()), ("SERVICE.md", front_file(if head.is_empty() { "script: run\n" } else { head }, "notes", d.notes))]
+    let head = "${front_line("script", script, "run")}${front_line("description", d.description, "")}${front_line("health", d.health, "")}$times${front_line("worktree", d.worktree, "")}${if d.devshell { "" } else { "devshell: false\n" }}"
+    [(script.clone(), d.script.clone()), ("SERVICE.md", front_file(if head.is_empty() { "script: run\n" } else { head }, "notes", d.notes))]
 }
 
 /// The files that make up a definition: the markdown file and the script it names.
 fn own_files(dir: str, about: str) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
-    let script = text_or(read_front(small_text(std.path.join(dir, about))?), "script", "run")
+    let script = script_name(dir, about)?
     // The markdown file first, for then nothing is left that looks like a definition.
     let out: Vec<str> = [about.clone()]
     if is_taken(std.path.join(dir, script)) { out.push(script) }
@@ -98,7 +166,7 @@ fn check_target(name: str, source: str, to: str) fails { Fault } {
     if source == to { fail Fault { message: if to == "repo" { "$name is in the repository already" } else { "pleico keeps $name already" } } }
 }
 
-const UNLIKE: str = "written to files it would not be the same any more, so it stays where it is"
+const UNLIKE: str = "written to files it would not be the same any more, so nothing was changed"
 const MEANWHILE: str = "it was changed in this very moment; look at it and try again"
 
 /// Moves a trigger to `repo` or `db`.

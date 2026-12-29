@@ -1,7 +1,8 @@
 // Services and locks, which are tabs of a project, and the sweeper, which is in the settings.
-import { api, button, el, go, keep, link, panel, section, sure } from "./core.js";
+import { api, button, el, following, go, link, section, sure } from "./core.js";
 import { config, editItem } from "./settings.js";
 import { change as changeProject, projects } from "./projects.js";
+import { listWorktrees } from "./worktrees.js";
 
 const STATES = { "": "about to start", approval: "waits for you to approve its script", starting: "starting", up: "up", stopping: "stopping", backoff: "failed", stopped: "stopped" };
 const ago = (at) => { const s = Math.max(0, Math.round((Date.now() - at) / 1000)); return s < 90 ? `${s} s` : s < 5400 ? `${Math.round(s / 60)} min` : s < 129600 ? `${Math.round(s / 3600)} h` : `${Math.round(s / 86400)} days`; };
@@ -17,7 +18,8 @@ export const knownLocks = (project) => {
   return known.length ? `Known here: ${known.map((k) => (k.about ? `${k.name} (${k.about})` : k.name)).join(", ")}` : "Such as deploy, db:shared if others may share it, or global:staging for all projects";
 };
 
-let shown = "", watched = null; // the last data drawn, and the service whose output is open
+// The service whose output is open, with the starts whose own output is, by their ids.
+let watched = null;
 // What a redraw must not lose: which scripts are unfolded, and messages being written.
 const unfolded = new Set(), drafts = new Map();
 // Which proposals of the sweeper are ticked, if the user has changed that, and why one couldn't be done.
@@ -31,7 +33,7 @@ function act(label, about, f, cls) {
 }
 const openTask = (id) => go(`task/${id}`);
 const shownPanel = () => [services, locks, sweeper].find((p) => p.box.isConnected) ?? services;
-const load = () => { shown = ""; return shownPanel().refresh(); };
+const load = () => shownPanel().refresh();
 const change = (f) => shownPanel().attempt(async () => { await f(); await load(); });
 
 function script(s) {
@@ -59,10 +61,10 @@ function serviceRow({ service: s, digest }) {
   if (s.last_error) text.append(el("div", "bad", s.last_error));
   row.append(text);
   if (s.enabled) row.append(act1("Restart", "restart"), act1("Stop", "stop")); else row.append(act1("Start", "start"));
-  row.append(act("Output", about, () => { watched = watched?.project === s.project && watched.name === s.name ? null : { project: s.project, name: s.name }; return change(() => {}); }));
+  row.append(act("Output", about, () => { watched = isWatched(s) ? null : { project: s.project, name: s.name, past: {} }; return change(() => {}); }));
   if (s.repair) row.append(act("Repair task", about, () => openTask(s.repair)));
-  if (s.source !== "repo") row.append(act("Edit", about, () => edit(s)));
-  row.append(s.source === "repo" ? act1("Move to pleico", "db") : act1("Move to the repository", "repo"));
+  row.append(act("Edit", about, () => edit({ ...s, digest })));
+  row.append(s.source === "repo" ? act1("Move to pleico", "db") : act1("Move to the repository", "repo"), sure(act("Remove", about), () => change(() => api("/services/action", { project: s.project, name: s.name, action: "remove" })), s.source === "repo" ? "Delete its files for good?" : undefined));
   box.append(row);
   if (s.status === "approval") {
     box.append(askService({ service: s, digest }, change));
@@ -73,33 +75,49 @@ function serviceRow({ service: s, digest }) {
     more.append(el("summary", "", "Script"), script(s));
     box.append(more);
   }
-  if (watched?.project === s.project && watched.name === s.name) {
+  if (isWatched(s)) {
     const out = el("pre", "", watched.text || "(no output yet)");
     out.tabIndex = 0;
     out.setAttribute("aria-label", `Output of ${s.name}`);
-    box.append(el("p", "note", (watched.runs ?? []).slice(0, 5).map((r) => `${when(r.started)}: ${r.ended ? r.how : "running"}`).join(" · ")), out);
+    box.append(out, ...(watched.runs ?? []).map((r) => pastRun(r, about)));
   }
   return box;
 }
 
-function edit(s, project) {
+const isWatched = (s) => watched?.project === s.project && watched.name === s.name;
+
+/** One start of a service, with its output once it is unfolded. */
+function pastRun(r, about) {
+  const d = el("details"), { past, project, name } = watched;
+  d.dataset.id = r.id;
+  d.open = r.id in past;
+  d.append(el("summary", "", `Started ${when(r.started)}: ${r.ended ? r.how : "running"}`));
+  if (d.open) { const out = el("pre", "", past[r.id]); out.tabIndex = 0; out.setAttribute("aria-label", `Output of ${about} from ${when(r.started)}`); d.append(out); }
+  d.ontoggle = () => { if (d.open === r.id in past) return; if (d.open) change(async () => { past[r.id] = (await api("/services/logs", { project, name, run: r.id })).text; }); else { delete past[r.id]; change(() => {}); } };
+  return d;
+}
+
+const edit = (s, project) => shownPanel().attempt(async () => {
+  // Those on other machines aren't here for a service.
+  const places = (await listWorktrees(s?.project ?? project)).filter((w) => !w.machine);
   const item = s ? { ...s, devshell: s.devshell ? "yes" : "no" } : { project, name: "", description: "", script: "", health: "", interval: 30, ready_timeout: 60, stop_timeout: 10, worktree: "", devshell: "yes", notes: "" };
+  const repo = s?.source === "repo";
   editItem(s ? `Edit service ${s.name}` : "New service", [
-    { key: "name", label: "Name", required: true, fixed: !!s, hint: "Lowercase letters, digits and dashes" },
+    { key: "name", label: "Name", required: true, fixed: !!s, hint: repo ? `It is in the repository: saving writes .agents/services/${s.name}, for you to commit. Comments in SERVICE.md are lost` : "Lowercase letters, digits and dashes" },
     { key: "script", label: "Script", type: "textarea", rows: 6, hint: "Runs in the foreground and doesn't end. Saving it here approves it" },
     { key: "health", label: "Health check", hint: "A command that succeeds while all is well. Empty: it is up while it runs" },
     { key: "description", label: "Description" },
     { key: "interval", label: "Seconds between checks", type: "number" },
     { key: "ready_timeout", label: "Seconds it may take to come up", type: "number" },
     { key: "stop_timeout", label: "Seconds it may take to stop", type: "number" },
-    { key: "worktree", label: "Persistent worktree", hint: "Empty: the project's folder" },
+    { key: "worktree", label: "Runs in", type: "select", options: [["", "The project's folder"], ...places.map((w) => [w.name, `The worktree ${w.name}`])] },
     { key: "devshell", label: "In the project's dev shell", type: "select", options: [["yes", "Yes, if it has one"], ["no", "No"]] },
     { key: "notes", label: "Notes for whoever repairs it", type: "textarea" },
   ], item, async ({ project, name, description, script, health, interval, ready_timeout, stop_timeout, worktree, devshell, notes }) => {
-    await api("/services", { project, service: { name, description, script, health, interval, ready_timeout, stop_timeout, worktree, devshell: devshell === "yes", notes } });
+    await api("/services", { project, new: !s, was: s?.digest ?? "", service: { name, description, script, health, interval, ready_timeout, stop_timeout, worktree, devshell: devshell === "yes", notes } });
     await load();
-  }, s && { label: "Remove", final: true, run: async () => { await api("/services/action", { project: s.project, name: s.name, action: "remove" }); await load(); } });
-}
+  });
+});
 
 const FROM = [["person", "you"], ["agent", "an agent with an API token"], ["task", "another task"], ["cron", "a cron entry"], ["trigger", "a trigger, or its script"]];
 
@@ -129,7 +147,11 @@ function lockRows(uses, project) {
   return [...locks].map(([key, all]) => {
     const [project, name] = JSON.parse(key), label = project ? `${name} in ${nameOf(project)}` : `${name}, for all projects`;
     const row = el("div", "item"), text = el("div");
-    text.append(el("strong", "", label), ...(about.get(key) ? [el("div", "note", about.get(key))] : []), ...(all.length ? [] : [el("div", "note", "Free")]), ...all.map((u) => el("div", "note", `${u.waits ? "Waiting:" : u.shared ? "Shared by" : "Held by"} ${u.title}, since ${ago(u.since)}`)));
+    text.append(el("strong", "", label), ...(about.get(key) ? [el("div", "note", about.get(key))] : []), ...(all.length ? [] : [el("div", "note", "Free")]), ...all.map((u) => {
+      const line = el("div", "note", u.waits ? "Waiting: " : u.shared ? "Shared by " : "Held by ");
+      line.append(u.task ? link(u.title, `task/${u.task}`) : u.title, `, for ${ago(u.since)}`);
+      return line;
+    }));
     row.append(text);
     if (all.some((u) => !u.waits)) row.append(sure(act("Release", `the lock ${label}`), () => change(() => api("/locks/release", { project, name })), "Release it anyway?"));
     return row;
@@ -187,32 +209,14 @@ function editSweeper(s) {
   ], { ...s, enabled: s.enabled ? "yes" : "no", close: s.close ? "yes" : "no" }, async (out) => { await api("/sweeper", { ...out, enabled: out.enabled === "yes", close: out.close === "yes" }); await load(); });
 }
 
-/** A panel that follows what happens. It draws again only what is new, and not while somebody writes in it. */
-function following(load, draw) {
-  let running = null;
-  const p = panel(async (body, project) => {
-    if (running !== body) {
-      running = body; shown = "";
-      keep(body, 1000, async () => { if (!document.querySelector("dialog[open]")) await update(body, project, false); });
-    }
-    await update(body, project, true);
-  });
-  async function update(body, project, force) {
-    const data = await load(project);
-    // The clock moves on too, but not more often than every 5 seconds.
-    const now = JSON.stringify([data, Math.floor(Date.now() / 5000)]), focus = document.activeElement;
-    if (!force && (now === shown || (body.contains(focus) && focus.tagName === "TEXTAREA"))) return;
-    shown = now;
-    const label = body.contains(focus) && focus.getAttribute("aria-label");
-    body.replaceChildren(draw(data, project));
-    if (label) [...body.querySelectorAll("[aria-label]")].find((e) => e.getAttribute("aria-label") === label)?.focus();
-  }
-  return p;
-}
-
 export const services = following(async (project) => {
   const { services, problems } = await api("/services");
-  if (watched) Object.assign(watched, await api("/services/logs", watched).catch(() => ({ text: "It is gone.", runs: [] })));
+  const w = watched, look = (run) => api("/services/logs", { project: w.project, name: w.name, run });
+  if (w) {
+    Object.assign(w, await look("").catch(() => ({ text: "It is gone.", runs: [] })));
+    // That of a start that is over stays as it is.
+    for (const r of w.runs) if (!r.ended && r.id in w.past) w.past[r.id] = (await look(r.id)).text;
+  }
   return { services: services.filter((s) => s.service.project === project.id), problems: problems.filter((p) => p.startsWith(`${project.name}: `)), watched: structuredClone(watched) };
 }, ({ services, problems }, project) => {
   const s = section("Services", button("New service", () => edit(null, project.id)));

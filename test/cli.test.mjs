@@ -195,8 +195,8 @@ test("without a server", { concurrency: true }, async (t) => {
       assert.notEqual((await service()).approved, (await service()).digest);
       assert.match((await c.run(["trigger", "on", "ci", ...at])).err, /pleico trigger allow ci/);
       assert.match((await c.run(["service", "start", "web", ...at])).err, /pleico service allow web/);
-      await c.no(["trigger", "remove", "ci", ...at], /comes from the repository/);
-      await c.no(["service", "remove", "web", ...at], /defined in the repository/);
+      await c.ok(["trigger", "add", "ci", "--replace", ...at], { every: "2h", title: "CI", prompt: "Fix it.", script: "echo three" });
+      assert.deepEqual([(await trigger()).waits, (await trigger()).source, readFileSync(path.join(c.work, ".agents/triggers/ci/run"), "utf8")], [false, "repo", "echo three"]);
 
       const hook = { mode: "webhook", title: "Hook", prompt: "Look" };
       await c.ok(["trigger", "add", "hook", ...at], hook);
@@ -225,6 +225,9 @@ test("without a server", { concurrency: true }, async (t) => {
         c.no(["service", "add", ...at], /no definition/, 1, { name: "y" }),
         c.no(["service", "list", "--project", "q"], /no project called q/),
       ]);
+      await c.ok(["trigger", "remove", "ci", ...at]);
+      await c.ok(["service", "remove", "web", ...at]);
+      assert.deepEqual([await trigger(), await service(), existsSync(path.join(c.work, ".agents/triggers/ci")), existsSync(path.join(c.work, ".agents/services/web"))], [undefined, undefined, false, false]);
     }),
 
     t.test("worktrees", async () => {

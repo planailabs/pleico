@@ -86,7 +86,7 @@ Every chat is a task. You can write to it while it works, and it reads your mess
 
 - **Locks** are names for what must not happen twice at a time, such as a deploy. Tasks, cron entries, triggers, syncs and merges can need some, and wait, skip or fail when one is busy. Under Locks in the project you say which there are, what is usual here, and which are held while a branch is merged.
 
-Scripts that a task wrote or that came with a repository run only after you have allowed exactly that version. Triggers and services move into the repository (`.agents/triggers`, `.agents/services`) and back with a button or `pleico trigger move`; your approval goes along.
+Scripts that a task wrote or that came with a repository run only after you have allowed exactly that version. Triggers and services move into the repository (`.agents/triggers`, `.agents/services`) and back with a button or `pleico trigger move`; your approval goes along. You can change and remove them there as well; pleico writes their files, and you commit them.
 
 ## Library
 

@@ -36,7 +36,7 @@ It has the project's environment and secrets, and `PLEICO_STATE` (a folder of it
 
 `locks` are held by the script while it runs (not by one that watches), and then by each task it starts. When one is busy, `on_busy` says what happens, usually `skip`: a poll looks again at its next time, and an event whose task was skipped may come again. With `wait` a webhook's call waits up to ten minutes.
 
-`trigger_move` (or a button on the page) moves a trigger into the repository (`repo`) or back (`db`). What the user allowed, a webhook's secret and what the script kept stay with it.
+`trigger_move` (or a button on the page) moves a trigger into the repository (`repo`) or back (`db`). What the user allowed, a webhook's secret and what the script kept stay with it. The user can also change or remove one in the repository on the page or with `pleico trigger`: that writes or deletes its files, and what they save is allowed by it. A task changes the files itself.
 
 In a repository, a trigger is `.agents/triggers/NAME/TRIGGER.md`: the front matter has `description`, `mode`, `every` or `cron` and `tz`, `script` (a file beside it, default `run`), `timeout`, `devshell`, `title`, `profile`, `kind`, `skills`, `budget`, `overlap`, `locks`, `on_busy`, `machine` and `state_json` (JSON as text, such as `'{"repo": "owner/name"}'`); the text below it is the prompt. (`prompt` in the front matter instead is for one that begins or ends with empty space.)
 
