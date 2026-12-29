@@ -28,7 +28,7 @@ const KINDS = [["anthropic", "Anthropic API"], ["openai", "OpenAI API (Responses
 const LISTS = {
   profiles: {
     title: "Profiles", one: "profile",
-    blank: () => ({ name: "", params: "", provider: config.providers[0]?.name ?? "", model: "", effort: "medium", context_window: 200000, max_output: 32000, price_input: 0, price_cached: 0, price_written: 0, price_output: 0, fallback: "", escalate: "", escalate_after: 0 }),
+    blank: () => ({ name: "", params: "", provider: config.providers[0]?.name ?? "", model: "", effort: "medium", context_window: 200000, max_output: 32000, price_input: 0, price_cached: 0, price_written: 0, price_output: 0, fallback: "", escalate: "", escalate_after: 0, result_limit: 0 }),
     about: (p) => [`${p.provider} / ${p.model}`, p.effort && `effort ${p.effort}`, `${p.context_window / 1000}k context`, p.fallback && `falls back to ${p.fallback}`, p.escalate && `escalates to ${p.escalate}`, config.default_profile === p.name && "default"].filter(Boolean).join(" · "),
     fields: () => [
       { key: "name", label: "Name", required: true },
@@ -44,6 +44,7 @@ const LISTS = {
       { key: "fallback", label: "If the provider fails, use", type: "select", options: [["", "Nothing"], ...names("profiles")], hint: "For the rest of the turn" },
       { key: "escalate", label: "When stuck, move up to", type: "select", options: [["", "Nothing"], ...names("profiles")], hint: "For good; the model may ask for it" },
       { key: "escalate_after", label: "Move up after failed calls in a row", type: "number", hint: "0: only when the model asks" },
+      { key: "result_limit", label: "Longest result shown whole, bytes", type: "number", hint: "Longer ones are cut, and the model reads the rest if it needs it. 0: 30000" },
       { key: "params", label: "Other settings, as JSON", type: "textarea", rows: 3, hint: 'Sent with each request as they are, such as {"temperature": 0.2}. Claude models refuse temperature, top_p and top_k; the subscription takes none' },
     ],
   },

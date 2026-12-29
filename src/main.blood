@@ -351,6 +351,10 @@ fn with_database(verb: str, args: Vec<str>) -> u8 needs { std.sys.Host, http.Hos
             if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "job needs an id" } }
             job_main(args[1])?
         }
+        "aside" => {
+            if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "aside needs the id of a call" } }
+            aside_main(args[1])?
+        }
         "fetch" => {
             if args.len() < 2 || !is_id(args[1]) { fail Fault { message: "fetch needs the id of a plugin" } }
             plugin_main(args[1])?
@@ -384,7 +388,7 @@ pub fn main() -> u8 {
                     std.sys.Stdio.write_out(USAGE)?
                     0
                 }
-                "up" | "serve" | "turn" | "job" | "fetch" | "attend" | "automation" | "send" | "command" | "local" | "feed" => {
+                "up" | "serve" | "turn" | "job" | "aside" | "fetch" | "attend" | "automation" | "send" | "command" | "local" | "feed" => {
                     if verb == "local" && env_or("PLEICO_LOCAL", "") != "1" { enter_local(args)? }
                     open_data_dir()?
                     provide { Store(database_file()) } { with_database(verb, args)? }

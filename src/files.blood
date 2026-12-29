@@ -103,7 +103,7 @@ fn ripgrep(chat: str, dir: str, more: Vec<str>) -> str needs { World } fails { F
     cmd.env = .Some(tool_env())
     let exit = run_to_file(chat, move cmd, 60)?
     if exit is .Unknown { fail Fault { message: "this took longer than a minute; look in a smaller folder" } }
-    let fd = std.sys.Fs.open(run_file(chat, "out"), .Read)?
+    let fd = std.sys.Fs.open(run_file(files_of(chat), "out"), .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let size = std.sys.Fs.size(fd)?
     if size > MOST_FOUND { fail Fault { message: "far too much fits; narrow it down" } }

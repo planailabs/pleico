@@ -101,8 +101,8 @@ export function createMcp(dir) {
     db().exec("BEGIN IMMEDIATE");
     try {
       db().prepare("DELETE FROM mcp_tools WHERE server = ?").run(name);
-      const add = db().prepare("INSERT INTO mcp_tools (name, server, tool, description, schema) VALUES (?, ?, ?, ?, ?)");
-      for (const t of tools) add.run(t.name, name, t.tool, t.description, t.schema);
+      const add = db().prepare("INSERT INTO mcp_tools (name, server, tool, description, schema, reads) VALUES (?, ?, ?, ?, ?, ?)");
+      for (const t of tools) add.run(t.name, name, t.tool, t.description, t.schema, t.reads ? 1 : 0);
       db().exec("COMMIT");
     } catch (e) { db().exec("ROLLBACK"); throw e; }
   };
@@ -258,7 +258,7 @@ export function createMcp(dir) {
       });
       if (changed()) throw new McpError(`${name} was changed meanwhile; refresh it again.`);
       const names = toolNames(name, found.map((t) => t.name));
-      saveTools(name, found.map((t, i) => ({ name: names[i], description: (t.description ?? t.title ?? t.name).slice(0, 4000), schema: JSON.stringify(t.inputSchema), tool: t.name })));
+      saveTools(name, found.map((t, i) => ({ name: names[i], description: (t.description ?? t.title ?? t.name).slice(0, 4000), schema: JSON.stringify(t.inputSchema), tool: t.name, reads: t.annotations?.readOnlyHint === true })));
       update(name, { problem: undefined });
     } catch (e) {
       if (!changed()) update(name, { problem: e.message });

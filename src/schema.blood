@@ -448,6 +448,28 @@ ALTER TABLE tasks ADD COLUMN machine TEXT NOT NULL DEFAULT '';
 ALTER TABLE worktrees ADD COLUMN machine TEXT NOT NULL DEFAULT '';
 "#
 
+const ASIDES: str = r#"
+-- Calls that run beside others of the same reply, each in a process of its own; see beside.blood.
+CREATE TABLE asides (
+    id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, call TEXT NOT NULL,
+    name TEXT NOT NULL, input TEXT NOT NULL, workspace TEXT NOT NULL, at INTEGER NOT NULL,
+    ok INTEGER NOT NULL DEFAULT 0, answer TEXT, UNIQUE (task, call)
+) STRICT;
+-- The server says that the tool only reads.
+ALTER TABLE mcp_tools ADD COLUMN reads INTEGER NOT NULL DEFAULT 0;
+-- The longest result that the task's profile wants to see whole; 0: the usual.
+ALTER TABLE tasks ADD COLUMN result_limit INTEGER NOT NULL DEFAULT 0;
+-- Kinds of work with the shell can follow a command that became a background job.
+UPDATE settings SET value = json_set(value, '$.kinds', json((
+    SELECT json_group_array(json(CASE WHEN EXISTS (SELECT 1 FROM json_each(k.value, '$.tools') t WHERE t.value = 'shell')
+        THEN json_set(k.value, '$.tools', json((SELECT json_group_array(value) FROM (
+            SELECT value FROM json_each(k.value, '$.tools')
+            UNION ALL SELECT value FROM json_each('["job_list","job_output","job_wait","job_input","job_kill"]') WHERE value NOT IN (SELECT value FROM json_each(k.value, '$.tools'))))))
+        ELSE k.value END))
+    FROM json_each(settings.value, '$.kinds') k)))
+WHERE name = 'config' AND json_valid(value) AND json_type(value, '$.kinds') = 'array';
+"#
+
 const GRAPH: str = r#"
 -- The map of a project's system. Whatever changes it is one write, and every row knows its last one.
 -- made_by: empty for the user, else task:ID or api:TOKEN. about: what kind of write it was, if not an ordinary one.
@@ -633,6 +655,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 33, name: "far jobs", up: FAR_JOBS },
         sql.Migration { version: 34, name: "terminals", up: TERMINALS },
         sql.Migration { version: 35, name: "graph", up: GRAPH },
+        sql.Migration { version: 37, name: "asides", up: ASIDES },
     ]
     // One that comes before what was applied already could never run, and the driver doesn't say so.
     if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'schema_migrations'")? > 0 {

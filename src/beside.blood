@@ -1,0 +1,221 @@
+/// Calls of one reply that run at the same time: those that only look at something, or wait. Each slow
+/// one is a process of its own (`pleico aside ID`) with a row in `asides`, from the moment it may run
+/// until its result is in the log. So a call that crashes takes nobody along, and a turn that takes over
+/// from one that died goes on waiting for those that still run.
+///
+/// Whatever changes something runs by itself, in its place. A wrong guess here could only make calls
+/// overlap: whether each may run has been decided before, one at a time and in order.
+namespace pleico
+
+/// How a call goes with those around it.
+@derive(Copy, Eq, Show)
+enum Side {
+    /// Alone, after all before it and before all after it. Also `sleep`, which is there to put time between two calls.
+    Apart,
+    /// Looks at something, and is done at once.
+    Quick,
+    /// Looks at something, which may take a while.
+    Slow,
+    /// Waits for something to happen. What looks after that is meant to see it, so it doesn't begin before.
+    Wait,
+}
+
+const QUICK: [str; 20] = [
+    "read_file", "list_files", "load_skill", "memory_read", "note_get", "read_result", "mcp_find", "job_list", "job_output", "task_list",
+    "graph_read", "graph_types", "plan_show", "lock_list", "cron_list", "trigger_list", "service_list", "template_list", "docs_list", "docs_read",
+]
+const SLOW: [str; 8] = ["search", "find_files", "memory_search", "search_history", "terminal_screen", "worktree_status", "worktree_diff", "service_logs"]
+const WAITS: [str; 2] = ["task_wait", "job_wait"]
+
+/// So many processes at once.
+const MOST_BESIDE: u64 = 8
+/// A process needs a moment to take its lock.
+const BEGINS_WITHIN_MS: u64 = 5000
+
+/// `old`: the task's machine has another version, which may do one call at a time only.
+fn side_of(tools: Vec<ToolSpec>, machine: bool, old: bool, made: Call) -> Side {
+    let name = meant(made).name
+    if made.input.is_empty() { return .Apart }
+    let there = machine && runs_there(name)
+    if there && old { return .Apart }
+    if WAITS.to_vec().contains(name) { return .Wait }
+    if SLOW.to_vec().contains(name) { return .Slow }
+    if QUICK.to_vec().contains(name) { return if there { .Slow } else { .Quick } }
+    // What a server says about its tools is good enough for this, and for nothing else.
+    if find_tool(tools, name) is .Some(t) && t.reads { .Slow } else { .Apart }
+}
+
+/// Whether the machine of a task may not have files of its own for each call.
+fn on_old_machine(chat: str) -> bool needs { sql.Db } fails { std.sys.IoError } {
+    let name = machine_of_task(chat)?
+    if name.is_empty() { return false }
+    let m = list_computers()?.find({ c => c.name == name }) ?? return true
+    other_version(m)
+}
+
+/// How many of the calls from the first on run together, and whether that is worth it.
+fn together(sides: [Side]) -> (u64, bool) {
+    let n: u64 = 0
+    let slow: u64 = 0
+    let waits = false
+    for s in sides {
+        if s == .Apart || slow == MOST_BESIDE || (waits && s != .Wait) { break }
+        if s == .Wait { waits = true }
+        if s != .Quick { slow += 1 }
+        n += 1
+    }
+    (n, slow > 1)
+}
+
+/// Judges and runs the calls of a reply, and logs a result for each, in their order.
+pub fn handle_calls(chat: str, ask: Ask, calls: Vec<Call>) -> Vec<Outcome> needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let machine = !machine_of_task(chat)?.is_empty()
+    let old = on_old_machine(chat)?
+    let sides = calls.map({ c => side_of(ask.tools, machine, old, c) })
+    let out: Vec<Outcome> = []
+    let at: u64 = 0
+    while at < calls.len() {
+        // The one before may have changed the folder.
+        let workspace = meta_of(chat)?.workspace
+        let (n, worth) = together(sides.view_of()[at..sides.len()])
+        if !worth && aside_of(chat, calls[at].id)?.is_none() {
+            out.push(handle_call(chat, workspace, ask, calls[at])?)
+            at += 1
+            continue
+        }
+        let end = at + std.num.max(n, 1)
+        let judged: Vec<Judged> = []
+        for i in at..end {
+            // One that runs already was judged by the turn that died.
+            let j = if aside_of(chat, calls[i].id)?.is_some() { Judged { call: meant(calls[i]), run: true } } else { judge_call(chat, workspace, ask, calls[i])? }
+            if j.run {
+                if sides[i] == .Quick {
+                    j.ran(ask.project.id, run_tool(chat, workspace, ask, j.call))?
+                    j.run = false
+                } else { start_aside(chat, workspace, j.call)? }
+            }
+            judged.push(j)
+        }
+        for i in 0..judged.len() {
+            let j = judged[i].clone()
+            if j.run { j.ran(ask.project.id, await_aside(chat, j.call.id)?)? }
+            out.push(settle_call(chat, ask, j)?)
+        }
+        at = end
+    }
+    out
+}
+
+@derive(sql.Row) struct Aside { id: str, task: str, call: str, name: str, input: str, workspace: str, at: u64, ok: bool, answer: Option<str> }
+
+fn aside_of(chat: str, call: str) -> Option<Aside> needs { sql.Db } fails { std.sys.IoError } { row<Aside>(sql"SELECT * FROM asides WHERE task = $chat AND call = $call")? }
+
+/// Whether its process is there, or has only just been started.
+fn Aside.lives(a: Aside) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } { is_locked(run_file(a.id, "lock")) || now_ms() < a.at + BEGINS_WITHIN_MS }
+
+/// Whether an open call can be taken up again by `handle_calls`: it never began, still runs, has an
+/// answer, or can be repeated.
+fn goes_on(chat: str, ask: Ask, c: Call, cut_off: str) -> bool needs { World } fails { std.sys.IoError } {
+    if side_of(ask.tools, !machine_of_task(chat)?.is_empty(), on_old_machine(chat)?, c) == .Apart { return false }
+    if one_of(meant(c).name, REPEATABLE.to_vec()) { return true }
+    if aside_of(chat, c.id)? is .Some(a) { a.answer.is_some() || a.lives() } else { c.id != cut_off }
+}
+
+fn start_aside(chat: str, workspace: str, call: Call) needs { World } fails { std.sys.IoError, Fault } {
+    let id = new_id("s")?
+    if change(sql"INSERT INTO asides (id, task, call, name, input, workspace, at) VALUES ($id, $chat, ${call.id}, ${call.name}, ${call.input}, $workspace, ${now_ms()}) ON CONFLICT (task, call) DO NOTHING")? > 0 { return start_noted(id, ["aside", id.clone()], run_file(id, "log"))? }
+    let a = aside_of(chat, call.id)? ?? return
+    if a.answer.is_some() || a.lives() { return }
+    let _ = change(sql"UPDATE asides SET at = ${now_ms()} WHERE id = ${a.id}")?
+    start_noted(a.id, ["aside", a.id.clone()], run_file(a.id, "log"))?
+}
+
+/// Starts pleico with these arguments in a session of its own, for one call. Its process group is noted
+/// in `run/ID.pid`, and its files are named after the call and not the task (`files_of`).
+fn start_noted(id: str, args: Vec<str>, log_file: str) needs { World } fails { std.sys.IoError } {
+    let all: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; export $CALL_FILES=\"$$2\"; shift 2; \"$$@\" &", "bash", run_file(id, "pid"), id.clone(), std.sys.Process.self_path()?]
+    for a in args { all.push(a.clone()) }
+    let log: std.sys.Stream = .File { path: log_file.clone(), append: true }
+    let bash = std.sys.spawn_io(command("bash", all), std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true })?
+    let _ = bash.wait()?
+}
+
+fn await_aside(chat: str, call: str) -> (bool, str) needs { World } fails { std.sys.IoError } {
+    let pause: i64 = 5
+    while true {
+        let a = aside_of(chat, call)? ?? break
+        if a.answer is .Some(text) { return (a.ok, text.clone()) }
+        // It may have answered between the two looks.
+        if !a.lives() && (aside_of(chat, call)? ?? break).answer.is_none() { break }
+        std.sys.Clock.sleep(std.time.millis(pause))
+        pause = std.num.min(pause * 2, 100)
+    }
+    (false, "This call ended without an answer: its process died. It only looks at something, so it can be made again.")
+}
+
+/// `pleico aside ID`
+fn aside_main(id: str) -> u8 needs { World } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open(run_file(id, "lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Whoever looks whether it is held holds it for an instant.
+    let mine = loop (tries: u64 = 0) {
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Ok(_) { break true }
+        if tries == 100 { break false }
+        std.sys.Clock.sleep(std.time.millis(10))
+        continue(tries + 1)
+    }
+    let a = row<Aside>(sql"SELECT * FROM asides WHERE id = $id AND answer IS NULL")? ?? return 0
+    if !mine { return 0 }
+    let r = try {
+        let ask = ask_for(a.task, "", true)?
+        let call = Call { id: a.call.clone(), name: a.name.clone(), input: a.input.clone() }
+        if side_of(ask.tools, !machine_of_task(a.task)?.is_empty(), false, call) == .Apart { fail Fault { message: "${a.name} can't run beside others" } }
+        let r = run_tool(a.task, a.workspace, ask, call)
+        (r.0, mask(ask.project.id, r.1)?)
+    } catch {
+        Fault { message, .. } => (false, message),
+        std.sys.IoError { kind, path } => (false, "${kind.message()}: $path"),
+    }
+    let _ = change(sql"UPDATE asides SET ok = ${r.0}, answer = ${r.1} WHERE id = $id AND answer IS NULL")?
+    0
+}
+
+/// The result is in the log, so nobody asks for it any more.
+fn forget_aside(chat: str, call: str) needs { World } fails { std.sys.IoError } {
+    let a = aside_of(chat, call)? ?? return
+    let _ = change(sql"DELETE FROM asides WHERE id = ${a.id}")?
+    for f in ["pid", "child", "out", "log", "lock"] { forget(run_file(a.id, f))? }
+}
+
+/// Ends all that run for a task.
+fn kill_asides(chat: str) needs { World } fails { std.sys.IoError } {
+    for a in rows<Aside>(sql"SELECT * FROM asides WHERE task = $chat")? {
+        if a.answer.is_none() && a.lives() {
+            kill_noted(run_file(a.id, "pid"))?
+            kill_noted(run_file(a.id, "child"))?
+        }
+        forget_aside(chat, a.call)?
+    }
+}
+
+priv fn group_of_sides(s: str) -> str {
+    let sides: Vec<Side> = []
+    for i in 0..s.len() { sides.push(match s.byte(i) { 'q' => .Quick, 's' => .Slow, 'w' => .Wait, _ => .Apart }) }
+    let r = together(sides.view_of())
+    "${r.0} ${r.1}"
+}
+
+test "what looks runs together, what changes something alone, and nothing overtakes a wait" {
+    assert group_of_sides("ssxs") == "2 true" && group_of_sides("xss") == "0 false" && group_of_sides("qqs") == "3 false" && group_of_sides("sqqs") == "4 true"
+    assert group_of_sides("sww") == "3 true" && group_of_sides("wwsq") == "2 true" && group_of_sides("ws") == "1 false" && group_of_sides("ssssssssss") == "8 true"
+}
+
+test "only what surely changes nothing runs beside others" {
+    let tools: Vec<ToolSpec> = [ToolSpec { name: "s__look", description: "", schema: "{}", server: "s", reads: true }, ToolSpec { name: "s__get", description: "", schema: "{}", server: "s" }]
+    let call = Call { id: "1", name: "s__look", input: "{}" }
+    assert side_of(tools, false, false, call) == .Slow && side_of(tools, false, false, Call { input: "", ..call.clone() }) == .Apart
+    assert side_of(tools, false, false, Call { name: "mcp_use", input: r#"{"tool":"s__look","input":{}}"#, ..call.clone() }) == .Slow
+    for t in ["s__get", "shell", "write_file", "edit_file", "job_start", "job_input", "terminal_send", "task_spawn", "task_message", "worktree_start", "worktree_merge", "memory_write", "note_set", "graph_write", "ask", "sleep", "deploy", "escalate", "secret_get", "critic_ask", "goal_check", "mcp_use"] { assert side_of(tools, false, false, Call { name: t.clone(), ..call.clone() }) == .Apart }
+    let read = Call { name: "read_file", ..call }
+    assert side_of(tools, false, false, read) == .Quick && side_of(tools, true, false, read) == .Slow && side_of(tools, true, true, read) == .Apart
+}

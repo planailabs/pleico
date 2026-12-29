@@ -186,7 +186,7 @@ fn accept_call(s: SentCall) needs { World } fails { Fault, std.sys.IoError } {
     if change(sql"INSERT INTO machine_calls (id, machine, task, project, op, input, state, at) VALUES (${s.id}, '', ${s.task}, ${s.project.id}, ${s.op}, ${s.input}, 'taken', ${now_ms()}) ON CONFLICT (id) DO NOTHING")? > 0 { start_call(s.id)? }
 }
 
-fn start_call(id: str) needs { World } fails { std.sys.IoError } { start_local("call", id, run_file(id, "pid"))? }
+fn start_call(id: str) needs { World } fails { std.sys.IoError } { start_noted(id, ["local", "call", id.clone()], run_file("local", "log"))? }
 
 /// Starts `pleico local VERB ID` in a session of its own, and notes its process group in `pid`.
 fn start_local(verb: str, id: str, pid: str) needs { World } fails { std.sys.IoError } {
@@ -228,6 +228,8 @@ fn drop_call(id: str) needs { World } fails { std.sys.IoError } {
         return
     }
     kill_noted(run_file(id, "pid"))?
+    kill_noted(run_file(id, "child"))?
+    forget(run_file(id, "out"))?
     let _ = change(sql"DELETE FROM machine_calls WHERE id = $id")?
     forget(run_file(id, "lock"))?
 }
@@ -256,10 +258,11 @@ fn do_call(c: WaitingCall) -> (bool, str) needs { World } fails { Fault, std.sys
         }
         "tool" => {
             let t = std.json.decode<ToolThere>(c.input) catch { _ => fail unread }
-            if !runs_there(t.call.name) { fail Fault { message: "Refused by the machine: ${t.call.name} isn't a tool for machines." } }
+            if !runs_there(t.call.name) && t.call.name != "read_result" { fail Fault { message: "Refused by the machine: ${t.call.name} isn't a tool for machines." } }
             let far = beyond_limits(limits, c.task, project, t.workspace, t.call)
             if !far.is_empty() { fail Fault { message: "Refused by the machine: $far." } }
             if job_of_call(c.task, t.call.id)? is .Some(j) { return await_job(c.task, j.id, project, std.num.clamp(arg_u64(t.call.input, "timeout_s", 600) ?? 600, 1, 86400))? }
+            set_task(c.task, sql"result_limit = ${t.limit}")?
             let config = default_config()
             let profile = config.profiles[0].clone()
             run_tool(c.task, t.workspace, Ask { config, profile, project, chat: c.task.clone(), system: "" }, t.call)
@@ -308,8 +311,7 @@ fn call_main(id: str) -> u8 needs { World } fails { Fault, std.sys.IoError } {
         std.sys.IoError { kind, path } => (false, "${kind.message()}: $path"),
     }
     let _ = advance_call(id, .Done { ok: r.0, answer: r.1 })?
-    forget(run_file(id, "pid"))?
-    forget(run_file(id, "lock"))?
+    for f in ["pid", "child", "out", "lock"] { forget(run_file(id, f))? }
     // If the server is away, `serve` brings it later.
     report_home() catch { Fault { .. } => {}, _ => ? }
     0

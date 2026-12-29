@@ -119,12 +119,12 @@ fn await_call(id: str, machine: str, chat: str) -> (bool, str) needs { World } f
 
 fn last_seen(machine: str) -> u64 needs { sql.Db } fails { std.sys.IoError } { number_of(sql"SELECT coalesce(max(seen), 0) AS value FROM machines WHERE name = $machine")?.to_u64() }
 
-/// What a machine needs to do a call.
-@derive(std.Json) struct ToolThere { call: Call, workspace: str }
+/// What a machine needs to do a call. `limit`: the longest result that is shown whole; 0: the usual.
+@derive(std.Json) struct ToolThere { call: Call, workspace: str, limit: u64 = 0 }
 
 /// Runs a tool where the task works.
 pub fn run_there(chat: str, workspace: str, call: Call) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
-    on_machine(chat, "tool", std.json.encode(ToolThere { call: call.clone(), workspace: workspace.clone() }), "tool ${call.id}")?
+    on_machine(chat, "tool", std.json.encode(ToolThere { call: call.clone(), workspace: workspace.clone(), limit: number_of(sql"SELECT result_limit AS value FROM tasks WHERE id = $chat")?.to_u64() }), "tool ${call.id}")?
 }
 
 /// What a decision about a call has to know about files, and only the machine that has them can say.

@@ -35,6 +35,8 @@ pub struct Profile {
     /// itself after `escalate_after` failed tool calls in a row (0: never).
     escalate: str = "",
     escalate_after: u64 = 0,
+    /// Longer results of tools are cut in the middle, in bytes; `read_result` has all of them. 0: 30000.
+    result_limit: u64 = 0,
     /// More fields for each request, such as {"temperature": 0.2}: a JSON object, sent as it is. Empty: none.
     params: str = "",
 }
@@ -105,7 +107,7 @@ pub fn Config.usual_kind(c: Config, project: Project, origin: str, subtask: bool
 }
 
 fn default_config() -> Config {
-    let look: Vec<str> = ["read_file", "list_files", "find_files", "search", "graph_*", "shell", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_title"]
+    let look: Vec<str> = ["read_file", "list_files", "find_files", "search", "graph_*", "shell", "job_list", "job_output", "job_wait", "job_input", "job_kill", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_title"]
     let research: Vec<str> = ["read_file", "list_files", "find_files", "search", "graph_*", "*__*", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_title"]
     Config {
         providers: [
@@ -207,6 +209,7 @@ pub fn Config.validate(c: Config) fails { Fault } {
         if !one_of(p.effort, ["", "low", "medium", "high", "xhigh", "max"]) { fail Fault { message: "unknown effort ${p.effort}" } }
         if p.context_window < 20000 { fail Fault { message: "the context window of ${p.name} must be at least 20000 tokens" } }
         if p.max_output < 1000 || p.max_output >= p.context_window { fail Fault { message: "the longest reply of ${p.name} must be between 1000 tokens and its context window" } }
+        if p.result_limit > 0 && (p.result_limit < 1000 || p.result_limit > p.context_window) { fail Fault { message: "the longest result of ${p.name} must be between 1000 bytes and as many as its context window has tokens, or 0" } }
         if p.price_input < 0.0 || p.price_cached < 0.0 || p.price_written < 0.0 || p.price_output < 0.0 { fail Fault { message: "prices can't be negative" } }
         for other in [p.fallback.clone(), p.escalate.clone()] {
             if other.is_empty() { continue }
