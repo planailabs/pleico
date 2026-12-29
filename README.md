@@ -72,7 +72,9 @@ Scripts that a task wrote or that came with a repository run only after you have
 
 ## Notifications and secrets
 
-The inbox has what is new. To hear of it elsewhere, subscribe a browser in the settings (needs https or localhost), or add [Apprise](https://github.com/caronc/apprise) URLs (needs `apprise` on `PATH`).
+The inbox has what is new. To hear of it elsewhere, subscribe a browser in the settings (needs https or localhost), or add [Apprise](https://github.com/caronc/apprise) URLs (needs `apprise` on `PATH`). Each channel gets the kinds of news you choose.
+
+In a browser, a notification that waits for you has buttons, if the system supports them: "Allow once" and "Deny", the first two options of a question, or "Merge". They work without a login, once, for a day, and only while the task waits for exactly that. A call that is too long to be shown whole can only be denied there; click on the notification to see all of it.
 
 **Secrets** are tokens that commands get as environment variables, for one project or all. They are encrypted with `secret.key` in the state folder; back it up separately from `pleico.db`. Their values are hidden in results, logs and messages, unless the agent asks for one with `secret_get`, which needs no approval.
 

@@ -322,7 +322,10 @@ fn repair_daemon(d: Daemon, how: str) needs { World } fails { std.sys.IoError } 
         set_daemon(d, sql"repair = $id")?
         notify("service", "The service ${d.name} keeps failing", "$how. A task looks into it.", id)?
     } catch {
-        Fault { message, .. } => set_daemon(d, sql"last_error = ${"$how. A task to repair it could not be started: $message"}")?,
+        Fault { message, .. } => {
+            set_daemon(d, sql"last_error = ${"$how. A task to repair it could not be started: $message"}")?
+            notify("service", "The service ${d.name} keeps failing", "$how. A task to repair it could not be started: $message", "")?
+        }
         std.Malformed { .. } => set_daemon(d, sql"last_error = ${"$how. A task to repair it could not be started"}")?,
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
     }

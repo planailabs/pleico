@@ -45,7 +45,7 @@ fn save_sync(s: Sync) needs { World } fails { Fault, std.sys.IoError } {
     let _ = change(sql"INSERT INTO syncs (project, place, enabled, every, strategy, remote, branch, notes, locks, on_busy) VALUES (${s.project}, ${s.place}, ${s.enabled}, ${s.every}, ${s.strategy}, ${s.remote}, ${s.branch}, ${s.notes}, ${s.locks}, ${s.on_busy}) ON CONFLICT (project, place) DO UPDATE SET enabled = excluded.enabled, every = excluded.every, strategy = excluded.strategy, remote = excluded.remote, branch = excluded.branch, notes = excluded.notes, locks = excluded.locks, on_busy = excluded.on_busy")?
     if !s.enabled {
         drop_queued("sync", s.project, s.place)?
-        advance_sync(s.project, s.place, .Forget)?
+        let _ = advance_sync(s.project, s.place, .Forget)?
     }
 }
 
@@ -170,19 +170,34 @@ enum SyncMove {
     GiveUp { why: str },
 }
 
-fn advance_sync(project: str, place: str, m: SyncMove) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
+/// Makes a move. True if it is trouble that the user hasn't heard of: the first failure since a round
+/// went well or the sync was switched off, or that it is stuck, where only they can help.
+fn advance_sync(project: str, place: str, m: SyncMove) -> bool needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
     let now = now_ms()
     let columns = match m {
         .Wait { why } => sql"status = 'waiting', message = ${"Waits, because $why"}",
-        .Forget => sql"status = CASE status WHEN 'waiting' THEN '' ELSE status END, message = CASE status WHEN 'waiting' THEN '' ELSE message END",
+        .Forget => sql"status = CASE status WHEN 'waiting' THEN '' ELSE status END, message = CASE status WHEN 'waiting' THEN '' ELSE message END, told = 0",
         .Skip { why } => sql"status = 'skipped', message = ${"The last round was skipped, because $why. The next one tries again."}, last_run = $now",
-        .Finish { text } => sql"status = 'ok', message = $text, fixer = '', last_run = $now, last_ok = $now",
+        .Finish { text } => sql"status = 'ok', message = $text, fixer = '', last_run = $now, last_ok = $now, told = 0",
         .Fail { why } => sql"status = 'error', message = ${clip(why, 3000)}, fixer = '', last_run = $now",
         .Unstarted { why } => sql"status = 'error', message = ${clip(why, 3000)}, last_run = $now",
         .Fix { task, why } => sql"status = 'fixing', message = ${clip(why, 3000)}, fixer = $task, last_run = $now",
         .GiveUp { why } => sql"status = 'stuck', message = ${clip(why, 3000)}, fixer = '', last_run = $now",
     }
     let _ = change(sql"UPDATE syncs SET $columns WHERE project = $project AND place = $place")?
+    if !(m is .Fail { .. } || m is .Unstarted { .. } || m is .GiveUp { .. }) { return false }
+    change(sql"UPDATE syncs SET told = 1 WHERE project = $project AND place = $place AND (told = 0 OR status = 'stuck')")? > 0
+}
+
+/// Makes a move that means trouble, and tells the user if it is news. `task` is one to look at.
+fn sync_trouble(project: str, place: str, m: SyncMove, task: str) needs { World } fails { std.sys.IoError } {
+    let what = "${text_of(sql"SELECT name AS value FROM projects WHERE id = $project")? ?? project}${if place.is_empty() { "" } else { ", $place" }}"
+    let (title, why) = match m {
+        .GiveUp { why } => ("Sync is stuck: $what", why.clone()),
+        .Fail { why } | .Unstarted { why } => ("Sync failed: $what", why.clone()),
+        _ => ("", ""),
+    }
+    if advance_sync(project, place, m)? { write_news(project, "sync", title, why, task, "", [])? }
 }
 
 fn is_over(task: str) -> bool needs { sql.Db } fails { std.sys.IoError } { number_of(sql"SELECT count(*) AS value FROM tasks WHERE id = $task AND ${unfinished()}")? == 0 }
@@ -195,24 +210,24 @@ fn run_sync(r: AutomationRun) needs { World } fails { Fault, std.sys.IoError, st
     let file = apply_sync_file(mut s, dir)
     let at_work = number_of(sql"SELECT count(*) AS value FROM tasks WHERE workspace = $dir AND parent IS NULL AND ${unfinished()}")?
     if at_work > 0 {
-        advance_sync(s.project, s.place, .Skip { why: "$at_work tasks work there or are paused" })?
+        let _ = advance_sync(s.project, s.place, .Skip { why: "$at_work tasks work there or are paused" })?
         return end_run(r, "", "skipped")?
     }
     let result = try { sync_round(dir, s)? } catch { Fault { message, .. } => Round.Failed { text: message }, _ => ? }
     let needs_task = match result {
         .Fine { text } => {
-            advance_sync(s.project, s.place, .Finish { text: text.clone() })?
+            let _ = advance_sync(s.project, s.place, .Finish { text: text.clone() })?
             return end_run(r, "", text)?
         }
         .Failed { text } => {
-            advance_sync(s.project, s.place, .Fail { why: text.clone() })?
+            sync_trouble(s.project, s.place, .Fail { why: text.clone() }, "")?
             return end_run(r, text, "")?
         }
         .Conflict { how, text } => ("The $how stopped on conflicts. Resolve them so that both sides keep what they meant, finish the $how, and run the tests that bear on it. If it can't be resolved sensibly, abort it and say why.", text.clone()),
         .Dirty { text } => ("There are uncommitted changes, and no task works there. Commit what belongs to the branch, remove what is junk, stash what you can't tell, and say what you did.", text.clone()),
     }
     if !s.fixer.is_empty() {
-        advance_sync(s.project, s.place, .GiveUp { why: "Task ${s.fixer} ended, but the checkout still isn't clean. Sync again once it is, or to have another task try." })?
+        sync_trouble(s.project, s.place, .GiveUp { why: "Task ${s.fixer} ended, but the checkout still isn't clean. Sync again once it is, or to have another task try." }, s.fixer)?
         return end_run(r, "stuck", needs_task.1)?
     }
     let messages: Vec<Message> = [Message { text: if s.notes.trim().is_empty() { SYNC_WISH.clone() } else { "$SYNC_WISH\n\n${s.notes.trim()}" } }]
@@ -220,11 +235,11 @@ fn run_sync(r: AutomationRun) needs { World } fails { Fault, std.sys.IoError, st
     let kind = if read_config()?.kind("code").name.is_empty() { "" } else { "code" }
     try {
         let id = start_from(NewTask { project: project.id.clone(), worktree: s.place.clone(), kind, title: "Sync ${if s.place.is_empty() { project.name.clone() } else { s.place.clone() }} with its remote" }, "git-sync:${project.id}/${s.place}", messages)?
-        advance_sync(s.project, s.place, .Fix { task: id.clone(), why: "Task $id sorts it out. ${needs_task.0}" })?
+        let _ = advance_sync(s.project, s.place, .Fix { task: id.clone(), why: "Task $id sorts it out. ${needs_task.0}" })?
         end_run(r, "", "started task $id")?
     } catch {
         Fault { message, .. } => {
-            advance_sync(s.project, s.place, .Fail { why: "It needs a task, which didn't start: $message" })?
+            sync_trouble(s.project, s.place, .Fail { why: "It needs a task, which didn't start: $message" }, "")?
             end_run(r, message, "")?
         }
         _ => ?,
@@ -297,13 +312,20 @@ test "what each move makes of a sync and its fixer" {
         for (m, status, fixer) in table {
             let _ = change(sql"DELETE FROM syncs")?
             let _ = change(sql"INSERT INTO syncs (project, place, every, strategy, status, fixer) VALUES ('p', '', '15m', 'rebase', 'waiting', 'c1')")?
-            advance_sync("p", "", m)?
+            let news = advance_sync("p", "", m)?
+            assert news == one_of(status, ["error", "stuck"])
             let s = find_sync("p", "")?
             assert s.status == status && s.fixer == fixer && (s.last_ok > 0) == (status == "ok")
         }
         // Only what waits is forgotten.
         let _ = change(sql"UPDATE syncs SET status = 'stuck'")?
-        advance_sync("p", "", .Forget)?
+        let _ = advance_sync("p", "", .Forget)?
         assert find_sync("p", "")?.status == "stuck"
+        // Trouble is news once, whatever comes in between, until a round goes well. Being stuck always is.
+        let story: Vec<(SyncMove, bool)> = [
+            (.Fail { why: "x" }, true), (.Fail { why: "y" }, false), (.Skip { why: "x" }, false), (.Wait { why: "x" }, false), (.Unstarted { why: "x" }, false),
+            (.Fix { task: "c", why: "x" }, false), (.GiveUp { why: "x" }, true), (.Fail { why: "x" }, false), (.Finish { text: "x" }, false), (.Fail { why: "x" }, true),
+        ]
+        for (m, news) in story { assert advance_sync("p", "", m)? == news }
     }
 }

@@ -31,6 +31,7 @@ pub fn outreach_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/notifications/test", 194)?
     b.add(.Get, "/api/notifications/key", 195)?
     b.add(.Post, "/api/notifications/address", 196)?
+    b.add(.Post, "/api/notifications/press", PRESS)?
     b.add(.Get, "/api/secrets", 200)?
     b.add(.Post, "/api/secrets", 201)?
     b.add(.Post, "/api/secrets/remove", 202)?
@@ -40,7 +41,7 @@ pub fn outreach_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 pub fn outreach_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
     let id = req.route_id()
     if id == 190 { return asset("sw.js")? }
-    if id >= 191 && id <= 196 { return notify_route(req)? }
+    if id >= 191 && id <= PRESS { return notify_route(req)? }
     if id >= 200 && id <= 203 { return secret_route(req)? }
     error_response(404, "not found")
 }

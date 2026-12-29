@@ -96,7 +96,9 @@ test("secrets", { concurrency: true }, async (t) => {
     }),
 
     t.test("a task sets one: the approver, the log and later requests see no value", async () => {
-      const p = await fakeProvider(calls({ name: "secret_set", input: { name: "MADE", value: VALUE } }, shell("echo \"$MADE\" | wc -c; echo $MADE"), { name: "secret_get", input: { name: "MADE" } }));
+      const make = calls({ name: "secret_set", input: { name: "MADE", value: VALUE } }, shell("echo \"$MADE\" | wc -c; echo $MADE"), { name: "secret_get", input: { name: "MADE" } });
+      const remove = calls({ name: "secret_list", input: {} }, { name: "secret_remove", input: { name: "MADE" } });
+      const p = await fakeProvider((body) => (JSON.stringify(body.messages).includes("clean up") ? remove : make)(body));
       const decide = p.requests;
       const s = await withProject({ ANTHROPIC_BASE_URL: p.url });
       const { config } = await s.get("/api/config");
@@ -119,6 +121,10 @@ test("secrets", { concurrency: true }, async (t) => {
       assert.equal(second.messages[1].content[0].id, "t0");
       assert.deepEqual((await s.get("/api/notifications")).history.filter((n) => n.kind === "secret").map((n) => n.title), ["Work set the secret MADE"]);
       assert.equal((await s.post("/api/secrets/show", { project: "site", name: "MADE" })).value, VALUE);
+      await s.done(await s.chat("clean up"));
+      const { history } = await s.get("/api/notifications");
+      assert.deepEqual(history.filter((n) => n.kind === "secret").map((n) => n.title), ["Work removed the secret MADE", "Work set the secret MADE"]);
+      assert.ok(!JSON.stringify(history).includes(VALUE));
     }),
 
     t.test("a task can't touch every project's, nor steer programs", async () => {
@@ -200,7 +206,7 @@ test("notifications", { concurrency: true }, async (t) => {
       const asked = await s.wait(id, "the question", (r) => r.events.at(-1)?.kind === "approval_request");
       const first = await eventually("the first message", () => a.sent()[0]);
       assert.deepEqual([first.url, first.title], ["json://all/token123", "Work waits for an approval"]);
-      assert.match(first.body, new RegExp(`^shell\nbecause\n\nhttps://pleico.example/#/task/${id}$`));
+      assert.match(first.body, new RegExp(`^shell\necho hi\nbecause\n\nhttps://pleico.example/#/task/${id}$`));
       // Neither the command line nor its environment tells other users anything of value.
       assert.ok(!first.args.join(" ").includes("token123") && !first.keys.includes("ANTHROPIC_API_KEY"));
       await s.post(`/api/chats/${id}/decisions`, { id: asked.at(-1).id, decision: "allow" });

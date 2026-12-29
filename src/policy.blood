@@ -30,7 +30,7 @@ fn cut_at(line: str, cuts: str) -> Vec<str> {
     let out: Vec<str> = []
     let from: u64 = 0
     for i in 0..line.len() + 1 {
-        if i < line.len() && !cuts.contains(line[i..i + 1]) { continue }
+        if i < line.len() && (line.byte(i) >= 128 || !cuts.contains(line[i..i + 1])) { continue }
         let piece = line[from..i].trim()
         if !piece.is_empty() { out.push(piece.clone()) }
         from = i + 1
@@ -111,6 +111,7 @@ priv fn says(command: str) -> str {
 test "a command line is allowed only if it is plain and every command in it is allowed" {
     assert says("cargo test") == "allow" && says("cargo test 2>&1 | cat -n") == "allow" && says("git status && cargo build") == "allow"
     assert says("cargo test && curl x") == "default" && says("ls -la") == "default"
+    assert says("cat grün.txt; cargo test") == "allow" && says("cat grün; curl ü") == "default" && says("echo ü; sudo x") == "ask"
     for sneaky in ["cat x > ~/.bashrc", "cat $(curl x)", "cat `id`", "cargo test \\\n; x", "cat <(id)", "cat x >>y", "(cargo test)", "cat $${X}"] {
         assert says(sneaky) != "allow"
     }

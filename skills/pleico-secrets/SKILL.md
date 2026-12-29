@@ -17,4 +17,6 @@ They are encrypted with `secret.key` in the state folder. A backup needs both th
 
 # Notifications
 
-The user hears of a task that is done, failed or waiting for them, that used up its budget or moved to another model, and of cron entries, triggers, services and secrets that need a look. They come as Web Push in browsers that subscribed (needs https or localhost), and through the `apprise` program, if it is installed, to whatever it supports. In the settings the user chooses which channel gets what; the inbox has what is new. Subtasks only send one when they wait for the user.
+The user hears of a task that is done, failed or waiting for them, that used up its budget or moved to another model, of cron entries, triggers and services that need a look, of a git sync that fails or is stuck (once, not with every round), of a worktree that wasn't merged, and of secrets that a task set or removed. They come as Web Push in browsers that subscribed (needs https or localhost), and through the `apprise` program, if it is installed, to whatever it supports. In the settings the user chooses which channel gets what; the inbox has what is new. Subtasks only send one when they wait for the user.
+
+In a browser the user can answer from the notification: allow or deny a call, take one of the first two options of a question, merge. So put the likeliest options first, and keep them short: an option of more than 60 bytes, or of a question longer than about 500, gets no button. Nor can a call that long be allowed there.

@@ -63,6 +63,13 @@ test("the page of the outreach part", { concurrency: true, skip }, async (t) => 
       for (let i = 0; i < 100 && push.got.length < 2; i++) await sleep(50);
       const shown = await deliver(s.base, push.got[1].message);
       assert.deepEqual([shown.title, shown.body, shown.data.task], ["Done: work", "All <b>done</b>.", s.id]);
+      const asks = await deliver(s.base, { id: 9, title: "work waits", body: "ls", task: s.id, buttons: [{ title: "Allow once", token: "a" }, { title: "Deny", token: "b" }] });
+      assert.deepEqual([asks.actions.map((x) => x.title), asks.data.tokens], [["Allow once", "Deny"], ["a", "b"]]);
+      // A real worker gets through to the route; what a good token does is in buttons.test.mjs.
+      const worker = await attach("service_worker", s.base);
+      const { result } = await worker.send("Runtime.evaluate", { expression: `press("a")`, awaitPromise: true, returnByValue: true });
+      worker.close();
+      assert.match(result.value.join(": "), /^Nothing was decided: This button no longer works/);
       // What a click tells the open page. The click itself can't be made from here.
       const other = (await s.post("/api/chats", { workspace: s.workspace, title: "Another" })).id;
       await page.js(`navigator.serviceWorker.dispatchEvent(new MessageEvent("message", { data: { open: ${JSON.stringify(other)} } }))`);

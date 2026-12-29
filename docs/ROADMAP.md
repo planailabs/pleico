@@ -42,7 +42,7 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 
 ## 5. Smaller things that were still missing
 
-- [ ] Buttons on push notifications; news of a sync that fails and of a secret that a task changes
+- [x] Buttons on push notifications; news of a sync that fails and of a secret that a task changes
 - [ ] A live terminal with colours, and live job logs
 - [x] A review that is asked for again without a change isn't repeated, and the next one knows of it; repairs wait until a project is otherwise idle
 - [ ] Fuller tools: files by pattern, more ways to search and edit, histories of other tasks, sleeping until a time, a command's folder and input

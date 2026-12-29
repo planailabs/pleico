@@ -15,7 +15,7 @@ const row = (title, about, ...buttons) => {
 // --- Notifications ---
 
 const canPush = window.isSecureContext && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
-const KINDS = "Such as done, failed, waiting, budget, model, cron, trigger, service, sync, merge, secret. Empty: all";
+const KINDS = "Tasks: done, failed, waiting (for you), budget (used up), model (moved to another, or waits for a limit). Around them: cron (didn't start), trigger and service (need your approval, or keep failing), sync (fails or is stuck), merge (of a worktree, didn't happen), secret (a task set or removed one). Empty: all";
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", (e) => { if (e.data?.open) go(`task/${e.data.open}`); });
 
@@ -43,7 +43,7 @@ export const news = panel(async (body) => {
   ], { type: "apprise", target: "", name: "", kinds: [], ...c }, async (out) => { await api("/notifications/channel", { id: c?.id ?? "", type: out.type, name: out.name, target: out.target, kinds: out.kinds, enabled: c?.enabled ?? true }); await news.refresh(); });
 
   const here = !canPush ? el("p", "note", "Web Push needs https, or localhost, and a browser that has it. Open pleico that way to get notifications on this device.")
-    : mine ? el("p", "note", "This browser gets notifications, also while the page is closed.")
+    : mine ? el("p", "note", "This browser gets notifications, also while the page is closed. Where the system shows buttons on them, you can decide right there.")
     : button("Notify this browser", change(subscribe), "main");
   const addressForm = el("form", "row-inline"), input = el("input");
   input.value = address; input.placeholder = location.origin; input.setAttribute("aria-label", "Address for links");
