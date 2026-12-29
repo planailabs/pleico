@@ -142,6 +142,7 @@ test("tools of a big MCP server are looked for, and called with the same approva
     // By itself: many tools are looked for.
     await s.post("/api/mcp/action", { name: "srv", action: "offer", offer: "auto", origin: s.base });
     const db = new DatabaseSync(path.join(s.state, "pleico.db"));
+    db.exec("PRAGMA busy_timeout = 5000");
     for (let i = 0; i < 40; i++) db.prepare("INSERT INTO mcp_tools (name, server, tool, description, schema) VALUES (?, 'srv', ?, 'x', '{}')").run(`srv__t${i}`, `t${i}`);
     db.close();
     p.requests.length = 0;
