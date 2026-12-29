@@ -19,7 +19,7 @@ pleico local add ~/code/shop --project shop  # tasks of the project shop may wor
 pleico local install                         # runs by itself from now on, as a service of yours
 ```
 
-`pleico local serve` runs it in the terminal instead, until you stop it. On Linux the service begins when you log in; `loginctl enable-linger` has it run without that.
+`pleico local serve` runs it in the terminal instead, until you stop it. On Linux the service begins when you log in; `loginctl enable-linger` has it run without that. It takes `PATH` from your login shell each time it starts, so after installing a tool in a new place, `pleico local install` again is enough. If the server doesn't take its token any more, it ends, and `pleico local login` with a new one starts it. A service that an earlier version installed learns both with another `pleico local install`.
 
 Then choose the machine for a new task ("Works on"), or `pleico task start --project shop --machine laptop "..."`. Cron entries, triggers and templates have a field `machine` for their tasks; the script of a trigger still runs on the server. Subtasks work where their task does. A task that wants to start work on another machine than its own, or to make a cron entry or trigger for one, always asks you.
 

@@ -1,5 +1,5 @@
 // `pleico local` as a service, and its update from the server. systemctl, launchctl and uname are small
-// programs of this test's, which start and end the service as the real ones would: only its own process.
+// programs of this test's, which start and end the service as the real ones would: only its own process, and again if it ends.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -12,23 +12,39 @@ import { laptop } from "./laptop.mjs";
 /** What the fakes have in common: they read the service's file, start its program, and end it. */
 const FAKE = `
 import { spawn } from "node:child_process";
-import { appendFileSync, existsSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 const dir = import.meta.dirname, args = process.argv.slice(2), pid = dir + "/pid";
-appendFileSync(dir + "/log", process.argv[1].split("/").pop() + " " + args.join(" ") + "\\n");
+if (!process.env.KEEP) appendFileSync(dir + "/log", process.argv[1].split("/").pop() + " " + args.join(" ") + "\\n");
 const alive = (p) => { try { process.kill(p, 0); return true; } catch { return false; } };
 const stop = async () => {
   if (!existsSync(pid)) return false;
+  // First who would start it again.
+  try { process.kill(Number(readFileSync(dir + "/keeper", "utf8")), "SIGKILL"); } catch {}
   const p = Number(readFileSync(pid, "utf8"));
   try { process.kill(p, "SIGTERM"); } catch {}
   for (let i = 0; i < 100 && alive(p); i++) await new Promise((r) => setTimeout(r, 20));
   rmSync(pid);
   return true;
 };
-const start = (program, env) => {
-  const out = openSync(dir + "/serve.log", "a");
-  const c = spawn(program[0], program.slice(1), { detached: true, stdio: ["ignore", out, out], env: { HOME: process.env.HOME, ...env } });
-  c.on("error", () => process.exit(1));
-  c.on("spawn", () => { writeFileSync(pid, String(c.pid)); c.unref(); process.exit(0); });
+// This program again, as the one that keeps the service running until it ends with one of \`enough\`.
+if (process.env.KEEP) {
+  const { program, env, enough } = JSON.parse(process.env.KEEP), out = openSync(dir + "/serve.log", "a");
+  const go = () => {
+    appendFileSync(dir + "/starts", "x");
+    const c = spawn(program[0], program.slice(1), { detached: true, stdio: ["ignore", out, out], env });
+    c.on("error", () => process.exit(1));
+    c.on("spawn", () => { writeFileSync(pid + ".new", String(c.pid)); renameSync(pid + ".new", pid); });
+    c.on("exit", (code) => { if (enough.includes(code)) process.exit(0); setTimeout(go, 100); });
+  };
+  go();
+  await new Promise(() => {});
+}
+const start = async (program, more, enough) => {
+  const shell = dir + "/shell", env = { HOME: process.env.HOME, ...(existsSync(shell) ? { SHELL: shell } : {}), ...more };
+  const k = spawn(process.execPath, [process.argv[1] + ".mjs"], { detached: true, stdio: "ignore", env: { KEEP: JSON.stringify({ program, env, enough }) } });
+  writeFileSync(dir + "/keeper", String(k.pid));
+  for (let i = 0; i < 200 && !existsSync(pid); i++) { if (k.exitCode !== null) process.exit(1); await new Promise((r) => setTimeout(r, 20)); }
+  k.unref(); process.exit(0);
 };
 `;
 const SYSTEMCTL = `${FAKE}
@@ -40,7 +56,7 @@ if (verb === "restart") {
   const lines = readFileSync(file, "utf8").split("\\n"), word = (w) => JSON.parse(w).replaceAll("%%", "%");
   const env = Object.fromEntries(lines.filter((l) => l.startsWith("Environment=")).map((l) => { const kv = word(l.slice(12)), at = kv.indexOf("="); return [kv.slice(0, at), kv.slice(at + 1)]; }));
   const [, program, rest] = /^("(?:[^"\\\\]|\\\\.)*") (.*)$/.exec(lines.find((l) => l.startsWith("ExecStart=")).slice(10));
-  start([word(program).replaceAll("$$", "$"), ...rest.split(" ")], env);
+  start([word(program).replaceAll("$$", "$"), ...rest.split(" ")], env, lines.filter((l) => l.startsWith("RestartPreventExitStatus=")).map((l) => Number(l.split("=")[1])));
 }`;
 const LAUNCHCTL = `${FAKE}
 if (args[0] === "bootout") { if (!(await stop())) { console.error("Boot-out failed: 3: No such process"); process.exit(3); } }
@@ -50,7 +66,7 @@ if (args[0] === "bootstrap") {
   if (existsSync(dir + "/busy")) { rmSync(dir + "/busy"); console.error("Bootstrap failed: 5: Input/output error"); process.exit(5); }
   const text = readFileSync(args[2], "utf8"), plain = (s) => s.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&"), strings = (s) => [...s.matchAll(/<string>([^<]*)<\\/string>/g)].map((m) => plain(m[1]));
   const env = Object.fromEntries([.../<key>EnvironmentVariables<\\/key><dict>(.*?)<\\/dict>/.exec(text)[1].matchAll(/<key>([^<]*)<\\/key><string>([^<]*)<\\/string>/g)].map((m) => [plain(m[1]), plain(m[2])]));
-  start(strings(/<array>(.*?)<\\/array>/.exec(text)[1]), env);
+  start(strings(/<array>(.*?)<\\/array>/.exec(text)[1]), env, /<key>KeepAlive<\\/key><dict><key>SuccessfulExit<\\/key><false\\/><\\/dict>/.test(text) ? [0] : []);
 }`;
 
 const sha = (file) => createHash("sha256").update(readFileSync(file)).digest("hex");
@@ -71,7 +87,7 @@ async function machine(steps = ["ok"], system = "Linux x86_64") {
     c.on("close", (code) => resolve({ code, out, err }));
   });
   const pid = () => (existsSync(path.join(fakes, "pid")) ? Number(readFileSync(path.join(fakes, "pid"), "utf8")) : 0);
-  cleanups.push(() => { if (pid()) try { process.kill(pid(), "SIGKILL"); } catch { /* gone */ } });
+  cleanups.push(() => { try { process.kill(Number(readFileSync(path.join(fakes, "keeper"), "utf8")), "SIGKILL"); } catch { /* there was none */ } if (pid()) try { process.kill(pid(), "SIGKILL"); } catch { /* gone */ } });
   const log = () => (existsSync(path.join(fakes, "log")) ? readFileSync(path.join(fakes, "log"), "utf8") : "").trim().split("\n");
   /** Has the server offer a file for this system. */
   const name = { "Linux x86_64": "pleico-x86_64-linux", "Darwin arm64": "pleico-aarch64-macos" }[system];
@@ -122,6 +138,34 @@ test("installed as a service, stopped and removed", { concurrency: true }, async
     assert.match((await s.run(["stop"])).err, /doesn't run/);
     assert.equal((await s.run(["uninstall", "--forget"])).code, 0);
     assert.ok(!existsSync(s.config) && existsSync(s.far) && existsSync(s.me));
+  })));
+});
+
+test("the service has the login shell's PATH, comes back when it dies, and gives up when its token is refused", { concurrency: true }, async (t) => {
+  await Promise.all(["Linux x86_64", "Darwin arm64"].map((system) => t.test(system, async () => {
+    const s = await machine([["shell", { script: "echo \"at $PATH\"; command -v bash" }], "ok"], system), shell = path.join(s.fakes, "shell"), starts = () => readFileSync(path.join(s.fakes, "starts"), "utf8").length;
+    writeFileSync(shell, `#!/usr/bin/env bash\n[ "$1 $2" = "-l -c" ] || exit 9\necho Welcome\nexport PATH="/new tools:$PATH"\neval "$3"\n`); chmodSync(shell, 0o755);
+    await s.login();
+    const r = await s.run(["install"]);
+    assert.equal(r.code, 0, r.err);
+    await s.ends(await s.task("go"));
+    assert.ok(s.results[1].startsWith(`at /new tools:${s.fakes}:`), s.results[1]);
+    // One that dies is started again.
+    const first = s.pid(), begun = starts();
+    process.kill(first, "SIGKILL");
+    for (let i = 0; i < 200 && (s.pid() === first || (await s.run(["status"])).code); i++) await sleep(30);
+    assert.equal(starts(), begun + 1);
+    // One whose token isn't good any more isn't.
+    const token = (await pleico(s.state, ["machine", "renew", "laptop"])).out.trim(), last = s.pid();
+    for (let i = 0; i < 300 && lives(last); i++) await sleep(30);
+    await sleep(500);
+    assert.deepEqual([lives(last), s.pid(), starts()], [false, last, begun + 1]);
+    assert.match(readFileSync(path.join(s.fakes, "serve.log"), "utf8"), /takes a new one/);
+    // Until it gets another.
+    const again = await s.run(["login"], { input: token });
+    assert.equal(again.code, 0, again.err);
+    assert.match(again.err, /The service runs again/);
+    assert.equal((await s.run(["status"])).code, 0);
   })));
 });
 

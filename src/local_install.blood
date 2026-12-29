@@ -8,6 +8,9 @@ namespace pleico
 const UNIT: str = "pleico-local.service"
 const LABEL: str = "io.pleico.local"
 
+/// How `serve` ends if the server doesn't take its token: starting it again wouldn't help.
+const REFUSED: u8 = 3
+
 fn is_mac() -> bool needs { std.sys.Process } { system_name().starts_with("Darwin") }
 
 /// The file that makes it a service.
@@ -22,7 +25,7 @@ fn unit_text(exe: str, env: Vec<(str, str)>) -> str {
     let set = ""
     for kv in env { set.push("Environment=${unit_word("${kv.0}=${kv.1}")}\n") }
     // In a command, a dollar would begin a variable.
-    "[Unit]\nDescription=pleico: tasks may work on this machine\nStartLimitIntervalSec=0\n\n[Service]\n${set}ExecStart=${unit_word(exe).replace("$$", "$$$$")} local serve\nRestart=always\nRestartSec=10\n# Commands of tasks go on while this starts anew.\nKillMode=process\n\n[Install]\nWantedBy=default.target\n"
+    "[Unit]\nDescription=pleico: tasks may work on this machine\nStartLimitIntervalSec=0\n\n[Service]\n${set}ExecStart=${unit_word(exe).replace("$$", "$$$$")} local serve\nRestart=always\nRestartSec=10\n# The server doesn't take its token: again wouldn't help. `login` starts it.\nRestartPreventExitStatus=$REFUSED\n# Commands of tasks go on while this starts anew.\nKillMode=process\n\n[Install]\nWantedBy=default.target\n"
 }
 
 fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
@@ -30,12 +33,13 @@ fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">"
 fn plist_text(exe: str, env: Vec<(str, str)>, log: str) -> str {
     let set = ""
     for kv in env { set.push("<key>${xml(kv.0)}</key><string>${xml(kv.1)}</string>") }
-    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>$LABEL</string>\n<key>ProgramArguments</key><array><string>${xml(exe)}</string><string>local</string><string>serve</string></array>\n<key>EnvironmentVariables</key><dict>$set</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>10</integer>\n<!-- Commands of tasks go on while this starts anew. -->\n<key>AbandonProcessGroup</key><true/>\n<key>StandardErrorPath</key><string>${xml(log)}</string>\n</dict></plist>\n"
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>$LABEL</string>\n<key>ProgramArguments</key><array><string>${xml(exe)}</string><string>local</string><string>serve</string></array>\n<key>EnvironmentVariables</key><dict>$set</dict>\n<key>RunAtLoad</key><true/>\n<!-- It ends well only if the server doesn't take its token, and again wouldn't help then. `login` starts it. -->\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n<key>ThrottleInterval</key><integer>10</integer>\n<!-- Commands of tasks go on while this starts anew. -->\n<key>AbandonProcessGroup</key><true/>\n<key>StandardErrorPath</key><string>${xml(log)}</string>\n</dict></plist>\n"
 }
 
 /// What the service has to know of the shell it was installed from; its own environment has little.
-fn service_env() -> Vec<(str, str)> needs { std.sys.Env } fails { Fault } {
-    let out: Vec<(str, str)> = []
+/// PLEICO_SERVICE: that it is one, and of what.
+fn service_env(mac: bool) -> Vec<(str, str)> needs { std.sys.Env } fails { Fault } {
+    let out: Vec<(str, str)> = [("PLEICO_SERVICE", if mac { "launchd" } else { "systemd" })]
     for name in ["PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME"] {
         if std.sys.Env.var_non_empty(name) is .Some(v) {
             if v.contains("\n") { fail Fault { message: "$name has a line break in it" } }
@@ -43,6 +47,20 @@ fn service_env() -> Vec<(str, str)> needs { std.sys.Env } fails { Fault } {
         }
     }
     out
+}
+
+/// The PATH for a service: what the login shell has now, and then what there was when it was installed.
+fn service_path() -> str needs { std.sys.Env, std.sys.Process } {
+    let was = env_or("PATH", "")
+    let shell = std.sys.Env.var_non_empty("SHELL") ?? return was
+    // Marked, because a profile may print things as well.
+    let ask = command(shell, ["-l", "-c", "printf '\\n@path@%s@path@\\n' \"$$PATH\""])
+    ask.timeout_ns = 10000000000
+    let said = (std.sys.Process.run_status(ask) catch { _ => return was }).stdout.split("@path@")
+    if said.len() < 3 || said[1].is_empty() || said[1].contains("\n") { return was }
+    let all = said[1].split(":")
+    for d in was.split(":") { if !d.is_empty() && !all.contains(d) { all.push(d.clone()) } }
+    std.text.join(all, ":")
 }
 
 fn from_nix(path: str) -> bool { path.starts_with("/nix/store/") }
@@ -95,6 +113,17 @@ fn stop_service(mac: bool) needs { World } fails { Fault, std.sys.IoError } {
     let _ = must_run("launchctl", ["bootout", "${mac_domain()?}/$LABEL"]) catch { Fault { .. } => "" }
 }
 
+/// Starts the service again if it has given up, now that there is another token.
+fn wake_service() needs { World } fails { Fault, std.sys.IoError } {
+    let mac = is_mac()
+    if !exists(service_file(mac)) || is_serving() { return }
+    // launchd still knows one that has ended.
+    if mac { stop_service(mac)? }
+    let since = now_ms()
+    start_service(mac)?
+    tell(if connects(own_version()?, since)? { "The service runs again." } else { "The service was started, but it hasn't reached the server yet; `pleico local status` says more." })
+}
+
 fn is_serving() -> bool needs { std.sys.Fs, std.sys.Env } { is_locked(run_file("serve", "lock")) }
 
 /// Notes that the server has answered.
@@ -122,7 +151,7 @@ fn install_local() needs { World } fails { Fault, std.sys.IoError } {
     let exe = lasting_exe()?
     std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")?
     if exists(file) { stop_service(mac)? }
-    write_atomic(file, if mac { plist_text(exe, service_env()?, run_file("local", "log")) } else { unit_text(exe, service_env()?) })?
+    write_atomic(file, if mac { plist_text(exe, service_env(mac)?, run_file("local", "log")) } else { unit_text(exe, service_env(mac)?) })?
     let since = now_ms()
     if !mac {
         systemctl(["daemon-reload"])?
