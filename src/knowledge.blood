@@ -238,6 +238,13 @@ fn write_index(dir: str, move lines: Vec<IndexLine>) needs { std.sys.Fs } fails 
     write_atomic(std.path.join(dir, "INDEX.md"), out)?
 }
 
+/// The files of one memory.
+pub fn memory_files(project: Project) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let files = markdown_under(memory_dir(project), "", 0)
+    files.retain({ f => f != "INDEX.md" && !(project.id.is_empty() && f.starts_with("projects/")) })
+    files
+}
+
 pub fn memory_read(project: Project, scope: str, file: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
     let dir = memory_scope(project, scope)?
     if file.is_empty() || file == "INDEX.md" { return read_or_empty(std.path.join(dir, "INDEX.md")) }

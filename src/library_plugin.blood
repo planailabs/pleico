@@ -2,7 +2,7 @@
 ///
 /// A plugin is a folder `plugins/ID` in the state folder and a record next to it, `plugins/ID.json`.
 /// These are files because whatever looks for skills only reads files. Cloning takes long, so it
-/// happens in a process of its own, `pleico plugin ID`; an update is a new clone that takes the
+/// happens in a process of its own, `pleico fetch ID`; an update is a new clone that takes the
 /// place of the old one when it is complete.
 ///
 /// A repository may be a marketplace, which lists more plugins in folders of its own: its parts.
@@ -224,7 +224,7 @@ fn start_fetch(move p: Plugin) needs { World } fails { std.sys.IoError } {
     p.problem = ""
     write_plugin(p)?
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: run_file("plugin-${p.id}", "log"), append: true }, stderr: .MergeStdout, own_group: false, reset_sigpipe: true, detached: true }
-    let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "plugin", p.id.clone()]), options)?
+    let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "fetch", p.id.clone()]), options)?
     let _ = bash.wait()?
 }
 
@@ -285,7 +285,7 @@ fn fetch_plugin(mut p: Plugin) needs { World } fails { Fault, std.sys.IoError } 
     if exists(old) { std.sys.Fs.remove_tree(old)? }
 }
 
-/// `pleico plugin ID`
+/// `pleico fetch ID`
 pub fn plugin_main(id: str) -> u8 needs { World } fails { Fault, std.sys.IoError } {
     let file = run_file("plugin-$id", "lock")
     let lock = std.sys.Fs.open(file, .ReadWriteCreate)?

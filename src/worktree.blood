@@ -379,6 +379,18 @@ pub struct Worktree { project: str, name: str, path: str, branch: str, base: str
 
 pub fn list_worktrees(project: str) -> Vec<Worktree> needs { sql.Db } fails { std.sys.IoError } { rows<Worktree>(sql"SELECT * FROM worktrees WHERE project = $project ORDER BY name")? }
 
+/// One with how it stands, in words.
+pub fn worktree_json(w: Worktree) -> str needs { World } {
+    let how = try {
+        let s = standing(w.path, w.base)?
+        "${s.ahead} commits ahead of ${w.base}, ${s.behind} behind${if s.dirty.is_empty() { "" } else { ", with uncommitted changes" }}"
+    } catch {
+        Fault { message, .. } => message,
+        std.sys.IoError { path, .. } => "not readable: $path",
+    }
+    "{\"name\":${js(w.name)},\"path\":${js(w.path)},\"branch\":${js(w.branch)},\"base\":${js(w.base)},\"exclusive\":${w.exclusive},\"adopted\":${w.adopted},\"standing\":${js(how)}}"
+}
+
 pub fn find_worktree(project: str, name: str) -> Worktree needs { sql.Db } fails { std.sys.IoError, Fault } { row<Worktree>(sql"SELECT * FROM worktrees WHERE project = $project AND name = $name")? ?? fail Fault { message: "this project has no worktree called $name" } }
 
 /// Worktrees git knows that the project could take on: not its folder, not kept already, not a task's.

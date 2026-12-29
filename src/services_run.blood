@@ -1,7 +1,7 @@
 /// Services: commands of a project that should always run, such as a dev server or a database.
 ///
 /// The `services` table says what there is and how each stands. The server only starts what is due.
-/// Each start has a small process of its own (`pleico service RUN`), detached like a job, that runs
+/// Each start has a small process of its own (`pleico attend RUN`), detached like a job, that runs
 /// the command, checks it, stops it and notes how it ended. So a service outlives the server, and
 /// nothing slow happens in the server's tick. Only text the user has approved is ever run.
 namespace pleico
@@ -205,7 +205,7 @@ pub fn sync_repo_daemons(project: Project) -> Vec<str> needs { World } fails { s
 
 // --- What the server does ---
 
-/// Starts what is due and notices runs that died. Quick: the work is done by `pleico service`.
+/// Starts what is due and notices runs that died. Quick: the work is done by `pleico attend`.
 pub fn tend_daemons() needs { World } fails { Fault, std.sys.IoError } {
     for p in read_projects()? { let _ = sync_repo_daemons(p)? }
     for d in all_daemons()? {
@@ -231,7 +231,7 @@ fn launch(d: Daemon) needs { World } fails { Fault, std.sys.IoError } {
     if change(sql"UPDATE services SET run = $run, status = 'starting', since = ${now_ms()}, restart = 0 WHERE project = ${d.project} AND name = ${d.name} AND run = '' AND enabled = 1")? == 0 { return }
     let _ = change(sql"INSERT INTO service_runs (id, project, name, started) VALUES ($run, ${d.project}, ${d.name}, ${now_ms()})")?
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: run_file(run, "log"), append: true }, stderr: .MergeStdout, own_group: false, reset_sigpipe: true, detached: true }
-    let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "service", run.clone()]), options)?
+    let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "attend", run.clone()]), options)?
     let _ = bash.wait()?
 }
 
@@ -433,7 +433,7 @@ fn run_daemon(d: Daemon, run: str) -> str needs { World } fails { std.sys.IoErro
     how
 }
 
-/// `pleico service RUN`
+/// `pleico attend RUN`
 pub fn service_main(run: str) -> u8 needs { World } fails { Fault, std.sys.IoError } {
     let lock = std.sys.Fs.open(run_file(run, "lock"), .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move lock)

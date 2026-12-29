@@ -64,7 +64,16 @@ Set a password with `pleico passwd`. Then `PLEICO_LISTEN_ALL=1` listens on all a
 
 `pleico token add NAME` makes a token for another agent of yours, which then uses `https://HOST/mcp`. What it writes counts as your words, and it may allow what tasks ask for.
 
-`pleico task --help` shows how to start and follow tasks from a shell.
+The command line does what the page does with tasks and projects; `pleico` lists the commands, and `--help` explains each:
+
+```sh
+pleico task start "Fix the build" --project web --lock deploy
+pleico secret set GITHUB_TOKEN --project web        # typed without echo, or from standard input
+pleico cron add nightly.json --project web          # {"expr": "0 3 * * *", "title": "...", "prompt": "..."}
+pleico trigger allow ci --project web               # shows what would run, and asks
+pleico mcp add docs --url https://example.com/mcp --oauth
+pleico project set web merge=approve budget.cost=5
+```
 
 ## LLM profiles
 

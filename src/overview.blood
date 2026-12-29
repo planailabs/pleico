@@ -42,8 +42,7 @@ pub fn mark_seen(req: http.Request) needs { sql.Db } fails { Fault, std.sys.IoEr
 
 /// Searches what was said in every task, or in one; plain text in any case.
 /// ponytail: reads all texts each time; use SQLite's FTS5 when that takes too long.
-pub fn search_all(req: http.Request) -> str needs { World } fails { Fault, std.sys.IoError } {
-    let w = body<Wanted>(req)?
+pub fn search_all(w: Wanted) -> str needs { World } fails { Fault, std.sys.IoError } {
     let wanted = std.text.lower(w.text.trim())
     if wanted.is_empty() { fail Fault { message: "enter what to look for" } }
     let most: u64 = if w.task.is_empty() { 3 } else { 200 }

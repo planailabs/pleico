@@ -3,7 +3,7 @@ import { setMaxListeners } from "node:events";
 import { after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, rmdirSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -159,4 +159,13 @@ export async function start(env, change) {
   const idle = () => until("the turn to end", (r) => !r.running && r.events.length > 1 && r.events.at(-1).kind !== "user");
   const say = async (text) => { assert.equal((await post(`/api/chats/${id}/messages`, { text })).status, 202); };
   return { base, get, post, configure, id, events, until, idle, say, workspace, root, child };
+}
+
+/** Runs a command of pleico: its exit status and what it printed. */
+export function pleico(state, args, { input = "", env = {}, cwd } = {}) {
+  return new Promise((resolve) => {
+    const p = execFile(bin, args, { cwd, env: { PATH: process.env.PATH, HOME: path.dirname(state), PLEICO_DATA: state, ...env } }, (e, out, err) => resolve({ code: e ? e.code : 0, out, err }));
+    p.stdin.on("error", () => {});
+    p.stdin.end(input);
+  });
 }

@@ -225,12 +225,7 @@ fn run_mcp_tool(token: str, name: str, input: str, may_wait: bool) -> ToolAnswer
         }
         // Not its environment, which may hold secrets.
         "project_list" => "[${std.text.join(read_projects()?.map({ p => project_line(p) }), ",")}]",
-        "memory_list" => {
-            let p = read_project(mcp_args<McpMemoryArgs>(input)?.project)?
-            let files = markdown_under(memory_dir(p), "", 0)
-            files.retain({ f => f != "INDEX.md" && !(p.id.is_empty() && f.starts_with("projects/")) })
-            std.json.encode(files)
-        }
+        "memory_list" => std.json.encode(memory_files(read_project(mcp_args<McpMemoryArgs>(input)?.project)?)),
         "memory_read" => {
             let a = mcp_args<McpMemoryArgs>(input)?
             memory_read(read_project(a.project)?, if a.project.is_empty() { "global" } else { "project" }, a.file)?

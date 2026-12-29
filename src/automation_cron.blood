@@ -129,12 +129,14 @@ fn cron_tick() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     for c in read_crons(sql"enabled = 1 AND queued = 1")? { if still_going("cron:${c.id}")?.is_empty() { run_cron(c)? } }
 }
 
+fn cron_line(c: CronRow) -> str fails { Fault } {
+    let d = cron_def(c)?
+    "${c.id}  ${d.expr} (${d.tz})  ${d.title}  ${if c.enabled { "next ${show_time(c.next_run)}" } else { "switched off" }}${if c.problem.is_empty() { "" } else { "  ${c.problem}" }}"
+}
+
 fn cron_lines(project: str) -> str needs { sql.Db } fails { std.sys.IoError, Fault } {
     let out = ""
-    for c in read_crons(sql"project = $project")? {
-        let d = cron_def(c)?
-        out.push("${c.id}  ${d.expr} (${d.tz})  ${d.title}  ${if c.enabled { "next ${show_time(c.next_run)}" } else { "switched off" }}${if c.problem.is_empty() { "" } else { "  ${c.problem}" }}\n")
-    }
+    for c in read_crons(sql"project = $project")? { out.push("${cron_line(c)?}\n") }
     if out.is_empty() { "No cron entries." } else { out }
 }
 

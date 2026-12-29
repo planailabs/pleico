@@ -541,12 +541,14 @@ fn state_words(t: TriggerRow) -> str {
 
 fn list_triggers(project: str) -> Vec<TriggerRow> needs { sql.Db } fails { std.sys.IoError } { rows<TriggerRow>(sql"SELECT * FROM triggers WHERE project = $project ORDER BY name")? }
 
+fn trigger_line(t: TriggerRow) -> str fails { Fault } {
+    let d = trigger_def(t)?
+    "${t.name}  ${when_of(d)}  ${d.title}  ${state_words(t)}${if t.source == "repo" { "  (from the repository)" } else { "" }}"
+}
+
 fn trigger_lines(project: str) -> str needs { sql.Db } fails { std.sys.IoError, Fault } {
     let out = ""
-    for t in list_triggers(project)? {
-        let d = trigger_def(t)?
-        out.push("${t.name}  ${when_of(d)}  ${d.title}  ${state_words(t)}${if t.source == "repo" { "  (from the repository)" } else { "" }}\n")
-    }
+    for t in list_triggers(project)? { out.push("${trigger_line(t)?}\n") }
     if out.is_empty() { "No triggers." } else { out }
 }
 
@@ -554,8 +556,13 @@ fn trigger_lines(project: str) -> str needs { sql.Db } fails { std.sys.IoError, 
 fn trigger_run_tool(chat: str, project: str, name: str) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
     let t = read_trigger(project, name)?
     if !t.enabled { fail Fault { message: "the user switched $name off" } }
-    let id = run_now(t)?
-    let end = now_ms() + trigger_def(t)?.timeout * 1000 + 30000
+    wait_run(run_now(t)?, trigger_def(t)?.timeout * 1000 + 30000, chat)?
+}
+
+/// Waits until a run has ended, and says whether it went well and what came of it. `chat` is the task
+/// that waits, or empty.
+fn wait_run(id: str, within_ms: u64, chat: str) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
+    let end = now_ms() + within_ms
     while now_ms() < end {
         let r = read_run(id)?
         if r.ended > 0 { return (r.error.is_empty(), "${clip(r.output, 20000)}\n[${if r.error.is_empty() { "ok" } else { r.error.clone() }}]") }

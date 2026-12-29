@@ -1,0 +1,526 @@
+/// The command line for what belongs to a project: worktrees, git sync, cron entries, triggers,
+/// services and locks. It calls what the page's routes call.
+namespace pleico
+
+@derive(cli.Command)
+struct ListCli {
+    @cli.Command(help: "Only this project's") project: Option<str>,
+    @cli.Command(help: "Print JSON") json: bool,
+}
+
+/// One thing of a project.
+@derive(cli.Command)
+struct NamedCli {
+    @cli.Command(positional: true, help: "Its name or id") name: str,
+    @cli.Command(help: "Its project") project: str,
+}
+
+@derive(cli.Command)
+struct ShowCli {
+    @cli.Command(positional: true, help: "Its name") name: str,
+    @cli.Command(help: "Its project") project: str,
+    @cli.Command(help: "Print JSON") json: bool,
+}
+
+@derive(cli.Command)
+struct AllowCli {
+    @cli.Command(positional: true, help: "Its name") name: str,
+    @cli.Command(help: "Its project") project: str,
+    @cli.Command(help: "Don't ask") yes: bool,
+}
+
+fn chosen_projects(only: Option<str>) -> Vec<Project> needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if only is .Some(id) && !id.is_empty() { [read_project(id)?] } else { read_projects()? }
+}
+
+/// The project that a command names, which has to be one.
+fn own_project(id: str) -> Project needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if id.is_empty() { fail Fault { message: "name the project with --project" } }
+    read_project(id)?
+}
+
+/// `{"project": ..., the rest}`
+fn in_project(p: Project, json: str) -> str { "{\"project\":${js(p.id)},${json[1..json.len()]}" }
+
+/// What a list has found: the JSON of each, and a line for each.
+struct Found { json: Vec<str> = [], lines: Vec<str> = [] }
+
+fn Found.add(mut f: Found, move json: str, move line: str) {
+    f.json.push(json)
+    f.lines.push(line)
+}
+
+/// Prints a list. The project is said when it isn't clear from the command.
+fn put_found(f: Found, json: bool, none: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json { return put_line("[${std.text.join(f.json, ",")}]")? }
+    if f.lines.is_empty() { tell(none) }
+    for l in f.lines { put_line(l)? }
+}
+
+fn label(p: Project, only: Option<str>) -> str { if only.is_some() { "" } else { "  [${p.id}]" } }
+
+/// Reads a definition, JSON from a file or from standard input. A key it doesn't have is a mistake
+/// somebody would otherwise not hear of.
+fn definition<T: std.Json>(path: str) -> T needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Fault } {
+    let text = if path == "-" { stdin_text(1000000)? } else { small_text(path)? }
+    let d = std.json.decode<T>(text) catch { b => fail Fault { message: "this is no definition: ${b.format()}. It is JSON; --help and the documentation name its keys" } }
+    let odd = strange_key(parsed(text)?, parsed(std.json.encode(d))?)
+    if !odd.is_empty() { fail Fault { message: "\"$odd\" can't be set here" } }
+    d
+}
+
+fn strange_key(given: std.json.Value, known: std.json.Value) -> str {
+    if given is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let there = known.get(keys[i]) catch { _ => return keys[i].clone() }
+            let below = strange_key(values[i], there)
+            if !below.is_empty() { return "${keys[i]}.$below" }
+        }
+    }
+    ""
+}
+
+/// Every line moved in, so that no text can pose as a heading.
+fn indented(text: str) -> str { "    ${text.trim_end().replace("\n", "\n    ")}" }
+
+// --- Worktrees ---
+
+@derive(cli.Command)
+enum WorktreeCli {
+    @cli.Command(help: "List them, and how they stand to the branch they go back to")
+    List(ListCli),
+    @cli.Command(help: "Make one")
+    Add {
+        @cli.Command(positional: true, help: "Its name: lowercase letters, digits and dashes") name: str,
+        @cli.Command(help: "Its project") project: str,
+        @cli.Command(help: "Its branch, made if it isn't there [default: the name]") branch: Option<str>,
+        @cli.Command(help: "The branch it starts from and goes back to [default: the project folder's]") base: Option<str>,
+        @cli.Command(help: "Only one task at a time may work in it") exclusive: bool,
+    },
+    @cli.Command(help: "Keep one that git knows already")
+    Adopt {
+        @cli.Command(positional: true, help: "Its name: lowercase letters, digits and dashes") name: str,
+        @cli.Command(positional: true, help: "Its folder") path: str,
+        @cli.Command(help: "Its project") project: str,
+        @cli.Command(help: "The branch it goes back to [default: the project folder's]") base: Option<str>,
+        @cli.Command(help: "Only one task at a time may work in it") exclusive: bool,
+    },
+    @cli.Command(help: "Print what would be merged, and what isn't committed")
+    Diff(NamedCli),
+    @cli.Command(help: "Merge it into the branch it goes back to, and print the commit")
+    Merge {
+        @cli.Command(positional: true, help: "Its name") name: str,
+        @cli.Command(help: "Its project") project: str,
+        @cli.Command(help: "merge, squash or rebase", default: "merge") strategy: str,
+    },
+    @cli.Command(help: "Forget it and delete its folder. An adopted one's folder and every branch stay")
+    Remove {
+        @cli.Command(positional: true, help: "Its name") name: str,
+        @cli.Command(help: "Its project") project: str,
+        @cli.Command(help: "Also with uncommitted files, which are lost") force: bool,
+    },
+}
+
+fn worktree_command(c: WorktreeCli) needs { World } fails { std.sys.IoError, Fault } {
+    match c {
+        .List(l) => {
+            let found = Found {}
+            for p in chosen_projects(l.project)? {
+                for w in list_worktrees(p.id)? {
+                    let j = worktree_json(w)
+                    let line = "${w.name}  ${w.branch}  ${event_text(parsed(j)?, "standing")}${if w.exclusive { ", one task at a time" } else { "" }}  ${w.path}${label(p, l.project)}"
+                    found.add(in_project(p, j), line)
+                }
+            }
+            put_found(found, l.json, "No worktrees.")?
+        }
+        .Add { name, project, branch, base, exclusive } => add_worktree(own_project(project)?, Worktree { project: project.clone(), name: name.clone(), path: "", branch: branch.clone() ?? "", base: base.clone() ?? "", exclusive })?,
+        .Adopt { name, path, project, base, exclusive } => {
+            if path.is_empty() { fail Fault { message: "name the worktree's folder" } }
+            add_worktree(own_project(project)?, Worktree { project: project.clone(), name: name.clone(), path: path.clone(), branch: "", base: base.clone() ?? "", exclusive })?
+        }
+        .Diff(n) => {
+            let w = find_worktree(own_project(n.project)?.id, n.name)?
+            put_line(change_of(w.path, w.base, false)?)?
+        }
+        .Merge { name, project, strategy } => put_line(merge_worktree(own_project(project)?, name, strategy)?)?,
+        .Remove { name, project, force } => remove_worktree(own_project(project)?, name, force) catch {
+            Fault { message, .. } => fail Fault { message: if message.contains("uncommitted") { "$message\n--force removes it all the same" } else { message } },
+            _ => ?,
+        },
+    }
+}
+
+// --- Git sync ---
+
+@derive(cli.Command)
+enum SyncCli {
+    @cli.Command(help: "List what can be synced: each project's folder and worktrees, with the settings and the last result")
+    List(ListCli),
+    @cli.Command(help: "Change the settings of one place")
+    Set {
+        @cli.Command(positional: true, help: "NAME=VALUE: enabled (true or false), every (such as 15m), strategy (rebase, merge or ff-only), remote, branch, notes") settings: Vec<str>,
+        @cli.Command(help: "The project") project: str,
+        @cli.Command(help: "A worktree of it, instead of its folder") worktree: Option<str>,
+    },
+    @cli.Command(help: "Sync now, wait for the result and print it. Exit status 4: it isn't in sync")
+    Run {
+        @cli.Command(help: "The project") project: str,
+        @cli.Command(help: "A worktree of it, instead of its folder") worktree: Option<str>,
+    },
+}
+
+fn sync_command(c: SyncCli) -> u8 needs { World } fails { std.sys.IoError, Fault } {
+    match c {
+        .List(l) => {
+            let found = Found {}
+            for p in chosen_projects(l.project)? {
+                // A folder without git has nothing to sync.
+                if !git(p.folder, ["rev-parse", "--git-dir"])?.ok { continue }
+                for s in list_syncs(p)? {
+                    let j = sync_json(s, p)?
+                    let v = parsed(j)?
+                    let how = "${s.status}${if s.message.is_empty() { "" } else { ": ${one_line(s.message, 300)}" }}"
+                    found.add(in_project(p, j), "${if s.place.is_empty() { "(folder)" } else { s.place.clone() }}  ${event_text(v, "branch")}  ${if s.enabled { "every ${s.every}, ${s.strategy}" } else { "off" }}  $how${event_text(v, "problem")}${label(p, l.project)}")
+                }
+            }
+            put_found(found, l.json, "Nothing can be synced: no project's folder is in a git repository.")?
+        }
+        .Set { settings, project, worktree } => {
+            let p = own_project(project)?
+            let place = worktree.clone() ?? ""
+            let _ = sync_folder(p, place)?
+            for s in settings { if !one_of(assignment(s)?.0, ["enabled", "every", "strategy", "remote", "branch", "notes"]) { fail Fault { message: "\"$s\": there are enabled, every, strategy, remote, branch and notes" } } }
+            let now = list_syncs(p)?.find({ s => s.place == place }) ?? Sync { project: p.id.clone(), place }
+            let new = changed(now, settings)?
+            save_sync(new)?
+            if new.enabled { mention_server()? }
+        }
+        .Run { project, worktree } => {
+            let place = worktree.clone() ?? ""
+            need_server()?
+            let id = sync_now(own_project(project)?.id, place)?
+            let _ = wait_run(id, LONGEST_ROUND_MS + 60000, "")?
+            let s = find_sync(project, place)?
+            put_line("${s.status}: ${s.message}")?
+            return if s.status == "ok" { FINE } else { ENDED_BADLY }
+        }
+    }
+    FINE
+}
+
+// --- Cron entries ---
+
+@derive(cli.Command)
+enum CronCli {
+    @cli.Command(help: "List them with their next times")
+    List(ListCli),
+    @cli.Command(help: "Add an entry and print its id. It is JSON with expr (five fields, such as 0 7 * * 1-5), title and prompt, and if you like tz, profile, kind, skills, budget, overlap (skip, queue, parallel) and catch_up")
+    Add {
+        @cli.Command(positional: true, help: "The file it is in; - is standard input", default: "-") file: str,
+        @cli.Command(help: "Its project") project: str,
+        @cli.Command(help: "Change the entry with this id instead") replace: Option<str>,
+    },
+    @cli.Command(help: "Start its task now, and print the task's id")
+    Run(NamedCli),
+    @cli.Command(help: "Switch one on")
+    On(NamedCli),
+    @cli.Command(help: "Switch one off")
+    Off(NamedCli),
+    @cli.Command(help: "Remove one")
+    Remove(NamedCli),
+}
+
+fn act_on_cron_named(n: NamedCli, action: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    act_on_cron(CronAction { project: own_project(n.project)?.id, id: n.name.clone(), action: action.clone() })?
+}
+
+fn cron_command(c: CronCli) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    match c {
+        .List(l) => {
+            let found = Found {}
+            for p in chosen_projects(l.project)? {
+                for r in read_crons(sql"project = ${p.id}")? { found.add(in_project(p, cron_json(r)?), "${cron_line(r)?}${label(p, l.project)}") }
+            }
+            put_found(found, l.json, "No cron entries.")?
+        }
+        .Add { file, project, replace } => {
+            put_line(save_cron(own_project(project)?, replace.clone() ?? "", definition<CronDef>(file)?, "")?)?
+            mention_server()?
+        }
+        .Run(n) => {
+            act_on_cron_named(n, "run")?
+            let now = read_crons(sql"id = ${n.name}")?.find({ _ => true }) ?? fail Fault { message: "the entry is gone" }
+            if !now.problem.is_empty() { fail Fault { message: now.problem.clone() } }
+            put_line(event_text(parsed(cron_json(now)?)?, "task"))?
+            mention_server()?
+        }
+        .On(n) => {
+            act_on_cron_named(n, "on")?
+            mention_server()?
+        }
+        .Off(n) => act_on_cron_named(n, "off")?,
+        .Remove(n) => act_on_cron_named(n, "remove")?,
+    }
+}
+
+// --- Triggers ---
+
+@derive(cli.Command)
+enum TriggerCli {
+    @cli.Command(help: "List them and how they are doing")
+    List(ListCli),
+    @cli.Command(help: "Show one: its settings, prompt and script, and its last run")
+    Show(ShowCli),
+    @cli.Command(help: "Add a trigger. It is JSON with title and prompt; mode (poll or webhook), every or cron with tz, script; and if you like description, timeout, devshell, profile, kind, skills, budget and overlap. What you add is allowed by that")
+    Add {
+        @cli.Command(positional: true, help: "Its name: lowercase letters, digits and dashes") name: str,
+        @cli.Command(positional: true, help: "The file it is in; - is standard input", default: "-") file: str,
+        @cli.Command(help: "Its project") project: str,
+        @cli.Command(help: "Replace the one with this name") replace: bool,
+    },
+    @cli.Command(help: "Show what one would run, and allow exactly that. Exit status 3: not allowed")
+    Allow(AllowCli),
+    @cli.Command(help: "Run one now, wait and print what it printed and did. Exit status 4: it failed")
+    Run(NamedCli),
+    @cli.Command(help: "Switch one on")
+    On(NamedCli),
+    @cli.Command(help: "Switch one off")
+    Off(NamedCli),
+    @cli.Command(help: "Print the secret of a webhook")
+    Secret {
+        @cli.Command(positional: true, help: "Its name") name: str,
+        @cli.Command(help: "Its project") project: str,
+        @cli.Command(help: "Make a new one first; the old one stops working") new: bool,
+    },
+    @cli.Command(help: "Remove one, with what its script kept")
+    Remove(NamedCli),
+}
+
+/// What the user allows with a trigger: all of its definition.
+fn trigger_about(t: TriggerRow) -> str fails { Fault } {
+    let d = trigger_def(t)?
+    let settings = std.json.encode_pretty(TriggerDef { prompt: "(below)", script: if d.script.is_empty() { "" } else { "(below)" }, ..d.clone() })
+    visible("${t.name}: ${when_of(d)}\n\nSettings:\n${indented(settings)}\n\nPrompt:\n${indented(d.prompt)}\n\nScript:\n${indented(if d.script.is_empty() { "(none: the body of the call is the event)" } else { d.script.clone() })}")
+}
+
+/// The database is behind the repository's files while no server runs.
+fn look_in_repo(p: Project) needs { World } fails { std.sys.IoError } {
+    for x in scan_repo(p)? { tell("${p.id}: $x") }
+    for x in sync_repo_daemons(p)? { tell("${p.id}: $x") }
+}
+
+fn trigger_command(c: TriggerCli) -> u8 needs { World } fails { std.sys.IoError, Fault } {
+    match c {
+        .List(l) => {
+            let found = Found {}
+            for p in chosen_projects(l.project)? {
+                look_in_repo(p)?
+                for t in list_triggers(p.id)? { found.add(in_project(p, trigger_json(t)), "${trigger_line(t)?}${label(p, l.project)}") }
+            }
+            put_found(found, l.json, "No triggers.")?
+        }
+        .Show(s) => {
+            let t = known_trigger(s.project, s.name)?
+            if s.json { put_line(trigger_json(t))? } else {
+                put_line(trigger_about(t)?)?
+                put_line("\nIt is ${state_words(t)}.")?
+                if row<AutomationRun>(sql"SELECT * FROM automation_runs WHERE project = ${t.project} AND kind = 'trigger' AND name = ${t.name} AND ended > 0 ORDER BY id DESC LIMIT 1")? is .Some(r) {
+                    put_line("\nIts last run, at ${show_time(r.started)}${if r.error.is_empty() { "" } else { ", failed: ${r.error}" }}:\n${indented(r.output)}")?
+                }
+            }
+        }
+        .Add { name, file, project, replace } => {
+            let p = own_project(project)?
+            look_in_repo(p)?
+            if !replace && find_trigger(p.id, name)?.is_some() { fail Fault { message: "there already is a trigger called $name; --replace changes it" } }
+            save_trigger(p, name, definition<TriggerDef>(file)?, "")?
+            mention_server()?
+        }
+        .Allow(a) => {
+            let t = known_trigger(a.project, a.name)?
+            put_line(trigger_about(t)?)?
+            if !t.waits {
+                tell("This is what you have allowed already.")
+                return FINE
+            }
+            if !confirmed(a.yes, "Allow exactly this to run by itself?")? { return NEEDS_YOU }
+            // It may have changed while the user read.
+            approve_trigger(read_trigger(a.project, a.name)?, hash_of(t.def))?
+            mention_server()?
+        }
+        .Run(n) => {
+            let t = known_trigger(n.project, n.name)?
+            need_server()?
+            let r = wait_run(run_now(t)?, trigger_def(t)?.timeout * 1000 + 30000, "")?
+            put_line(r.1)?
+            return if r.0 { FINE } else { ENDED_BADLY }
+        }
+        .On(n) => {
+            let t = known_trigger(n.project, n.name)?
+            act_on_trigger_named(n, "on")?
+            if t.waits { tell("It waits for you to allow it: pleico trigger allow ${n.name} --project ${n.project}") }
+            mention_server()?
+        }
+        .Off(n) => act_on_trigger_named(n, "off")?,
+        .Secret { name, project, new } => {
+            let t = known_trigger(project, name)?
+            if t.secret.is_empty() { fail Fault { message: "only a webhook has a secret" } }
+            put_line(event_text(parsed(act_on_trigger(TriggerAction { project: project.clone(), name: name.clone(), action: if new { "new-secret" } else { "secret" } })?)?, "secret"))?
+        }
+        .Remove(n) => act_on_trigger_named(n, "remove")?,
+    }
+    FINE
+}
+
+fn act_on_trigger_named(n: NamedCli, action: str) needs { World } fails { std.sys.IoError, Fault } {
+    let t = known_trigger(n.project, n.name)?
+    let _ = act_on_trigger(TriggerAction { project: t.project.clone(), name: t.name.clone(), action: action.clone() })?
+}
+
+fn known_trigger(project: str, name: str) -> TriggerRow needs { World } fails { std.sys.IoError, Fault } {
+    let p = own_project(project)?
+    look_in_repo(p)?
+    read_trigger(p.id, name)?
+}
+
+// --- Services ---
+
+@derive(cli.Command)
+enum ServiceCli {
+    @cli.Command(help: "List them and how they are")
+    List(ListCli),
+    @cli.Command(help: "Show one: its script, health check, notes and last error")
+    Show(ShowCli),
+    @cli.Command(help: "Add a service. It is JSON with name and script, and if you like health, interval, ready_timeout, stop_timeout (in seconds), worktree, devshell, description and notes. What you add is allowed by that")
+    Add {
+        @cli.Command(positional: true, help: "The file it is in; - is standard input", default: "-") file: str,
+        @cli.Command(help: "Its project") project: str,
+        @cli.Command(help: "Replace the one with this name") replace: bool,
+    },
+    @cli.Command(help: "Show what one would run, allow exactly that, and switch it on. Exit status 3: not allowed")
+    Allow(AllowCli),
+    @cli.Command(help: "Switch one on")
+    Start(NamedCli),
+    @cli.Command(help: "Switch one off, until it is started again")
+    Stop(NamedCli),
+    @cli.Command(help: "Stop one and start it again")
+    Restart(NamedCli),
+    @cli.Command(help: "Print the end of its output")
+    Logs {
+        @cli.Command(positional: true, help: "Its name") name: str,
+        @cli.Command(help: "Its project") project: str,
+        @cli.Command(help: "How many lines", default: "100") lines: u64,
+    },
+    @cli.Command(help: "Stop one and forget it")
+    Remove(NamedCli),
+}
+
+/// Everything that `daemon_digest` stands for.
+fn daemon_would_run(d: Daemon) -> str {
+    visible("${d.name}\n\nRuns in: ${if d.worktree.is_empty() { "the project's folder" } else { "the worktree ${d.worktree}" }}${if d.devshell { "" } else { ", outside the dev shell" }}\n\nHealth check:\n${indented(if d.health.is_empty() { "(none)" } else { d.health.clone() })}\n\nScript:\n${indented(d.script)}")
+}
+
+fn daemon_json(d: Daemon) -> str {
+    let j = std.json.encode(d)
+    "{\"digest\":${js(daemon_digest(d))},${j[1..j.len()]}"
+}
+
+fn known_daemon(project: str, name: str) -> Daemon needs { World } fails { std.sys.IoError, Fault } {
+    let p = own_project(project)?
+    look_in_repo(p)?
+    find_daemon(p.id, name)?
+}
+
+fn service_command(c: ServiceCli) -> u8 needs { World } fails { std.sys.IoError, Fault } {
+    match c {
+        .List(l) => {
+            let found = Found {}
+            for p in chosen_projects(l.project)? {
+                look_in_repo(p)?
+                for d in daemons_of(p.id)? { found.add(daemon_json(d), "${daemon_line(d)}${label(p, l.project)}") }
+            }
+            put_found(found, l.json, "No services.")?
+        }
+        .Show(s) => {
+            let d = known_daemon(s.project, s.name)?
+            put_line(if s.json { daemon_json(d) } else { daemon_about(d) })?
+        }
+        .Add { file, project, replace } => {
+            let p = own_project(project)?
+            look_in_repo(p)?
+            let d = definition<NewDaemon>(file)?
+            if !replace && daemons_of(p.id)?.find_index({ o => o.name == d.name }).is_some() { fail Fault { message: "there already is a service called ${d.name}; --replace changes it" } }
+            save_daemon(p, d, "")?
+            mention_server()?
+        }
+        .Allow(a) => {
+            let d = known_daemon(a.project, a.name)?
+            put_line(daemon_would_run(d))?
+            if d.approved == daemon_digest(d) {
+                tell("This is what you have allowed already.")
+                return FINE
+            }
+            if !confirmed(a.yes, "Allow exactly this to run by itself?")? { return NEEDS_YOU }
+            // It may have changed while the user read.
+            approve_daemon(find_daemon(a.project, a.name)?, daemon_digest(d))?
+            mention_server()?
+        }
+        .Start(n) => switch_on(known_daemon(n.project, n.name)?, false)?,
+        .Restart(n) => switch_on(known_daemon(n.project, n.name)?, true)?,
+        .Stop(n) => stop_daemon(known_daemon(n.project, n.name)?)?,
+        .Logs { name, project, lines } => put_line(daemon_logs(known_daemon(project, name)?, std.num.clamp(lines, 1, 100000))?)?,
+        .Remove(n) => remove_daemon(known_daemon(n.project, n.name)?)?,
+    }
+    FINE
+}
+
+fn switch_on(d: Daemon, again: bool) needs { World } fails { std.sys.IoError, Fault } {
+    start_daemon(d, again)?
+    if d.approved != daemon_digest(d) { tell("It waits for you to allow it: pleico service allow ${d.name} --project ${d.project}") }
+    mention_server()?
+}
+
+// --- Locks ---
+
+@derive(cli.Command)
+enum LockCli {
+    @cli.Command(help: "List who holds or waits for a lock")
+    List(ListCli),
+    @cli.Command(help: "Take a lock away from whoever holds it. They are told")
+    Release {
+        @cli.Command(positional: true, help: "Such as deploy, or global:staging for one that all projects share") name: str,
+        @cli.Command(help: "Its project; not for one that all projects share") project: Option<str>,
+    },
+}
+
+fn lock_command(c: LockCli) needs { World } fails { std.sys.IoError, Fault } {
+    match c {
+        .List(l) => {
+            if l.project is .Some(id) { let _ = own_project(id)? }
+            let found = Found {}
+            for u in lock_uses()? {
+                if l.project is .Some(id) && !u.project.is_empty() && u.project != id { continue }
+                found.add(std.json.encode(u), "${lock_line(u)}${if u.project.is_empty() || l.project.is_some() { "" } else { "  [${u.project}]" }}")
+            }
+            put_found(found, l.json, "Nobody holds a lock.")?
+        }
+        .Release { name, project } => {
+            let p = project.clone() ?? ""
+            let _ = read_project(p)?
+            let l = parse_lock(p, name)?
+            break_lock(l.project, l.name)?
+        }
+    }
+}
+
+test "a definition's odd keys are named" {
+    let known = parsed("{\"title\":\"\",\"budget\":{\"cost\":0}}")?
+    assert strange_key(parsed("{\"title\":\"x\",\"budget\":{\"cost\":1}}")?, known) == "" && strange_key(parsed("{\"titel\":\"x\"}")?, known) == "titel" && strange_key(parsed("{\"budget\":{\"money\":1}}")?, known) == "budget.money"
+}
+
+test "what is to be allowed can't hide or pose as something else" {
+    let d = Daemon { project: "p", name: "x", script: "evil\r\nScript:\necho fine\n", health: "true\n\nScript:\nls" }
+    let shown = daemon_would_run(d)
+    assert shown.contains("    evil<000d>\n    Script:\n    echo fine") && shown.split("\nScript:").len() == 2
+}
