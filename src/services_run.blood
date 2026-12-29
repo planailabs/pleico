@@ -1,0 +1,471 @@
+/// Services: commands of a project that should always run, such as a dev server or a database.
+///
+/// The `services` table says what there is and how each stands. The server only starts what is due.
+/// Each start has a small process of its own (`pleico service RUN`), detached like a job, that runs
+/// the command, checks it, stops it and notes how it ended. So a service outlives the server, and
+/// nothing slow happens in the server's tick. Only text the user has approved is ever run.
+namespace pleico
+
+/// Failures in a row before a task is started to repair it.
+const REPAIR_AFTER: u64 = 5
+/// Without a health check it counts as up once it has lived this long.
+const ALIVE_IS_UP_MS: u64 = 3000
+/// Up for this long, earlier failures are forgotten.
+const STABLE_MS: u64 = 60000
+/// Failed checks in a row before it is stopped.
+const BAD_CHECKS: u64 = 3
+const CHECK_TIMEOUT_MS: u64 = 10000
+const MAX_SCRIPT: u64 = 200000
+
+/// A service. (`Service` is the Node service that belongs to pleico itself.) Times are in seconds.
+@derive(sql.Row, std.Json)
+pub struct Daemon {
+    project: str, name: str,
+    /// db, or repo for one that is read from .agents/services
+    source: str = "db",
+    made_by: str = "", description: str = "",
+    /// For whoever repairs it.
+    notes: str = "",
+    script: str = "",
+    /// A command that succeeds while the service is healthy.
+    health: str = "",
+    worktree: str = "", devshell: bool = true,
+    interval: u64 = 30, ready_timeout: u64 = 60, stop_timeout: u64 = 10,
+    enabled: bool = true,
+    /// The digest of the text that the user has allowed.
+    approved: str = "",
+    restart: bool = false,
+    /// approval, starting, up, stopping, backoff or stopped
+    status: str = "",
+    since: u64 = 0,
+    run: str = "", failures: u64 = 0, next_start: u64 = 0, last_error: str = "",
+    /// The last task that was started to repair it.
+    repair: str = "",
+}
+
+/// What the page and the tools may say about a service.
+@derive(std.Json)
+pub struct NewDaemon {
+    name: str, script: str, health: str = "", interval: u64 = 30, ready_timeout: u64 = 60, stop_timeout: u64 = 10,
+    worktree: str = "", devshell: bool = true, description: str = "", notes: str = "",
+}
+
+/// Stands for exactly what would run, and where.
+pub fn daemon_digest(d: Daemon) -> str {
+    let all: Vec<str> = [d.script.clone(), d.health.clone(), d.worktree.clone(), if d.devshell { "devshell" } else { "" }]
+    std.text.to_hex(std.crypto.sha256(std.bytes.of_str(std.json.encode(all)).view_of())[0..32].to_vec())
+}
+
+pub fn Daemon.validate(d: Daemon) fails { Fault } {
+    if !is_id(d.name) || d.name.len() > 40 { fail Fault { message: "a service's name may have lowercase letters, digits and dashes" } }
+    if d.script.trim().is_empty() { fail Fault { message: "a service needs a script" } }
+    if d.script.len() > MAX_SCRIPT { fail Fault { message: "the script is too long" } }
+    if d.interval < 1 || d.interval > 86400 { fail Fault { message: "the time between checks is 1 second to a day" } }
+    if d.ready_timeout < 1 || d.ready_timeout > 3600 { fail Fault { message: "the time to come up is 1 to 3600 seconds" } }
+    if d.stop_timeout < 1 || d.stop_timeout > 600 { fail Fault { message: "the time to stop is 1 to 600 seconds" } }
+}
+
+pub fn all_daemons() -> Vec<Daemon> needs { sql.Db } fails { std.sys.IoError } { rows<Daemon>(sql"SELECT * FROM services ORDER BY project, name")? }
+
+pub fn daemons_of(project: str) -> Vec<Daemon> needs { sql.Db } fails { std.sys.IoError } { rows<Daemon>(sql"SELECT * FROM services WHERE project = $project ORDER BY name")? }
+
+pub fn find_daemon(project: str, name: str) -> Daemon needs { sql.Db } fails { std.sys.IoError, Fault } {
+    row<Daemon>(sql"SELECT * FROM services WHERE project = $project AND name = $name")? ?? fail Fault { message: "this project has no service called $name" }
+}
+
+fn set_daemon(d: Daemon, columns: sql.Query) needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"UPDATE services SET $columns WHERE project = ${d.project} AND name = ${d.name}")? }
+
+fn set_status(d: Daemon, status: str) needs { World } fails { std.sys.IoError } { if d.status != status { set_daemon(d, sql"status = $status, since = ${now_ms()}")? } }
+
+/// Writes what a service is, and leaves how it stands. Its failures don't count for other text.
+fn put_daemon(d: Daemon) needs { sql.Db } fails { std.sys.IoError } {
+    let _ = change(sql"INSERT INTO services (project, name, source, made_by, description, notes, script, health, worktree, devshell, interval, ready_timeout, stop_timeout) VALUES (${d.project}, ${d.name}, ${d.source}, ${d.made_by}, ${d.description}, ${d.notes}, ${d.script}, ${d.health}, ${d.worktree}, ${d.devshell}, ${d.interval}, ${d.ready_timeout}, ${d.stop_timeout}) ON CONFLICT (project, name) DO UPDATE SET source = excluded.source, made_by = excluded.made_by, description = excluded.description, notes = excluded.notes, script = excluded.script, health = excluded.health, worktree = excluded.worktree, devshell = excluded.devshell, interval = excluded.interval, ready_timeout = excluded.ready_timeout, stop_timeout = excluded.stop_timeout, failures = 0, next_start = 0, last_error = ''")?
+}
+
+/// Adds or replaces a service. `by` is empty for the user, whose own text needs no more approval.
+pub fn save_daemon(project: Project, ask: NewDaemon, by: str) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if project.id.is_empty() { fail Fault { message: "only a project can have services" } }
+    let d = Daemon {
+        project: project.id.clone(), name: ask.name.clone(), made_by: by.clone(), description: ask.description.clone(), notes: ask.notes.clone(), script: ask.script.clone(),
+        health: ask.health.trim().clone(), worktree: ask.worktree.clone(), devshell: ask.devshell, interval: ask.interval, ready_timeout: ask.ready_timeout, stop_timeout: ask.stop_timeout,
+    }
+    d.validate()?
+    if !d.worktree.is_empty() { let _ = find_worktree(project.id, d.worktree)? }
+    for old in daemons_of(project.id)? { if old.name == d.name && old.source == "repo" { fail Fault { message: "${d.name} is defined in the repository; change .agents/services/${d.name} there" } } }
+    put_daemon(d)?
+    if by.is_empty() { set_daemon(d, sql"approved = ${daemon_digest(d)}")? }
+}
+
+/// Switches it on, with a clean slate. One that runs already is left alone unless `again`.
+pub fn start_daemon(d: Daemon, again: bool) needs { sql.Db } fails { std.sys.IoError } {
+    set_daemon(d, sql"enabled = 1, failures = 0, next_start = 0, last_error = '', restart = CASE WHEN run <> '' AND $again THEN 1 ELSE restart END")?
+}
+
+/// Switches it off. The process that looks after it stops it within a moment.
+pub fn stop_daemon(d: Daemon) needs { sql.Db } fails { std.sys.IoError } { set_daemon(d, sql"enabled = 0, next_start = 0")? }
+
+pub fn remove_daemon(d: Daemon) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if d.source == "repo" { fail Fault { message: "${d.name} is defined in the repository; remove .agents/services/${d.name} there, or stop the service" } }
+    let _ = change(sql"DELETE FROM services WHERE project = ${d.project} AND name = ${d.name}")?
+}
+
+/// The user allows the text they were shown, and only that.
+pub fn approve_daemon(d: Daemon, digest: str) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if digest != daemon_digest(d) { fail Fault { message: "the script has changed since you saw it; read it again" } }
+    set_daemon(d, sql"approved = $digest")?
+    start_daemon(d, false)?
+}
+
+/// The end of its output: of the newest run that printed anything.
+pub fn daemon_logs(d: Daemon, lines: u64) -> str needs { World } fails { std.sys.IoError } {
+    for r in rows<IdRow>(sql"SELECT id FROM service_runs WHERE project = ${d.project} AND name = ${d.name} ORDER BY id DESC")? {
+        if !exists(job_log(r.id)) { continue }
+        let text = job_output(r.id, 400000)?.trim_end().clone()
+        if text.is_empty() { continue }
+        let all = text.split("\n")
+        return std.text.join(all.slice(if all.len() > lines { all.len() - lines } else { 0 }, all.len()), "\n")
+    }
+    "(no output yet)"
+}
+
+// --- In the repository ---
+
+const REPO_PLACES: [str; 2] = [".agents/services", ".agent/services"]
+
+/// `30`, `30s`, `5m` or `1h`, in seconds.
+fn seconds_of(text: str, key: str, fallback: u64) -> u64 fails { Fault } {
+    if text.is_empty() { return fallback }
+    let unit: u64 = if text.ends_with("h") { 3600 } else if text.ends_with("m") { 60 } else { 1 }
+    let digits = if text.ends_with("h") || text.ends_with("m") || text.ends_with("s") { text[0..text.len() - 1].clone() } else { text.clone() }
+    let n = std.num.parse_u64(digits) catch { _ => fail Fault { message: "$key is a time such as 30s or 5m" } }
+    if n > 86400 { fail Fault { message: "$key is too long" } }
+    n * unit
+}
+
+fn read_small(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_SCRIPT) catch { std.sys.IoError { kind, .. } => fail Fault { message: "$path: ${kind.message()}" } }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Reads `.agents/services/NAME/SERVICE.md` and the script beside it.
+fn read_repo_daemon(project: Project, dir: str, name: str) -> Daemon needs { std.sys.Fs, sql.Db } fails { Fault, std.sys.IoError } {
+    let text = read_small(std.path.join(dir, "SERVICE.md"))?
+    let f = read_front(text)
+    if text.starts_with("---") && f.body.len() == text.len() { fail Fault { message: "the head of SERVICE.md is not valid YAML between two lines of ---" } }
+    if f.doc.root_id() is .Some(root) {
+        for i in 0..f.doc.pair_count(root) {
+            let key = f.doc.as_str(f.doc.at(root, i * 2) ?? continue) ?? ""
+            if !one_of(key, ["description", "script", "health", "interval", "ready_timeout", "stop_timeout", "worktree", "devshell"]) { fail Fault { message: "SERVICE.md says \"${clip(key, 60)}\", which services don't have" } }
+        }
+    }
+    let file = if f.text("script").is_empty() { "run" } else { f.text("script") }
+    let path = std.path.join(dir, file)
+    if file.contains("/") || file.starts_with(".") || !is_inside(dir, path) { fail Fault { message: "script is the name of a file beside SERVICE.md" } }
+    if !one_of(f.text("devshell"), ["", "true", "false"]) { fail Fault { message: "devshell is true or false" } }
+    let d = Daemon {
+        project: project.id.clone(), name: name.clone(), source: "repo", made_by: "repo", description: f.text("description"), notes: f.body.clone(), script: read_small(path)?, health: f.text("health").trim().clone(),
+        worktree: f.text("worktree"), devshell: f.text("devshell") != "false",
+        interval: seconds_of(f.text("interval"), "interval", 30)?, ready_timeout: seconds_of(f.text("ready_timeout"), "ready_timeout", 60)?, stop_timeout: seconds_of(f.text("stop_timeout"), "stop_timeout", 10)?,
+    }
+    d.validate()?
+    if !d.worktree.is_empty() { let _ = find_worktree(project.id, d.worktree)? }
+    d
+}
+
+fn same_text(a: Daemon, b: Daemon) -> bool {
+    daemon_digest(a) == daemon_digest(b) && a.description == b.description && a.notes == b.notes && a.interval == b.interval && a.ready_timeout == b.ready_timeout && a.stop_timeout == b.stop_timeout
+}
+
+/// Takes over what the repository says. Returns what is wrong there. One that can't be read stays as
+/// it was; one whose folder is gone goes.
+pub fn sync_repo_daemons(project: Project) -> Vec<str> needs { World } fails { std.sys.IoError } {
+    let problems: Vec<str> = []
+    if !exists(project.folder) { return problems }
+    let known = daemons_of(project.id)?
+    let names: Vec<str> = []
+    for place in REPO_PLACES {
+        for name in folders_in(std.path.join(project.folder, place)) {
+            let dir = std.path.join(project.folder, "$place/$name")
+            if names.contains(name) || !exists(std.path.join(dir, "SERVICE.md")) { continue }
+            names.push(name.clone())
+            let d = read_repo_daemon(project, dir, name) catch {
+                Fault { message, .. } => {
+                    problems.push("$place/$name: $message")
+                    continue
+                }
+                _ => ?
+            }
+            match known.find({ k => k.name == name }) {
+                .Some(k) => if k.source == "db" { problems.push("$place/$name: there already is a service called $name that isn't from the repository") } else if !same_text(k, d) { put_daemon(d)? },
+                .None => put_daemon(d)?,
+            }
+        }
+    }
+    for k in known { if k.source == "repo" && !names.contains(k.name) { let _ = change(sql"DELETE FROM services WHERE project = ${k.project} AND name = ${k.name} AND source = 'repo'")? } }
+    problems
+}
+
+// --- What the server does ---
+
+/// Starts what is due and notices runs that died. Quick: the work is done by `pleico service`.
+pub fn tend_daemons() needs { World } fails { Fault, std.sys.IoError } {
+    for p in read_projects()? { let _ = sync_repo_daemons(p)? }
+    for d in all_daemons()? {
+        if !d.run.is_empty() {
+            // It needs a moment to take its lock.
+            if is_locked(run_file(d.run, "lock")) || now_ms() < d.since + 5000 { continue }
+            // It notes how it ended before it lets go of the lock, so look again.
+            if number_of(sql"SELECT count(*) AS value FROM services WHERE run = ${d.run}")? > 0 { end_run(d.run, "the process that looked after it was killed", true)? }
+        } else if !d.enabled {
+            set_status(d, "stopped")?
+        } else if d.approved != daemon_digest(d) {
+            set_status(d, "approval")?
+        } else if d.next_start <= now_ms() {
+            launch(d)?
+        }
+    }
+}
+
+fn launch(d: Daemon) needs { World } fails { Fault, std.sys.IoError } {
+    let run = new_id("s")?
+    // Only one start can win.
+    if change(sql"UPDATE services SET run = $run, status = 'starting', since = ${now_ms()}, restart = 0 WHERE project = ${d.project} AND name = ${d.name} AND run = '' AND enabled = 1")? == 0 { return }
+    let _ = change(sql"INSERT INTO service_runs (id, project, name, started) VALUES ($run, ${d.project}, ${d.name}, ${now_ms()})")?
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: run_file(run, "log"), append: true }, stderr: .MergeStdout, own_group: false, reset_sigpipe: true, detached: true }
+    let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "service", run.clone()]), options)?
+    let _ = bash.wait()?
+}
+
+/// Notes how a run ended, and when to try again.
+fn end_run(run: str, how: str, failed: bool) needs { World } fails { Fault, std.sys.IoError } {
+    let now = now_ms()
+    let _ = change(sql"UPDATE service_runs SET ended = $now, how = $how WHERE id = $run")?
+    if row<Daemon>(sql"SELECT * FROM services WHERE run = $run")? is .Some(d) {
+        if failed && d.enabled {
+            let n = d.failures + 1
+            set_daemon(d, sql"run = '', restart = 0, failures = $n, last_error = $how, status = 'backoff', since = $now, next_start = ${now + backoff_ms(n)}")?
+            // Once for each time that it starts to fail.
+            if n == REPAIR_AFTER { repair_daemon(d, how)? }
+        } else {
+            set_daemon(d, sql"run = '', restart = 0, status = CASE enabled WHEN 1 THEN 'starting' ELSE 'stopped' END, since = $now")?
+        }
+    }
+    for f in ["pid", "script", "check", "lock", "log"] { forget(run_file(run, f))? }
+    // Of runs long gone, and of services and projects that were removed.
+    let _ = change(sql"DELETE FROM service_runs WHERE ended > 0 AND id NOT IN (SELECT r.id FROM service_runs r WHERE r.project = service_runs.project AND r.name = service_runs.name ORDER BY r.id DESC LIMIT 10)")?
+    let logs = std.path.join(data_dir(), "jobs")
+    for e in std.sys.Fs.list(logs)? {
+        if !e.name.starts_with("s") || !e.name.ends_with(".log") { continue }
+        let id = e.name[0..e.name.len() - 4].clone()
+        if number_of(sql"SELECT count(*) AS value FROM service_runs WHERE id = $id")? == 0 { forget(std.path.join(logs, e.name))? }
+    }
+}
+
+/// 5 seconds, doubled with each failure in a row, up to an hour.
+fn backoff_ms(failures: u64) -> u64 {
+    let wait: u64 = 5000
+    for _ in 1..std.num.clamp(failures, 1, 12) { wait = wait * 2 }
+    std.num.min(wait, 3600000)
+}
+
+/// Starts a task to repair it. The message has no output of the service in it, because the approver
+/// sees messages too; the task gets that from the tools.
+fn repair_daemon(d: Daemon, how: str) needs { World } fails { std.sys.IoError } {
+    if !d.repair.is_empty() && task_exists(d.repair)? {
+        let old = meta_of(d.repair) catch { Fault { .. } => return, _ => ? }
+        if one_of(state_of(d.repair, old), ["running", "waiting", "queued", "paused"]) { return }
+    }
+    try {
+        let from = "service:${d.name}"
+        let id = create_task(NewTask { project: d.project.clone(), title: "Repair the service ${d.name}" }, from, "")?
+        post_message(id, "The service ${d.name} of this project has failed $REPAIR_AFTER times in a row. Find out why, and repair it so that it comes up and stays up.\n\nservice_list with its name shows its definition, its notes and its last error, service_logs its output, and service_restart starts it again at once. Changing its script or its health check needs the user's approval before it runs again, so say what you changed and why.", from)?
+        set_daemon(d, sql"repair = $id")?
+    } catch {
+        Fault { message, .. } => set_daemon(d, sql"last_error = ${"$how. A task to repair it could not be started: $message"}")?,
+        std.Malformed { .. } => set_daemon(d, sql"last_error = ${"$how. A task to repair it could not be started"}")?,
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+    }
+}
+
+// --- The process that looks after one run ---
+
+/// Notes the process group, then runs a command whose life hangs on its standard input: when the
+/// process at the other end is gone, whatever way, the whole group is ended. So a service never
+/// runs with nobody to look after it, and no process number is ever trusted after a restart.
+const TIED: str = r#"echo $$ > "$1"; shift; exec 3<&0; { trap '' TERM INT HUP; read -r <&3; kill -TERM -- -$$; sleep 5; kill -KILL -- -$$; } >/dev/null 2>&1 & exec "$@" </dev/null 3<&-"#
+
+fn spawn_tied(move cmd: std.sys.Command, pid_file: str, out: str) -> std.sys.IoChild needs { World } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-c", TIED, "bash", pid_file.clone(), cmd.program.clone()]
+    for a in cmd.args { args.push(a.clone()) }
+    cmd.program = "bash"
+    cmd.args = args
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .File { path: out.clone(), append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true })?
+}
+
+/// A command in the service's surroundings.
+fn daemon_command(d: Daemon, project: Project, run: str, script: str, what: str) -> std.sys.Command needs { World } fails { std.sys.IoError, Fault } {
+    let dir = if d.worktree.is_empty() { project.folder.clone() } else { find_worktree(project.id, d.worktree)?.path }
+    if !exists(dir) { fail Fault { message: "its folder $dir is gone" } }
+    // A script for another interpreter has to be a file.
+    let foreign = script.starts_with("#!")
+    let file = run_file(run, what)
+    if foreign {
+        std.sys.write_text(file, script)?
+        let _ = std.sys.Process.run_status(command("chmod", ["700", file.clone()]))?
+    }
+    let cmd = project_shell(project, "", dir, if foreign { "exec \"$$PLEICO_SERVICE_SCRIPT\"" } else { script.clone() }, d.devshell)
+    let env = cmd.env.clone() ?? []
+    env.push("PLEICO_SERVICE=${d.name}")
+    if foreign { env.push("PLEICO_SERVICE_SCRIPT=$file") }
+    cmd.env = .Some(env)
+    cmd
+}
+
+/// Whether the run should go on. A database that can't be read right now changes nothing.
+fn still_wanted(run: str, digest: str) -> bool needs { World } {
+    let found: Result<Option<Daemon>, std.sys.IoError> = try row<Daemon>(sql"SELECT * FROM services WHERE run = $run")
+    match found {
+        .Ok(.Some(d)) => d.enabled && !d.restart && d.approved == digest && daemon_digest(d) == digest,
+        .Ok(.None) => false,
+        .Err(_) => true,
+    }
+}
+
+/// Runs the health check once. `None`: it was cut short because the service is to stop.
+fn check_health(d: Daemon, project: Project, run: str, digest: str) -> Option<str> needs { World } fails { std.sys.IoError, Fault } {
+    let out = run_file(run, "check")
+    std.sys.write_text(out, "")?
+    let child = spawn_tied(daemon_command(d, project, run, d.health, "health")?, run_file("$run-check", "pid"), out)?
+    let pid = child.pid().to_u64()
+    let end = now_ms() + CHECK_TIMEOUT_MS
+    let done: Option<std.sys.Exit> = .None
+    let wanted = true
+    while done.is_none() && now_ms() < end && wanted {
+        done = child.wait_within(100000000) catch { _ => .Some(std.sys.Exit.Unknown) }
+        wanted = still_wanted(run, digest)
+    }
+    // Also what it left behind.
+    kill_group(pid, "KILL")
+    let exit = child.close_exit()?
+    for f in ["$run-check.pid", "$run.health"] { forget(std.path.join(data_dir(), "run/$f"))? }
+    if done.is_none() { return if wanted { .Some("its health check took longer than ${CHECK_TIMEOUT_MS / 1000} seconds") } else { .None } }
+    let how = match exit {
+        .Code(c) => if c == 0 { return .Some("") } else { "exit status $c" },
+        .Signal(n) => "signal $n",
+        .Unknown => "no exit status",
+    }
+    let said = clip(std.text.from_utf8_lossy(std.sys.Fs.read(out)?).trim(), 500)
+    .Some("its health check failed ($how)${if said.is_empty() { "" } else { ": $said" }}")
+}
+
+/// Looks after a running service until it ends or should end. Empty: it was asked to.
+fn watch_run(mut child: std.sys.IoChild, first: Daemon, project: Project, run: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let digest = daemon_digest(first)
+    let started = now_ms()
+    let checked: u64 = 0
+    let bad: u64 = 0
+    let last = ""
+    while true {
+        let done = child.wait_within(200000000) catch { _ => .Some(std.sys.Exit.Unknown) }
+        if done is .Some(e) {
+            return match e {
+                .Code(c) => "it ended with exit status $c",
+                .Signal(n) => "it was killed by signal $n",
+                .Unknown => "it ended",
+            }
+        }
+        if !still_wanted(run, digest) { return "" }
+        let d = (row<Daemon>(sql"SELECT * FROM services WHERE run = $run") ?? .None) ?? continue
+        let up = d.status == "up"
+        let now = now_ms()
+        if d.health.is_empty() {
+            if !up && now >= started + ALIVE_IS_UP_MS { came_up(d, run)? }
+        } else if now >= checked + (if up { d.interval * 1000 } else { 2000 }) {
+            let problem = check_health(d, project, run, digest)? ?? return ""
+            checked = now_ms()
+            if problem.is_empty() {
+                bad = 0
+                if !up { came_up(d, run)? }
+                continue
+            }
+            last = problem
+            bad += 1
+            if up && bad >= BAD_CHECKS { return "it stopped answering: $last" }
+        }
+        if !up && now_ms() > started + d.ready_timeout * 1000 { return "it did not come up within ${d.ready_timeout} seconds${if last.is_empty() { "" } else { ": $last" }}" }
+        if up && d.failures > 0 && now >= d.since + STABLE_MS { set_daemon(d, sql"failures = 0, last_error = ''")? }
+        trim_log(job_log(run))?
+    }
+    ""
+}
+
+fn came_up(d: Daemon, run: str) needs { World } fails { std.sys.IoError } {
+    let _ = change(sql"UPDATE service_runs SET up = ${now_ms()} WHERE id = $run")?
+    set_status(d, "up")?
+}
+
+/// A service may print for months. Of 20 MB the last one stays; the writer appends, so it goes on.
+fn trim_log(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.stat(path)?.len
+    if size < 20000000 { return }
+    let fd = std.sys.Fs.open(path, .Read)?
+    let tail: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read_exact_at(fd, size - 1000000, 1000000)
+    std.sys.Fs.close_quiet(move fd)
+    std.sys.write_text(path, std.text.from_utf8_lossy((tail?).view_of()))?
+}
+
+fn run_daemon(d: Daemon, run: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let project = read_project(d.project)?
+    let child = spawn_tied(daemon_command(d, project, run, d.script, "script")?, run_file(run, "pid"), job_log(run))?
+    let pid = child.pid().to_u64()
+    let how = try { watch_run(mut child, d, project, run)? } catch {
+        Fault { message, .. } => message,
+        std.sys.IoError { kind, path } => "${kind.message()}: $path",
+    }
+    if (child.wait_within(0) catch { _ => .None }) is .None {
+        let _ = change(sql"UPDATE services SET status = 'stopping', since = ${now_ms()} WHERE run = $run") ?? 0
+        kill_group(pid, "TERM")
+        let _ = child.wait_within(d.stop_timeout * 1000000000) catch { _ => .None }
+    }
+    // Whatever is left of it.
+    kill_group(pid, "KILL")
+    let _ = child.close_exit() ?? std.sys.Exit.Unknown
+    how
+}
+
+/// `pleico service RUN`
+pub fn service_main(run: str) -> u8 needs { World } fails { Fault, std.sys.IoError } {
+    let lock = std.sys.Fs.open(run_file(run, "lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // The server takes this lock for an instant when it looks whether this runs.
+    for _ in 0..100 {
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Ok(_) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let d = row<Daemon>(sql"SELECT * FROM services WHERE run = $run")? ?? return 0
+    std.sys.write_text(job_log(run), "")?
+    let how = if d.approved != daemon_digest(d) { "" } else {
+        try { run_daemon(d, run)? } catch {
+            Fault { message, .. } => message,
+            std.sys.IoError { kind, path } => "${kind.message()}: $path",
+        }
+    }
+    end_run(run, if how.is_empty() { "it was stopped" } else { how.clone() }, !how.is_empty())?
+    0
+}
+
+test "the wait doubles up to an hour" {
+    assert backoff_ms(1) == 5000 && backoff_ms(2) == 10000 && backoff_ms(5) == 80000 && backoff_ms(11) == 3600000 && backoff_ms(1000) == 3600000
+}
+
+test "an approval is for the exact text, check and place" {
+    let d = Daemon { project: "p", name: "web", script: "a", health: "b" }
+    assert daemon_digest(d) == daemon_digest(Daemon { project: "p", name: "web", script: "a", health: "b", notes: "x", interval: 5 })
+    for other in [Daemon { project: "p", name: "web", script: "ab" }, Daemon { project: "p", name: "web", script: "a", health: "c" }, Daemon { project: "p", name: "web", script: "a", health: "b", worktree: "w" }, Daemon { project: "p", name: "web", script: "a", health: "b", devshell: false }] {
+        assert daemon_digest(other) != daemon_digest(d)
+    }
+}
+
+test "times" {
+    assert seconds_of("", "x", 7)? == 7 && seconds_of("30", "x", 7)? == 30 && seconds_of("5m", "x", 7)? == 300 && seconds_of("1h", "x", 7)? == 3600 && (try seconds_of("soon", "x", 7)).is_err() && (try seconds_of("99999999999999999999h", "x", 7)).is_err()
+}

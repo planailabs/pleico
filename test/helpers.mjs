@@ -96,7 +96,7 @@ export async function start(env, change) {
     env: { PATH: process.env.PATH, HOME: root, PLEICO_DATA: path.join(root, "state"), PLEICO_SHARE: share, PLEICO_PORT: String(port), ANTHROPIC_API_KEY: "secret-a", OPENAI_API_KEY: "secret-o", ...env },
     stdio: ["ignore", "ignore", process.env.DEBUG ? "inherit" : "ignore"],
   });
-  cleanups.push(() => { child.kill("SIGKILL"); endAll(state); rmSync(root, { recursive: true, force: true }); });
+  cleanups.push(() => { child.kill("SIGKILL"); endAll(state); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
   const base = `http://127.0.0.1:${port}`;
   for (let i = 0; ; i++) {
     try { if ((await fetch(`${base}/healthz`)).ok) break; } catch {}

@@ -210,7 +210,7 @@ async function loadChats() { chats = await api("/chats"); drawChats(); }
 export function redraw() { drawChats(); }
 
 const newDialog = dialog("new-dialog", async (form) => {
-  const { id } = await api("/chats", { workspace: form.workspace.value, profile: form.profile.value, kind: form.kind.value, project: form.project.value, budget: { tokens: Number(form.tokens.value), cost: Number(form.cost.value), minutes: Number(form.minutes.value) } });
+  const { id } = await api("/chats", { workspace: form.workspace.value, profile: form.profile.value, kind: form.kind.value, project: form.project.value, locks: form.locks.value.split(",").map((l) => l.trim()).filter(Boolean), budget: { tokens: Number(form.tokens.value), cost: Number(form.cost.value), minutes: Number(form.minutes.value) } });
   form.reset();
   await loadChats();
   select(id);

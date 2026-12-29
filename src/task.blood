@@ -17,6 +17,8 @@ pub struct NewTask {
     title: str = "", prompt: str = "", budget: Budget = Budget {}, skills: Vec<str> = [],
     /// A persistent worktree of the project to work in.
     worktree: str = "",
+    /// Locks it has to hold before it starts, such as deploy, db:shared or global:staging.
+    locks: Vec<str> = [],
 }
 
 pub struct Message { text: str, from: str = "" }
@@ -44,6 +46,7 @@ pub fn create_task(ask: NewTask, origin: str, parent: str) -> str needs { World 
     if !(found.kind is .Dir) { fail Fault { message: "$workspace is not a folder" } }
     let known = find_skills(dir, project)
     for s in ask.skills { if known.find_index({ k => k.name == s }).is_none() { fail Fault { message: "there is no skill called $s" } } }
+    let locks = parse_locks(project.id, ask.locks)?
     let own = project.budget
     let budget = Budget {
         tokens: if ask.budget.tokens > 0 { ask.budget.tokens } else { own.tokens },
@@ -55,6 +58,7 @@ pub fn create_task(ask: NewTask, origin: str, parent: str) -> str needs { World 
         title: if ask.title.trim().is_empty() { "New chat" } else { one_line(ask.title, 120) }, workspace: dir.clone(), created: now_ms(),
         profile: ask.profile.clone(), kind: ask.kind.clone(), project: project.id.clone(), origin: origin.clone(), parent: parent.clone(), budget, worktree: ask.worktree.clone(),
     })?
+    want_locks(id, locks)?
     if !ask.prompt.trim().is_empty() {
         let text = ask.prompt.clone()
         for s in ask.skills { text.push("\n\n<skill name=${js(s)}>\n${load_skill(dir, project, s)?}\n</skill>") }
@@ -156,6 +160,8 @@ pub fn tend() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
         }
         if config is .None { config = .Some(read_config()?) }
         let wait = if meta.start_now { "" } else { why_wait(t.id, meta, config ?? read_config()?)? }
+        // Last, because it takes the locks if they are free. Not even the user's "start now" passes a busy one.
+        if wait.is_empty() { wait = locks_wait(t.id)? }
         if wait != meta.queued { set_task(t.id, sql"queued = $wait")? }
         if !wait.is_empty() { continue }
         set_task(t.id, sql"wake = 0")?

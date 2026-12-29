@@ -1,33 +1,211 @@
-/// Services, locks and the sweeper.
+/// Services, locks and the sweeper: how the rest of pleico reaches them. The work is done in
+/// `services_run.blood`, `services_locks.blood` and `services_sweep.blood`.
 namespace pleico
 
 /// Tools this part adds. Their order and text are part of every request, so keep them stable.
-pub fn services_tools() -> Vec<ToolSpec> { [] }
+pub fn services_tools() -> Vec<ToolSpec> {
+    let name = r#""name":{"type":"string","description":"The service's name"}"#
+    let lock = r#""name":{"type":"string","description":"Such as deploy, or global:staging for a lock that all projects share"}"#
+    [
+        ToolSpec {
+            name: "lock_acquire",
+            description: "Take a named lock before you do something that mustn't happen twice at a time, such as a deploy or a migration. You and your subtasks hold it until your task ends or you release it. Waits until it is free (timeout_s, default 600); without wait it says at once who holds it.",
+            schema: "{\"type\":\"object\",\"properties\":{$lock,\"shared\":{\"type\":\"boolean\",\"description\":\"Others may hold it too, if they share it as well\"},\"wait\":{\"type\":\"boolean\"},\"timeout_s\":{\"type\":\"integer\"}},\"required\":[\"name\"]}",
+        },
+        ToolSpec {
+            name: "lock_list",
+            description: "Who holds or waits for the locks of this project and those that all projects share.",
+            schema: r#"{"type":"object","properties":{}}"#,
+        },
+        ToolSpec {
+            name: "lock_release",
+            description: "Let go of a lock that you or your subtasks hold.",
+            schema: "{\"type\":\"object\",\"properties\":{$lock},\"required\":[\"name\"]}",
+        },
+        ToolSpec {
+            name: "service_add",
+            description: "Add or replace a service of this project: a bash script that should always run, such as a dev server or a database. It is started, checked, and restarted when it ends or stops answering; if that doesn't help, a task repairs it. The user has to approve its script and health check before it runs. health is a command that succeeds while all is well; without one the service counts as up while it runs. Times are in seconds.",
+            schema: "{\"type\":\"object\",\"properties\":{$name,\"script\":{\"type\":\"string\",\"description\":\"Runs in the foreground and doesn't end\"},\"health\":{\"type\":\"string\"},\"interval\":{\"type\":\"integer\",\"description\":\"Between checks, default 30\"},\"ready_timeout\":{\"type\":\"integer\",\"description\":\"To come up, default 60\"},\"stop_timeout\":{\"type\":\"integer\",\"description\":\"To end by itself before it is killed, default 10\"},\"worktree\":{\"type\":\"string\",\"description\":\"A persistent worktree of the project to run in\"},\"devshell\":{\"type\":\"boolean\",\"description\":\"false: outside the project's nix dev shell\"},\"description\":{\"type\":\"string\"},\"notes\":{\"type\":\"string\",\"description\":\"For whoever repairs it: what it is, where its settings are, what usually helps\"}},\"required\":[\"name\",\"script\"]}",
+        },
+        ToolSpec {
+            name: "service_list",
+            description: "The services of this project and how they are; with a name, all about that one: script, health check, notes, last error.",
+            schema: "{\"type\":\"object\",\"properties\":{$name}}",
+        },
+        ToolSpec {
+            name: "service_logs",
+            description: "The last lines of a service's output (lines, default 100).",
+            schema: "{\"type\":\"object\",\"properties\":{$name,\"lines\":{\"type\":\"integer\"}},\"required\":[\"name\"]}",
+        },
+        ToolSpec {
+            name: "service_remove",
+            description: "Stop a service and forget it.",
+            schema: "{\"type\":\"object\",\"properties\":{$name},\"required\":[\"name\"]}",
+        },
+        ToolSpec {
+            name: "service_restart",
+            description: "Stop a service and start it again.",
+            schema: "{\"type\":\"object\",\"properties\":{$name},\"required\":[\"name\"]}",
+        },
+        ToolSpec {
+            name: "service_start",
+            description: "Switch a service on.",
+            schema: "{\"type\":\"object\",\"properties\":{$name},\"required\":[\"name\"]}",
+        },
+        ToolSpec {
+            name: "service_stop",
+            description: "Switch a service off. It stays off until it is started again.",
+            schema: "{\"type\":\"object\",\"properties\":{$name},\"required\":[\"name\"]}",
+        },
+    ]
+}
+
+/// How a service stands, in words.
+fn daemon_line(d: Daemon) -> str {
+    let state = match d.status {
+        "approval" => "waits for the user to approve its script",
+        "backoff" => "failed, will be started again",
+        "" => "about to start",
+        _ => d.status.clone(),
+    }
+    "${d.name}: $state${if d.failures > 0 { ", ${d.failures} failures in a row" } else { "" }}${if d.last_error.is_empty() { "" } else { ", last error: ${d.last_error}" }}${if d.description.is_empty() { "" } else { " (${d.description})" }}"
+}
+
+fn daemon_about(d: Daemon) -> str {
+    let place = if d.source == "repo" { ".agents/services/${d.name} in the repository; edit it there" } else { "pleico; service_add with the same name replaces it" }
+    "${daemon_line(d)}\n\nKept in $place\nRuns in: ${if d.worktree.is_empty() { "the project's folder" } else { "the worktree ${d.worktree}" }}${if d.devshell { "" } else { ", outside the dev shell" }}\nHealth check: ${if d.health.is_empty() { "none" } else { "every ${d.interval} s: ${d.health}" }}\nMay take ${d.ready_timeout} s to come up and ${d.stop_timeout} s to stop\n\nScript:\n${d.script}\n${if d.notes.is_empty() { "" } else { "\nNotes:\n${d.notes}\n" }}"
+}
 
 /// Runs one of them; `None` if the call isn't for this part.
 pub fn services_run(chat: str, workspace: str, ask: Ask, call: Call) -> Option<(bool, str)> needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
-    let _ = (chat.len(), workspace.len(), ask.tools.len(), call.name.len())
-    .None
+    let _ = workspace
+    let project = ask.project.id
+    match call.name {
+        "lock_acquire" => return .Some(lock_acquire(chat, project, call.input)?),
+        "lock_release" => return .Some((true, lock_release(chat, project, arg_str(call.input, "name")?)?)),
+        "lock_list" => return .Some((true, lock_list(project)?)),
+        "sweep_read" | "sweep_propose" => return .Some((true, sweep_run(chat, call)?)),
+        _ => if !call.name.starts_with("service_") { return .None },
+    }
+    if project.is_empty() { fail Fault { message: "only a project has services, and this task is in none" } }
+    if call.name == "service_add" {
+        let d = std.json.decode<NewDaemon>(call.input) catch { b => fail Fault { message: "bad arguments: ${b.format()}" } }
+        save_daemon(ask.project, d, "task:$chat")?
+        let now = find_daemon(project, d.name)?
+        return .Some((true, if now.approved == daemon_digest(now) { "Kept. The user has approved this script, so it runs with it." } else { "Kept. It starts once the user has approved the script on the page under Services." }))
+    }
+    let name = arg_str(call.input, "name") ?? ""
+    if call.name == "service_list" && name.is_empty() {
+        let all = daemons_of(project)?
+        return .Some((true, if all.is_empty() { "This project has no services." } else { std.text.join(all.map({ d => daemon_line(d) }), "\n") }))
+    }
+    let d = find_daemon(project, name)?
+    let said = match call.name {
+        "service_list" => daemon_about(d),
+        "service_logs" => clip(daemon_logs(d, std.num.clamp(arg_u64(call.input, "lines", 100)?, 1, 2000))?, 30000),
+        "service_remove" => {
+            remove_daemon(d)?
+            "Removed."
+        }
+        "service_start" | "service_restart" => {
+            start_daemon(d, call.name == "service_restart")?
+            if d.approved == daemon_digest(d) { "It starts within a moment; service_list says how it is." } else { "It starts once the user has approved its script." }
+        }
+        "service_stop" => {
+            stop_daemon(d)?
+            "It stops within a moment."
+        }
+        _ => return .None,
+    }
+    .Some((true, said))
 }
 
 /// Whether a call needs no approval. `None`: no opinion.
 pub fn services_is_free(chat: str, workspace: str, project: Project, call: Call) -> Option<bool> needs { World } {
-    let _ = (chat.len(), workspace.len(), project.id.len(), call.name.len())
-    .None
+    let _ = (chat.len(), workspace.len(), project.id.len())
+    if one_of(call.name, ["lock_acquire", "lock_list", "lock_release", "service_list", "service_logs", "sweep_read", "sweep_propose"]) { .Some(true) } else { .None }
 }
 
 /// Routes 130 to 159.
 pub fn services_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    let _ = b.len()
+    b.add(.Get, "/api/services", 130)?
+    b.add(.Post, "/api/services", 131)?
+    b.add(.Post, "/api/services/action", 132)?
+    b.add(.Post, "/api/services/logs", 133)?
+    b.add(.Get, "/api/services/attention", 134)?
+    b.add(.Get, "/api/locks", 135)?
+    b.add(.Post, "/api/locks/release", 136)?
+    b.add(.Get, "/api/sweeper", 137)?
+    b.add(.Post, "/api/sweeper", 138)?
+    b.add(.Post, "/api/sweeper/run", 139)?
+    b.add(.Post, "/api/sweeper/decide", 140)?
+}
+
+@derive(std.Json) struct PostedDaemon { project: str, service: NewDaemon }
+@derive(std.Json) struct DaemonAction { project: str, name: str, action: str = "", digest: str = "" }
+@derive(std.Json) struct LockName { project: str, name: str }
+@derive(std.Json) struct SweepDecision { id: i64, accept: bool, message: str = "" }
+@derive(sql.Row, std.Json) struct DaemonRun { id: str, started: u64, up: u64, ended: u64, how: str }
+
+fn services_json() -> str needs { World } fails { Fault, std.sys.IoError } {
+    let all = all_daemons()?.map({ d => "{\"digest\":${js(daemon_digest(d))},\"service\":${std.json.encode(d)}}" })
+    let problems: Vec<str> = []
+    for p in read_projects()? { for x in sync_repo_daemons(p)? { problems.push("${p.name}: $x") } }
+    "{\"services\":[${std.text.join(all, ",")}],\"problems\":${std.json.encode(problems)}}"
+}
+
+fn act_on_daemon(a: DaemonAction) needs { World } fails { Fault, std.sys.IoError } {
+    let d = find_daemon(a.project, a.name)?
+    match a.action {
+        "start" => start_daemon(d, false)?,
+        "restart" => start_daemon(d, true)?,
+        "stop" => stop_daemon(d)?,
+        "remove" => remove_daemon(d)?,
+        "approve" => approve_daemon(d, a.digest)?,
+        _ => fail Fault { message: "unknown action" },
+    }
 }
 
 pub fn services_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let _ = req.route_id()
-    error_response(404, "not found")
+    match req.route_id() {
+        130 => return json_response(200, services_json()?),
+        131 => {
+            let s = body<PostedDaemon>(req)?
+            save_daemon(read_project(s.project)?, s.service, "")?
+        }
+        132 => act_on_daemon(body<DaemonAction>(req)?)?,
+        133 => {
+            let a = body<DaemonAction>(req)?
+            let d = find_daemon(a.project, a.name)?
+            let runs = rows<DaemonRun>(sql"SELECT id, started, up, ended, how FROM service_runs WHERE project = ${d.project} AND name = ${d.name} ORDER BY id DESC")?
+            return json_response(200, "{\"text\":${js(clip(daemon_logs(d, 500)?, 200000))},\"runs\":${std.json.encode(runs)}}")
+        }
+        // How many things here wait for the user.
+        134 => return json_response(200, "{\"count\":${number_of(sql"SELECT (SELECT count(*) FROM services WHERE status = 'approval') + (SELECT count(*) FROM sweep_items WHERE decided = '') AS value")?}}"),
+        135 => return json_response(200, std.json.encode(lock_uses()?)),
+        136 => {
+            let l = body<LockName>(req)?
+            break_lock(l.project, l.name)?
+        }
+        137 => return json_response(200, sweeper_json()?),
+        138 => save_sweeper(body<Sweeper>(req)?)?,
+        139 => return json_response(201, "{\"id\":${js(sweep_now()?)}}"),
+        140 => {
+            let d = body<SweepDecision>(req)?
+            decide_sweep_item(d.id, d.accept, d.message)?
+        }
+        _ => return error_response(404, "not found"),
+    }
+    tend_now()
+    json_response(200, "{}")
 }
 
 /// Called by the server twice a second; it has to return quickly.
-pub fn services_tick() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {}
+pub fn services_tick() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    tidy_locks()?
+    tend_daemons()?
+    tend_sweeper()?
+}
 
 /// What this part adds to a task's context.
 pub fn services_context(chat: str, workspace: str, project: Project) -> Vec<Part> needs { World } fails { Fault, std.sys.IoError } {

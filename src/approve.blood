@@ -93,7 +93,7 @@ pub fn parse_decision(text: str) -> Decision {
 /// The latest that another agent or an automatic message told this task, if anything did.
 fn given_task(events: Vec<Event>) -> str {
     let out = ""
-    for e in events { if e.kind == "user" && e.by.starts_with("task:") && (out.is_empty() || !e.text.starts_with("Subtask ")) { out = e.text.clone() } }
+    for e in events { if e.kind == "user" && (e.by.starts_with("task:") || e.by.starts_with("service:")) && (out.is_empty() || !e.text.starts_with("Subtask ")) { out = e.text.clone() } }
     out
 }
 

@@ -100,7 +100,7 @@ fn clone_task(chat: str) -> str needs { World } fails { Fault, std.sys.IoError, 
     let m = meta_of(chat)?
     let events = read_events(chat)?
     let first = events.find({ e => e.kind == "user" }) ?? fail Fault { message: "this task has no message to start from" }
-    create_task(NewTask { workspace: m.workspace.clone(), profile: m.profile.clone(), kind: m.kind.clone(), project: m.project.clone(), title: m.title.clone(), prompt: first.text.clone(), budget: m.budget }, "", "")?
+    create_task(NewTask { workspace: m.workspace.clone(), profile: m.profile.clone(), kind: m.kind.clone(), project: m.project.clone(), title: m.title.clone(), prompt: first.text.clone(), budget: m.budget, locks: wanted_locks(chat)? }, "", "")?
 }
 
 /// Puts rules that allow just this call in front of the project's others.
