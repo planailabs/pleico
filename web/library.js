@@ -96,6 +96,7 @@ const drafts = new Map();
 function facts(def, before = "") {
   return Object.entries(def).flatMap(([k, v]) => {
     if (before === "" && ["title", "name", "description", "project", "workspace", ...LONG].includes(k)) return [];
+    if (k === "state_json") return v ? [`state.json: ${JSON.stringify(v)}`] : [];
     const name = `${before}${k.replaceAll("_", " ")}`;
     if (v && typeof v === "object" && !Array.isArray(v)) return facts(v, `${name} `);
     if (typeof v === "boolean") return [`${name}: ${v ? "yes" : "no"}`];
@@ -104,7 +105,7 @@ function facts(def, before = "") {
 }
 
 const some = (def, keys) => Object.fromEntries(keys.filter((k) => def[k] !== undefined).map((k) => [k, def[k]]));
-const SHARED = ["title", "prompt", "kind", "profile", "skills", "budget"];
+const SHARED = ["title", "prompt", "kind", "profile", "skills", "budget", "state_json"];
 
 /** The proposal of a design task: to look at, change and create each part of it, or several at once. */
 addPage("proposal", async (box, chat) => {

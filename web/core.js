@@ -44,6 +44,22 @@ export function dialog(id, submit) {
   return d;
 }
 
+/** The input of a call as lines, maybe `without` one of its fields. */
+export function pretty(input, without) {
+  try {
+    return Object.entries(JSON.parse(input)).filter(([k]) => k !== without).map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`).join("\n");
+  } catch { return input; }
+}
+
+/** Reads a JSON object that somebody typed; nothing is `null`. Says what is wrong with anything else. */
+export function readObject(text, what) {
+  if (!text.trim()) return null;
+  let v;
+  try { v = JSON.parse(text); } catch (e) { throw new Error(`${what} isn't JSON: ${e.message}`); }
+  if (v === null || typeof v !== "object" || Array.isArray(v)) throw new Error(`${what} has to be a JSON object, such as {"repo": "owner/name"}`);
+  return v;
+}
+
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function link(label, path, cls) {

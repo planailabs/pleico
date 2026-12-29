@@ -9,6 +9,7 @@ import { lookAtInbox } from "./inbox.js";
 import "./task.js";
 import "./new.js";
 import "./mcp.js";
+import "./states.js";
 
 const SETTINGS = { notifications: news, plugins: pluginPanel, templates: templatePanel, tasks: general, models, sweeper, secrets: vault, access, memory };
 addPage("settings", async (box, wanted) => {

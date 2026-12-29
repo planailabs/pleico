@@ -1,10 +1,11 @@
 // Starting a task: the quick prompt, and the New task tab of a project.
-import { addPage, api, button, el, fill, go } from "./core.js";
+import { addPage, api, button, el, fill, go, readObject } from "./core.js";
 import { config } from "./settings.js";
 import { projects } from "./projects.js";
 import { listWorktrees } from "./worktrees.js";
 import { BUSY } from "./services.js";
 import { designForm, templateForm } from "./library.js";
+import { machineOf } from "./states.js";
 
 const LIMITS = [
   ["tokens", "Tokens", [["200k", 200e3], ["1M", 1e6], ["5M", 5e6], ["20M", 20e6]]],
@@ -61,6 +62,8 @@ export async function newTask(box, { fixed, project: first, template }) {
   const project = select("project"), folder = input("workspace", { placeholder: "Leave empty for pleico's own source" }), worktree = select("worktree"), title = input("title", { placeholder: "Empty: named after the prompt" }), from = select("template");
   const prompt = Object.assign(el("textarea"), { name: "prompt", rows: 7, required: true, placeholder: "What should be done?" });
   const kind = select("kind"), profile = select("profile"), locks = input("locks", { placeholder: "None, or such as deploy, db:shared" }), busy = select("on_busy"), known = el("div", "chips");
+  const json = Object.assign(el("textarea"), { name: "state_json", className: "code", rows: 3, spellcheck: false, placeholder: '{"repo": "owner/name"}' }), jsonHint = el("span", "hint"), jsonLabel = labeled("state.json it begins with, if you like", json);
+  jsonLabel.append(jsonHint);
   alert.setAttribute("role", "alert");
   fill(project, [["", "None, just a folder"], ...projects.map((p) => [p.id, p.name])], fixed ?? first ?? (projects.some((p) => p.id === kept.project) ? kept.project : projects[0]?.id ?? ""));
   fill(kind, [["", ""], ["-", "Any work"], ...config.kinds.map((k) => [k.name, k.description ? `${k.name}: ${k.description}` : k.name])]);
@@ -72,13 +75,18 @@ export async function newTask(box, { fixed, project: first, template }) {
   const rows = { project: labeled("Project", project), folder: labeled("Folder to work in", folder), worktree: labeled("Works in", worktree), prompt: labeled("What to do", prompt), busy: labeled("When one of them is busy", busy) };
   let templates = [], filled = () => ({});
   const usual = () => own()?.kind || config.default_kind;
-  const name = () => { kind.options[0].textContent = `The usual one (${usual() || "any work"})`; profile.options[0].textContent = `The default (${config.kinds.find((k) => k.name === (kind.value || usual()))?.profile || own()?.profile || config.default_profile})`; };
+  const name = () => { kind.options[0].textContent = `The usual one (${usual() || "any work"})`; profile.options[0].textContent = `The default (${config.kinds.find((k) => k.name === (kind.value || usual()))?.profile || own()?.profile || config.default_profile})`;
+    // Only a state machine has a use for it.
+    const machine = machineOf(kind.value || templates[from.value]?.kind || usual());
+    jsonLabel.hidden = !machine;
+    jsonHint.textContent = `A JSON object for the state machine ${machine}`;
+  };
   const choose = async () => {
     const t = templates[from.value];
     // One that is for another project means that project.
     if (t?.project && t.project !== project.value && !fixed) { project.value = t.project; await load(t.name); return; }
     filled = templateForm(fields, t);
-    rows.prompt.hidden = !!t; prompt.required = !t;
+    rows.prompt.hidden = !!t; prompt.required = !t; name();
   };
   async function load(wanted) {
     const id = project.value;
@@ -112,14 +120,15 @@ export async function newTask(box, { fixed, project: first, template }) {
   const more = el("div", "grid"), row = el("div", "row-inline");
   more.append(labeled("Kind of work", kind), labeled("Model profile", profile), labeled("Locks it needs before it starts", locks), rows.busy);
   row.append(el("button", "main", "Start"), button("Design a prompt", () => designForm({ project: project.value, workspace: folder.value })));
-  form.append(grid, fields, rows.prompt, more, known, budget.box, skills.box, alert, row);
+  form.append(grid, fields, rows.prompt, more, jsonLabel, known, budget.box, skills.box, alert, row);
   form.onsubmit = async (ev) => {
     ev.preventDefault();
     alert.textContent = "";
     try {
+      const state_json = jsonLabel.hidden ? null : readObject(json.value, "state.json");
       const { id } = await api("/chats", {
         prompt: prompt.value, ...filled(), title: title.value, project: project.value, workspace: folder.value, worktree: worktree.value, kind: kind.value, profile: profile.value,
-        locks: named(), on_busy: busy.value, skills: skills.get(), budget: Object.fromEntries(Object.entries(budget.out).map(([k, v]) => [k, Math.max(v, 0)])), unlimited: Object.keys(budget.out).filter((k) => budget.out[k] < 0),
+        locks: named(), on_busy: busy.value, skills: skills.get(), state_json, budget: Object.fromEntries(Object.entries(budget.out).map(([k, v]) => [k, Math.max(v, 0)])), unlimited: Object.keys(budget.out).filter((k) => budget.out[k] < 0),
       });
       if (!fixed) try { localStorage.setItem(KEPT, JSON.stringify({ project: project.value, budget: budget.out })); } catch { /* only a convenience */ }
       go(`task/${id}`);

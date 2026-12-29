@@ -101,12 +101,20 @@ export default async function next({ state, context, results }) {
 }
 ```
 
-Start such a task with `state_json`: `{"repo": "owner/name", "number": 12}`.
+Start such a task with `state_json`: `{"repo": "owner/name", "number": 12}`. `task_spawn`, `cron_add` and `trigger_add` have it as well, and an event of a trigger may bring its own, which replaces the trigger's. That one comes from outside: check what you build from it.
 
 ## Adding one
 
 1. Write it, and try it on a conversation: `state_machine_try` shows the states that it would have gone through. Nothing is done, and there is no `fetch`.
 2. `state_machine_save` keeps it. **The user has to allow the script** in the inbox. Until then the one that was allowed before goes on.
 3. The user chooses it for a kind of work, in the settings under "Kinds of work". Tasks of this kind go by it, also subtasks and those of cron entries and triggers.
+
+## On the page
+
+**State machines** lists them, with the kinds of work that go by each. There the user writes and changes them; saving allows the script. "Try it" runs the script as it is in the field, saved or not, on the conversation of a task, and shows each step: from which state to which, in which context, what the model would have been told, the calls, mistakes and the log.
+
+A script that a task wrote waits in the inbox, shown as a change of the one that is allowed. The user allows exactly that, or keeps the one before.
+
+A new task of a kind with a state machine has a field for its `state.json`, and so have cron entries and triggers. The task's page shows each state with what the model is told, the calls it makes and what it stores. With more than one context there is a choice above the conversation: all in the order it happened, or one by itself.
 
 A task keeps the script that it began with. On the command line: `pleico state-machine list, show, save, allow, try, remove`, and `pleico task start --state-json`.

@@ -4,6 +4,7 @@ import { ago, isActive, loadTasks, nameOf, taskRow } from "./tasks.js";
 import { markdown } from "./markdown.js";
 import { askTrigger } from "./automation.js";
 import { askService } from "./services.js";
+import { askMachine } from "./states.js";
 
 let inbox = null;
 /** The number in the navigation, on every page. */
@@ -18,7 +19,12 @@ addPage("inbox", async (box) => {
   alert.setAttribute("role", "alert");
   box.append(alert, body);
   let drawn = "";
-  const change = async (f) => { alert.textContent = ""; try { await f(); await draw(); } catch (e) { alert.textContent = e.message; } };
+  const change = async (f) => { alert.textContent = ""; try { await f(); await draw(); } catch (e) {
+    alert.textContent = e.message;
+    alert.scrollIntoView({ block: "center" });
+    // It may be something else by now than what was shown.
+    try { await draw(); } catch { /* the next time, then */ }
+  } };
   async function draw() {
     const [tasks] = await Promise.all([loadTasks(), lookAtInbox()]);
     const now = JSON.stringify([tasks, inbox, Math.floor(Date.now() / 60000)]);
@@ -33,6 +39,11 @@ addPage("inbox", async (box) => {
     for (const s of inbox.services) {
       waits.append(about("Service", s.service.name, s.service.project, "services"));
       waits.append(s.service.status === "approval" ? askService(s, change) : el("p", "bad", `It failed ${s.service.failures} times in a row: ${s.service.last_error}`));
+    }
+    for (const m of inbox.state_machines) {
+      const p = el("p");
+      p.append("State machine ", link(m.name, `state-machines/edit/${m.name}`));
+      waits.append(p, askMachine(m, change));
     }
     if (inbox.sweep) { const p = el("p"); p.append(link(`The sweeper proposes what to do with ${inbox.sweep} old task${inbox.sweep === 1 ? "" : "s"}`, "settings/sweeper")); waits.append(p); }
     if (!inbox.count) waits.append(el("p", "note", "Nothing waits for you."));
