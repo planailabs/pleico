@@ -11,6 +11,7 @@ const work = (project) => [
   { key: "title", label: "Title of the task", required: true },
   { key: "profile", label: "Model profile", type: "select", options: [["", "The usual one"], ...config.profiles.map((p) => p.name)] },
   { key: "kind", label: "Kind of work", type: "select", options: [["", "The usual one"], ["-", "Any"], ...config.kinds.map((k) => k.name)] },
+  { key: "state_json", label: "state.json its state machine begins with", type: "json", rows: 3, hint: 'Only for a kind of work with a state machine: a JSON object, such as {"repo": "owner/name"}' },
   { key: "overlap", label: "While the last task is still going", type: "select", options: OVERLAP, hint: "A paused task counts as going" },
   { key: "budget.tokens", label: "Budget: tokens", type: "number", hint: "0: the project's" },
   { key: "budget.cost", label: "Budget: $", type: "price", hint: "0: the project's" },
@@ -19,7 +20,7 @@ const work = (project) => [
   { key: "locks", label: "Locks its tasks need, one per line", type: "lines", hint: knownLocks(project.id) },
   { key: "on_busy", label: "When one of them is busy", type: "select", options: BUSY },
 ];
-const blankWork = () => ({ title: "", prompt: "", profile: "", kind: "", overlap: "skip", budget: { tokens: 0, cost: 0, minutes: 0 }, skills: [], locks: [], on_busy: "" });
+const blankWork = () => ({ title: "", prompt: "", profile: "", kind: "", state_json: null, overlap: "skip", budget: { tokens: 0, cost: 0, minutes: 0 }, skills: [], locks: [], on_busy: "" });
 const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 // The form knows no checkboxes, so yes and no are a choice.
@@ -55,7 +56,7 @@ export function editTrigger(project, t, draft, keep) {
     { key: "timeout", label: "Longest run, seconds", type: "number" },
     { key: "devshell", label: "In the project's dev shell", type: "select", options: YES_NO },
     ...work(project),
-    { key: "script", label: "Script", type: "textarea", rows: 10, hint: 'Bash, or anything with a #! line. For each event it prints a line such as {"key":"812","vars":{"url":"…"}}; a key is taken once. A webhook\'s script gets {headers, body} on its standard input; without a script the body is the event' },
+    { key: "script", label: "Script", type: "textarea", rows: 10, hint: 'Bash, or anything with a #! line. For each event it prints a line such as {"key":"812","vars":{"url":"…"}}; a key is taken once. An event may have a state_json of its own. A webhook\'s script gets {headers, body} on its standard input; without a script the body is the event' },
     { key: "prompt", label: "Prompt", type: "textarea", rows: 6, hint: "{{key}}, {{message}} and {{vars.url}} stand for what the event says. The prompt counts as your own words when calls of the task are judged, what the event says doesn't" },
   ], { ...withWords(def, "devshell"), name: t?.name ?? draft?.name ?? "" }, async (out) => {
     const { name, ...rest } = withoutWords(out, "devshell");

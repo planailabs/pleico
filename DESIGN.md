@@ -100,6 +100,7 @@ A kind of work may name a **state machine** (`states.blood`, `claude-service/sta
 - **The script stands in the task's log** (`machine`). A task keeps the one it began with, and a new version can't surprise it halfway.
 - **The function runs in a process of its own,** new for each call, so nothing can last that isn't stored. Node's permissions keep it from files, programs and the environment. They don't cover the network: `states-net.mjs` only lets sockets go to public addresses, checked when they connect, because the function may well fetch an address from the conversation. All that guards against accidents. Against a wicked script there is the user, who allows its exact text, and the approver, who is asked before a task tries one that isn't allowed.
 - **It costs little:** 50 to 100 ms for each request, 300 ms with 20 MB of conversation, which it gets whole. Waiting for `fetch` has a clock of its own. Its answer is kept (`state_answer`) if it is needed again before anything else happens.
+- **state.json begins with** what the task was started with: from the user, a subtask's parent, a cron entry or a trigger. A trigger's own is part of what the user allows; one that comes with an event is data from outside, like the rest of it.
 - **With a subscription** the SDK runs the loop, so the function is asked after each call (`wants_change`), and a new state ends that loop. Each context has its own session; a fork begins with the conversation as text.
 
 ## What the model sees
@@ -201,6 +202,8 @@ The command line (`access_cli*.blood`) works on the database and calls what the 
 
 - `core.js` has the router: `addPage(name, draw)` draws `#/name/...` into `#page`, and `panel(draw)` makes a part that can be on any page. What a page leaves running stops when it is no longer shown (`keep`).
 - A task's page (`task.js`) asks for new events since the last; what waits for the user is pinned on top and moves into the conversation once it is settled. Going to another page and back keeps the page with its draft.
+- **Contexts on a task's page:** everything in the conversation knows its context, and choosing one only hides the rest, so what comes later or moves (a settled question) finds its place whatever is shown. What is in view, the state and its profile are kept for each context while the events come in (`follow` in `task.js`), by the same rules as `frame_until`; the facts on top are those of the context the task is in.
+- **A task's script in the inbox** (`askMachine` in `states.js`) is shown as a change of the script that is allowed, and the hash sent is that of what was shown. If the server refuses it, the page says so and draws what there is now.
 - `overview.blood` has what spans tasks: the list, the inbox, search.
 
 ## Deploy

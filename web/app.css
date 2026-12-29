@@ -19,6 +19,7 @@ h3 { font-size: 15px; margin: 0 0 8px; }
 details { border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; }
 summary { cursor: pointer; overflow-wrap: anywhere; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 13px/1.45 ui-monospace, monospace; margin: 8px 0; max-height: 420px; overflow-y: auto; }
+textarea.code { font: 13px/1.45 ui-monospace, monospace; tab-size: 2; }
 .hint { display: block; color: var(--dim); font-size: 13px; }
 
 /* The frame */
@@ -120,6 +121,15 @@ details.report { border-width: 0 0 0 3px; border-radius: 0; }
 .diff .add { background: light-dark(#e2f3e4, #17321c); border-left: 3px solid light-dark(#2c7a39, #6cc47a); }
 .diff .del { background: light-dark(#fbe6e4, #3d1b1a); border-left: 3px dashed var(--bad); }
 .diff .hunk { color: var(--dim); }
+/* What a state machine did: a line across the conversation where a state begins. */
+.state { border-top: 1px solid var(--line); padding-top: 8px; }
+.state .from { margin: 6px 0; }
+.state details { margin-top: 6px; }
+.stored { border: 0; padding: 0; color: var(--dim); font-size: 13.5px; }
+#contexts { margin-bottom: 14px; }
+.elsewhere { display: none; }
+.steps { padding-left: 24px; }
+.steps li { margin-bottom: 12px; overflow-wrap: anywhere; }
 .warning { border: 2px solid var(--bad); border-radius: 8px; padding: 10px 14px; margin: 6px 0 10px; }
 .warning p { margin: 0 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
@@ -137,6 +147,7 @@ section > header select { width: auto; }
 .limit > :first-child { min-width: 5em; color: var(--dim); }
 .limit button { padding: 3px 10px; }
 .limit input { width: 9em; padding: 3px 10px; }
+.trial { margin-top: 10px; }
 .limit button[aria-pressed=true], .chips button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--bg); }
 .picks { list-style: none; margin: 4px 0 10px; padding: 0; border: 1px solid var(--line); border-radius: 6px; max-height: 240px; overflow-y: auto; }
 .picks button { display: block; width: 100%; text-align: left; border: 0; border-radius: 0; }
@@ -167,3 +178,12 @@ dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
   .rule { grid-template-columns: 1fr 1fr; }
   .docs { grid-template-columns: 1fr; }
 }
+/* A planner's goals. */
+.goal { border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; margin: 0 0 12px; overflow-wrap: anywhere; }
+.goal h3 { margin: 0 0 4px; }
+.goal p { margin: 0 0 6px; }
+.goal.proven { border-left: 4px solid light-dark(#2c7a39, #6cc47a); }
+.goal.blocked, .goal.disproven { border-left: 4px solid var(--bad); }
+.goal.dropped { opacity: .75; }
+.criteria { padding-left: 20px; }
+.criteria li { margin-bottom: 8px; }

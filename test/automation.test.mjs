@@ -32,9 +32,11 @@ async function project(answer = () => anthropic({ text: "ok" }), { review = "all
   const cron = (def, id = "") => s.post("/api/crons", { project: "p", id, def: { expr: "0 3 * * *", title: "Nightly", prompt: "look around", ...def } });
   const save = (def, name = "t") => s.post("/api/triggers", { project: "p", name, def: { every: "1h", title: "T {{key}}", prompt: "look at {{vars.url}}", ...def } });
   const sql = (text, ...args) => { const db = new DatabaseSync(path.join(s.root, "state/pleico.db")); try { db.exec("PRAGMA busy_timeout = 5000"); return db.prepare(text).run(...args); } finally { db.close(); } };
+  /** What a task's state machine finds in its state.json. */
+  const json = (id) => { const db = new DatabaseSync(path.join(s.root, "state/pleico.db")); try { return JSON.parse(db.prepare("SELECT state_json FROM tasks WHERE id = ?").get(id).state_json); } finally { db.close(); } };
   const chat = (await ok("/api/chats", { project: "p" })).id;
   const say = (text) => ok(`/api/chats/${chat}/messages`, { text });
-  return { s, p, ok, state, tasks, log, ended, trigger, runs, act, cron, save, sql, chat, say };
+  return { s, p, ok, state, tasks, log, ended, trigger, runs, act, cron, save, sql, json, chat, say };
 }
 
 /** A model that makes one call, in the chat that is told `word`, and then ends. */
@@ -82,6 +84,20 @@ test("cron", { concurrency: true }, async (t) => {
       assert.equal((await x.tasks("cron:")).length, 3);
       await x.ok("/api/crons/action", { project: "p", id, action: "remove" });
       assert.deepEqual((await x.state()).crons, []);
+    }),
+
+    t.test("a state.json for its tasks, from the user and from a task", async () => {
+      const x = await project(calls("set it up", "cron_add", { expr: "0 3 * * *", title: "Theirs", prompt: "x", state_json: { by: "task" } }));
+      assert.match((await x.cron({ state_json: [1] })).error, /JSON object/);
+      const { id } = await x.cron({ state_json: { repo: "a/b", n: 1 } });
+      await x.ok("/api/crons/action", { project: "p", id, action: "run" });
+      const [task] = await x.tasks(`cron:${id}`);
+      assert.deepEqual(x.json(task.id), { repo: "a/b", n: 1 });
+      await x.cron({ state_json: {} }, id);
+      assert.ok(!("state_json" in (await x.state()).crons[0].def));
+      await x.say("set it up");
+      await x.ended(x.chat);
+      assert.deepEqual((await x.state()).crons.find((c) => c.def.title === "Theirs").def.state_json, { by: "task" });
     }),
 
     t.test("overlap: skip, queue and parallel", async () => {
@@ -161,6 +177,38 @@ test("triggers", { concurrency: true }, async (t) => {
       // Keeping what outsiders said holds for a clone, too.
       const clone = await x.ok(`/api/chats/${task.id}/clone`);
       assert.deepEqual((await x.ended(clone.id)).filter((e) => e.kind === "user").map((e) => e.by ?? ""), ["", "trigger:p/t"]);
+    }),
+
+    t.test("a state.json for its tasks, which an event can replace", async () => {
+      const x = await project(calls("add it", "trigger_add", { name: "theirs", every: "1h", script: "true", title: "x", prompt: "y", state_json: { by: "task" } }));
+      const events = [{ key: "a" }, { key: "b", state_json: { from: "event" } }, { key: "c", state_json: null }, { key: "d", state_json: [1] }];
+      writeFileSync(path.join(x.s.workspace, "events"), events.map((e) => JSON.stringify(e)).join("\n"));
+      assert.match((await x.save({ script: "true", state_json: "x" })).error, /JSON object/);
+      await x.save({ script: "cat events", overlap: "parallel", state_json: { from: "definition" } });
+      const [run] = await wait("the run", async () => { const r = await x.runs(); return r[0]?.ended && r; });
+      assert.match(run.error, /d: an event's state_json has to be a JSON object/);
+      const made = Object.fromEntries((await x.tasks("trigger:")).map((t) => [t.title, x.json(t.id).from]));
+      assert.deepEqual(made, { "T a": "definition", "T b": "event", "T c": "definition" });
+      // An empty one changes nothing about what the user has allowed.
+      const hash = async (more) => { await x.save({ script: "true", ...more }); return (await x.trigger()).hash; };
+      assert.equal(await hash({ state_json: {} }), await hash({}));
+      assert.notEqual(await hash({ state_json: { n: 1 } }), await hash({}));
+      // In the repository and back, it stays what was allowed.
+      await x.save({ script: "true", state_json: { n: 1.50, s: "'\"" } });
+      for (const to of ["repo", "db"]) {
+        assert.equal((await x.act(to)).status, 200);
+        const t = await x.trigger();
+        assert.deepEqual([t.source, t.waits, t.def.state_json], [to, false, { n: 1.5, s: "'\"" }]);
+      }
+      await x.say("add it");
+      await x.ended(x.chat);
+      const theirs = await x.trigger("theirs");
+      assert.deepEqual([theirs.waits, theirs.def.state_json], [true, { by: "task" }]);
+      const dir = path.join(x.s.workspace, ".agents/triggers/yaml");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, "run"), "true");
+      writeFileSync(path.join(dir, "TRIGGER.md"), "---\nevery: 1h\ntitle: Y\nstate_json: { n: 1 }\n---\nDo it");
+      await wait("the complaint", async () => /yaml: state_json is a JSON object written as text/.test((await x.state()).problems[0]));
     }),
 
     t.test("messages to a running task, closing one, waiting for one", async () => {

@@ -1,9 +1,9 @@
 // Providers, profiles, kinds and roles. Every change is sent as the whole configuration, which the
 // server checks as a whole.
-import { $, api, button, dialog, el, fill, panel, section } from "./core.js";
+import { $, api, button, dialog, el, fill, panel, readObject, section } from "./core.js";
 
 export let config = null;
-let keys = {};
+let keys = {}, machines = [];
 const listeners = [];
 export const onConfigChange = (f) => listeners.push(f);
 
@@ -24,7 +24,7 @@ const names = (list) => config[list].map((x) => x.name);
 const EFFORTS = [["", "Don't send"], "low", "medium", "high", "xhigh", "max"];
 const KINDS = [["anthropic", "Anthropic API"], ["openai", "OpenAI API (Responses)"], ["chat", "OpenAI-compatible (Chat Completions)"], ["claude", "Claude subscription"]];
 
-// type: text (default), number, price, select, textarea, lines, password
+// type: text (default), number, price, select, textarea, code, json, lines, password
 const LISTS = {
   profiles: {
     title: "Profiles", one: "profile",
@@ -61,12 +61,14 @@ const LISTS = {
   },
   kinds: {
     title: "Kinds of work", one: "kind",
-    blank: () => ({ name: "", description: "", profile: "", prompt: "", tools: [] }),
-    about: (k) => [k.description, k.profile && `on ${k.profile}`, k.tools.length ? k.tools.join(", ") : "all tools"].filter(Boolean).join(" · "),
+    blank: () => ({ name: "", description: "", profile: "", prompt: "", tools: [], state_machine: "", planner: false }),
+    about: (k) => [k.description, k.profile && `on ${k.profile}`, k.tools.length ? k.tools.join(", ") : "all tools", k.state_machine && `by the state machine ${k.state_machine}`, k.planner && "plans"].filter(Boolean).join(" · "),
     fields: () => [
       { key: "name", label: "Name", required: true },
       { key: "description", label: "Description" },
       { key: "profile", label: "Profile", type: "select", options: [["", "The default"], ...names("profiles")] },
+      { key: "state_machine", label: "State machine", type: "select", options: [["", "None: the model works until it is done"], ...machines.map((m) => [m.name, m.allowed ? m.name : `${m.name} (waits for you to allow it)`])], hint: "It decides how the tasks go on. They are written on the page State machines" },
+      { key: "planner", label: "Planner", type: "select", options: [["no", "No"], ["yes", "Yes: its tasks set goals, and others work on them"]] },
       { key: "prompt", label: "Instructions", type: "textarea" },
       { key: "tools", label: "Tools, one pattern per line", type: "lines", hint: "* stands for anything; empty: every tool. MCP tools are called server__tool" },
     ],
@@ -102,7 +104,7 @@ export function defaultProvider(chosen, inherited, set) {
 }
 const named = (b, label) => { b.setAttribute("aria-label", label); return b; };
 
-const MULTILINE = ["textarea", "lines", "env"];
+const MULTILINE = ["textarea", "code", "json", "lines", "env"];
 
 function rulesField(f, rules) {
   const box = el("fieldset", "full rules");
@@ -144,7 +146,9 @@ function field(f, value) {
     if (f.required) input.required = true;
     if (f.fixed) input.readOnly = true;
     if (f.rows) input.rows = f.rows;
-    input.value = f.type === "lines" ? value.join("\n") : f.type === "env" ? value.map((v) => `${v.name}=${v.value}`).join("\n") : value ?? "";
+    // Tab leaves it like any other field, so that the keyboard is never caught in it.
+    if (f.type === "code" || f.type === "json") { input.className = "code"; input.spellcheck = false; }
+    input.value = f.type === "lines" ? value.join("\n") : f.type === "env" ? value.map((v) => `${v.name}=${v.value}`).join("\n") : f.type === "json" ? (value ? JSON.stringify(value, null, 2) : "") : value ?? "";
   }
   label.append(input);
   if (f.hint) label.append(el("span", "hint", f.hint));
@@ -156,7 +160,8 @@ function readField(f, input, form) {
   if (f.type === "env") return input.value.split("\n").filter((l) => l.trim()).map((l) => { const i = l.indexOf("="); if (i < 1) throw new Error(`Not a NAME=value line: ${l}`); return { name: l.slice(0, i).trim(), value: l.slice(i + 1) }; });
   if (f.type === "number" || f.type === "price") return Number(input.value);
   if (f.type === "lines") return input.value.split("\n").map((l) => l.trim()).filter(Boolean);
-  return f.type === "textarea" ? input.value : input.value.trim();
+  if (f.type === "json") return readObject(input.value, f.label);
+  return f.type === "textarea" || f.type === "code" ? input.value : input.value.trim();
 }
 
 /** Names are how things refer to each other, so a new name is carried along. */
@@ -222,15 +227,17 @@ async function submitItem(list, index, item, out, form) {
   if (key) { await api("/keys", { provider: out.name, key: key === "-" ? "" : key }); await loadConfig(); await models.refresh(); }
 }
 
-function edit(list, index) {
+async function edit(list, index) {
+  if (list === "kinds") machines = await api("/state-machines");
   const spec = LISTS[list], item = index < 0 ? spec.blank() : config[list][index], fields = spec.fields(item);
-  editItem(index < 0 ? `New ${spec.one}` : `Edit ${spec.one} ${item.name}`, fields, item, (out, form) => submitItem(list, index, item, out, form));
+  const shown = list === "kinds" ? { ...item, planner: item.planner ? "yes" : "no" } : item;
+  editItem(index < 0 ? `New ${spec.one}` : `Edit ${spec.one} ${item.name}`, fields, shown, (out, form) => submitItem(list, index, item, list === "kinds" ? { ...out, planner: out.planner === "yes" } : out, form));
 }
 
 /** Providers, profiles and kinds of work. */
 export const models = panel((body) => {
   body.replaceChildren(...Object.entries(LISTS).map(([list, spec]) => {
-    const s = section(spec.title, button(`New ${spec.one}`, () => edit(list, -1)));
+    const s = section(spec.title, button(`New ${spec.one}`, () => models.attempt(() => edit(list, -1))));
     s.append(...config[list].map((item, i) => {
       const row = el("div", "item"), text = el("div");
       text.append(el("strong", "", item.name), el("div", "note", spec.about(item)));
@@ -240,7 +247,7 @@ export const models = panel((body) => {
       const set = (name) => save((c) => { c.default_profile = name; });
       row.append(text);
       if (!used && list !== "kinds") row.append(act("Set as default", () => models.attempt(() => (list === "profiles" ? set(item.name) : chooseDefault(item.name, set)))));
-      row.append(act("Edit", () => edit(list, i)), act("Remove", () => models.attempt(() => save((c) => c[list].splice(i, 1)))));
+      row.append(act("Edit", () => models.attempt(() => edit(list, i))), act("Remove", () => models.attempt(() => save((c) => c[list].splice(i, 1)))));
       return row;
     }));
     return s;

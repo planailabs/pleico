@@ -30,10 +30,11 @@ Start it with `systemctl --user enable --now pleico`; `loginctl enable-linger` k
 
 ## The page
 
-- **Inbox:** what waits for you (approvals, questions, merges, scripts to allow, failed tasks), what goes on, and what is new.
+- **Inbox:** what waits for you (approvals, questions, merges, scripts and state machines to allow, failed tasks), what goes on, and what is new.
 - **Quick prompt** starts a task for any project. **Search** looks through every task's conversation.
 - **Projects:** each has its tasks, templates, worktrees, git sync, cron entries, triggers, services, locks, policy, memory, skills, MCP servers, secrets and settings in tabs.
 - **A task** shows what it waits for on top, then how it stands, its reports, todo list and subtasks, and in tabs the transcript, jobs, terminals, changes and working memory. Terminals are real ones, with colours, full-screen programs and the size of the window; a job's output shows as it comes, the last 1000 lines first. ↓ follows the end of the page.
+- **State machines** has the functions that decide how the tasks of a kind of work go on.
 - **Settings** has what counts for every project.
 
 ## Projects
@@ -52,7 +53,7 @@ Every chat is a task. You can write to it while it works, and it reads your mess
 
 - **Subtasks:** the agent can hand work to subtasks, which report back to it. The approver judges their calls by what *you* asked for.
 - **Planner:** for larger work. It splits what you want into goals with checks, you agree, and workers reach them in branches of their own. pleico runs the checks itself, before the work and after it, and only they make a goal proven. The report begins with what was not reached.
-- **State machines:** a kind of work can go by a JavaScript function of yours. Before every request it looks at the conversation and decides which instructions, context, tools and model come next, for example fix, review and repeat until the reviewer agrees. It can keep JSON, ask the internet, run commands, start subtasks and ask you.
+- **State machines:** a kind of work can go by a JavaScript function of yours. Before every request it looks at the conversation and decides which instructions, context, tools and model come next, for example fix, review and repeat until the reviewer agrees. It can keep JSON, ask the internet, run commands, start subtasks and ask you. You write it on the page **State machines**, try it there on the conversation of an earlier task, and choose it for a kind of work in the settings. A task that goes by one shows its states, and each of its contexts by itself.
 - **Queue:** limit how many tasks run at once, for everything or per project. Tasks that repair something wait until their project is otherwise idle.
 - **Earlier conversations:** a task can search those of its own project. For another project's, the approver or you are asked, and that project's secrets stay hidden.
 - **Budgets:** tokens, dollars or minutes per task pause it when they are used up; a project can also have a price per day.

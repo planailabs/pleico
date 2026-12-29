@@ -28,6 +28,36 @@ export function diffView(text) {
   return box;
 }
 
+/** The change from one text to another as a diff, with three lines around each place. */
+export function unified(name, before, after) {
+  const a = before.split("\n"), b = after.split("\n");
+  let from = 0, end = 0;
+  while (from < a.length && from < b.length && a[from] === b[from]) from++;
+  while (end < a.length - from && end < b.length - from && a.at(-1 - end) === b.at(-1 - end)) end++;
+  const x = a.slice(from, a.length - end), y = b.slice(from, b.length - end), w = y.length + 1, all = a.slice(0, from).map((l) => ` ${l}`);
+  // The longest lines in common, unless there are too many to compare: then all of it is new.
+  const common = x.length * y.length < 4e6 ? new Uint32Array((x.length + 1) * w) : null;
+  if (common) for (let i = x.length - 1; i >= 0; i--) for (let j = y.length - 1; j >= 0; j--) common[i * w + j] = x[i] === y[j] ? common[(i + 1) * w + j + 1] + 1 : Math.max(common[(i + 1) * w + j], common[i * w + j + 1]);
+  for (let i = 0, j = 0; i < x.length || j < y.length;) {
+    if (common && i < x.length && j < y.length && x[i] === y[j]) { all.push(` ${x[i++]}`); j++; }
+    else if (i < x.length && (!common || j === y.length || common[(i + 1) * w + j] >= common[i * w + j + 1])) all.push(`-${x[i++]}`);
+    else all.push(`+${y[j++]}`);
+  }
+  all.push(...a.slice(a.length - end).map((l) => ` ${l}`));
+  const near = all.map((_, i) => all.slice(Math.max(0, i - 3), i + 4).some((l) => l[0] !== " ")), out = [];
+  let old = 1, now = 1;
+  all.forEach((l, i) => {
+    if (near[i] && !near[i - 1]) {
+      const until = near.indexOf(false, i), hunk = all.slice(i, until < 0 ? undefined : until), size = (sign) => hunk.filter((h) => h[0] !== sign).length;
+      out.push(`@@ -${old},${size("+")} +${now},${size("-")} @@`);
+    }
+    if (near[i]) out.push(l);
+    if (l[0] !== "+") old++;
+    if (l[0] !== "-") now++;
+  });
+  return out.length ? [`diff --git a/${name} b/${name}`, `--- a/${name}`, `+++ b/${name}`, ...out].join("\n") : "";
+}
+
 const box = el("dialog", "wide"), title = el("h2"), body = el("div"), alert = el("p", "bad"), row = el("div", "row");
 title.id = "diff-title";
 box.id = "diff-dialog";

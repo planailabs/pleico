@@ -70,7 +70,7 @@ fn trigger_files(d: TriggerDef) -> Vec<(str, str)> {
     if b.tokens > 0 { budget.push("tokens: ${b.tokens}") }
     if b.cost > 0.0 { budget.push("cost: ${b.cost}") }
     if b.minutes > 0 { budget.push("minutes: ${b.minutes}") }
-    let head = "${front_line("description", d.description, "")}${front_line("mode", d.mode, "poll")}${front_line("every", d.every, "")}${front_line("cron", d.cron, "")}${front_line("tz", d.tz, "UTC")}${if d.timeout == 60 { "" } else { "timeout: ${d.timeout}\n" }}${if d.devshell { "" } else { "devshell: false\n" }}${front_line("title", d.title, "")}${front_line("profile", d.profile, "")}${front_line("kind", d.kind, "")}${if budget.is_empty() { "" } else { "budget: { ${std.text.join(budget, ", ")} }\n" }}${front_list("skills", d.skills)}${front_line("overlap", d.overlap, "skip")}${front_list("locks", d.locks)}${front_line("on_busy", d.on_busy, "")}"
+    let head = "${front_line("description", d.description, "")}${front_line("mode", d.mode, "poll")}${front_line("every", d.every, "")}${front_line("cron", d.cron, "")}${front_line("tz", d.tz, "UTC")}${if d.timeout == 60 { "" } else { "timeout: ${d.timeout}\n" }}${if d.devshell { "" } else { "devshell: false\n" }}${front_line("title", d.title, "")}${front_line("profile", d.profile, "")}${front_line("kind", d.kind, "")}${if budget.is_empty() { "" } else { "budget: { ${std.text.join(budget, ", ")} }\n" }}${front_list("skills", d.skills)}${front_line("overlap", d.overlap, "skip")}${front_list("locks", d.locks)}${front_line("on_busy", d.on_busy, "")}${if d.state_json is .Some(v) { front_line("state_json", v.encode(), "") } else { "" }}"
     // The markdown file last: only with it the folder is a trigger.
     let out: Vec<(str, str)> = []
     if !d.script.is_empty() { out.push(("run", d.script.clone())) }
@@ -155,6 +155,9 @@ priv fn nasty() -> str {
     out
 }
 
+/// A definition as it was stored, and allowed, before there were locks and state_json.
+const BEFORE: str = r#"{"description":"","mode":"poll","every":"5m","cron":"","tz":"UTC","script":"true","timeout":60,"devshell":true,"title":"T","prompt":"P","profile":"","kind":"","budget":{"tokens":0,"cost":0.0,"minutes":0},"skills":[],"overlap":"skip"}"#
+
 priv fn comes_back(d: TriggerDef) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/t")?
     for f in trigger_files(d) { std.sys.write_text("/t/${f.0}", f.1)? }
@@ -165,10 +168,12 @@ test "a trigger comes back from its files as it was, whatever is in it" {
     provide { std.sys.MemFs } {
         let odd = nasty()
         for text in [odd.clone(), "plain", " space around ", "a\n---\nb", "---\nx: y\n---\n", "\n", "a\r\nb", "yes", "null", "5", "~", ""] {
-            let d = TriggerDef { description: text.clone(), mode: "watch", every: "5s", tz: text.clone(), script: "$text.", timeout: 7, devshell: false, title: text.clone(), prompt: text.clone(), profile: text.clone(), kind: text.clone(), budget: Budget { tokens: 18446744073709551615, cost: 0.1, minutes: 3 }, skills: ["a, b", "c"], overlap: "queue", locks: ["global:x:shared"], on_busy: "fail" }
+            let d = TriggerDef { description: text.clone(), mode: "watch", every: "5s", tz: text.clone(), script: "$text.", timeout: 7, devshell: false, title: text.clone(), prompt: text.clone(), profile: text.clone(), kind: text.clone(), budget: Budget { tokens: 18446744073709551615, cost: 0.1, minutes: 3 }, skills: ["a, b", "c"], overlap: "queue", locks: ["global:x:shared"], on_busy: "fail", state_json: .Some(std.json.Value.parse("{\"b\":${js(text)},\"a\":[1.50,null,{}],\"n\":18446744073709551616}")?) }
             assert comes_back(d)?
         }
-        // Or every trigger that was allowed before there were locks would have to be allowed again.
+        // Or every trigger that was allowed before there were these would have to be allowed again.
+        assert hash_of(std.json.encode(std.json.decode<TriggerDef>(BEFORE)?)) == "62a31c7611aa40744de434b8a8896b8e772355892692559f70d5c60f885116be"
+        for none in ["null", "{}"] { assert std.json.encode(TriggerDef { every: "5m", state_json: first_json(.Some(std.json.Value.parse(none)?))? }) == std.json.encode(TriggerDef { every: "5m" }) }
         assert !std.json.encode(TriggerDef {}).contains("locks") && !std.json.encode(TriggerDef {}).contains("on_busy")
         assert comes_back(TriggerDef { every: "5m", script: "true", title: "T", prompt: "P" })? && comes_back(TriggerDef { every: "5m", script: "true", budget: Budget { cost: 0.0000001 } })?
         std.sys.Fs.remove("/t/run")?

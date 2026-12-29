@@ -57,9 +57,9 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 ## 7. Agent systems
 
 - [x] State machines: a function that decides before every request how a task goes on, with contexts of its own
-- [ ] State machines on the page: write, try and allow them, and see a task's states and contexts
+- [x] State machines on the page: write, try and allow them, and see a task's states and contexts
 - [x] The planner: goals with checks, which only pleico marks as proven
-- [ ] The planner on the page: the goals of a task, how they stand and what the checks said
+- [x] The planner on the page: the goals of a task, how they stand and what the checks said
 
 ## 8. Ideas by voice
 

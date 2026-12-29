@@ -188,6 +188,7 @@ test("a task's script waits for the user, who allows exactly that; tasks keep th
   assert.equal(await report(old), undefined);
   assert.match((await s.post("/api/state-machines/action", { name: "loop", action: "remove" })).error, /kind of work loop goes by/);
   assert.match((await s.save("export default () => {")).error, /SyntaxError/);
+  assert.match((await s.save("export default ({ state }) => state // \u202e")).error, /can't be seen/);
   // One that never was allowed doesn't run at all.
   await s.configure((c) => { c.kinds.push({ name: "none", state_machine: "nope" }); });
   const none = await s.ends((await s.post("/api/chats", { workspace: s.workspace, kind: "none", prompt: "x" })).id, (r) => r.task.state === "failed");

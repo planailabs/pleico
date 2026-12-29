@@ -37,7 +37,7 @@ A goal has a title, criteria, and if need be parts and other goals that it needs
 - **The plan.** You see the outcome, limits, assumptions and every command, and agree or say what to change. Commands that you agreed to run without being judged again; a rule that denies them still counts. With "Start right away" (`--goals-ok`) you aren't asked, and commands are judged like any other.
 - **Easier criteria** and **giving up a goal.** The planner can add goals and criteria by itself, but not take any away.
 - **A third try** at the same goal.
-- On the task's page you can drop a goal or open it again.
+- On the task's page, under **Goals**, you see every goal with its checks, and can drop one or open it again.
 
 ## How it works
 
