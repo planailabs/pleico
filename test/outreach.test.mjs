@@ -155,8 +155,9 @@ test("secrets", { concurrency: true }, async (t) => {
       assert.match((await s.post("/api/secrets", { name: "OTHER", value: VALUE })).error, /secret\.key can't be read/);
       renameSync(path.join(s.state, "elsewhere"), path.join(s.state, "secret.key"));
       assert.equal((await s.post("/api/secrets/show", { project: "site", name: "API_TOKEN" })).value, VALUE);
-      // A project's secrets go with it.
-      await s.post("/api/projects/remove", { id: "site" });
+      // A project's secrets go with it, once the turn that could not even say how it ended has got its key back.
+      await s.wait(id, "the end", (r) => ["done", "failed"].includes(r.task.state));
+      assert.equal((await s.post("/api/projects/remove", { id: "site" })).error, undefined);
       assert.deepEqual(await s.get("/api/secrets"), []);
     }),
   ]);

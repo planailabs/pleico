@@ -495,3 +495,64 @@ test("with a token an agent can do what the page can", async () => {
   await call("token_revoke", { name: "second" });
   assert.equal((await fetch(`${s.base}/mcp`, { method: "POST", headers: { authorization: `Bearer ${other}` }, body: "{}" })).status, 401);
 });
+
+test("a project with tasks that go on stays, whoever wants to remove it", async () => {
+  // It answers once it is told to.
+  let go;
+  const told = new Promise((r) => (go = r));
+  const slow = http.createServer(async (req, res) => {
+    for await (const _ of req);
+    await told;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    for (const e of anthropic({ text: "done" })) res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+    res.end();
+  });
+  await new Promise((r) => slow.listen(0, "127.0.0.1", r));
+  cleanups.push(() => { slow.closeAllConnections(); slow.close(); });
+  const s = await start({ ANTHROPIC_BASE_URL: `http://127.0.0.1:${slow.address().port}` });
+  assert.equal((await s.post("/api/projects", { id: "web", name: "The site", folder: s.workspace })).status, 200);
+  const { id } = await s.post("/api/chats", { project: "web", title: "Long work", prompt: "work" });
+  const { call, state } = await connect(s, "outside");
+  const state_of = async (task) => (await call("task_list", {})).find?.((t) => t.id === task)?.state ?? (await s.get(`/api/chats/${task}/events/0`)).task.state;
+  const becomes = async (task, want) => { for (let i = 0; i < 300; i++) { if ((await state_of(task)) === want) return; await sleep(30); } assert.fail(`${task} never was ${want}`); };
+  const refused = async (what) => {
+    const want = new RegExp(`The site can't be removed while tasks of it go on: "Long work" \\(${id}, ${what}\\)`);
+    assert.match((await s.post("/api/projects/remove", { id: "web" })).error, want);
+    await assert.rejects(call("project_remove", { id: "web" }), want);
+    const cli = await pleico(state, ["project", "remove", "web"]);
+    assert.equal(cli.code, 1);
+    assert.match(cli.err, want);
+    assert.deepEqual((await s.get("/api/projects")).map((p) => p.id), ["web"]);
+  };
+  await becomes(id, "running");
+  await refused("running");
+  assert.equal((await s.post(`/api/chats/${id}/pause`)).status, 200);
+  go();
+  await becomes(id, "paused");
+  await refused("paused");
+  await s.post(`/api/chats/${id}/retry`);
+  await becomes(id, "done");
+
+  assert.equal((await s.post("/api/projects/remove", { id: "web" })).status, 200);
+
+  // One starts in the moment the project is removed: it works in it to its end, or isn't there at all.
+  const db = new DatabaseSync(path.join(state, "pleico.db"), { timeout: 5000 });
+  for (let round = 0; round < 8; round++) {
+    assert.equal((await s.post("/api/projects", { id: "web", name: "The site", folder: s.workspace })).status, 200);
+    const removing = sleep(round * 4).then(() => pleico(state, ["project", "remove", "web"]));
+    const [started, removed] = await Promise.all([pleico(state, ["task", "start", "work", "--project", "web"]), removing]);
+    if (started.code === 0) await becomes(started.out.trim(), "done");
+    else assert.match(started.err, /no project called web|project web was just removed/);
+    if (removed.code !== 0) {
+      assert.match(removed.err, /can't be removed while tasks of it go on: "work"/);
+      assert.equal((await s.post("/api/projects/remove", { id: "web" })).error, undefined);
+    }
+    assert.deepEqual(db.prepare("SELECT phase, report FROM tasks WHERE project = 'web' AND phase <> 'done'").all(), []);
+  }
+  // What had ended can be read, and says why it doesn't go on.
+  assert.match((await s.post(`/api/chats/${id}/messages`, { text: "more" })).error, /its project web was removed/);
+  assert.match((await s.post(`/api/chats/${id}/retry`)).error, /its project web was removed/);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM messages").get().n, 0);
+  db.close();
+  assert.match((await s.post("/api/projects/remove", { id: "web" })).error, /there is no project called web/);
+});

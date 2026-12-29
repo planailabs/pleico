@@ -52,7 +52,7 @@ What happened since then is only in the folder `replaced`. Let running tasks end
 
 ## Projects
 
-A project is a folder with its own rules, memory, environment, dev shell and model profile.
+A project is a folder with its own rules, memory, environment, dev shell and model profile. It can only be removed once none of its tasks goes on or is paused.
 
 - **Rules** allow, ask or deny tool calls by tool, command and target. The first that fits decides, and what none covers goes to the approver, or wherever you set it. "Always allow this" on a question adds a rule for exactly that call.
 - **Your instructions** for the approver and for merge reviews can be added to, for every project and for one.

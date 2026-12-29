@@ -9,7 +9,7 @@ struct DatabaseCopy { path: str, bytes: u64, at: std.time.Timestamp }
 fn copies_dir() -> str needs { std.sys.Env } { std.path.join(data_dir(), "backups") }
 
 /// Held while the database is copied and changed. `up` is patient with a server that is at this.
-pub fn upgrade_lock() -> str needs { std.sys.Env } { run_file("upgrade", "lock") }
+pub fn upgrade_lock() -> str needs { std.sys.Env } { std.path.join(data_dir(), "upgrade.lock") }
 
 /// Brings the database to this version's structure. If it has data of an older version, it is copied first,
 /// and stays as it is if that fails. Several processes may start at once: one does it, the others wait.

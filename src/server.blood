@@ -427,7 +427,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         }
         53 => {
             // While a turn is at work, resuming only takes that back.
-            if !advance(chat, if body<PauseAfterTurn>(req)?.off { .Resume } else { .PauseAfter })? { fail Fault { message: "this task was cancelled" } }
+            if !advance(chat, if body<PauseAfterTurn>(req)?.off { .Resume } else { .PauseAfter })? { fail why_not(chat)? }
             json_response(200, "{}")
         }
         45 => {

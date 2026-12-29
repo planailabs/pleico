@@ -104,12 +104,23 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
             queue_message(id, skills_there(ask.skills), "pleico")?
         }
         let from = if parent.is_empty() { "" } else { "task:$parent" }
-        if refused.is_empty() { post_message(id, ask.prompt, from)? } else {
+        if refused.is_empty() {
+            post_message(id, ask.prompt, from) catch { e => {
+                keep_or_forget(id, project.id)?
+                fail e
+            } }
+        } else {
             queue_message(id, ask.prompt, from)?
             refuse_task(id, refused)?
         }
     }
+    keep_or_forget(id, project.id)?
     id
+}
+
+/// A task whose project was removed while it was made never began, and goes again.
+fn keep_or_forget(id: str, project: str) needs { sql.Db } fails { Fault, std.sys.IoError } {
+    if change(sql"DELETE FROM tasks WHERE id = $id AND $project <> '' AND NOT EXISTS (SELECT 1 FROM projects WHERE id = $project)")? > 0 { fail Fault { message: "the project $project was just removed" } }
 }
 
 /// What a task on another machine is told instead of getting its skills.
@@ -153,7 +164,10 @@ pub fn post_message(chat: str, text: str, from: str) needs { World } fails { Fau
     let _ = change(sql"INSERT INTO messages (id, task, text, sender, at) VALUES ($id, $chat, $text, $from, ${now_ms()})")?
     let title = one_line(text, 60)
     set_task(chat, sql"title = CASE title WHEN 'New task' THEN $title ELSE title END")?
-    let _ = advance(chat, .Message { by_user: from.is_empty() })?
+    if !advance(chat, .Message { by_user: from.is_empty() })? && from.is_empty() {
+        drop_message(id)?
+        fail why_not(chat)?
+    }
 }
 
 @derive(sql.Row) struct MessageRow { id: str, text: str, sender: str }
@@ -256,7 +270,7 @@ pub fn tend() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
 
 /// Starts a turn without a new message: after a failure, a pause, or when the queue is skipped.
 pub fn resume_task(chat: str) needs { World } fails { Fault, std.sys.IoError } {
-    if !advance(chat, .Resume)? { fail Fault { message: "this task was cancelled; clone it to go on" } }
+    if !advance(chat, .Resume)? { fail why_not(chat)? }
 }
 
 /// Starts `pleico turn` in a session of its own, so that it outlives this server. A short-lived

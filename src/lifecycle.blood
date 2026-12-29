@@ -62,6 +62,16 @@ pub fn unfinished() -> sql.Query { sql"phase IN ('queued', 'starting', 'running'
 /// A turn exists.
 pub fn in_turn() -> sql.Query { sql"phase IN ('running', 'waiting')" }
 
+/// Whether anything may still get it going. Without its project it has no rules, folder or secrets. Together
+/// with `remove_project`, which looks for unfinished tasks in its one statement, no task is ever at work without.
+fn can_go_on() -> sql.Query { sql"phase <> 'cancelled' AND (project = '' OR EXISTS (SELECT 1 FROM projects WHERE id = tasks.project))" }
+
+/// Why `can_go_on` said no.
+fn why_not(chat: str) -> Fault needs { sql.Db } fails { Fault, std.sys.IoError } {
+    let m = meta_of(chat)?
+    Fault { message: if m.phase == "cancelled" { "this task was cancelled; clone it to go on" } else { "this task can't go on, because its project ${m.project} was removed" } }
+}
+
 /// Nothing has happened in it since then.
 pub fn untouched(before: u64) -> sql.Query {
     sql"created < $before AND coalesce((SELECT at FROM events WHERE task = tasks.id ORDER BY id DESC LIMIT 1), 0) < $before AND NOT EXISTS (SELECT 1 FROM messages WHERE task = tasks.id AND at >= $before)"
@@ -72,9 +82,9 @@ pub fn untouched(before: u64) -> sql.Query {
 pub fn advance(chat: str, m: Move) -> bool needs { World } fails { std.sys.IoError } {
     let idle = sql"live = '', live_thinking = '', waiting = ''"
     let (from, columns) = match m {
-        .Message { by_user } => (sql"phase <> 'cancelled'", if by_user { sql"state = '', wake = max(wake, 1)" } else { sql"wake = max(wake, 1)" }),
+        .Message { by_user } => (can_go_on(), if by_user { sql"state = '', wake = max(wake, 1)" } else { sql"wake = max(wake, 1)" }),
         // One that is about to pause goes on, or starts anew if it is too late for that.
-        .Resume => (sql"phase <> 'cancelled'", sql"wake = CASE WHEN active = 1 AND state = '' THEN wake ELSE 2 END, start_now = 1, held_until = 0, pause_after = 0, state = ''"),
+        .Resume => (can_go_on(), sql"wake = CASE WHEN active = 1 AND state = '' THEN wake ELSE 2 END, start_now = 1, held_until = 0, pause_after = 0, state = ''"),
         .Queue { why } => (sql"phase IN ('queued', 'starting')", sql"queued = $why"),
         .Settle => (sql"phase IN ('queued', 'starting') AND wake = 1 AND NOT EXISTS (SELECT 1 FROM messages WHERE task = tasks.id)", sql"wake = 0, queued = ''"),
         .Begin => (sql"phase IN ('queued', 'starting')", sql"active = 1, wake = 0, queued = '', start_now = 0, outcome = '', started = CASE started WHEN 0 THEN ${now_ms()} ELSE started END, $idle"),

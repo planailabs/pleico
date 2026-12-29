@@ -105,8 +105,18 @@ pub fn save_project(move p: Project) needs { std.sys.Fs, sql.Db } fails { std.sy
     let _ = change(sql"UPDATE projects SET locking = ${std.json.encode(p.locking)}, kind = ${p.kind} WHERE id = ${p.id}")?
 }
 
-/// Forgets a project. Its folder, chats and memory stay.
-pub fn remove_project(id: str) needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"DELETE FROM projects WHERE id = $id")? }
+/// Forgets a project. Its folder, chats and memory stay. Not while a task of it goes on, or would once the user
+/// says so: it would lose its rules, secrets and variables in the middle. `can_go_on` is the other half of this.
+pub fn remove_project(id: str) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    while change(sql"DELETE FROM projects WHERE id = $id AND NOT EXISTS (SELECT 1 FROM tasks WHERE project = $id AND ${unfinished()})")? == 0 {
+        let p = read_project(id)?
+        let left = tasks_where(sql"project = $id AND ${unfinished()}")?
+        // The last one has just ended.
+        if left.is_empty() { continue }
+        let named = left[0..std.num.min(left.len(), 5)].to_vec().map({ t => "\"${t.1.title}\" (${t.0}, ${state_of(t.1)})" })
+        fail Fault { message: "${p.name} can't be removed while tasks of it go on: ${std.text.join(named, ", ")}${if left.len() > 5 { " and ${left.len() - 5} more" } else { "" }}. Cancel them, or let them end, and try again" }
+    }
+}
 
 /// A task's own temporary folder, made when it is missing.
 pub fn scratch_dir(chat: str) -> str needs { std.sys.Fs, std.sys.Env } {
