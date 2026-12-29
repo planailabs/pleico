@@ -15,7 +15,8 @@ struct PageTool {
 fn input_of<T: std.JsonSchema>() -> std.json.Value { T.json_schema() }
 
 /// Routes without a tool here, and why.
-const NOT_TOOLS: [(u32, str); 33] = [
+const NOT_TOOLS: [(u32, str); 34] = [
+    (TERMINAL, "for the terminal interface, with a token of its own"),
     (MACHINE_NEXT, "for the user's other machines, with a token of their own"), (MACHINE_ANSWER, "the same"), (MACHINE_OUTPUT, "the same"), (DOWNLOAD, "a program, not text"),
     (0, "the page"), (1, "health"), (18, "the page's files"), (190, "the page's service worker"), (195, "for a browser that subscribes"),
     (15, "where a sign-in comes back to"), (HOOK_ROUTE, "for webhooks, with a secret of its own"), (LOGIN, "a token is the login"), (221, "a token has no session"), (PRESS, "for the buttons of notifications, with tokens of their own"), (MCP, "this API"),
@@ -136,7 +137,7 @@ fn page_tools() -> Vec<PageTool> {
         PageTool { route: 203, name: "secret_show", about: "The value of a secret.", input: input_of<PostedSecret>(), reads: true },
         PageTool { route: 222, name: "access_get", about: "Sessions of the page and API tokens.", reads: true },
         PageTool { route: 223, name: "sessions_end", about: "Log everybody out of the page." },
-        PageTool { route: 224, name: "token_add", about: "Make another API token. It is shown only this once.", input: input_of<NewToken>() },
+        PageTool { route: 224, name: "token_add", about: "Make another API token. It is shown only this once. With terminal it is only good for the terminal interface, `pleico local tui`.", input: input_of<NewToken>() },
         PageTool { route: 225, name: "token_revoke", about: "Make an API token useless.", input: input_of<NewToken>() },
     ]
 }

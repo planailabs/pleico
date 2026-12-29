@@ -22,12 +22,12 @@ pub fn critic_kind() -> Kind { Kind { name: "critic", prompt: CRITICISING, tools
 @derive(sql.Row, std.Json)
 pub struct Finding { id: i64, task: str, critic: str, profile: str, severity: str, title: str, place: str, why: str, how: str, answer: str }
 
-@derive(std.Json) struct Said { severity: str = "minor", title: str, place: str = "", why: str = "" }
+struct CriticSaid { severity: str = "minor", title: str, place: str = "", why: str = "" }
 
 fn findings_of(chat: str) -> Vec<Finding> needs { sql.Db } fails { std.sys.IoError } { rows<Finding>(sql"SELECT id, task, critic, profile, severity, title, place, why, how, answer FROM critic_findings WHERE task = $chat ORDER BY id")? }
 
 /// The findings in what a critic wrote: the last JSON block with a list of them. `None`: there is none.
-fn read_findings(report: str) -> Option<Vec<Said>> {
+fn read_findings(report: str) -> Option<Vec<CriticSaid>> {
     let end = report.len()
     while true {
         let at = report[0..end].rfind("{\"findings\"") catch { _ => return .None }
@@ -35,10 +35,10 @@ fn read_findings(report: str) -> Option<Vec<Said>> {
         let v = std.json.Value.parse(until_fence(report[at..report.len()].clone())) catch { _ => continue }
         let list = v.get("findings") catch { _ => continue }
         if !list.is_array() { continue }
-        let out: Vec<Said> = []
+        let out: Vec<CriticSaid> = []
         for i in 0..list.len() {
             let f = list.at(i) catch { _ => continue }
-            if !word(f, "title").trim().is_empty() { out.push(Said { severity: if word(f, "severity") == "serious" { "serious" } else { "minor" }, title: one_line(word(f, "title"), 300), place: one_line(word(f, "where"), 300), why: clip(word(f, "why"), 4000) }) }
+            if !word(f, "title").trim().is_empty() { out.push(CriticSaid { severity: if word(f, "severity") == "serious" { "serious" } else { "minor" }, title: one_line(word(f, "title"), 300), place: one_line(word(f, "where"), 300), why: clip(word(f, "why"), 4000) }) }
         }
         return .Some(out)
     }
@@ -184,7 +184,7 @@ pub fn findings_json(chat: str) -> str needs { sql.Db } fails { std.sys.IoError 
 test "a critic's findings are read, whatever stands around them" {
     let two = read_findings("I looked.\n```json\n{\"findings\":[{\"severity\":\"serious\",\"title\":\"It ```breaks```\",\"where\":\"a:1\",\"why\":\"x\"},{\"severity\":\"awful\",\"title\":\"y\"},{\"title\":\"\"}]}\n```\n") ?? []
     assert two.len() == 2 && two[0].severity == "serious" && two[0].title == "It ```breaks```" && two[1].severity == "minor"
-    assert (read_findings("{\"findings\":[]}") ?? [Said { title: "x" }]).is_empty()
+    assert (read_findings("{\"findings\":[]}") ?? [CriticSaid { title: "x" }]).is_empty()
     assert read_findings("Nothing wrong.").is_none() && read_findings("{\"findings\": 3}").is_none()
 }
 

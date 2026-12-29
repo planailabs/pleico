@@ -20,6 +20,7 @@ pleico runs coding agents for one user, on their own machine, through a web page
 | Models | Providers, profiles, kinds of work, costs | `pleico-models` |
 | Ideas and components | What you have in mind, and the pieces of work that come out of it | `pleico-ideas` |
 | Other machines | Tasks that work on a laptop or another server of yours | `pleico-machines` |
+| Terminal interface | `pleico tui`: the tasks full screen in a terminal, also from another machine | `pleico-terminal` |
 | State machines | A function that decides before every request how a task goes on | `pleico-state-machines` |
 | Critics | Another model that looks for what is wrong with a task's work | `pleico-critics` |
 | Planner | Goals with checks, reached by workers and proven by pleico | `pleico-planner` |

@@ -42,4 +42,4 @@ This page is the plan. What is built moves to DESIGN.md.
 - [x] A task's worktree, merge reviews and persistent worktrees there; planners
 - [x] The page: machines, checkouts, where a task works, a machine that is away
 - [x] `install`, `uninstall`, `stop` and `update`
-- [ ] The terminal interface
+- [x] The terminal interface

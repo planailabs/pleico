@@ -138,6 +138,18 @@ A task with `machine` works with the files and commands of another machine (`mac
 - **An update** takes the server's file if its SHA-256 is the one in the server's list, has it try itself in a state folder of its own (`smoke`), and only then puts it in place. The old one stays beside it until the new one has reached the server, and comes back if that doesn't happen. A pleico from the Nix store is updated there.
 - **Versions:** `nix/version.nix` makes a digest of all that is compiled, so server and machine have the same version exactly if they do the same. The page says when they differ; nothing is refused for it.
 
+## The terminal interface
+
+`pleico tui` and `pleico local tui`. `tui_state.blood` has what it knows and what keys and answers do to it, `tui_draw.blood` makes lines of text from that and the size of the terminal, without side effects, and `tui.blood` has the loop around both.
+
+- **Blood's `terminal` package has the terminal:** raw mode, keys, pasting, sizes, colours, and writing only what changed. It publishes how to undo each mode before it sets it, so the terminal is put back on a signal or a trap as well.
+- **Two processes.** The one with the terminal only draws. What it asks for goes to `feed`, which has the database or the connection, one question at a time. So a slow server holds up no key, and nothing that goes wrong there prints into the picture.
+- **One door** (`terminal_tool`), here and from elsewhere: `TERMINAL_TOOLS` lists all that it can do, and a test asks for everything else. From elsewhere it is `/terminal` with a token from the table `terminals`. That isn't a column of `api_tokens`, because an older release would take such a token for one that can do everything.
+- **The user makes the token** and types it in on the machine, as with the machine's own. So there is no route that hands one out, and it works without a password.
+- **Text goes through `shown`** before it is measured: on top of `visible` it spells out what nobody could see.
+- **A yes is for what was on the screen.** A request begins at its beginning, and `y` counts only once each of its lines was in a picture (`read`). An answer that was begun before the request came up has to be sent again.
+- **What may have arrived isn't sent twice:** without an answer from the server, the text comes back with a warning.
+
 ## State machines of the user's
 
 A kind of work may name a **state machine** (`states.blood`, `claude-service/states.mjs`): a function in JavaScript that is called before every request and says how the task goes on. `skills/pleico-state-machines` has what it gets and returns. It is a function and not a table of states and events, because what matters is mostly in the conversation, and a function can just look.

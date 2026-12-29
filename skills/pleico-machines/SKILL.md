@@ -23,7 +23,7 @@ pleico local install                         # runs by itself from now on, as a 
 
 Then choose the machine for a new task ("Works on"), or `pleico task start --project shop --machine laptop "..."`. Cron entries, triggers and templates have a field `machine` for their tasks; the script of a trigger still runs on the server. Subtasks work where their task does. A task that wants to start work on another machine than its own, or to make a cron entry or trigger for one, always asks you.
 
-`pleico local list` shows folders and limits, `status` whether the connection works, `remove` takes a folder back, `logout` forgets the server, `stop` pauses the service and `uninstall` removes it (`--forget`: with the settings). `pleico local update` takes the server's version of the program, and goes back to the old one if the new one doesn't connect; one from Nix is updated there. The page says when a machine has another version than the server. On the server there are `pleico machine list`, `renew` (a new token) and `remove`.
+`pleico local tui` lets you work with your tasks from there (`pleico-terminal`). `pleico local list` shows folders and limits, `status` whether the connection works, `remove` takes a folder back, `logout` forgets the server, `stop` pauses the service and `uninstall` removes it (`--forget`: with the settings). `pleico local update` takes the server's version of the program, and goes back to the old one if the new one doesn't connect; one from Nix is updated there. The page says when a machine has another version than the server. On the server there are `pleico machine list`, `renew` (a new token) and `remove`.
 
 ## What the machine decides itself
 

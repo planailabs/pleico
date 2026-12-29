@@ -36,6 +36,13 @@ test("logging in, making a token, and logging out", { skip }, async () => {
   const token = await page.js(`document.querySelector("#new-token pre").textContent`);
   const ask = () => fetch(`${s.base}/mcp`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: `{"jsonrpc":"2.0","id":1,"method":"ping"}` });
   assert.equal((await ask()).status, 200);
+  await page.type("[name=token-name]", "sofa");
+  await page.js(`document.querySelector("[name=token-terminal]").click()`);
+  await page.click("New token");
+  await page.until("the terminal's token", `document.querySelector("#new-token pre")?.textContent.startsWith("terminal_")`);
+  await page.see("Only for the terminal interface. Made");
+  await page.js(`document.querySelector("[aria-label='Revoke sofa']").click()`);
+  await page.until("that token to go", `!document.querySelector("[aria-label='Revoke sofa']")`);
   await page.click("Revoke");
   await page.until("the token to go", `!document.querySelector("[aria-label='Revoke laptop']")`);
   assert.equal((await ask()).status, 401);

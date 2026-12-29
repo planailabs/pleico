@@ -1,0 +1,175 @@
+/// What the terminal interface (`tui.blood`) asks of pleico. On the server's machine it is done on the
+/// database, by a process of its own; from another machine it comes to `/terminal` with that terminal's token.
+///
+/// **A terminal's words are the user's**, so what its token is good for is a list, `TERMINAL_TOOLS`, and
+/// nothing outside of it is done. It is no API token, no session and no machine's token.
+namespace pleico
+
+pub const TERMINAL: u32 = 226
+
+/// `look` and `task_more` are for the terminal only; the others are tools of the MCP API.
+const TERMINAL_TOOLS: [str; 10] = ["look", "task_start", "task_message", "task_answer", "task_decide", "task_stop", "task_pause", "task_resume", "task_more", "task_cancel"]
+
+@derive(std.Json) struct LookArgs { task: str = "", after: i64 = 0, list: bool = false }
+
+@derive(std.Json)
+struct ListLine { id: str, title: str, state: str, why: str = "", project: str = "", machine: str = "", parent: str = "", created: u64 = 0 }
+@derive(std.Json) struct NamedFolder { id: str, name: str = "", folder: str = "" }
+@derive(std.Json) struct NamedMachine { name: str, here: bool = false }
+@derive(std.Json)
+struct Listed { tasks: Vec<ListLine> = [], projects: Vec<NamedFolder> = [], kinds: Vec<str> = [], machines: Vec<NamedMachine> = [], checkouts: Vec<FolderOn> = [] }
+
+/// An event with what a terminal shows of it.
+@derive(std.Json)
+struct Said {
+    kind: str, @std.Json(omit_empty) text: str = "", @std.Json(omit_empty) thinking: str = "", @std.Json(omit_empty) by: str = "", @std.Json(omit_empty) calls: Vec<Call> = [],
+    @std.Json(omit_empty) id: str = "", @std.Json(omit_empty) name: str = "", @std.Json(omit_empty) input: str = "", error: bool = false,
+}
+
+@derive(std.Json)
+struct TaskNow {
+    id: str, title: str, state: str, why: str = "", project: str = "", workspace: str = "", branch: str = "", base: str = "", machine: str = "",
+    /// Which limit is used up, if that is why it is paused.
+    over: str = "",
+    /// Where to go on reading; `more`: there is more already; `cut`: something came before the first event.
+    next: i64 = 0, more: bool = false, cut: bool = false,
+    live: str = "", thinking: str = "", events: Vec<Said> = [], requests: Vec<OpenRequest> = [],
+    /// What was written and not read yet.
+    unread: Vec<str> = [],
+}
+@derive(std.Json) struct Looked { now: u64 = 0, list: Option<Listed> = .None, task: Option<TaskNow> = .None }
+
+/// So many events a terminal gets when it opens a task, and so much text in one answer.
+const LAST_EVENTS: i64 = 400
+const MOST_TEXT: u64 = 1000000
+
+fn list_for_terminal() -> Listed needs { World } fails { Fault, std.sys.IoError } {
+    // Subtasks are their parent's business, unless they wait for the user.
+    let tasks = tasks_where(sql"id IN (SELECT id FROM tasks WHERE parent IS NULL ORDER BY created DESC, id DESC LIMIT 300) OR phase = 'waiting'")?.map({ t =>
+        ListLine { id: t.0.clone(), title: t.1.title.clone(), state: state_of(t.1), why: t.1.queued.clone(), project: t.1.project.clone(), machine: t.1.machine.clone(), parent: t.1.parent.clone(), created: t.1.created }
+    })
+    let now = now_ms()
+    Listed {
+        tasks, projects: read_projects()?.map({ p => NamedFolder { id: p.id.clone(), name: p.name.clone(), folder: p.folder.clone() } }), kinds: read_config()?.kinds.map({ k => k.name.clone() }),
+        machines: list_computers()?.map({ m => NamedMachine { name: m.name.clone(), here: now < m.seen + AWAY_MS } }), checkouts: rows<FolderOn>(sql"SELECT * FROM checkouts ORDER BY project, machine")?,
+    }
+}
+
+fn task_for_terminal(chat: str, after: i64) -> TaskNow needs { World } fails { Fault, std.sys.IoError } {
+    // In this order for the same reason as in `events_since`.
+    let unread = read_inbox(chat)?
+    let running = is_running(chat)
+    let m = meta_of(chat)?
+    // Without a readable key the values can't be known, and nothing of theirs can be shown by mistake.
+    let hidden = hidden_texts(m.project) catch { Fault { .. } => [], _ => ? }
+    let from = after
+    if after == 0 { from = number_of(sql"SELECT coalesce(min(id), 1) - 1 AS value FROM (SELECT id FROM events WHERE task = $chat ORDER BY id DESC LIMIT $LAST_EVENTS)")? }
+    let t = TaskNow {
+        id: chat.clone(), title: m.title.clone(), state: state_of(m), why: m.queued.clone(), project: m.project.clone(), workspace: m.workspace.clone(), branch: m.branch.clone(), base: m.base.clone(), machine: m.machine.clone(), next: from,
+        cut: after == 0 && number_of(sql"SELECT count(*) AS value FROM events WHERE task = $chat AND id <= $from")? > 0,
+        unread: unread.map({ x => mask_texts(hidden, "${if x.1.from.is_empty() { "" } else { "From ${x.1.from}: " }}${x.1.text}") }),
+    }
+    if m.state == "paused" && (m.budget.tokens > 0 || m.budget.cost > 0.0 || m.budget.minutes > 0) { t.over = over_budget(spent(read_events(chat)?, m.started, now_ms()), m.budget) }
+    let size: u64 = 0
+    for x in events_after(chat, from)? {
+        if size > MOST_TEXT { t.more = true; break }
+        t.next = x.0
+        if one_of(x.1.kind, ["session", "context", "data"]) { continue }
+        let e = without_secrets(hidden, x.1)
+        let calls = e.calls.map({ c => Call { id: "", name: c.name.clone(), input: clip(c.input, 20000) } })
+        let one = Said { kind: e.kind.clone(), text: clip(e.text, 60000), thinking: clip(e.thinking, 20000), by: if e.kind == "user" { e.by.clone() } else { "" }, calls, id: e.id.clone(), name: e.name.clone(), input: clip(e.input, 20000), error: e.error }
+        size += one.text.len() + one.thinking.len() + one.input.len()
+        for c in one.calls { size += c.input.len() }
+        t.events.push(one)
+    }
+    if running {
+        t.live = mask_texts(hidden, text_of(sql"SELECT live AS value FROM tasks WHERE id = $chat")? ?? "")
+        t.thinking = mask_texts(hidden, text_of(sql"SELECT live_thinking AS value FROM tasks WHERE id = $chat")? ?? "")
+        t.requests = open_requests(chat)?.map({ r => OpenRequest { text: mask_texts(hidden, r.text), input: mask_texts(hidden, r.input), ..r.clone() } })
+    }
+    t
+}
+
+/// A limit that is used up, with as much again on top of what was used.
+fn raised(b: Budget, used: Budget) -> Budget {
+    Budget {
+        tokens: if b.tokens > 0 && used.tokens >= b.tokens { used.tokens + b.tokens } else { b.tokens },
+        cost: if b.cost > 0.0 && used.cost >= b.cost { used.cost + b.cost } else { b.cost },
+        minutes: if b.minutes > 0 && used.minutes >= b.minutes { used.minutes + b.minutes } else { b.minutes },
+    }
+}
+
+/// Does one thing for a terminal: the one door for those here and those elsewhere.
+fn terminal_tool(from: http.Request, name: str, input: str) -> str needs { World, Caller } fails { Fault, std.sys.IoError, std.Malformed } {
+    if !TERMINAL_TOOLS.to_vec().contains(name) { fail Fault { message: "the terminal interface can't do $name" } }
+    match name {
+        "look" => {
+            let a = mcp_args<LookArgs>(input)?
+            let list: Option<Listed> = if a.list { .Some(list_for_terminal()?) } else { .None }
+            let task: Option<TaskNow> = if a.task.is_empty() { .None } else { .Some(task_for_terminal(known_task(a.task)?, a.after)?) }
+            std.json.encode(Looked { now: now_ms(), list, task })
+        }
+        "task_start" => {
+            let ask = mcp_args<NewTask>(input)?
+            if ask.prompt.trim().is_empty() { fail Fault { message: "say what to do" } }
+            if ask.project.is_empty() && !ask.workspace.starts_with("/") { fail Fault { message: "choose a project" } }
+            "{\"task\":${js(create_task(ask, "cli", "")?)}}"
+        }
+        "task_more" => {
+            let id = known_task(mcp_args<McpTaskArgs>(input)?.task)?
+            if is_running(id) { fail Fault { message: "the task is running" } }
+            let m = meta_of(id)?
+            let b = raised(m.budget, spent(read_events(id)?, m.started, now_ms()))
+            set_task(id, sql"budget_tokens = ${b.tokens}, budget_cost = ${b.cost}, budget_minutes = ${b.minutes}")?
+            resume_task(id)?
+            std.json.encode(b)
+        }
+        _ => match run_mcp_tool(from, "terminal", name, input, false)? { .Now(text) => text, .Later(_) => "" },
+    }
+}
+
+@derive(std.Json) struct TerminalAsks { tool: str, input: str = "{}" }
+
+/// `POST /terminal`: the token is all that counts, whether there is a password or not.
+fn terminal_route(req: http.Request) -> http.Response needs { World, Caller } fails { Fault, std.sys.IoError, std.Malformed } {
+    let hash = hash_of(req.bearer() ?? "")
+    if number_of(sql"SELECT count(*) AS value FROM terminals WHERE hash = $hash")? == 0 { return error_response(401, "This terminal's token isn't valid. `pleico token add NAME --terminal` on the server makes one.") }
+    let now = now_ms()
+    let _ = change(sql"UPDATE terminals SET used = $now WHERE hash = $hash AND used < ${now - 60000}")?
+    let a = body<TerminalAsks>(req)?
+    let answer = terminal_tool(req, a.tool, a.input)?
+    if a.tool != "look" { tend_now() }
+    json_response(200, answer)
+}
+
+test "a terminal can do what is on its list, and nothing else" {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, AtTerminal, Lite, Store(":memory:") } {
+        migrate()?
+        let from = own_request("/terminal", "localhost", "")?
+        let left: u64 = 0
+        for t in mcp_tools() {
+            if TERMINAL_TOOLS.to_vec().contains(t.name) { continue }
+            left += 1
+            let why = try { terminal_tool(from, t.name, "{}")? } catch { Fault { message, .. } => message, _ => ? }
+            assert why == "the terminal interface can't do ${t.name}"
+        }
+        // The ten it has, but for its own two, are the API's.
+        assert left + TERMINAL_TOOLS.len() - 2 == mcp_tools().len()
+        // Each kind of token opens its own door only, and they share their names.
+        let token = add_token("laptop", true)?
+        let api = add_token("agent")?
+        let twice: Option<str> = try add_token("laptop")
+        assert twice.is_none() && token.starts_with("terminal_")
+        assert text_of(sql"SELECT hash AS value FROM terminals")? == .Some(hash_of(token)) && number_of(sql"SELECT count(*) AS value FROM api_tokens WHERE hash = ${hash_of(token)}")? == 0
+        assert number_of(sql"SELECT count(*) AS value FROM terminals WHERE hash = ${hash_of(api)}")? == 0
+        assert list_tokens()?.map({ t => t.terminal }) == [false, true]
+        revoke_token("laptop")?
+        let again: Option<()> = try revoke_token("laptop")
+        assert list_tokens()?.len() == 1 && again.is_none()
+    }
+}
+
+test "a limit that is used up is raised by as much again" {
+    let b = raised(Budget { tokens: 100, cost: 2.0, minutes: 0 }, Budget { tokens: 130, cost: 1.0, minutes: 50 })
+    assert b.tokens == 230 && b.cost == 2.0 && b.minutes == 0
+}

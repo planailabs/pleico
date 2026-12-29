@@ -521,6 +521,12 @@ CREATE INDEX machine_inputs_machine ON machine_inputs (machine, id);
 ALTER TABLE jobs ADD COLUMN machine TEXT NOT NULL DEFAULT '';
 "#
 
+const TERMINALS: str = r#"
+-- Who may use the terminal interface from elsewhere. A table of its own, so that no release ever takes one
+-- of these for an API token, which can do more. hash: the token's SHA-256.
+CREATE TABLE terminals (name TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0) STRICT;
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -549,6 +555,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 31, name: "critics", up: CRITICS },
         sql.Migration { version: 32, name: "trees there", up: TREES_THERE },
         sql.Migration { version: 33, name: "far jobs", up: FAR_JOBS },
+        sql.Migration { version: 34, name: "terminals", up: TERMINALS },
     ]
     // One that comes before what was applied already could never run, and the driver doesn't say so.
     if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'schema_migrations'")? > 0 {

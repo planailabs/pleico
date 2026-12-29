@@ -6,13 +6,18 @@
 namespace pleico
 
 @derive(std.Json) struct Login { password: str }
-@derive(std.Json, std.JsonSchema) struct NewToken { name: str }
+@derive(std.Json, std.JsonSchema) struct NewToken {
+    name: str,
+    /// Only for the terminal interface, on another machine of the user's.
+    terminal: bool = false,
+}
 
 const LOGIN: u32 = 220
 pub const MCP: u32 = 230
 
 /// Routes that need no session, although there is a password. Everything else does.
-const OPEN: [u32; 9] = [
+const OPEN: [u32; 10] = [
+    TERMINAL, // needs a terminal's token
     DOWNLOAD, // a session or a machine's token, which it checks itself
     MACHINE_NEXT, MACHINE_ANSWER, MACHINE_OUTPUT, // each needs a machine's token
     1, // health, which then says nothing but ok
@@ -23,7 +28,7 @@ const OPEN: [u32; 9] = [
 ]
 
 /// Routes that other programs post to, not the page. Each checks a secret of its own.
-const FOR_PROGRAMS: [u32; 4] = [MCP, MACHINE_NEXT, MACHINE_ANSWER, MACHINE_OUTPUT]
+const FOR_PROGRAMS: [u32; 5] = [MCP, TERMINAL, MACHINE_NEXT, MACHINE_ANSWER, MACHINE_OUTPUT]
 
 /// What the login page needs before there is a session.
 const LOGIN_FILES: [str; 2] = ["login.js", "app.css"]
@@ -207,21 +212,22 @@ pub fn is_for_programs(id: u32) -> bool {
 
 // --- API tokens ---
 
-@derive(sql.Row, std.Json) pub struct ApiToken { name: str, created: u64, used: u64 }
+@derive(sql.Row, std.Json) pub struct ApiToken { name: str, created: u64, used: u64, terminal: bool }
 
-/// Makes a token. This is the only time anybody sees it.
-pub fn add_token(name: str) -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Fault } {
+/// Makes a token. This is the only time anybody sees it. `terminal`: it is good for the terminal interface
+/// (`tui_server.blood`) and for nothing else.
+pub fn add_token(name: str, terminal: bool = false) -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Fault } {
     if !is_id(name) || name.len() > 40 { fail Fault { message: "a token's name may have lowercase letters, digits and dashes" } }
-    if number_of(sql"SELECT count(*) AS value FROM api_tokens WHERE name = $name")? > 0 { fail Fault { message: "there already is a token called $name" } }
-    let token = "pleico_${random_token()?}"
-    let _ = change(sql"INSERT INTO api_tokens (name, hash, created) VALUES ($name, ${hash_of(token)}, ${now_ms()})")?
+    if list_tokens()?.find_index({ t => t.name == name }).is_some() { fail Fault { message: "there already is a token called $name" } }
+    let token = "${if terminal { "terminal" } else { "pleico" }}_${random_token()?}"
+    let _ = change(sql"INSERT INTO ${if terminal { sql"terminals" } else { sql"api_tokens" }} (name, hash, created) VALUES ($name, ${hash_of(token)}, ${now_ms()})")?
     token
 }
 
-pub fn list_tokens() -> Vec<ApiToken> needs { sql.Db } fails { std.sys.IoError } { rows<ApiToken>(sql"SELECT name, created, used FROM api_tokens ORDER BY name")? }
+pub fn list_tokens() -> Vec<ApiToken> needs { sql.Db } fails { std.sys.IoError } { rows<ApiToken>(sql"SELECT name, created, used, 0 AS terminal FROM api_tokens UNION ALL SELECT name, created, used, 1 FROM terminals ORDER BY name")? }
 
 pub fn revoke_token(name: str) needs { sql.Db } fails { std.sys.IoError, Fault } {
-    if change(sql"DELETE FROM api_tokens WHERE name = $name")? == 0 { fail Fault { message: "there is no token called $name" } }
+    if change(sql"DELETE FROM api_tokens WHERE name = $name")? + change(sql"DELETE FROM terminals WHERE name = $name")? == 0 { fail Fault { message: "there is no token called $name" } }
 }
 
 /// The name of the token a request carries.
@@ -268,6 +274,7 @@ pub fn access_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/access/tokens", 224)?
     b.add(.Post, "/api/access/tokens/revoke", 225)?
     b.add(.Post, "/mcp", MCP)?
+    b.add(.Post, "/terminal", TERMINAL)?
 }
 
 pub fn access_route(req: http.Request) -> http.Response needs { World, Caller } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -282,12 +289,16 @@ pub fn access_route(req: http.Request) -> http.Response needs { World, Caller } 
             end_sessions()?
             json_response(200, "{}")
         }
-        224 => json_response(201, "{\"token\":${js(add_token(body<NewToken>(req)?.name)?)}}"),
+        224 => {
+            let t = body<NewToken>(req)?
+            json_response(201, "{\"token\":${js(add_token(t.name, t.terminal)?)}}")
+        }
         225 => {
             revoke_token(body<NewToken>(req)?.name)?
             json_response(200, "{}")
         }
         230 => mcp_route(req)?,
+        226 => terminal_route(req)?,
         _ => error_response(404, "not found"),
     }
 }
