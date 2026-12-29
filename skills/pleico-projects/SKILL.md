@@ -23,6 +23,8 @@ The first rule that fits decides: `allow`, `auto` (the reviewer model), `ask` (t
 
 A command line is **allowed** only if it is plain (no substitution, grouping, escapes or redirection) and every command in it is allowed: `cargo test && curl x` is not covered by `cargo *`. To **ask** or **deny**, one fragment anywhere is enough. A folder to run in counts as `cd FOLDER` in front, and text for standard input as more lines. "Always allow this" on a question adds a rule for exactly that call.
 
+**Files in the workspace** are changed without asking, unless a rule fits, or the project asks about or denies what no rule covers. A few are judged like any other call, because they run by themselves later or tell agents what to do: `.git`, `.agents`, `.agent`, `.claude`, `.codex`, `.pleico`, `.github`, `.husky`, `.vscode`, `.envrc`, `flake.nix`, `flake.lock`, `AGENTS.md`, `CLAUDE.md`, and whatever is a git repository. The same goes for work in the home folder itself.
+
 ## Checks
 
 Before the rules, calls that change something are checked against what the task did before:

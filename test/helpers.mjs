@@ -44,7 +44,7 @@ export async function freePort() {
   }
 }
 
-/** A provider that answers each request with what `script(body, n)` returns. */
+/** A provider that answers each request with what `script(body, n)` returns. With `breaks` on that, the connection is cut at its end. */
 export async function fakeProvider(script) {
   const requests = [];
   const server = http.createServer(async (req, res) => {
@@ -58,6 +58,7 @@ export async function fakeProvider(script) {
     if (answer.status) return res.writeHead(answer.status, answer.headers).end(JSON.stringify(answer.error ?? {}));
     res.writeHead(200, { "content-type": "text/event-stream" });
     for (const e of answer) res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+    if (answer.breaks) return res.write(": the end\n\n", () => res.destroy());
     res.end();
   });
   const port = await listen(server);
@@ -66,7 +67,7 @@ export async function fakeProvider(script) {
 }
 
 /** `unsigned`: the reply was cut off in the middle of its thought. */
-export function anthropic({ thinking, unsigned, text, tool, tokens = 100, stop }) {
+export function anthropic({ thinking, unsigned, text, tool, tools = tool ? [tool] : [], tokens = 100, stop }) {
   const out = [{ type: "message_start", message: { usage: { input_tokens: tokens, cache_read_input_tokens: 0 } } }];
   let index = 0;
   const block = (start, ...deltas) => {
@@ -76,11 +77,11 @@ export function anthropic({ thinking, unsigned, text, tool, tokens = 100, stop }
   };
   if (thinking) block({ type: "thinking", thinking: "", signature: "" }, { type: "thinking_delta", thinking }, ...(unsigned ? [] : [{ type: "signature_delta", signature: "SIG" }]));
   if (text) block({ type: "text", text: "" }, ...[...text].map((t) => ({ type: "text_delta", text: t })));
-  if (tool) {
+  for (const tool of tools) {
     const json = typeof tool.input === "string" ? tool.input : JSON.stringify(tool.input);
     block({ type: "tool_use", id: tool.id ?? "toolu_1", name: tool.name, input: {} }, { type: "input_json_delta", partial_json: json.slice(0, 5) }, { type: "input_json_delta", partial_json: json.slice(5) });
   }
-  out.push({ type: "message_delta", delta: { stop_reason: stop ?? (tool ? "tool_use" : "end_turn") }, usage: { output_tokens: 5 } }, { type: "message_stop" });
+  out.push({ type: "message_delta", delta: { stop_reason: stop ?? (tools.length ? "tool_use" : "end_turn") }, usage: { output_tokens: 5 } }, { type: "message_stop" });
   return out;
 }
 

@@ -2,7 +2,8 @@
 // is sent back over the open stream, and pleico answers it on /tool-result.
 //
 //   POST /turn         {model, effort, system, cwd, session, prompt, noCalls, tools} -> SSE:
-//                      session {id} | text {text} | usage {tokens} | tool_call {id,name,input} | done {cut?} | failed {message, kind: "" | limit | full, until}
+//                      session {id} | text {text} | usage {tokens} | tool_call {id,name,input} | tool_calls {calls: [{id,name,input}]} | done {cut?} | failed {message, kind: "" | limit | full, until}
+//                      A tool with `beside` may run beside others; such calls that come together are sent as one.
 //   POST /tool-result  {id, text, error}
 //
 // It also looks after the MCP servers, for every provider; see mcp.mjs. Those are POST /mcp/*.
@@ -23,6 +24,8 @@ import { createSpeech } from "./speech.mjs";
 import { stateRoutes } from "./states.mjs";
 
 const DAY_MS = 24 * 3600 * 1000;
+/** Claude Code starts the calls that may overlap one right after the other; so long after the last, no more come. */
+const GATHER_MS = 40;
 
 /** The SDK's own 300 MB copy of Claude Code is not installed; use the one on PATH. */
 export function findClaude(env = process.env) {
@@ -50,7 +53,7 @@ export function subscriptionEnv(env = process.env) {
 export function toolServer(tools, call) {
   const instance = new Server({ name: "pleico", version: "0.1.0" }, { capabilities: { tools: {} } });
   instance.setRequestHandler(ListToolsRequestSchema, () => ({
-    tools: tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.schema, _meta: { "anthropic/alwaysLoad": true } })),
+    tools: tools.map((t) => ({ name: t.name, description: t.description, inputSchema: t.schema, ...(t.beside && { annotations: { readOnlyHint: true } }), _meta: { "anthropic/alwaysLoad": true } })),
   }));
   instance.setRequestHandler(CallToolRequestSchema, (request) => call(request.params.name, request.params.arguments ?? {}));
   return { type: "sdk", name: "pleico", instance, timeout: DAY_MS };
@@ -97,7 +100,15 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
     const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     const beat = setInterval(() => res.write(": waiting\n\n"), 15000);
     const abortController = new AbortController();
-    const mine = new Set();
+    const mine = new Set(), besides = new Set(ask.tools.filter((t) => t.beside).map((t) => t.name));
+    let gathered = [], timer;
+    const flush = () => {
+      clearTimeout(timer);
+      const calls = gathered;
+      gathered = [];
+      if (calls.length === 1) send("tool_call", calls[0]);
+      else if (calls.length) send("tool_calls", { calls });
+    };
     open++;
     res.on("close", () => {
       abortController.abort();
@@ -114,7 +125,10 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
           mine.delete(id);
           resolve({ isError: error, content: [{ type: "text", text: text || "(no output)" }] });
         });
-        send("tool_call", { id, name, input });
+        if (!besides.has(name)) { flush(); send("tool_call", { id, name, input }); return; }
+        gathered.push({ id, name, input });
+        clearTimeout(timer);
+        timer = setTimeout(flush, GATHER_MS);
       });
 
     try {
@@ -163,6 +177,7 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
       if (!res.destroyed) send("failed", { message: String(e?.message ?? e) });
     } finally {
       clearInterval(beat);
+      clearTimeout(timer);
       res.end();
       if (--open === 0) onIdle?.();
     }

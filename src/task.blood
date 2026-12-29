@@ -247,6 +247,7 @@ pub fn tend() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
         let why = "The turn ended unexpectedly."
         if !end_with_news(t.id, .End { outcome: "failed", report: why.clone() }, "failed", why)? { continue }
         kill_jobs_of(t.id, false)?
+        kill_asides(t.id)?
         cancel_reviews(t.id)?
         append_event(t.id, Event { kind: "error", text: why.clone(), error: true })?
     }
@@ -349,6 +350,7 @@ fn kill_turn(chat: str) -> bool needs { World } fails { std.sys.IoError, std.Mal
         std.sys.Clock.sleep(std.time.millis(10))
     }
     kill_noted(run_file(chat, "child"))?
+    kill_asides(chat)?
     kill_jobs_of(chat, false)?
     stop_there(chat, false)?
     close_calls(chat)?

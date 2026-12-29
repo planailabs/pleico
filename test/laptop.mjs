@@ -18,7 +18,7 @@ export async function laptop(steps, { judge = () => "allow", project = {}, env: 
     const n = answers(b);
     asked.push(b); results[n] = lastResult(b);
     const step = typeof steps === "function" ? steps(b, n) : steps[n] ?? "The end.";
-    return typeof step === "string" ? anthropic({ text: step }) : Array.isArray(step) ? use(step[0], step[1] ?? {}) : step;
+    return typeof step === "string" ? anthropic({ text: step }) : typeof step[0] === "string" ? use(step[0], step[1] ?? {}) : step;
   });
   const s = await start({ ANTHROPIC_BASE_URL: p.url, ...more });
   assert.equal((await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", ...project })).status, 200);

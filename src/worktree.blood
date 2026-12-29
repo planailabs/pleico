@@ -279,6 +279,7 @@ pub fn worktree_merge(chat: str, ask: Ask, strategy: str, message: str) -> (bool
     if !way.is_empty() { fail Fault { message: way } }
     let text = if message.trim().is_empty() { "Merge ${m.branch}: ${m.title}" } else { message.clone() }
     let asks_person = mode == "approve"
+    let said = ""
     if mode == "review" {
         let v = review_merge(chat, m, text, s)?
         if v.verdict == .Deny { return (false, "The reviewer sent it back: ${v.reason}\n\nChange it, commit, and ask again. If the reviewer is wrong, say why in the merge message.") }
@@ -290,14 +291,15 @@ pub fn worktree_merge(chat: str, ask: Ask, strategy: str, message: str) -> (bool
         let answer = wait_for_user(chat, id, "a merge")?
         let ok = one_line(answer, 20) == "allow"
         let why = answer[one_line(answer, 20).len()..answer.len()].trim().clone()
-        append_event(chat, Event { kind: "approval", id, text: if ok { "You: merge" } else { if why.is_empty() { "You sent it back." } else { "You sent it back: $why" } }, error: !ok })?
+        append_event(chat, Event { kind: "approval", id, text: if ok { if why.is_empty() { "You: merge" } else { "You: merge. $why" } } else { if why.is_empty() { "You sent it back." } else { "You sent it back: $why" } }, error: !ok })?
         if !ok { return (false, "The user sent it back: ${if why.is_empty() { "(no reason given)" } else { why }}") }
+        said = why
     }
     let project = read_project(m.project)?
     let before = take_merge_locks(chat, project)?
     defer drop_merge_locks(chat, project, before) ?? ()
     let r = tree_do(chat, m.machine, project, "tree_merge", TreeAsk { tree: tree_of(m), head: s.head.clone(), strategy: strategy.clone(), message: text, planner: is_planner(chat)? }, key)?
-    (true, "Merged into ${m.base} as ${r.commit}. ${r.text}")
+    (true, with_comment("Merged into ${m.base} as ${r.commit}. ${r.text}", said))
 }
 
 @derive(sql.Row) struct ReviewRow { head: str, decision: str, reason: str }
@@ -377,6 +379,7 @@ pub fn worktree_drop(chat: str, discard: bool) -> (bool, str) needs { World } fa
     let s = tree_do("", m.machine, project, "tree_look", TreeAsk { change: "stat", ..a.clone() }, "")?
     let has_work = !s.gone && (s.ahead > 0 || !s.dirty.is_empty())
     if has_work && !discard { fail Fault { message: "it has work that isn't in ${m.base}: ${s.ahead} commits${if s.dirty.is_empty() { "" } else { ", uncommitted:\n${s.dirty}" }}\nMerge it, or drop it with discard, which the user has to agree to." } }
+    let said = ""
     if has_work {
         let id = new_id("g")?
         append_event(chat, Event { kind: "approval_request", id: id.clone(), name: "worktree_drop", text: "This throws away ${s.ahead} commits and everything uncommitted on ${m.branch}.", input: "{\"change\":${js(s.text)}}" })?
@@ -385,8 +388,9 @@ pub fn worktree_drop(chat: str, discard: bool) -> (bool, str) needs { World } fa
         let why = answer[one_line(answer, 20).len()..answer.len()].trim().clone()
         append_event(chat, Event { kind: "approval", id, text: "You: ${if ok { "allow" } else { "deny" }}${if why.is_empty() { "" } else { ". $why" }}" })?
         if !ok { return (false, "The user wants to keep it.${if why.is_empty() { "" } else { " $why" }}") }
+        said = why
     }
-    (true, tree_do(chat, m.machine, project, "tree_leave", a, key)?.text)
+    (true, with_comment(tree_do(chat, m.machine, project, "tree_leave", a, key)?.text, said))
 }
 
 /// The user throws a resting task's worktree away, with what is in it. On a machine that happens once it

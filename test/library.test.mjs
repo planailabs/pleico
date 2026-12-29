@@ -362,7 +362,7 @@ test("checks on calls", { concurrency: true }, async (t) => {
       assert.equal(readFileSync(path.join(s.workspace, "count"), "utf8"), "x\nx\nx\n");
       assert.match(r[8], /exit status 0/);
       assert.ok(!existsSync(path.join(s.workspace, "keep")));
-      assert.equal(p.requests.filter((x) => isReview(x.body)).length, 5);
+      assert.equal(p.requests.filter((x) => isReview(x.body)).length, 4);
       await s.say("again");
       const events = await s.until("the second end", (x) => !x.running && x.events.filter((e) => e.text === "end").length === 2);
       assert.match(results(events).at(-1), /^wrote 1 bytes/);

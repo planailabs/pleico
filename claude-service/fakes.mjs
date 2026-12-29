@@ -36,9 +36,13 @@ export async function sdkClient(options) {
 
 export const ECHO_SCHEMA = { type: "object", properties: { item: { type: "object", properties: { tags: { type: "array", items: { type: "string", enum: ["a", "b"] } } } } }, required: ["item"] };
 
-/** @param {"none" | "bearer" | "header" | "oauth"} kind */
-export async function fakeMcp(kind) {
-  const log = { calls: [], tokens: 0, refreshes: 0, registrations: [], scopes: [] };
+/**
+ * @param {"none" | "bearer" | "header" | "oauth"} kind
+ * `slow`: it has the tools look, which says that it only reads, and change; both take `ms`. `most` is how many ran at once.
+ */
+export async function fakeMcp(kind, { slow = false } = {}) {
+  let busy = 0;
+  const log = { most: 0, order: [], calls: [], tokens: 0, refreshes: 0, registrations: [], scopes: [] };
   const codes = new Map();
   let access = kind === "bearer" ? "sesame" : null;
   let refreshToken = null;
@@ -46,10 +50,19 @@ export async function fakeMcp(kind) {
   const mcp = () => {
     const s = new Server({ name: "fake", version: "1" }, { capabilities: { tools: {} } });
     s.setRequestHandler(ListToolsRequestSchema, (r) => (r.params?.cursor
-      ? { tools: [{ name: "fail", description: "Always fails", inputSchema: { type: "object" } }] }
+      ? { tools: [{ name: "fail", description: "Always fails", inputSchema: { type: "object" } }, ...(slow ? [{ name: "look", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }, { name: "change", inputSchema: { type: "object" } }] : [])] }
       : { tools: [{ name: "echo.item", description: "Echoes", inputSchema: ECHO_SCHEMA }], nextCursor: "2" }));
-    s.setRequestHandler(CallToolRequestSchema, (r) => {
+    s.setRequestHandler(CallToolRequestSchema, async (r) => {
       log.calls.push(r.params);
+      const { ms, n, lines, text = lines ? Array.from({ length: lines }, (_, i) => `line ${i}`).join("\n") : `did ${n}` } = r.params.arguments ?? {};
+      if (ms) {
+        log.most = Math.max(log.most, ++busy);
+        log.order.push(`+${n}`);
+        await new Promise((done) => setTimeout(done, ms));
+        busy--;
+        log.order.push(`-${n}`);
+        return { content: [{ type: "text", text }] };
+      }
       if (r.params.name === "fail") return { isError: true, content: [{ type: "text", text: "it failed" }] };
       return { content: [{ type: "text", text: `echo ${JSON.stringify(r.params.arguments)}` }] };
     });

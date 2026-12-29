@@ -126,6 +126,8 @@ pub enum Step {
     Answered,
     /// The reply ended at the output limit, with no call in it.
     Cut,
+    /// The connection or the provider failed in the middle of the reply.
+    Broken { why: str },
     /// Nothing more fits into the context window.
     Full { why: str },
     /// The chat has another profile now.
@@ -138,6 +140,7 @@ pub struct Tries {
     stand_in: str = "",
     failed: Vec<str> = [],
     cuts: u64 = 0,
+    breaks: u64 = 0,
     /// It was compacted because it didn't fit, and no reply has come since.
     squeezed: bool = false,
 }
@@ -156,18 +159,26 @@ pub enum Next {
 }
 
 const MOST_CUTS: u64 = 3
+const MOST_BREAKS: u64 = 5
 
 pub fn after_step(mut t: Tries, s: Step) -> Next {
     match s {
         .Full { why } => return no_room(mut t, why),
         .Cut => {
             t.squeezed = false
+            t.breaks = 0
             t.cuts += 1
             return if t.cuts > MOST_CUTS { .Fail { why: "The reply hit the output limit ${t.cuts} times in a row. Raise the profile's output limit, or ask for less at once." } } else { .Continue }
+        }
+        // What there is of the reply is kept. Once it breaks too often, `work` takes it for a failure.
+        .Broken { .. } => {
+            t.breaks += 1
+            return .Continue
         }
         _ => {}
     }
     t.cuts = 0
+    t.breaks = 0
     t.squeezed = false
     match s {
         .Answered => .Finish,
@@ -298,6 +309,7 @@ test "what a turn does next" {
     for _ in 0..3 { assert after_step(mut t, .Cut) is .Continue }
     assert after_step(mut t, .Cut) is .Fail { .. }
     assert after_step(mut t, .More) is .Go && after_step(mut t, .Cut) is .Continue
+    assert after_step(mut t, .Broken { why: "" }) is .Continue && t.breaks == 1 && after_step(mut t, .More) is .Go && t.breaks == 0
     assert after_step(mut t, .Full { why: "" }) is .Squeeze && after_step(mut t, .Full { why: "" }) is .Fail { .. }
     assert after_step(mut t, .More) is .Go && after_fault(mut t, Fault { message: "", full: true }, p, 0, 0) is .Squeeze
     // Another profile first, then waiting; and only for a limit.

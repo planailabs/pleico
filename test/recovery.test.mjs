@@ -110,7 +110,7 @@ test("a task goes on where its turn died", { concurrency: true }, async (t) => {
     }),
 
     t.test("what may have had an effect isn't repeated, and a message comes after the results", async () => {
-      const s = await setup((b) => (answers(b) ? anthropic({ text: "end" }) : use("write_file", { path: "f", content: "x" })), () => verdict("ask"));
+      const s = await setup((b) => (answers(b) ? anthropic({ text: "end" }) : use("write_file", { path: ".envrc", content: "x" })), () => verdict("ask"));
       const id = await s.go();
       await s.until(id, "waiting");
       await s.down();
@@ -121,7 +121,7 @@ test("a task goes on where its turn died", { concurrency: true }, async (t) => {
       await s.up();
       const r = await s.until(id, "done");
       assert.match(results(r)[0].text, /^Command interrupted: /);
-      assert.ok(!existsSync(s.file("f")));
+      assert.ok(!existsSync(s.file(".envrc")));
       assert.deepEqual(r.events.filter((e) => ["tool_result", "user"].includes(e.kind)).map((e) => e.kind), ["user", "tool_result", "user"]);
     }),
 

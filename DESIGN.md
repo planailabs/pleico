@@ -11,6 +11,7 @@ pleico runs coding agents for one user on their own machine, and is developed by
 | `up` | Supervisor: runs `serve` and the Node service, starts them again, switches releases | the user |
 | `serve` | The web server, one thread. Twice a second its tick starts what is due | a deploy |
 | `turn ID` | One turn of a task: asks the model and runs its calls until it has nothing more to do | itself |
+| `aside ID` | One call that runs beside others of its reply | its call |
 | `job ID` | One shell command, background job or terminal | its command |
 | `attend RUN` | Looks after one run of a service | its command |
 | `automation ID`, `fetch ID`, `send` | One run of a trigger, sync or merge that had to wait or happens on another machine, one fetch, one round of sending | itself; for a trigger that watches, its script |
@@ -50,9 +51,18 @@ Every chat is a task (`task.blood`). Its log, `events`, is append-only, and ever
 - **A turn** (`turn.blood`) takes the messages, asks the model, runs the calls, and starts over. How a request went is a `Step` or a `Fault`; `after_step` and `after_fault` say what is `Next`, without touching anything, so every case is tested:
   - The model has answered: finish, unless somebody wrote or work isn't merged.
   - The reply was cut off at the output limit: let the model go on, three times at most. The report joins the parts.
+  - The connection broke in the middle of a reply (`Broken`): the text so far is kept and the model goes on from there. A call in it doesn't count, because it may lack a part. After five in a row it is the provider's failure.
   - It doesn't fit into the context window: compact from a part that fits for sure, once; if it still doesn't fit, fail.
   - The provider fails: the fallback profile takes over for the rest of the turn.
   - A limit on use, and no fallback: the turn ends and the task is queued until the limit ends (`held_until`), so it holds no place meanwhile. The provider says when that is, or the pauses grow to an hour. A balance or a cap that is used up is no such limit.
+- **Calls of one reply run side by side** if they only look or wait (`beside.blood`):
+  - `side_of` has the lists. Whatever isn't on them runs alone, after all before it and before all after it: everything that changes something, and the shell, because nobody can tell what a command does. `sleep` too, since it is there to put time between two calls. What looks doesn't start before a wait in front of it is over, because it is meant to see what was waited for.
+  - An MCP tool counts if its server marks it read-only. That is believed for this only, never for approval, and such a call is not repeated if it was cut off.
+  - **Approval stays one at a time and in order.** `judge_call` goes through them; one that may run starts at once, while the next is judged or waits for the user.
+  - Each slow one is a process, `pleico aside`, with a row in `asides` from its approval until its result is in the log; eight at most. Not a thread, because Blood gives one neither the machine nor a database connection, and a trap would take the turn along. What is quick is done by the turn itself. `run/` has files for each call (`files_of`), so two searches don't share their output.
+  - **Results are logged in the order of the calls,** by the turn alone, so requests grow as always and each call has one result. If the turn dies, the next finds the rows and waits for those still at work, or takes their answers. Stop ends them (`kill_asides`).
+  - On another machine they are calls like any others, if it has the server's version: an older one would mix up their output.
+  - With a subscription, Claude Code runs the calls of tools marked read-only at the same time. They carry that mark by the same lists, and the Node service passes those that come within 40 ms on together (`tool_calls`), because the log needs them in one event.
 - **If a turn dies,** the tick notices, because the task is `running` and nobody holds the lock. Another turn takes over at once (`Revive`), up to three times an hour; then the task fails. It begins with `recover_calls`, because a provider wants a result for every call:
   - A command outlives its turn. `jobs.call` says which call it belongs to, so the new turn waits for it, or takes the result if it has ended meanwhile.
   - A merge is asked for again, because it either has not begun or left nothing to merge. On another machine, what was asked for already isn't asked for twice (`was_asked`): the turn that takes over gets the answer to the first time.
@@ -196,6 +206,8 @@ A kind of work may name a **state machine** (`states.blood`, `claude-service/sta
 
 **Thinking** is kept twice. `raw` has the provider's own items, and goes back to the same model unchanged: Claude's signed blocks, OpenAI's encrypted items, and `reasoning_content`, `reasoning` or `reasoning_details` of Chat Completions servers, under the name it came with. DeepSeek refuses a request that leaves any out. `thinking` has what a person can read, often a summary, for the page only. Another model never gets either. With a subscription, Claude Code's session keeps the thinking.
 
+**Long results** are cut in the middle and kept whole (`keep_result`), MCP tools' as well. `tasks.result_limit` has the limit of the profile at work, so whoever cuts finds it, also on another machine, which gets it with each call. `read_result` asks that machine for what it has kept.
+
 ## Models
 
 A profile (`config.blood`) names a provider and a model; a provider speaks the Messages API, the Responses API, Chat Completions, or is a Claude subscription (`provider.blood`, `claude.blood`). The default provider is that of the default profile, for everything or for a project.
@@ -210,9 +222,13 @@ With a subscription the Agent SDK runs the loop, but its tools call back into pl
 
 1. The project's rules (`policy.blood`): a denial stands.
 2. Starting work in another project goes to the user: it has other rules, secrets and MCP servers.
-3. What needs nobody: reading in the workspace, the task's own notes and subtasks, and conversations of its own project.
+3. What needs nobody: reading and changing files in the workspace, the task's own notes and subtasks, and conversations of its own project. If the project asks about or denies what no rule covers, that goes for changing files too.
 4. What only a person may allow (`only_a_person`): the state folder, `.git`, pleico's own routes and command line.
 5. What the rules say, then the approver, a model that sees the user's words, what another task handed on, and the call. It sees neither what the agent says nor what tools returned, because those can carry instructions. Anything unclear goes to the user. The user can add to its instructions and to those of merge reviews, for all projects and for one (`user_adds`).
+
+**Changing files** (`edit_is_free`) needs nobody because it can be seen and undone. But for what runs later without anybody starting it, or tells agents what to do: `GUARDED` has the names, at any depth, and the approver judges those. What decides is the file that really gets written: `real_path` follows links, also one to something that isn't there yet, which writing would create. Names are compared as a file system would that ignores case. A folder with a file called `HEAD` counts as a git repository, whatever its name, and so nobody writes such a file freely. In the home folder or above it nothing is free, because there everything is configuration. On another machine that machine decides this, after its own limits.
+
+The starter rules allow only exact commands, because with arguments even `ls` or `git diff` can reach or write other files. That costs approver calls, and is meant to.
 
 The matcher doesn't try to understand shell syntax: only a plain command line can be allowed by a pattern, and any fragment is enough to ask or deny. Keep it that way. **This is no sandbox.** An approved command has all of the user's rights, and in a project that allows everything the checks on commands only guard against accidents.
 
@@ -233,6 +249,8 @@ The matcher doesn't try to understand shell syntax: only a plain command line ca
 `library_check.blood` refuses calls that repeat themselves or throw away work unseen, from the log. Tools that only read should have names that fit its `LOOKS`.
 
 `test/boundaries.test.mjs` has every way around this that a review found. Add to it.
+
+What the user writes with their yes goes to the task with the result (`with_comment`).
 
 The model says why it makes a call in `_reason`, a field that `offered` adds to every tool that somebody may have to approve. `meant` takes it out again before anything judges, compares or runs the call. The approver otherwise sees none of the agent's words, because they can repeat what a web page told it; so this one is a single masked line, marked as a claim, and must never make a call acceptable.
 
@@ -267,7 +285,7 @@ A reviewer's "no" is kept (`reviews`, by commit and merge message), so the same 
   - Whoever sends an item's definition along has read it, so a trigger's script is allowed by that. The page shows every setting of an item and sends what it showed. The command line sends only which item, so a trigger waits to be allowed.
   - An item is known by its digest, not its place, because the design may write another proposal while the user reads this one. `design_made` has what was created, so nothing is made twice.
 - **Knowledge** (`knowledge.blood`): skills, rules, memory. A file in the project that is a link leading out of it is not read.
-- **MCP servers** (`claude-service/mcp.mjs`): the Node service holds the credentials and makes the calls. The tool list comes from the `mcp_tools` table, which changes only when a server does. A server's "read-only" hints are not trusted. A server with many tools, or one the user chose, isn't in the list: a task looks with `mcp_find` and calls with `mcp_use`. Both are always the same, so finding tools doesn't change what is in front of the history. `meant` unwraps the call before anything judges, runs or logs it.
+- **MCP servers** (`claude-service/mcp.mjs`): the Node service holds the credentials and makes the calls. The tool list comes from the `mcp_tools` table, which changes only when a server does. A server's "read-only" hints are not trusted for approval. A server with many tools, or one the user chose, isn't in the list: a task looks with `mcp_find` and calls with `mcp_use`. Both are always the same, so finding tools doesn't change what is in front of the history. `meant` unwraps the call before anything judges, runs or logs it.
 - **Saying no** to a script keeps the digest of what was refused (`denied`) and switches it off. Another text switches it on again, so that it asks (`put_trigger`, `put_daemon`); what the user switched off by hand stays off.
 - **Notifications** (`outreach_notify.blood`): `notify` only writes rows; `pleico send` sends them. Through apprise only a report is sent as markdown, because a script or an error message must look as it is; where a service makes HTML of that, `for_html` keeps `<host>` from becoming a tag. What keeps failing is news once, when it begins.
 - **Buttons on Web Push:** each has a token of 32 random bytes for one answer to one request, good for a day. `pleico send` makes it for each message, so it is nowhere but in there: not in the log, the page's API or what goes through apprise; `action_tokens` has its hash. `press` checks it, looks whether the task still waits for exactly that request, and decides, in one statement. The trigger `decided` then takes all tokens of the request away, whoever decided. Every refusal is the same answer. The text shows the whole call in front of the reason, masked and with invisible characters spelled out. If it is longer than `SHOWN_WHOLE`, nothing that agrees is offered, only "Deny". A merge shows its branches and message, not the change.

@@ -35,7 +35,7 @@ pub fn mcp_call(chat: str, t: ToolSpec, input: str) -> (bool, str) needs { World
     let bytes = std.bytes.of_str(answer)
     let c = std.json.Cursor.new(bytes.view_of())
     let r = try { (!c.bool_or("error", false)?, c.str_or("text", "")?) } catch { _ => fail Fault { message: "the Node service sent JSON this app can't read" } }
-    (r.0, clip(mask_for(chat, r.1)?, 60000))
+    (r.0, keep_result(chat, r.1, MAX_OUTPUT)?)
 }
 
 /// Right after a start or a deploy, the service needs a moment before it listens.
@@ -55,7 +55,7 @@ fn wait_for_service(at: Service) needs { World } fails { Fault } {
 fn service_body(ask: Ask, workspace: str, session: str, prompt: str) -> str {
     let tools: Vec<str> = []
     if !ask.tools.is_empty() {
-        for t in offered(ask.tools) { tools.push("{\"name\":${js(t.name)},\"description\":${js(t.description)},\"schema\":${t.schema}}") }
+        for t in offered(ask.tools) { tools.push("{\"name\":${js(t.name)},\"description\":${js(t.description)},\"schema\":${t.schema},\"beside\":${side_of(ask.tools, false, false, Call { id: "", name: t.name.clone(), input: "{}" }) != .Apart}}") }
     }
     "{\"model\":${js(ask.profile.model)},\"effort\":${js(if ask.profile.effort.is_empty() { "medium" } else { ask.profile.effort.clone() })},\"system\":${js(ask.system)},\"cwd\":${js(workspace)},\"session\":${js(session)},\"prompt\":${js(prompt)},\"noCalls\":${ask.no_calls},\"tools\":[${std.text.join(tools, ",")}]}"
 }
@@ -95,6 +95,14 @@ pub fn claude_input(ctx: Context, extra: str) -> (str, str) {
     }
     prompt.push(extra)
     (session, prompt)
+}
+
+fn sent_call(c: std.json.Cursor) -> Call fails { std.json.Bad } { Call { id: c.str_or("id", "")?, name: c.str_or("name", "")?, input: std.text.from_utf8_lossy(c.field("input")?.raw()?) } }
+
+fn give_result(at: Service, answer: str) needs { World } fails { Fault } {
+    let a = stream_open(service_request(at, "/tool-result", answer)?)?
+    defer http.HttpStream.close(move a)
+    expect_ok(mut a)?
 }
 
 pub struct ClaudeEnd { text: str, tokens: u64, step: Step = .Answered }
@@ -142,23 +150,31 @@ pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, limit: u64
                     think(ask, t)?
                 }
                 "usage" => tokens = c.u64_or("tokens", 0)?,
-                "tool_call" => {
-                    let call = Call { id: c.str_or("id", "")?, name: c.str_or("name", "")?, input: std.text.from_utf8_lossy(c.field("input")?.raw()?) }
+                // Several calls that may run beside each other come together.
+                "tool_call" | "tool_calls" => {
+                    let calls: Vec<Call> = []
+                    if ev.event == "tool_call" { calls.push(sent_call(c)?) } else {
+                        let list = c.field("calls")?
+                        while list.next_elem()? is .Some(one) { calls.push(sent_call(one)?) }
+                    }
                     let _ = advance(chat, .Answer)?
-                    append_event(chat, Event { kind: "assistant", by: key.clone(), text: std.mem.take(mut text), thinking: std.mem.take(mut thought).trim().clone(), calls: [without_value(call)], tokens })?
+                    append_event(chat, Event { kind: "assistant", by: key.clone(), text: std.mem.take(mut text), thinking: std.mem.take(mut thought).trim().clone(), calls: calls.map({ x => without_value(x) }), tokens })?
                     if ask.live { set_task(chat, sql"live = '', live_thinking = ''")? }
-                    let r = handle_call(chat, meta_of(chat)?.workspace, ask, call)?
-                    if r.moved { return ClaudeEnd { text: all, tokens, step: .Moved } }
-                    if limit > 0 && tokens + r.text.len() / 3 > limit { return ClaudeEnd { text: all, tokens, step: .More } }
+                    let results = handle_calls(chat, ask, calls)?
+                    let size: u64 = 0
+                    for r in results {
+                        if r.moved { return ClaudeEnd { text: all, tokens, step: .Moved } }
+                        size += r.text.len()
+                    }
+                    if limit > 0 && tokens + size / 3 > limit { return ClaudeEnd { text: all, tokens, step: .More } }
                     // The SDK asks nobody between its steps, so messages travel with a result.
                     let more = take_messages(chat)?
-                    if !more.is_empty() { r.text.push("\n\n$more") }
                     if ask.states && wants_change(chat)? { return ClaudeEnd { text: all, tokens, step: .More } }
                     if must_stop(chat)? { return ClaudeEnd { text: all, tokens, step: .More } }
-                    let answer = "{\"id\":${js(call.id)},\"error\":${!r.ok},\"text\":${js(r.text)}}"
-                    let a = stream_open(service_request(at, "/tool-result", answer)?)?
-                    defer http.HttpStream.close(move a)
-                    expect_ok(mut a)?
+                    for i in 0..results.len() {
+                        let last = i + 1 == results.len() && !more.is_empty()
+                        give_result(at, "{\"id\":${js(calls[i].id)},\"error\":${!results[i].ok},\"text\":${js(if last { "${results[i].text}\n\n$more" } else { results[i].text.clone() })}}")?
+                    }
                 }
                 "failed" => {
                     let kind = c.str_or("kind", "")?

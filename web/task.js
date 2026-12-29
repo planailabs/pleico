@@ -56,11 +56,11 @@ function settle(request) {
   open.delete(request);
 }
 
-/** The buttons of a decision, [decision, label] each, and a field for why not. */
+/** The buttons of a decision, [decision, label] each, and a field for what the task should know about it. */
 function choices(request, options) {
   const row = el("div", "row-inline"), why = el("input");
-  why.setAttribute("aria-label", "Reason, if you say no"); why.placeholder = "Reason, if you say no";
-  row.append(...options.map(([decision, label]) => button(label, () => attempt(() => api(`/chats/${id}/decisions`, { id: request, decision, reason: decision === "deny" ? why.value : "" })), decision === "allow" ? "main" : "")), why);
+  why.setAttribute("aria-label", "Comment for the task"); why.placeholder = "Comment for the task, if you like";
+  row.append(...options.map(([decision, label]) => button(label, () => attempt(() => api(`/chats/${id}/decisions`, { id: request, decision, reason: why.value })), decision === "allow" ? "main" : "")), why);
   return row;
 }
 
