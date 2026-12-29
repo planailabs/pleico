@@ -25,7 +25,7 @@ before(async () => {
   if (skip) return;
   profile = mkdtempSync(path.join(tmpdir(), "pleico-browser-"));
   // Its own sandbox can't start inside Nix's; the only page it opens is ours.
-  browser = spawn(browserPath, ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "about:blank"], { env: { ...process.env, HOME: profile }, stdio: ["ignore", "ignore", "pipe"], detached: true });
+  browser = spawn(browserPath, ["--headless=new", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--host-resolver-rules=MAP pleico.example 127.0.0.1", "--ignore-certificate-errors", "about:blank"], { env: { ...process.env, HOME: profile }, stdio: ["ignore", "ignore", "pipe"], detached: true });
   let err = "";
   browser.stderr.on("data", (d) => { err += d; address ??= /ws:\/\/([^/]+)\//.exec(err)?.[1]; });
   for (let i = 0; i < 200 && !address; i++) await sleep(100);

@@ -92,3 +92,21 @@ test("the parts together", { concurrency: true }, async (t) => {
     }),
   ]);
 });
+
+test("the user's own instructions reach the approver and the reviewer of a merge", async () => {
+  const { fakeProvider, verdict, isReview, start } = await import("./helpers.mjs");
+  const git = (dir, ...args) => execFileSync("git", ["-c", "user.name=a", "-c", "user.email=a@b", ...args], { cwd: dir });
+  const p = await fakeProvider((b) => {
+    if (isReview(b)) return verdict("allow");
+    if (told(b).includes("Decide whether this branch")) return anthropic({ text: '{"decision":"allow","reason":"ok"}' });
+    return [use("worktree_start", {}), use("shell", { script: "echo x > x && git add x && git -c user.name=a -c user.email=a@b commit -qm x" }), use("worktree_merge", { message: "m" })][answers(b)] ?? anthropic({ text: "END" });
+  });
+  const s = await start({ ANTHROPIC_BASE_URL: p.url }, (c) => { c.approver_prompt = "NEVER-ANYWHERE"; c.reviewer_prompt = "TEST-EVERYTHING"; });
+  git(s.workspace, "init", "-q", "-b", "main"); git(s.workspace, "commit", "-q", "--allow-empty", "-m", "a");
+  assert.equal((await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", approver_prompt: "NEVER-HERE", reviewer_prompt: "DOCUMENT-HERE" })).status, 200);
+  const { id } = await s.post("/api/chats", { project: "p", prompt: "go" });
+  await wait("the merge", async () => (await s.get("/api/chats")).find((c) => c.id === id).state === "done");
+  const asked = p.requests.find((r) => isReview(r.body)).body.system[0].text, review = p.requests.map((r) => told(r.body)).find((t) => t.includes("Decide whether this branch"));
+  assert.match(asked, /for every project:\nNEVER-ANYWHERE\n\nThe user adds, for this project:\nNEVER-HERE/);
+  assert.match(review, /TEST-EVERYTHING[^]*DOCUMENT-HERE[^]*Change nothing/);
+});

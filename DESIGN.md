@@ -66,7 +66,7 @@ With a subscription the Agent SDK runs the loop, but its tools call back into pl
 2. Starting work in another project goes to the user: it has other rules, secrets and MCP servers.
 3. What needs nobody: reading in the workspace, the task's own notes and subtasks.
 4. What only a person may allow (`only_a_person`): the state folder, `.git`, pleico's own routes and command line.
-5. What the rules say, then the approver, a model that sees the user's words, what another task handed on, and the call. It sees neither what the agent says nor what tools returned, because those can carry instructions. Anything unclear goes to the user.
+5. What the rules say, then the approver, a model that sees the user's words, what another task handed on, and the call. It sees neither what the agent says nor what tools returned, because those can carry instructions. Anything unclear goes to the user. The user can add to its instructions and to those of merge reviews, for all projects and for one (`user_adds`).
 
 The matcher doesn't try to understand shell syntax: only a plain command line can be allowed by a pattern, and any fragment is enough to ask or deny. Keep it that way. **This is no sandbox.** An approved command has all of the user's rights, and in a project that allows everything the checks on commands only guard against accidents.
 

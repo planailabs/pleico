@@ -192,13 +192,21 @@ pub fn approval_question(asks: Vec<str>, task: str, workspace: str, tools: Vec<T
     out
 }
 
+/// The user's additions to instructions: for every project, then for this one.
+pub fn user_adds(everywhere: str, here: str) -> str {
+    let out = ""
+    if !everywhere.trim().is_empty() { out.push("\n\nThe user adds, for every project:\n${everywhere.trim()}") }
+    if !here.trim().is_empty() { out.push("\n\nThe user adds, for this project:\n${here.trim()}") }
+    out
+}
+
 fn ask_model(asks: Vec<str>, task: str, workspace: str, work: Ask, call: Call) -> Decision needs { World } {
     let question = approval_question(asks, task, workspace, work.tools, call)
     // A clipped call can hide its worst part in the middle.
     if call.input.len() > 20000 && !one_of(call.name, ["write_file", "edit_file"]) { return Decision { verdict: .Ask, reason: "The call is too long to review automatically." } }
     try {
         let by = if work.config.approver_profile.is_empty() { work.profile.clone() } else { work.config.profile(work.config.approver_profile)? }
-        let answer = ask_once(work.config, by, [], "/", APPROVER_SYSTEM, question, [])?
+        let answer = ask_once(work.config, by, [], "/", "$APPROVER_SYSTEM${user_adds(work.config.approver_prompt, work.project.approver_prompt)}", question, [])?
         let d = parse_decision(answer.text)
         d.cost = answer.cost
         d

@@ -258,10 +258,12 @@ fn review_merge(chat: str, m: Meta, message: str) -> Decision needs { World } fa
     let wish = std.text.join(user_words(chat)?.map({ w => "- ${clip(w, 4000)}" }), "\n")
     let log = must(m.workspace, ["log", "--format=%h %s", "${m.base}..HEAD"])?
     // The user may have removed the kind.
-    let kind = read_config()?.kind("review").name
+    let config = read_config()?
+    let kind = config.kind("review").name
+    let adds = user_adds(config.reviewer_prompt, read_project(m.project)?.reviewer_prompt)
     let id = create_task(NewTask {
         title: "Review: ${m.title}", project: m.project.clone(), workspace: m.workspace.clone(), kind,
-        prompt: "Decide whether this branch may be merged into ${m.base}. You are in its worktree.\n\nWhat the user asked for:\n$wish\n\nThe merge message:\n$message\n\nCommits:\n$log\n\nLook at the change with `git diff ${m.base}...HEAD`, read the code around it, and run the tests that bear on it. Send it back only for real problems: it doesn't do what was asked, it breaks something, it leaves out tests that the project would expect, or it contains something that doesn't belong. Not for taste.\n\nChange nothing. End your report with one line of JSON and nothing after it: {\"decision\":\"allow\"|\"deny\"|\"ask\",\"reason\":\"what has to change, precisely, or why it is fine\"}. ask means that the user should decide.",
+        prompt: "Decide whether this branch may be merged into ${m.base}. You are in its worktree.\n\nWhat the user asked for:\n$wish\n\nThe merge message:\n$message\n\nCommits:\n$log\n\nLook at the change with `git diff ${m.base}...HEAD`, read the code around it, and run the tests that bear on it. Send it back only for real problems: it doesn't do what was asked, it breaks something, it leaves out tests that the project would expect, or it contains something that doesn't belong. Not for taste.$adds\n\nChange nothing. End your report with one line of JSON and nothing after it: {\"decision\":\"allow\"|\"deny\"|\"ask\",\"reason\":\"what has to change, precisely, or why it is fine\"}. ask means that the user should decide.",
     }, "review", chat)?
     append_event(chat, Event { kind: "notice", text: "A reviewer looks at the change." })?
     while true {

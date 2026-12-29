@@ -26,6 +26,7 @@ A reviewer model approves safe tool calls and asks you about the rest. It is a c
 A project is a folder with its own rules, memory, environment, dev shell and model profile.
 
 - **Rules** allow, ask or deny tool calls by tool, command and target. The first that fits decides, and what none covers goes to the approver, or wherever you set it. "Always allow this" on a question adds a rule for exactly that call.
+- **Your instructions** for the approver and for merge reviews can be added to, for every project and for one.
 - **Instructions:** `AGENTS.md` files (in the folder, in subfolders the agent works in, in `~/.agents`) and rules in `.agents/rules` are given to the model when they apply.
 - **Skills** are found in `.agents/skills`, `.claude/skills` and `.codex/skills`, in the project and in your home folder.
 - **Memory** is markdown the agent keeps for later chats, one for everything and one per project. You can read and edit it under Memory in the project, or in the settings.

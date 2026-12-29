@@ -23,6 +23,7 @@ const fields = () => [
   { key: "devshell_attr", label: "Name of the dev shell", hint: "Empty: the default one" },
   { key: "memory", label: "Memory", type: "select", options: [["central", "Kept by pleico"], ["repo", "In .pleico/memory, to commit"]] },
   { key: "merge", label: "Merging a task's branch", type: "select", options: [["review", "A reviewer decides, and asks me if unsure"], ["approve", "Ask me"], ["auto", "Without asking"]] },
+  { key: "reviewer_prompt", label: "Your instructions for whoever reviews a merge", type: "textarea", hint: "Such as: Changes to the API need the documentation updated. Added to those in the settings" },
   { key: "worktrees", label: "Worktrees", type: "select", options: [["central", "Kept by pleico"], ["repo", "In .worktrees, hidden from git status"]] },
   { key: "checks", label: "Calls that repeat themselves, or throw away work unseen", type: "select", options: [["refuse", "Refuse"], ["warn", "Run them with a warning to the model"], ["off", "Don't check"]] },
   { key: "daily_cost", label: "Cost per day in $", type: "price", hint: "0: no limit. Once reached, no more turns start until midnight UTC" },
@@ -35,6 +36,7 @@ const fields = () => [
 
 const POLICY = [
   { key: "default_action", label: "Calls that no rule covers", type: "select", options: ACTIONS },
+  { key: "approver_prompt", label: "Your instructions for the approver", type: "textarea", hint: "Such as: This repository deploys on a push to main, so be strict about git push. Added to those in the settings" },
   { key: "rules", label: "Rules: the first that fits decides", type: "rules", hint: "* stands for anything. A command line is only allowed when it is plain and every command in it is allowed; one fragment is enough to ask or deny" },
 ];
 
@@ -53,7 +55,7 @@ addPage("projects", async (box) => {
     { key: "id", label: "Id", required: true, hint: "Lowercase letters, digits and dashes. It stays" },
     { key: "name", label: "Name", hint: "Empty: as the id" },
     { key: "folder", label: "Folder", required: true },
-  ], { id: "", name: "", folder: "", profile: "", default_action: "auto", rules: await api("/starter-rules"), env: [], devshell: "auto", devshell_attr: "", memory: "central", merge: "review", worktrees: "central", checks: "refuse", budget: { tokens: 0, cost: 0, minutes: 0 }, daily_cost: 0, max_tasks: 0 }, async (out) => {
+  ], { id: "", name: "", folder: "", profile: "", default_action: "auto", rules: await api("/starter-rules"), env: [], devshell: "auto", devshell_attr: "", memory: "central", merge: "review", worktrees: "central", checks: "refuse", approver_prompt: "", reviewer_prompt: "", budget: { tokens: 0, cost: 0, minutes: 0 }, daily_cost: 0, max_tasks: 0 }, async (out) => {
     if (projects.some((p) => p.id === out.id)) throw new Error(`There already is a project called ${out.id}.`);
     await api("/projects", out);
     await loadProjects();

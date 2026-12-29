@@ -264,5 +264,10 @@ export const general = panel((body) => {
   limit.querySelector("input").onchange = (ev) => change((c) => { c.max_tasks = Number(ev.target.value); });
   grid.append(role("default_profile", "Default profile", names("profiles")), role("approver_profile", "Approver", same), role("compaction_profile", "Compaction", same), limit, auto);
   s.append(grid);
-  body.replaceChildren(s);
+  const words = section("Your instructions");
+  words.append(editForm([
+    { key: "approver_prompt", label: "For the approver, in every project", type: "textarea", hint: "Such as: Never let a call reach production hosts" },
+    { key: "reviewer_prompt", label: "For whoever reviews a merge, in every project", type: "textarea", hint: "Such as: Every change needs a test that fails without it" },
+  ], config, (out) => save((c) => { c.approver_prompt = out.approver_prompt; c.reviewer_prompt = out.reviewer_prompt; })));
+  body.replaceChildren(s, words);
 });

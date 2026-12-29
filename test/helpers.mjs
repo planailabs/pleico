@@ -101,7 +101,7 @@ function endAll(state) {
 }
 
 /** Starts `pleico serve` with its own state and workspace. `change` edits its configuration first. */
-export async function start(env, change) {
+export async function start(env, change, behindLogin = false) {
   const root = mkdtempSync(path.join(tmpdir(), "pleico-e2e-"));
   const workspace = path.join(root, "work");
   mkdirSync(workspace);
@@ -146,6 +146,7 @@ export async function start(env, change) {
     assert.equal(r.status, 200, r.error);
   };
   if (change) await configure(change);
+  if (behindLogin) return { base, root, workspace, child };
   const { id } = await post("/api/chats", { workspace });
   const events = async () => (await get(`/api/chats/${id}/events/0`)).events;
   const until = async (what, ok) => {
