@@ -37,6 +37,8 @@ pub struct Template {
     /// The only project it is for, if any.
     project: str = "",
     worktree: str = "",
+    /// One of the user's other machines to work on.
+    machine: str = "",
     /// Its number in the database, else 0.
     id: i64 = 0,
     /// The whole file.
@@ -90,13 +92,14 @@ fn read_template(mut t: Template) fails { Fault } {
     if t.text.starts_with("---") && root.is_none() { fail Fault { message: "its front matter is not valid YAML" } }
     t.prompt = f.body.trim().clone()
     if root is .Some(top) {
-        let wrong = key_error(f, top, ["description", "title", "skills", "locks", "on_busy", "budget", "profile", "kind", "project", "worktree", "fields"], "the front matter")
+        let wrong = key_error(f, top, ["description", "title", "skills", "locks", "on_busy", "budget", "profile", "kind", "project", "worktree", "machine", "fields"], "the front matter")
         if !wrong.is_empty() { fail Fault { message: wrong } }
         t.description = scalar(f, top, "description")?
         t.title = scalar(f, top, "title")?
         t.profile = scalar(f, top, "profile")?
         t.kind = scalar(f, top, "kind")?
         t.worktree = scalar(f, top, "worktree")?
+        t.machine = scalar(f, top, "machine")?
         if t.project.is_empty() { t.project = scalar(f, top, "project")? }
         t.skills = f.list("skills")
         t.locks = f.list("locks")
@@ -230,6 +233,7 @@ pub fn from_template(asked: NewTask) -> NewTask needs { World } fails { Fault, s
     if n.profile.is_empty() { n.profile = t.profile.clone() }
     if n.kind.is_empty() { n.kind = t.kind.clone() }
     if n.worktree.is_empty() { n.worktree = t.worktree.clone() }
+    if n.machine.is_empty() { n.machine = t.machine.clone() }
     if n.budget.tokens == 0 { n.budget.tokens = t.budget.tokens }
     if n.budget.cost == 0.0 { n.budget.cost = t.budget.cost }
     if n.budget.minutes == 0 { n.budget.minutes = t.budget.minutes }

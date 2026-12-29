@@ -98,7 +98,7 @@ export async function startService(query, speechOptions) {
 }
 
 /** Ends the turns and jobs of a state folder; they outlive their server by design. */
-function endAll(state) {
+export function endAll(state) {
   let names = [];
   try { names = readdirSync(path.join(state, "run")); } catch {}
   for (const n of names) if (n.endsWith(".pid")) try { process.kill(-Number(readFileSync(path.join(state, "run", n), "utf8")), "SIGKILL"); } catch {}

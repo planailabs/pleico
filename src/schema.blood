@@ -500,6 +500,27 @@ ALTER TABLE machine_calls ADD COLUMN begun TEXT NOT NULL DEFAULT '';
 ALTER TABLE plans ADD COLUMN head TEXT NOT NULL DEFAULT '';
 "#
 
+const FAR_JOBS: str = r#"
+-- Jobs of tasks on other machines, as those last described them. far/MACHINE/ID.log is a copy of a part of
+-- the output. base: where that begins; wanted: from where on somebody wants it. watched: when somebody last
+-- looked; heard: when the machine last sent something. level: it had sent all by then; complete: and it has ended.
+CREATE TABLE machine_jobs (
+    id TEXT PRIMARY KEY, machine TEXT NOT NULL REFERENCES machines (name) ON DELETE CASCADE, task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+    name TEXT NOT NULL, script TEXT NOT NULL, cwd TEXT NOT NULL, terminal INTEGER NOT NULL, lines INTEGER NOT NULL, cols INTEGER NOT NULL,
+    created INTEGER NOT NULL, personal INTEGER NOT NULL, background INTEGER NOT NULL, ended TEXT NOT NULL DEFAULT '',
+    base INTEGER NOT NULL DEFAULT 0, wanted INTEGER NOT NULL DEFAULT 1000000000000, watched INTEGER NOT NULL DEFAULT 0, heard INTEGER NOT NULL DEFAULT 0,
+    level INTEGER NOT NULL DEFAULT 0, complete INTEGER NOT NULL DEFAULT 0
+) STRICT;
+CREATE INDEX machine_jobs_task ON machine_jobs (task);
+-- What the user types into them, and the like, until the machine has it.
+CREATE TABLE machine_inputs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, machine TEXT NOT NULL REFERENCES machines (name) ON DELETE CASCADE, job TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL
+) STRICT;
+CREATE INDEX machine_inputs_machine ON machine_inputs (machine, id);
+-- Always empty here: both kinds of jobs are read into the same type.
+ALTER TABLE jobs ADD COLUMN machine TEXT NOT NULL DEFAULT '';
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -527,6 +548,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 29, name: "ideas", up: IDEAS },
         sql.Migration { version: 31, name: "critics", up: CRITICS },
         sql.Migration { version: 32, name: "trees there", up: TREES_THERE },
+        sql.Migration { version: 33, name: "far jobs", up: FAR_JOBS },
     ]
     // One that comes before what was applied already could never run, and the driver doesn't say so.
     if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'schema_migrations'")? > 0 {

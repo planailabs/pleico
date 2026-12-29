@@ -9,19 +9,21 @@ A project's tasks can work on another machine of yours instead of where pleico r
 
 ## Connecting one
 
-On the server: `pleico machine add laptop` prints a token, only this once.
+On the page: **Settings**, Other machines, "Add a machine". It shows the token, only this once, and the commands to run on the machine. On the command line, `pleico machine add laptop` prints the token.
 
-On the machine, with the same `pleico` program (`nix build .#downloads` makes files for Linux and macOS; it needs `bash`, and for most work `git` and `rg`):
+A machine without Nix gets the program from the server, for Linux on x86-64 and ARM and for macOS on Apple silicon. The files are built once you ask for it, there on the page ("Build them") or with `pleico machine build`; that takes some minutes, and Nix on an x86-64 Linux. The command that the page shows then fetches the right file into `~/.local/bin`, checks it and logs in. The program needs `bash`, and for most work `git` and `rg`.
 
 ```sh
 pleico local login https://pleico.example    # asks for the token
 pleico local add ~/code/shop --project shop  # tasks of the project shop may work in this folder
-pleico local serve                           # takes their calls until you stop it
+pleico local install                         # runs by itself from now on, as a service of yours
 ```
 
-Then start a task with that machine: `pleico task start --project shop --machine laptop "..."`. Subtasks work where their task does. A task that wants to start work on another machine than its own always asks you.
+`pleico local serve` runs it in the terminal instead, until you stop it. On Linux the service begins when you log in; `loginctl enable-linger` has it run without that.
 
-`pleico local list` shows folders and limits, `status` whether the connection works, `remove` takes a folder back, `logout` forgets the server. On the server there are `pleico machine list`, `renew` (a new token) and `remove`.
+Then choose the machine for a new task ("Works on"), or `pleico task start --project shop --machine laptop "..."`. Cron entries, triggers and templates have a field `machine` for their tasks; the script of a trigger still runs on the server. Subtasks work where their task does. A task that wants to start work on another machine than its own, or to make a cron entry or trigger for one, always asks you.
+
+`pleico local list` shows folders and limits, `status` whether the connection works, `remove` takes a folder back, `logout` forgets the server, `stop` pauses the service and `uninstall` removes it (`--forget`: with the settings). `pleico local update` takes the server's version of the program, and goes back to the old one if the new one doesn't connect; one from Nix is updated there. The page says when a machine has another version than the server. On the server there are `pleico machine list`, `renew` (a new token) and `remove`.
 
 ## What the machine decides itself
 
@@ -33,11 +35,13 @@ Its settings are in `~/.config/pleico-local/config.json`. Nothing that comes fro
 
 They guard against accidents. An approved command has all of your rights there, as on the server.
 
-**Secrets** of the project don't go to a machine, unless you say so: `pleico machine secrets laptop shop on`.
+**Secrets** of the project don't go to a machine, unless you say so: with the switch at the folder, on the page, or `pleico machine secrets laptop shop on`. Then whatever runs there can read them.
 
 ## While it is away
 
-A call waits until the machine is back, and after a minute you hear of it. Nothing fails and nothing is done twice: a command goes on through a lost connection, and its result is delivered later. If the machine itself went down in the middle of a call, the task hears "Command interrupted".
+A call waits until the machine is back; the task says so, and after a minute you hear of it. A cron entry or trigger starts its task all the same, and that waits. Nothing fails and nothing is done twice: a command goes on through a lost connection, and its result is delivered later. If the machine itself went down in the middle of a call, the task hears "Command interrupted".
+
+The page shows the jobs and terminals there live, as those of the server. While the machine is away it shows what it has of their output, and you can't type.
 
 ## Worktrees and planners
 
@@ -54,4 +58,4 @@ While the machine is away, the page can't show changes, and says so. What you as
 
 ## Not there yet
 
-The page doesn't show the terminals and jobs of other machines live. Triggers, services, cron entries and git sync always run on the server.
+Services, git sync and the scripts of triggers always run on the server.

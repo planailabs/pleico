@@ -14,6 +14,8 @@ pub struct CronDef {
     @std.Json(omit_empty) locks: Vec<str> = [], @std.Json(omit_empty) on_busy: str = "",
     /// What a state machine finds in its state.json at first: an object.
     @std.Json(omit_empty) state_json: Option<std.json.Value> = .None,
+    /// One of the user's other machines for its tasks; empty: this one.
+    @std.Json(omit_empty) machine: str = "",
 }
 
 @derive(sql.Row)
@@ -46,14 +48,16 @@ fn next_in(expr: str, zone: time.TimeZone, after: u64) -> u64 fails { Fault } {
 pub fn next_time(expr: str, tz: str, after: u64) -> u64 needs { std.sys.Fs, std.sys.Env } fails { Fault } { next_in(expr, load_zone(tz)?, after)? }
 
 /// Checks what cron entries and triggers have in common.
-fn check_work(project: Project, title: str, prompt: str, profile: str, kind: str, skills: Vec<str>, budget: Budget, overlap: str) needs { World } fails { Fault, std.sys.IoError } {
+fn check_work(project: Project, title: str, prompt: str, profile: str, kind: str, skills: Vec<str>, budget: Budget, overlap: str, machine: str) needs { World } fails { Fault, std.sys.IoError } {
     if title.trim().is_empty() || prompt.trim().is_empty() { fail Fault { message: "it needs a title and a prompt for its tasks" } }
     if !one_of(overlap, ["skip", "queue", "parallel"]) { fail Fault { message: "while the last task is still going, the next is skip, queue or parallel" } }
     if budget.cost < 0.0 { fail Fault { message: "a budget can't be negative" } }
     let config = read_config()?
     if !profile.is_empty() { let _ = config.profile(profile)? }
     if !one_of(kind, ["", NO_KIND]) && config.kind(kind).name.is_empty() { fail Fault { message: "there is no kind called $kind" } }
-    if skills.is_empty() { return }
+    if !machine.is_empty() { let _ = find_checkout(project.id, machine)? }
+    // Those of a machine are there, and nobody may wait for it here.
+    if skills.is_empty() || !machine.is_empty() { return }
     let known = find_skills(project.folder, project)
     for s in skills { if known.find_index({ k => k.name == s }).is_none() { fail Fault { message: "there is no skill called $s" } } }
 }
@@ -71,7 +75,7 @@ fn save_cron(project: Project, id: str, asked: CronDef, by: str) -> str needs { 
     let def = asked.clone()
     def.state_json = first_json(def.state_json)?
     if project.id.is_empty() { fail Fault { message: "only a project can have cron entries" } }
-    check_work(project, def.title, def.prompt, def.profile, def.kind, def.skills, def.budget, def.overlap)?
+    check_work(project, def.title, def.prompt, def.profile, def.kind, def.skills, def.budget, def.overlap, def.machine)?
     check_locks(project.id, def.locks, def.on_busy)?
     let next = next_time(def.expr, def.tz, now_ms())?
     if id.is_empty() {
@@ -100,7 +104,7 @@ fn start_from(move ask: NewTask, origin: str, messages: Vec<Message>) -> str nee
     let refused = locks_or_not(id, busy_rule(read_project(ask.project)?.locking, ask.on_busy, origin, false))?
     let m = meta_of(id)?
     let all: Vec<Message> = []
-    for s in ask.skills { all.push(Message { text: load_skill(m.workspace, read_project(m.project)?, s)?, from: "pleico" }) }
+    if m.machine.is_empty() { for s in ask.skills { all.push(Message { text: load_skill(m.workspace, read_project(m.project)?, s)?, from: "pleico" }) } } else if !ask.skills.is_empty() { all.push(Message { text: skills_there(ask.skills), from: "pleico" }) }
     for x in messages { all.push(Message { text: x.text.clone(), from: x.from.clone() }) }
     for x in all { queue_message(id, x.text, x.from)? }
     if refused.is_empty() { let _ = advance(id, .Message { by_user: false })? } else { refuse_task(id, refused)? }
@@ -108,7 +112,7 @@ fn start_from(move ask: NewTask, origin: str, messages: Vec<Message>) -> str nee
 }
 
 fn start_cron(c: CronRow, def: CronDef) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
-    start_from(NewTask { project: c.project.clone(), title: def.title.clone(), profile: def.profile.clone(), kind: def.kind.clone(), budget: def.budget, skills: def.skills.clone(), locks: def.locks.clone(), on_busy: def.on_busy.clone(), state_json: def.state_json.clone() ?? .Null }, "cron:${c.id}", [Message { text: def.prompt.clone(), from: if c.made_by.is_empty() { "" } else { "cron:${c.id}" } }])?
+    start_from(NewTask { project: c.project.clone(), title: def.title.clone(), profile: def.profile.clone(), kind: def.kind.clone(), budget: def.budget, skills: def.skills.clone(), locks: def.locks.clone(), on_busy: def.on_busy.clone(), state_json: def.state_json.clone() ?? .Null, machine: def.machine.clone() }, "cron:${c.id}", [Message { text: def.prompt.clone(), from: if c.made_by.is_empty() { "" } else { "cron:${c.id}" } }])?
 }
 
 /// Starts a run, and notes on the entry how that went. One that is skipped is no news.

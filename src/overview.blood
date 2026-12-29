@@ -7,10 +7,11 @@ pub fn list_chats() -> str needs { World } fails { std.sys.IoError } {
     let used: Map<str, UsedRow> = Map.new()
     // An index has all of it, so the texts aren't read.
     for u in rows<UsedRow>(sql"SELECT task, sum(CASE kind WHEN 'assistant' THEN tokens ELSE 0 END) AS tokens, total(cost) AS cost, max(at) AS last FROM events GROUP BY task")? { used.insert(u.task.clone(), u.clone()) }
+    let held = held_up()?
     let all = tasks_where(sql"1 = 1")?.map({ t =>
         let m = t.1
         let u = used.get(t.0) ?? UsedRow { task: "", tokens: 0, cost: 0.0, last: m.created }
-        "{\"id\":${js(t.0)},\"title\":${js(m.title)},\"workspace\":${js(m.workspace)},\"profile\":${js(m.profile)},\"kind\":${js(m.kind)},\"project\":${js(m.project)},\"parent\":${js(m.parent)},\"origin\":${js(m.origin)},\"state\":${js(state_of(m))},\"waiting\":${js(m.waiting)},\"why\":${js(m.queued)},\"created\":${m.created},\"last\":${u.last},\"tokens\":${u.tokens},\"cost\":${u.cost}}"
+        "{\"id\":${js(t.0)},\"title\":${js(m.title)},\"workspace\":${js(m.workspace)},\"profile\":${js(m.profile)},\"kind\":${js(m.kind)},\"project\":${js(m.project)},\"machine\":${js(m.machine)},\"away\":${held.contains(t.0)},\"parent\":${js(m.parent)},\"origin\":${js(m.origin)},\"state\":${js(state_of(m))},\"waiting\":${js(m.waiting)},\"why\":${js(m.queued)},\"created\":${m.created},\"last\":${u.last},\"tokens\":${u.tokens},\"cost\":${u.cost}}"
     })
     "[${std.text.join(all, ",")}]"
 }

@@ -7,6 +7,7 @@
 /// - `from`: forget what was shown; the output that follows starts there in the log.
 /// - `state`, `name`, `rows`, `cols`: how the job stands, first of all and when it changes.
 /// - `text`, `at`: output, and how far into the log that goes.
+/// - `away`: with `state`; the job is on this machine, which isn't connected.
 /// - `live`: what was there when the connection began has been sent; the rest is happening now.
 /// - `skipped`: the reader was too slow for a flood, and some output of a terminal is left out.
 /// - `ended`: that was all. `error`: so was that.
@@ -37,6 +38,8 @@ const LINES_BYTES: u64 = 400000
 
 struct Viewer {
     conn: u64, from: http.Request, job: str, terminal: bool,
+    /// The other machine the job is on, and the first place in the copy of its log that may be shown.
+    machine: str = "", floor: u64 = 0,
     /// How far into the log it has got.
     at: u64,
     /// The page has nothing yet, or nothing that fits.
@@ -174,11 +177,13 @@ fn lines_before(fd: std.os.Fd, end: u64, lines: u64, most: u64) -> u64 needs { s
 
 /// The lines before `at`, for the page and `/mcp`.
 pub fn earlier_output(j: Job, at: u64, lines: u64, most: u64) -> (u64, str) needs { World } fails { Fault, std.sys.IoError } {
-    let fd = std.sys.Fs.open(job_log(j.id), .Read)?
+    watch_there(j)?
+    let fd = std.sys.Fs.open(log_of(j), .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let size = std.sys.Fs.size(fd)?
-    let to = std.num.min(at, size)
-    let from = lines_before(fd, to, lines, most)?
+    let floor = std.num.min(floor_of(j)?, size)
+    let to = std.num.clamp(at, floor, size)
+    let from = lines_before(fd, to, lines, std.num.min(most, to - floor))?
     (from, log_piece(fd, j.project, from, to, size, false, true)?.text)
 }
 
@@ -201,11 +206,13 @@ pub fn live_route(req: http.Request) -> http.Response needs { World } fails { Fa
     let j = read_job(id)?
     if req.route_id() == EARLIER {
         if j.terminal { fail Fault { message: "a terminal's output is not made of lines" } }
-        let (from, text) = earlier_output(j, std.num.parse_u64(at) catch { _ => fail Fault { message: "a place in the log is a number" } }, LINES, LINES_BYTES)?
+        let before = std.num.parse_u64(at) catch { _ => fail Fault { message: "a place in the log is a number" } }
+        if !reaches_back(j, before)? { return json_response(200, "{\"wait\":true}") }
+        let (from, text) = earlier_output(j, before, LINES, LINES_BYTES)?
         return json_response(200, "{\"from\":$from,\"text\":${js(text)}}")
     }
     if is_foreign(req) { return error_response(403, "Only pleico's own page can watch a job.") }
-    json_response(200, "").with_header(LIVE_MARK, "$id ${j.terminal} $at")
+    json_response(200, "").with_header(LIVE_MARK, "$id ${j.terminal} $at ${if j.machine.is_empty() { "-" } else { j.machine.clone() }}")
 }
 
 /// The viewer that `live_route` let in.
@@ -213,7 +220,7 @@ fn viewer_of(mark: str, conn: u64, from: http.Request) -> Viewer needs { std.sys
     let p = mark.split(" ")
     // `new`, from a page that has nothing yet.
     let at: Option<u64> = try std.num.parse_u64(p[2])
-    Viewer { conn, from: from.clone(), job: p[0].clone(), terminal: p[1] == "true", at: at ?? 0, fresh: at.is_none(), sign: now_ms() + 15000 }
+    Viewer { conn, from: from.clone(), job: p[0].clone(), terminal: p[1] == "true", machine: if p[3] == "-" { "" } else { p[3].clone() }, at: at ?? 0, fresh: at.is_none(), sign: now_ms() + 15000 }
 }
 
 fn live_head() -> http.ResponseHead {
@@ -234,26 +241,40 @@ fn live_step(mut v: Viewer, mut out: std.bytes.Bytes) -> http.PullStep needs { W
         // Logged out meanwhile, or the server is about to end; the page asks the next one.
         if refuse(v.from)?.is_some() || (env_or("PLEICO_SUPERVISED", "") == "1" && !get_setting("restart")?.is_empty()) { return .Done }
     }
+    let far: Option<FarCopy> = if v.machine.is_empty() { .None } else { .Some(far_copy(v.job)?) }
+    // How it ended is said before its stream ends.
+    if far is .Some(c) && c.complete { looks = true }
     // The state is read before the size, so that at the end nothing is left out.
     if looks || v.fresh {
         j = read_job(v.job)?
         v.running = job_state(j) == "running"
+        watch_there(j)?
     }
-    let fd = std.sys.Fs.open(job_log(v.job), .Read)?
+    // A copy may be behind, so what says that all is there comes from the machine.
+    let level = true
+    if far is .Some(c) {
+        v.running = !c.complete
+        level = c.complete || (c.level && now < c.heard + SILENT_MS && !is_away(v.machine)?)
+        if looks || v.floor < c.base || c.base == 0 { v.floor = far_floor(c, project_of_job(v.job)?)? }
+    }
+    let fd = std.sys.Fs.open(if v.machine.is_empty() { job_log(v.job) } else { far_log(v.machine, v.job) }, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let size = std.sys.Fs.size(fd)?
     if size != v.size {
         v.size = size
         v.grown = now
     }
-    if v.fresh || v.at > size || size - v.at > BEHIND {
-        let skips = v.terminal && !v.fresh && v.at <= size
-        v.at = if v.terminal { lines_before(fd, size, LINES * 1000, if skips { PIECE } else { REPLAYED })? } else { lines_before(fd, size, LINES, LINES_BYTES)? }
+    let floor = std.num.min(v.floor, size)
+    if v.fresh || v.at > size || size - v.at > BEHIND || v.at < floor {
+        // A copy that has only now got its beginning is no gap in what was shown.
+        let skips = v.terminal && !v.fresh && v.at <= size && (v.live || v.machine.is_empty())
+        let most = std.num.min(if skips { PIECE } else if v.terminal { REPLAYED } else { LINES_BYTES }, size - floor)
+        v.at = lines_before(fd, size, if v.terminal { LINES * 1000 } else { LINES }, most)?
         v.fresh = false
         out.push_str(if skips { "{\"skipped\":true}\n" } else { "{\"from\":${v.at}}\n" })
     }
     if looks {
-        let state = "{\"state\":${js(job_state(j))},\"name\":${js(j.name)},\"rows\":${j.rows},\"cols\":${j.cols}"
+        let state = "{\"state\":${js(job_state(j))},\"name\":${js(j.name)},\"rows\":${j.rows},\"cols\":${j.cols}${if is_away(j.machine)? { ",\"away\":${js(j.machine)}" } else { "" }}"
         if state != v.told {
             v.told = state.clone()
             out.push_str("$state}\n")
@@ -265,7 +286,7 @@ fn live_step(mut v: Viewer, mut out: std.bytes.Bytes) -> http.PullStep needs { W
         v.at = p.next
         if !p.text.is_empty() { out.push_str("{\"text\":${js(p.text)},\"at\":${p.next}}\n") }
     }
-    if !more && !v.live {
+    if !more && !v.live && level {
         v.live = true
         out.push_str("{\"live\":true}\n")
     }
@@ -280,7 +301,7 @@ fn live_step(mut v: Viewer, mut out: std.bytes.Bytes) -> http.PullStep needs { W
     if more { .More } else { .Wait }
 }
 
-fn project_of_job(job: str) -> str needs { sql.Db } fails { std.sys.IoError } { text_of(sql"SELECT project AS value FROM jobs WHERE id = $job")? ?? "" }
+fn project_of_job(job: str) -> str needs { sql.Db } fails { std.sys.IoError } { text_of(sql"SELECT project AS value FROM jobs WHERE id = $job")? ?? text_of(sql"SELECT t.project AS value FROM machine_jobs j JOIN tasks t ON t.id = j.task WHERE j.id = $job")? ?? "" }
 
 /// The same, with whatever goes wrong told to the page.
 fn live_pull(mut v: Viewer, mut out: std.bytes.Bytes) -> http.PullStep needs { World } {

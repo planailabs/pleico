@@ -45,8 +45,11 @@ const DEEPEST: u64 = 4
 /// Makes a task. With a prompt it starts as soon as there is room; without, at its first message.
 pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     let ask = from_template(asked)?
-    // Persistent worktrees are for the user to give out, not for a template.
-    if !parent.is_empty() { ask.worktree = "" }
+    // Persistent worktrees and machines are for the user to give out, not for a template.
+    if !parent.is_empty() {
+        ask.worktree = ""
+        ask.machine = asked.machine.clone()
+    }
     let config = read_config()?
     let project = read_project(ask.project)?
     // A subtask works where its parent does, also in the parent's worktree.
@@ -98,7 +101,7 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
         // Skills come from files, so they are not the user's words.
         if machine.is_empty() { for s in ask.skills { queue_message(id, load_skill(dir, project, s)?, "pleico")? } } else if !ask.skills.is_empty() {
             // They are on the machine, which nobody may wait for here.
-            queue_message(id, "Load these skills first, with load_skill: ${std.text.join(ask.skills, ", ")}.", "pleico")?
+            queue_message(id, skills_there(ask.skills), "pleico")?
         }
         let from = if parent.is_empty() { "" } else { "task:$parent" }
         if refused.is_empty() { post_message(id, ask.prompt, from)? } else {
@@ -108,6 +111,9 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
     }
     id
 }
+
+/// What a task on another machine is told instead of getting its skills.
+fn skills_there(skills: Vec<str>) -> str { "Load these skills first, with load_skill: ${std.text.join(skills, ", ")}." }
 
 /// The folder for a task on this machine.
 fn folder_here(wanted: str) -> str needs { World } fails { Fault } {

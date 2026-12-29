@@ -45,7 +45,7 @@ function editTemplate(t) {
   editItem(t.id ? `Edit template ${t.name}` : "New template", [
     { key: "name", label: "Name", required: true, hint: "Letters, digits, - and _" },
     { key: "project", label: "Project", type: "select", options: [["", "Every project"], ...projects.map((p) => [p.id, p.name])] },
-    { key: "text", label: "Template", type: "textarea", rows: 16, hint: "The front matter may have description, title, skills, locks, budget, profile, kind, project, worktree and fields. A field has name, label, type (text, multiline, select, checkbox), options, default and required" },
+    { key: "text", label: "Template", type: "textarea", rows: 16, hint: "The front matter may have description, title, skills, locks, budget, profile, kind, project, worktree, machine and fields. A field has name, label, type (text, multiline, select, checkbox), options, default and required" },
   ], { id: t.id, name: t.name, project: t.project, text: t.text }, async (out) => { await api("/templates/save", out); await templatePanel.refresh(); });
 }
 
@@ -105,7 +105,7 @@ function facts(def, before = "") {
 }
 
 const some = (def, keys) => Object.fromEntries(keys.filter((k) => def[k] !== undefined).map((k) => [k, def[k]]));
-const SHARED = ["title", "prompt", "kind", "profile", "skills", "budget", "state_json"];
+const SHARED = ["title", "prompt", "kind", "profile", "skills", "budget", "state_json", "machine"];
 
 /** The proposal of a design task: to look at, change and create each part of it, or several at once. */
 addPage("proposal", async (box, chat) => {

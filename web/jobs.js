@@ -1,8 +1,9 @@
 // Background jobs and terminals of a task.
-import { $, api, button, el, panel } from "./core.js";
+import { $, api, button, el, keep, panel } from "./core.js";
+import { tasks } from "./tasks.js";
 import { showLog, showTerminal } from "./live.js";
 
-let chat = null, terminals = false, stop = () => {};
+let chat = null, terminals = false, drawn = "", stop = () => {};
 const attempt = (f) => jobs.attempt(f);
 
 function watch(id) {
@@ -12,10 +13,14 @@ function watch(id) {
   stop = (terminals ? showTerminal : showLog)(box, id, { attempt, title: (text) => { if ($("job-title")) $("job-title").textContent = text; }, ended: list });
 }
 
-async function list() {
-  const all = await attempt(() => api(`/chats/${chat}/jobs`));
+/** `quiet`: it looks by itself, so what is said on the page stays, also if this fails. */
+async function list(quiet) {
+  const look = () => api(`/chats/${chat}/jobs`), all = await (quiet === true ? look() : attempt(look));
   if (!all || !$("jobs-body")) return;
-  const jobs = all.filter((j) => j.terminal === terminals);
+  const jobs = all.filter((j) => j.terminal === terminals), now = JSON.stringify(jobs);
+  // Drawn anew, it would take the focus away.
+  if (now === drawn && $("jobs-body").childNodes.length) return;
+  drawn = now;
   $("jobs-body").replaceChildren(...jobs.reverse().map((j) => {
     const row = el("div", "item"), text = el("div");
     text.append(el("strong", "", j.name), el("div", "note", `${j.terminal ? "terminal" : j.background ? "background job" : "the task waits for it"} · ${j.state}`));
@@ -32,9 +37,13 @@ const jobs = panel(async (body) => {
   stop();
   const row = el("div", "row-inline");
   if (terminals) row.append(button("New terminal", () => attempt(async () => { const { id } = await api(`/chats/${chat}/terminal`, {}); await list(); watch(id); }), "main"));
-  row.append(button("Refresh", list));
+  row.append(button("Refresh", () => list()));
   body.replaceChildren(row, $("jobs-view").content.cloneNode(true));
+  drawn = "";
   await list();
+  // Another machine says what it has only when somebody asks, and the answer is there the next time.
+  const view = $("jobs-view-body");
+  if (tasks.find((t) => t.id === chat)?.machine && view) { setTimeout(() => { if (view.isConnected) list(true).catch(() => {}); }, 400); keep(view, 3000, () => list(true)); }
 });
 
 /** A task's commands and background jobs, or its terminals. */

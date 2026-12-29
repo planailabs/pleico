@@ -28,13 +28,15 @@ pub struct Job {
     call: str = "",
     /// All that it reads. None: whatever `job_input` sends.
     stdin: Option<str> = .None,
+    /// It runs on this other machine; what is known of it here is in machines_jobs.blood.
+    machine: str = "",
 }
 
 pub fn job_log(id: str) -> str needs { std.sys.Env } { std.path.join(data_dir(), "jobs/$id.log") }
 
 pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
 
-pub fn read_job(id: str) -> Job needs { sql.Db } fails { std.sys.IoError, Fault } { row<Job>(sql"SELECT * FROM jobs WHERE id = $id")? ?? fail Fault { message: "there is no job $id" } }
+pub fn read_job(id: str) -> Job needs { sql.Db } fails { std.sys.IoError, Fault } { row<Job>(sql"SELECT * FROM jobs WHERE id = $id")? ?? far_job(id)? ?? fail Fault { message: "there is no job $id" } }
 
 fn set_job(id: str, columns: sql.Query) needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"UPDATE jobs SET $columns WHERE id = $id")? }
 
@@ -79,14 +81,19 @@ fn end_is_news(j: Job) -> bool { j.background && !j.personal && !j.seen }
 /// `running`, or how it ended.
 pub fn job_state(j: Job) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if !j.ended.is_empty() { return j.ended.clone() }
+    if !j.machine.is_empty() { return "running" }
     // Its runner needs a moment to take the lock.
     if is_locked(run_file(j.id, "lock")) || now_ms() < j.created + 5000 { "running" } else { INTERRUPTED.clone() }
 }
 
-pub fn list_jobs(chat: str) -> Vec<Job> needs { sql.Db } fails { std.sys.IoError } { rows<Job>(sql"SELECT * FROM jobs WHERE task = $chat ORDER BY id")? }
+pub fn list_jobs(chat: str) -> Vec<Job> needs { sql.Db } fails { std.sys.IoError } {
+    let all = rows<Job>(sql"SELECT * FROM jobs WHERE task = $chat ORDER BY id")?
+    for j in far_jobs(chat)? { all.push(j.clone()) }
+    all
+}
 
 pub fn start_job(move j: Job, background: bool) -> str needs { World } fails { Fault, std.sys.IoError } {
-    let id = new_id("j")?
+    let id = if j.id.is_empty() { new_id("j")? } else { j.id.clone() }
     // Often the first line of the script, which may have a secret in it.
     j.name = mask(j.project, j.name)?
     std.sys.write_text(job_log(id), "")?
@@ -103,12 +110,26 @@ fn send_input(id: str, kind: str, text: str) needs { sql.Db } fails { std.sys.Io
 pub fn job_input(id: str, text: str, close: bool) needs { World } fails { Fault, std.sys.IoError } {
     let j = read_job(id)?
     if job_state(j) != "running" { fail Fault { message: "job $id has ended" } }
+    if !j.machine.is_empty() {
+        if !text.is_empty() { type_there(j, "text", text)? }
+        if close { type_there(j, "close", "")? }
+        return
+    }
     if j.stdin.is_some() { fail Fault { message: "job $id got all of its input when it was started" } }
     if !text.is_empty() { send_input(id, "text", text)? }
     if close { send_input(id, "close", "")? }
 }
 
-pub fn kill_job(id: str) needs { World } fails { Fault, std.sys.IoError } { kill_jobs([read_job(id)?])? }
+pub fn kill_job(id: str) needs { World } fails { Fault, std.sys.IoError } {
+    let j = read_job(id)?
+    if j.machine.is_empty() { kill_jobs([j])? } else { type_there(j, "kill", "")? }
+}
+
+/// Lets whoever waits for a job go on without it.
+pub fn background_job(id: str) needs { World } fails { Fault, std.sys.IoError } {
+    let j = read_job(id)?
+    if !j.machine.is_empty() { type_there(j, "background", "")? } else if !advance_job(id, .Detach)? { fail Fault { message: "this job has ended" } }
+}
 
 /// The signals a task may send to its jobs.
 const SIGNALS: [str; 9] = ["TERM", "INT", "HUP", "QUIT", "KILL", "USR1", "USR2", "STOP", "CONT"]
@@ -171,18 +192,23 @@ pub fn kill_jobs_of(chat: str, all: bool) needs { World } fails { Fault, std.sys
 
 /// The end of what a job of `project` printed, without that project's secrets.
 pub fn job_output(id: str, project: str, limit: u64) -> str needs { std.sys.Fs, std.sys.Env, sql.Db } fails { Fault, std.sys.IoError } {
+    output_in(job_log(id), 0, project, limit)?
+}
+
+/// The same for a file that has nothing before `floor`.
+fn output_in(path: str, floor: u64, project: str, limit: u64) -> str needs { std.sys.Fs, std.sys.Env, sql.Db } fails { Fault, std.sys.IoError } {
     let hidden = hidden_texts(project)?
     let extra = if hidden.is_empty() { 0 } else { hidden[0].len() }
-    let fd = std.sys.Fs.open(job_log(id), .Read)?
+    let fd = std.sys.Fs.open(path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let size = std.sys.Fs.size(fd)?
-    let from = if size > limit + extra { size - limit - extra } else { 0 }
+    let from = std.num.max(if size > limit + extra { size - limit - extra } else { 0 }, std.num.min(floor, size))
     let into = std.bytes.Bytes.new()
     while into.len() < size - from {
         if std.sys.Fs.read_at(fd, from + into.len(), size - from - into.len(), mut into)? == 0 { break }
     }
     let text = std.text.from_utf8_lossy(into.view_of())
-    if from == 0 { mask_texts(hidden, text) } else { mask_tail(hidden, text, extra) }
+    if from == 0 || from == floor { mask_texts(hidden, text) } else { mask_tail(hidden, text, extra) }
 }
 
 // --- The runner ---
@@ -327,6 +353,11 @@ pub fn resize_terminal(id: str, lines: u64, cols: u64) needs { World } fails { F
     if !j.terminal { fail Fault { message: "$id is not a terminal" } }
     let l = std.num.clamp(lines, 5, 200)
     let c = std.num.clamp(cols, 20, 400)
+    if !j.machine.is_empty() {
+        type_there(j, "resize", "$l $c")?
+        let _ = change(sql"UPDATE machine_jobs SET lines = $l, cols = $c WHERE id = $id")?
+        return
+    }
     set_job(id, sql"lines = $l, cols = $c")?
     send_input(id, "resize", "$l $c")?
 }
@@ -337,7 +368,7 @@ pub struct Screen { text: str, row: u64, col: u64 }
 /// ponytail: replays the last 1 MB each time; keep an emulator per viewer if that gets slow.
 pub fn screen_of(id: str, j: Job, scrollback: u64) -> Screen needs { std.sys.Fs, std.sys.Env, sql.Db } fails { Fault, std.sys.IoError } {
     let t = vt.Terminal.new(j.rows, j.cols)
-    t.feed_str(job_output(id, j.project, 1000000)?)
+    t.feed_str(output_in(log_of(j), floor_of(j)?, j.project, 1000000)?)
     let out = ""
     let back = t.scrollback_len()
     for i in (if back > scrollback { back - scrollback } else { 0 })..back { out.push("${t.scrollback_row_text(i)}\n") }
@@ -578,6 +609,7 @@ pub fn lost_jobs() needs { World } fails { Fault, std.sys.IoError } {
 
 /// Removes jobs that ended two weeks ago, with their output.
 pub fn prune_jobs() needs { World } fails { std.sys.IoError } {
+    prune_far()?
     let old = if now_ms() > 1209600000 { now_ms() - 1209600000 } else { 0 }
     for j in rows<Job>(sql"SELECT * FROM jobs WHERE created < $old")? {
         if job_state(j) == "running" { continue }
@@ -613,7 +645,7 @@ test "a screen is what is left after all the escapes" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(in_test_home()?), std.sys.Stdio.Null, std.sys.Clock.Live, Lite, Store(":memory:") } {
         migrate()?
         put("/d/jobs/j1.log", "one\r\ntwo\u{1b}[1A\rONE\u{1b}[31m!")?
-        let s = screen_of("j1", Job { chat: "", name: "", script: "", cwd: "", rows: 5, cols: 20 }, 0)?
+        let s = screen_of("j1", Job { id: "j1", chat: "", name: "", script: "", cwd: "", rows: 5, cols: 20 }, 0)?
         assert s.text.starts_with("ONE!\ntwo") && s.row == 0 && s.col == 4
     }
 }

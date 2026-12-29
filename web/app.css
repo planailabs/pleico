@@ -128,6 +128,7 @@ details.report { border-width: 0 0 0 3px; border-radius: 0; }
 .stored { border: 0; padding: 0; color: var(--dim); font-size: 13.5px; }
 #contexts { margin-bottom: 14px; }
 .elsewhere { display: none; }
+.item + div > h3 { margin-top: 16px; }
 .steps { padding-left: 24px; }
 .steps li { margin-bottom: 12px; overflow-wrap: anywhere; }
 .warning { border: 2px solid var(--bad); border-radius: 8px; padding: 10px 14px; margin: 6px 0 10px; }
