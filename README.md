@@ -129,7 +129,7 @@ pleico project set web merge=approve budget.cost=5
 
 ## LLM profiles
 
-Under **Settings** you define providers (Anthropic, OpenAI, a Claude subscription, or anything that speaks Chat Completions: DeepSeek, OpenRouter, Ollama, vLLM and so on) and profiles on them: model, effort, context window, prices. Each chat has a profile, which you can change at any time on its page.
+Under **Settings** you define providers (Anthropic, OpenAI, a Claude subscription, or anything that speaks Chat Completions: DeepSeek, OpenRouter, Ollama, vLLM and so on) and profiles on them: model, effort, context window, prices. A new profile can also bring its own OpenAI-compatible endpoint: choose "Another one" as its provider and enter base URL, key and model. Each chat has a profile, which you can change at any time on its page.
 
 - **Default:** "Set as default" at a provider or profile in the settings, or in a project's settings for that project alone.
 - **Thinking** is shown folded above each answer, as far as the provider gives it out, and goes back to the same model as it wants it.

@@ -9,7 +9,7 @@ The user sets these up under Settings.
 
 **Provider:** where a model is reached. It speaks one of four protocols: `anthropic` (Messages API), `openai` (Responses API), `chat` (Chat Completions, for nearly everyone else: DeepSeek, OpenRouter, Ollama, vLLM), or `claude` (the user's subscription, through the Node service). Its key is stored in pleico or comes from an environment variable. Tools and tasks never see it.
 
-**Profile:** a model at a provider, with effort, context window, longest reply and prices. A chat uses its own choice, else its kind's, its project's, or the default. The user can change it at any time on the task's page. "Set as default" at a provider or profile in the settings chooses what is used without a choice; a project can have its own.
+**Profile:** a model at a provider, with effort, context window, longest reply and prices. For any OpenAI-compatible endpoint that isn't a provider yet, choose "Another one, OpenAI-compatible…" as the provider in the profile's form and give its base URL, key and model there; the provider is made along with it, named after the host. A chat uses its own choice, else its kind's, its project's, or the default. The user can change it at any time on the task's page. "Set as default" at a provider or profile in the settings chooses what is used without a choice; a project can have its own.
 
 A profile's other settings are a JSON object that goes into each request as it is, for what a provider has beyond that, such as `{"temperature": 0.2}`. Claude models refuse `temperature`, `top_p` and `top_k`, and the subscription takes no other settings.
 

@@ -183,7 +183,7 @@ const put = (o, key, value) => { const path = key.split("."), last = path.pop();
 
 function read(form, { fields, item }) {
   const out = structuredClone(item);
-  for (const f of fields) if (f.key !== "$key") put(out, f.key, readField(f, form.elements[f.key], form));
+  for (const f of fields) if (!f.key.startsWith("$")) put(out, f.key, readField(f, form.elements[f.key], form));
   return out;
 }
 
@@ -219,20 +219,68 @@ export function editItem(title, fields, item, submit, extra) {
   editDialog.showModal();
 }
 
-async function submitItem(list, index, item, out, form) {
+// --- A profile at an endpoint that isn't a provider yet ---
+
+const NEW = "$new";
+
+/** The fields of a profile, with those of a new endpoint after the provider. */
+function withEndpoint(fields) {
+  return fields.flatMap((f) => (f.key !== "provider" ? [f] : [
+    { ...f, options: [...f.options, [NEW, "Another one, OpenAI-compatible…"]] },
+    { key: "$url", label: "Base URL", required: true, hint: "Such as https://openrouter.ai/api/v1 or http://localhost:11434/v1" },
+    { key: "$key", label: "API key", type: "password", hint: "Stored unencrypted in a file only you can read. Empty: none is sent" },
+  ]));
+}
+
+/** Shows the fields of the endpoint only while there is a new one. */
+function followProvider(form, creating) {
+  const { provider, effort } = form.elements;
+  const show = () => {
+    for (const key of ["$url", "$key"]) { const input = form.elements[key]; input.disabled = input.closest("label").hidden = provider.value !== NEW; }
+  };
+  // Many models elsewhere refuse an effort.
+  provider.addEventListener("change", () => { if (creating && provider.value === NEW) effort.value = ""; show(); });
+  show();
+}
+
+/** The provider for the endpoint in the form: one that is there already, or a new one named after its host. */
+function endpoint(form) {
+  const typed = form.elements.$url.value.trim().replace(/\/+$/, "").replace(/\/chat\/completions$/, ""), key = form.elements.$key.value.trim();
+  if (!URL.canParse(typed)) throw new Error("The base URL must be a whole address, such as https://api.example.com/v1");
+  const same = !key && config.providers.find((p) => p.kind === "chat" && p.base_url === typed);
+  if (same) return { name: same.name };
+  const host = new URL(typed).hostname.replace(/^(api|www)\./, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "endpoint";
+  let name = host;
+  for (let i = 2; names("providers").includes(name); i++) name = `${host}-${i}`;
+  return { name, key, add: { name, kind: "chat", base_url: typed, key_env: "" } };
+}
+
+async function submitProfile(index, item, out, form) {
+  if (out.provider !== NEW) return submitItem("profiles", index, item, out, form);
+  const { name, key, add } = endpoint(form);
+  // Before anything is saved: the server would only refuse it afterwards.
+  if (key && !/^[!-~]+$/.test(key)) throw new Error("A key has no spaces, line breaks or special characters");
+  await submitItem("profiles", index, item, { ...out, provider: name }, form, add);
+  // Also without one: a provider of this name that was removed may have left its key, which isn't for this address.
+  if (add) { await api("/keys", { provider: name, key }); await loadConfig(); await models.refresh(); }
+}
+
+async function submitItem(list, index, item, out, form, provider) {
   await save((c) => {
+    if (provider) c.providers.push(provider);
     if (index < 0) c[list].push(out);
     else { c[list][index] = out; if (item.name !== out.name) rename(c, list, item.name, out.name); }
   });
-  const key = form.elements.$key?.value.trim();
+  const key = list === "providers" && form.elements.$key.value.trim();
   if (key) { await api("/keys", { provider: out.name, key: key === "-" ? "" : key }); await loadConfig(); await models.refresh(); }
 }
 
 async function edit(list, index) {
   if (list === "kinds") machines = await api("/state-machines");
-  const spec = LISTS[list], item = index < 0 ? spec.blank() : config[list][index], fields = spec.fields(item);
+  const spec = LISTS[list], item = index < 0 ? spec.blank() : config[list][index], own = spec.fields(item), fields = list === "profiles" ? withEndpoint(own) : own;
   const shown = list === "kinds" ? { ...item, planner: item.planner ? "yes" : "no" } : item;
-  editItem(index < 0 ? `New ${spec.one}` : `Edit ${spec.one} ${item.name}`, fields, shown, (out, form) => submitItem(list, index, item, list === "kinds" ? { ...out, planner: out.planner === "yes" } : out, form));
+  editItem(index < 0 ? `New ${spec.one}` : `Edit ${spec.one} ${item.name}`, fields, shown, (out, form) => (list === "profiles" ? submitProfile(index, item, out, form) : submitItem(list, index, item, list === "kinds" ? { ...out, planner: out.planner === "yes" } : out, form)));
+  if (list === "profiles") followProvider(editDialog.querySelector("form"), index < 0);
 }
 
 /** Providers, profiles and kinds of work. */

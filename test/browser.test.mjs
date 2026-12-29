@@ -55,6 +55,54 @@ test("the page", { concurrency: true, skip }, async (t) => {
       page.close();
     }),
 
+    t.test("a profile brings its own OpenAI-compatible endpoint", async () => {
+      const p = await fakeProvider((body) => [{ choices: [{ delta: { content: `I am ${body.model}${body.reasoning_effort ?? ""}` }, finish_reason: "stop" }] }]);
+      const s = await start({});
+      // Left by a provider that is gone.
+      await s.configure((c) => { c.providers.push({ name: "127-0-0-1", kind: "chat", base_url: "https://example.com/v1", key_env: "" }); });
+      assert.equal((await s.post("/api/keys", { provider: "127-0-0-1", key: "sk-old" })).status, 200);
+      await s.configure((c) => { c.providers.pop(); });
+      const page = await open(s.base);
+      const provider = (value) => page.js(`{ const e = document.querySelector("#edit-dialog [name=provider]"); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event("change")); }`);
+      const fill = async (name, model, url, key) => {
+        await page.click("New profile");
+        assert.equal(await page.js(`document.querySelector('#edit-dialog [name="$url"]').checkVisibility()`), false);
+        await page.type("#edit-dialog [name=name]", name);
+        await page.type("#edit-dialog [name=model]", model);
+        await provider("$new");
+        await page.type('#edit-dialog [name="$url"]', url);
+        if (key) await page.type('#edit-dialog [name="$key"]', key);
+        await page.click("Save");
+      };
+      const config = async () => (await s.get("/api/config")).config;
+      const ask = async (profile) => {
+        const { id } = await s.post("/api/chats", { workspace: s.workspace, prompt: "who?", profile });
+        for (let i = 0; i < 200 && !(await s.get(`/api/chats/${id}/events/0`)).events.some((e) => e.text === `I am ${profile}-model`); i++) await sleep(30);
+        return p.requests.at(-1);
+      };
+      await page.click("Settings");
+      await fill("free", "free-model", "http://example.com/v1");
+      await page.see("must start with https://");
+      assert.ok(!(await config()).providers.some((x) => x.kind === "chat"));
+      await page.type('#edit-dialog [name="$url"]', `${p.url}/chat/completions/`);
+      await page.click("Save");
+      await page.see("127-0-0-1 / free-model");
+      await page.until("the dialog to close", `!document.querySelector("dialog[open]")`);
+      const first = await ask("free");
+      assert.equal(first.body.model, "free-model");
+      assert.equal(first.headers.authorization, undefined);
+      // The same address again is the same provider, unless it comes with a key.
+      await fill("second", "second-model", p.url);
+      await page.see("127-0-0-1 / second-model");
+      await page.until("the dialog to close", `!document.querySelector("dialog[open]")`);
+      await fill("keyed", "keyed-model", p.url, "sk-new");
+      await page.see("127-0-0-1-2 / keyed-model");
+      await page.see("key stored here");
+      assert.deepEqual((await config()).providers.filter((x) => x.kind === "chat").map((x) => [x.name, x.base_url]), [["127-0-0-1", p.url], ["127-0-0-1-2", p.url]]);
+      assert.equal((await ask("keyed")).headers.authorization, "Bearer sk-new");
+      page.close();
+    }),
+
     t.test("a provider with its key, a profile on it, roles, and a chat that uses them", async () => {
       const p = await fakeProvider((body) => [{ choices: [{ delta: { content: `I am ${body.model}` }, finish_reason: "stop" }] }, { choices: [], usage: { prompt_tokens: 1000000, completion_tokens: 0 } }]);
       const s = await start({});
