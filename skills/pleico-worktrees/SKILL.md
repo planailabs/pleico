@@ -26,4 +26,6 @@ Use one for any change of size in a git repository; small fixes the user watches
 
 The user can give a project worktrees that stay, for longer lines of work, with a name, a branch and the branch they go back to. One that exists already can be taken on by its path. Tasks can be started in one (`worktree` in `task_spawn` and in templates). An exclusive one takes one task at a time; others wait in the queue.
 
+One can also be on another machine of yours; tasks started in it work there (`pleico-machines`). Git sync and services only use those on the server.
+
 Worktrees are in the state folder, or in the project's `.worktrees`, as the project says.

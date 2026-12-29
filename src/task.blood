@@ -49,7 +49,8 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
     let project = read_project(ask.project)?
     // A subtask works where its parent does, also in the parent's worktree.
     let beside = !parent.is_empty() && !ask.workspace.is_empty() && meta_of(parent)?.project == project.id
-    let wanted = if !ask.worktree.is_empty() { find_worktree(project.id, ask.worktree)?.path } else if project.id.is_empty() || beside { ask.workspace.trim().clone() } else { project.folder.clone() }
+    let tree: Option<Worktree> = if ask.worktree.is_empty() { .None } else { .Some(find_worktree(project.id, ask.worktree)?) }
+    let wanted = if tree is .Some(w) { w.path.clone() } else if project.id.is_empty() || beside { ask.workspace.trim().clone() } else { project.folder.clone() }
     if !ask.profile.is_empty() { let _ = config.profile(ask.profile)? }
     if ask.kind.is_empty() { ask.kind = config.usual_kind(project, origin, !parent.is_empty()) }
     if ask.kind == NO_KIND { ask.kind = "" }
@@ -57,12 +58,19 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
     if !parent.is_empty() && !ask.unlimited.is_empty() { fail Fault { message: "a subtask can't leave the project's limits; only the user can" } }
     if !ask.kind.is_empty() && config.kind(ask.kind).name.is_empty() { fail Fault { message: "there is no kind called ${ask.kind}" } }
     if ask.budget.cost < 0.0 { fail Fault { message: "a budget can't be negative" } }
+    if tree is .Some(w) {
+        if !ask.machine.is_empty() && ask.machine != w.machine { fail Fault { message: "the worktree ${w.name} is ${if w.machine.is_empty() { "not on another machine" } else { "on ${w.machine}" }}" } }
+        ask.machine = w.machine.clone()
+    }
     let machine = if ask.machine.is_empty() && beside { meta_of(parent)?.machine } else { ask.machine.clone() }
-    let dir = if machine.is_empty() { folder_here(wanted)? } else if beside && machine == meta_of(parent)?.machine { ask.workspace.clone() } else { find_checkout(project.id, machine)?.folder }
+    let dir = if machine.is_empty() { folder_here(wanted)? } else if beside && machine == meta_of(parent)?.machine { ask.workspace.clone() } else {
+        let place = find_checkout(project.id, machine)?
+        if tree is .Some(w) { w.path.clone() } else { place.folder.clone() }
+    }
     if machine.is_empty() {
         let known = find_skills(dir, project)
         for s in ask.skills { if known.find_index({ k => k.name == s }).is_none() { fail Fault { message: "there is no skill called $s" } } }
-    } else if !ask.worktree.is_empty() || config.kind(ask.kind).planner { fail Fault { message: "persistent worktrees and planners don't work on other machines yet" } }
+    }
     check_locks(project.id, ask.locks, ask.on_busy)?
     let own = project.budget
     if ask.unlimited.contains("tokens") { own.tokens = 0 }
@@ -209,6 +217,7 @@ pub fn tend() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
         if advance(t.id, .Revive { now: now_ms() })? {
             // Nobody would hear what a review says; the merge is asked for again.
             cancel_reviews(t.id)?
+            forget_looks(t.id)?
             append_event(t.id, Event { kind: "notice", name: "revived", text: "The turn ended unexpectedly. Another one takes over." })?
             continue
         }
@@ -227,6 +236,7 @@ pub fn tend() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
         if advance(t.id, .Settle)? { continue }
         if config is .None { config = .Some(read_config()?) }
         let wait = if meta.start_now { "" } else { why_wait(t.id, meta, config ?? read_config()?)? }
+        if wait.is_empty() { wait = tree_goes(t.id, meta)? }
         // Last, because it takes the locks if they are free. Not even the user's "start now" passes a busy one.
         if wait.is_empty() { wait = locks_wait(t.id)? }
         if wait != meta.queued { let _ = advance(t.id, .Queue { why: wait.clone() })? }

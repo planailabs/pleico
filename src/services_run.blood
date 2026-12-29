@@ -132,7 +132,7 @@ pub fn save_daemon(project: Project, ask: NewDaemon, by: str) needs { sql.Db } f
         health: ask.health.trim().clone(), worktree: ask.worktree.clone(), devshell: ask.devshell, interval: ask.interval, ready_timeout: ask.ready_timeout, stop_timeout: ask.stop_timeout,
     }
     d.validate()?
-    if !d.worktree.is_empty() { let _ = find_worktree(project.id, d.worktree)? }
+    if !d.worktree.is_empty() { let _ = worktree_here(project.id, d.worktree)? }
     for old in daemons_of(project.id)? { if old.name == d.name && old.source == "repo" { fail Fault { message: "${d.name} is defined in the repository; change .agents/services/${d.name} there, or move it to pleico" } } }
     put_daemon(d)?
     if by.is_empty() { set_daemon(d, sql"approved = ${daemon_digest(d)}")? }
@@ -211,7 +211,7 @@ fn read_repo_daemon(project: Project, dir: str, name: str) -> Daemon needs { std
         interval: seconds_of(f.text("interval"), "interval", 30)?, ready_timeout: seconds_of(f.text("ready_timeout"), "ready_timeout", 60)?, stop_timeout: seconds_of(f.text("stop_timeout"), "stop_timeout", 10)?,
     }
     d.validate()?
-    if !d.worktree.is_empty() { let _ = find_worktree(project.id, d.worktree)? }
+    if !d.worktree.is_empty() { let _ = worktree_here(project.id, d.worktree)? }
     d
 }
 
@@ -351,7 +351,7 @@ fn spawn_tied_to(tied: std.sys.Command, pid_file: str, stdout: std.sys.Stream, s
 
 /// A command in the service's surroundings.
 fn daemon_command(d: Daemon, project: Project, run: str, script: str, what: str) -> std.sys.Command needs { World } fails { std.sys.IoError, Fault } {
-    let dir = if d.worktree.is_empty() { project.folder.clone() } else { find_worktree(project.id, d.worktree)?.path }
+    let dir = if d.worktree.is_empty() { project.folder.clone() } else { worktree_here(project.id, d.worktree)?.path }
     if !exists(dir) { fail Fault { message: "its folder $dir is gone" } }
     // A script for another interpreter has to be a file.
     let foreign = script.starts_with("#!")

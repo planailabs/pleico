@@ -49,13 +49,13 @@ fn save_sync(s: Sync) needs { World } fails { Fault, std.sys.IoError } {
     }
 }
 
-fn sync_folder(project: Project, place: str) -> str needs { sql.Db } fails { std.sys.IoError, Fault } { if place.is_empty() { project.folder.clone() } else { find_worktree(project.id, place)?.path } }
+fn sync_folder(project: Project, place: str) -> str needs { sql.Db } fails { std.sys.IoError, Fault } { if place.is_empty() { project.folder.clone() } else { worktree_here(project.id, place)?.path } }
 
 /// Every place of a project, with its settings or the usual ones.
 fn list_syncs(project: Project) -> Vec<Sync> needs { sql.Db } fails { std.sys.IoError } {
     let out: Vec<Sync> = []
     let places: Vec<str> = [""]
-    for w in list_worktrees(project.id)? { places.push(w.name.clone()) }
+    for w in list_worktrees(project.id)? { if w.machine.is_empty() { places.push(w.name.clone()) } }
     for place in places { out.push(row<Sync>(sql"SELECT * FROM syncs WHERE project = ${project.id} AND place = $place")? ?? Sync { project: project.id.clone(), place: place.clone() }) }
     out
 }

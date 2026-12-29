@@ -27,7 +27,10 @@ The plan is shown to you as it stands. Workers note what they find out with `fin
 const MOST_GOALS: u64 = 60
 const CHECK_SECONDS: u64 = 1800
 
-@derive(sql.Row) struct PlanRow { task: str, outcome: str, limits: str, outside: str, assumptions: str, agreed: bool, reminded: str }
+@derive(sql.Row) struct PlanRow { task: str, outcome: str, limits: str, outside: str, assumptions: str, agreed: bool, reminded: str,
+    /// Where the planner's branch was on its machine when pleico last heard of it.
+    head: str,
+}
 
 @derive(sql.Row)
 pub struct GoalRow {
@@ -119,33 +122,21 @@ fn busy_worker(chat: str, goal: u64) -> str needs { sql.Db } fails { std.sys.IoE
 /// The commit that the planner's branch is at; empty without a branch.
 fn plan_commit(chat: str) -> str needs { World } fails { std.sys.IoError, Fault } {
     let m = meta_of(chat)?
-    if m.branch.is_empty() { "" } else { must(m.workspace, ["rev-parse", "HEAD"])? }
+    if m.branch.is_empty() { "" } else { noted_head(chat, m, look_at(m, "", false)?.head)? }
 }
 
-fn check_place(chat: str, project: Project) -> str needs { World } fails { std.sys.IoError, Fault } { worktree_place(project, "$chat-check")? }
+/// The page can't wait for a machine, so it goes by this.
+fn noted_head(chat: str, m: Meta, head: str) -> str needs { sql.Db } fails { std.sys.IoError } {
+    if !m.machine.is_empty() { let _ = change(sql"UPDATE plans SET head = $head WHERE task = $chat AND head <> $head")? }
+    head.clone()
+}
 
-/// A checkout of a commit with nothing else in it but what git ignores, so that packages and builds of
-/// earlier checks can be used again. Without a branch it is the folder itself.
-fn clean_checkout(chat: str, project: Project, commit: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+pub fn is_planner(chat: str) -> bool needs { sql.Db } fails { std.sys.IoError } { plan_of(chat)?.is_some() }
+
+/// Prepares a clean checkout of a commit where the planner works, and runs a check there if one is given.
+fn check_there(chat: str, project: Project, commit: str, name: str, script: str) -> TreeSays needs { World } fails { std.sys.IoError, Fault } {
     let m = meta_of(chat)?
-    if commit.is_empty() { return m.workspace }
-    let place = check_place(chat, project)?
-    if !exists(place) {
-        let _ = git(m.workspace, ["worktree", "prune"])?
-        let _ = must(m.workspace, ["worktree", "add", "--detach", place.clone(), commit.clone()])?
-    }
-    let _ = must(place, ["checkout", "--detach", "--force", commit.clone()])?
-    let _ = must(place, ["clean", "-fdq"])?
-    let inside = must(m.workspace, ["rev-parse", "--show-prefix"])?
-    let path = std.sys.Fs.resolve(place)?
-    if inside.ends_with("/") { std.path.join(path, inside[0..inside.len() - 1].clone()) } else { path }
-}
-
-/// Removes the checkout that the checks of a planner ran in.
-pub fn drop_check_place(chat: str, m: Meta) needs { World } fails { std.sys.IoError, Fault } {
-    if plan_of(chat)?.is_none() || m.home.is_empty() { return }
-    let place = check_place(chat, read_project(m.project)?)?
-    if exists(place) { drop_checkout(m.home, place) }
+    tree_do(chat, m.machine, project, "tree_check", TreeAsk { tree: tree_of(m), commit: commit.clone(), name: name.clone(), script: script.clone() }, "")?
 }
 
 // --- Checks ---
@@ -158,30 +149,22 @@ struct Checked {
 
 /// Runs the command of a criterion. The user has agreed to its exact text, or it is judged like any
 /// command. `broken` in the note says that it couldn't run at all.
-fn run_check(chat: str, ask: Ask, g: GoalRow, c: CriterionRow, dir: str) -> Checked needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+fn run_check(chat: str, ask: Ask, g: GoalRow, c: CriterionRow, commit: str) -> Checked needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     let workspace = meta_of(chat)?.workspace
     if !c.agreed || (judge(ask.project.rules, "shell", c.command, "") ?? "") == "deny" {
         let call = Call { id: "", name: "shell", input: "{\"script\":${js(c.command)}}" }
         let d = decide(chat, workspace, ask, call, "pleico runs this in a clean checkout, to check whether the goal \"${one_line(g.title, 100)}\" is reached")?
         if d.verdict != .Allow { return Checked { met: false, unsure: true, note: "The check was not run. ${d.reason}" } }
     }
-    let name = "Check g${g.id}, criterion ${c.id}"
-    // Left by a turn that died: it would get in the way of this one.
-    kill_jobs(rows<Job>(sql"SELECT * FROM jobs WHERE task = $chat AND name = $name AND ended = ''")?)?
-    let id = start_job(Job { chat: chat.clone(), name, script: c.command.clone(), cwd: dir.clone(), project: ask.project.id.clone() }, false)?
-    let end = now_ms() + CHECK_SECONDS * 1000
-    let state = "running"
-    while state == "running" {
-        std.sys.Clock.sleep(std.time.millis(100))
-        state = job_state(read_job(id)?)
-        if state == "running" && now_ms() > end {
-            kill_job(id)?
-            return Checked { met: false, note: "It took longer than ${CHECK_SECONDS / 60} minutes.\n${last_lines(job_output(id, ask.project.id, 100000)?)}" }
-        }
+    let r = check_there(chat, ask.project, commit, "Check g${g.id}, criterion ${c.id}", c.command) catch {
+        // It may have limits of its own.
+        Fault { message, .. } => return Checked { met: false, unsure: true, note: "The check could not be run. $message" },
+        _ => ?,
     }
-    let note = "${last_lines(job_output(id, ask.project.id, 100000)?)}\n[$state]"
-    if one_of(state, ["exit status 126", "exit status 127", INTERRUPTED]) { return Checked { met: false, unsure: true, note: "The check itself is broken or was interrupted, which says nothing about the goal:\n$note" } }
-    Checked { met: state == "exit status 0", note }
+    if r.how == TOO_LONG { return Checked { met: false, note: "It took longer than ${CHECK_SECONDS / 60} minutes.\n${r.text}" } }
+    let note = "${r.text}\n[${r.how}]"
+    if one_of(r.how, ["exit status 126", "exit status 127", INTERRUPTED]) { return Checked { met: false, unsure: true, note: "The check itself is broken or was interrupted, which says nothing about the goal:\n$note" } }
+    Checked { met: r.how == "exit status 0", note }
 }
 
 fn last_lines(text: str) -> str {
@@ -215,9 +198,10 @@ fn ask_or_wait(chat: str, text: str, options: Vec<str>) -> str needs { World } f
 
 const YES: str = "Yes"
 
-fn check_criterion(chat: str, ask: Ask, g: GoalRow, c: CriterionRow, dir: str, commit: str) -> Checked needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+fn check_criterion(chat: str, ask: Ask, g: GoalRow, c: CriterionRow, commit: str) -> Checked needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    if c.kind == "command" { return run_check(chat, ask, g, c, commit)? }
+    let dir = check_there(chat, ask.project, commit, "", "")?.tree.path
     match c.kind {
-        "command" => run_check(chat, ask, g, c, dir)?,
         "verifier" => ask_verifier(chat, g, c.text, dir, commit)?,
         _ => {
             let answer = ask_or_wait(chat, "**${g.title}**\n\nIs this met? ${c.text}\n\nYou find it in `$dir`.", [YES, "No"])?
@@ -237,18 +221,20 @@ fn check_goal(chat: str, ask: Ask, g: GoalRow) -> str needs { World } fails { st
     }
     for o in goals_of(chat)? { if o.parent == g.id && !is_goal_over(o) { fail Fault { message: "g${o.id}, a part of $who, isn't over yet" } } }
     let m = meta_of(chat)?
+    let commit = ""
     if !m.branch.is_empty() {
-        let dirty = standing(m.workspace, m.base)?.dirty
+        let s = look_at(m, "", false)?
+        let dirty = s.dirty
+        commit = noted_head(chat, m, s.head)?
         if !dirty.is_empty() { fail Fault { message: "there are changes in ${m.workspace} that belong to no commit, so they would not be checked:\n$dirty" } }
     }
     if !advance_goal(chat, g.id, .Check)? { fail Fault { message: "$who is ${g.state}; it can't be checked" } }
-    let commit = plan_commit(chat)?
     let out = ""
     let met = true
     let unsure = false
     for c in criteria_of(chat, g.id)? {
         // Each gets it as it was committed, whatever the one before has left.
-        let r = check_criterion(chat, ask, g, c, clean_checkout(chat, ask.project, commit)?, commit)?
+        let r = check_criterion(chat, ask, g, c, commit)?
         let result = if r.met { "met" } else if r.unsure { "" } else { "not met" }
         let _ = change(sql"UPDATE criteria SET result = $result, note = ${r.note} WHERE task = $chat AND goal = ${g.id} AND id = ${c.id}")?
         out.push("${if r.met { "met" } else if r.unsure { "not known" } else { "NOT met" }}: ${c.text}\n${if r.met && c.kind == "command" { "" } else { "${r.note}\n" }}")
@@ -265,8 +251,7 @@ fn check_goal(chat: str, ask: Ask, g: GoalRow) -> str needs { World } fails { st
 }
 
 /// The proven goals that later work may have broken: what they were checked on isn't there any more.
-fn stale_goals(chat: str) -> Vec<GoalRow> needs { World } fails { std.sys.IoError, Fault } {
-    let commit = plan_commit(chat)?
+fn stale_goals(chat: str, commit: str) -> Vec<GoalRow> needs { sql.Db } fails { std.sys.IoError } {
     let last = number_of(sql"SELECT coalesce(max(at), 0) AS value FROM goal_work WHERE task = $chat")?.to_u64()
     goals_of(chat)?.filter({ g => g.state == "proven" && (if commit.is_empty() { g.checked_at < last } else { g.checked != commit }) }).map({ g => g.clone() })
 }
@@ -413,12 +398,13 @@ fn goal_work(chat: str, ask: Ask, i: WorkInput) -> str needs { World } fails { s
     }
     let config = read_config()?
     if !i.profile.is_empty() { let _ = config.profile(i.profile)? }
+    let by = meta_of(chat)?.running_call
     // A branch of its own keeps what isn't proven yet out of the user's.
-    if meta_of(chat)?.branch.is_empty() && git(meta_of(chat)?.workspace, ["rev-parse", "HEAD"])?.ok { let _ = worktree_start(chat, ask.project, "")? }
+    if meta_of(chat)?.branch.is_empty() && has_commits(meta_of(chat)?)? { let _ = worktree_start(chat, ask.project, "", by)? }
     let commit = plan_commit(chat)?
     for c in criteria_of(chat, g.id)? {
         if !c.fails_first || c.failed_first { continue }
-        let r = run_check(chat, ask, g, c, clean_checkout(chat, ask.project, commit)?)?
+        let r = run_check(chat, ask, g, c, commit)?
         if r.unsure { return "Not started, because a check of ${i.goal} can't be run: ${c.text}\n${r.note}" }
         if r.met { return "Not started: the check of \"${c.text}\" passes already, before any work, so it wouldn't show anything. Either the goal is reached (then set fails_first to false for it and call goal_check), or the check looks at the wrong thing. Change it with goal_change." }
         let _ = change(sql"UPDATE criteria SET failed_first = 1 WHERE task = $chat AND goal = ${g.id} AND id = ${c.id}")?
@@ -431,7 +417,7 @@ fn goal_work(chat: str, ask: Ask, i: WorkInput) -> str needs { World } fails { s
         let order = work_order(chat, g, approach)?
         if !advance_goal(chat, g.id, .Work)? { fail Fault { message: "${i.goal} isn't open any more" } }
         let _ = change(sql"UPDATE goal_work SET approach = approach || char(10) || $approach, at = ${now_ms()} WHERE worker = $w")?
-        if !me.branch.is_empty() && meta_of(w)?.branch.is_empty() { let _ = worktree_start(w, ask.project, "")? }
+        if !me.branch.is_empty() && meta_of(w)?.branch.is_empty() { let _ = worktree_start(w, ask.project, "", by)? }
         post_message(w, "The checks say that the goal isn't reached yet.\n\n$order", "task:$chat")?
         return "$w goes on with ${i.goal}. Its report comes to you as a message."
     }
@@ -441,7 +427,7 @@ fn goal_work(chat: str, ask: Ask, i: WorkInput) -> str needs { World } fails { s
     let order = work_order(chat, g, approach)?
     let kind = if !i.kind.is_empty() { i.kind.clone() } else { config.kind("code").name }
     let w = create_task(NewTask { title: "g${g.id}: ${g.title}", project: me.project.clone(), workspace: me.workspace.clone(), kind, profile: i.profile.clone() }, "goal", chat)?
-    if !me.branch.is_empty() { let _ = worktree_start(w, ask.project, "")? }
+    if !me.branch.is_empty() { let _ = worktree_start(w, ask.project, "", by)? }
     let _ = change(sql"INSERT INTO goal_work (worker, task, goal, approach, at) VALUES ($w, $chat, ${g.id}, $approach, ${now_ms()})")?
     if !advance_goal(chat, g.id, .Work)? { fail Fault { message: "${i.goal} isn't open any more" } }
     post_message(w, order, "task:$chat")?
@@ -466,7 +452,7 @@ fn goal_end(chat: str, ask: Ask, name: str, how: str, why: str) -> str needs { W
             if g.state == "draft" { fail Fault { message: "$name is only a draft; drop it instead" } }
             if !advance_goal(chat, g.id, .Check)? { fail Fault { message: "$name is ${g.state} already" } }
             let commit = plan_commit(chat)?
-            let r = ask_verifier(chat, g, "The goal can't be reached, or what it says isn't so: ${why.trim()}\nThat something is missing for trying it, such as a service, a right or time, does not make this true.", clean_checkout(chat, ask.project, commit)?, commit)?
+            let r = ask_verifier(chat, g, "The goal can't be reached, or what it says isn't so: ${why.trim()}\nThat something is missing for trying it, such as a service, a right or time, does not make this true.", check_there(chat, ask.project, commit, "", "")?.tree.path, commit)?
             if !r.met {
                 let _ = advance_goal(chat, g.id, .Open { why: "it isn't shown that it can't be reached" })?
                 return "$name stays open. ${r.note}"
@@ -477,6 +463,9 @@ fn goal_end(chat: str, ask: Ask, name: str, how: str, why: str) -> str needs { W
     }
     "$name is $how now."
 }
+
+/// Whether a task's folder is in a git repository that has a commit.
+fn has_commits(m: Meta) -> bool needs { World } fails { std.sys.IoError, Fault } { !tree_do("", m.machine, project_or_none(m.project)?, "tree_look", TreeAsk { tree: Tree { path: m.workspace.clone() } }, "")?.head.is_empty() }
 
 @derive(sql.Row) struct FindingRow { goal: u64, worker: str, text: str, evidence: str }
 
@@ -548,7 +537,7 @@ pub fn goals_left(chat: str) -> str needs { World } fails { std.sys.IoError, Fau
     for g in goals_of(chat)? {
         if !is_goal_over(g) { open.push("g${g.id} is ${g.state}") }
     }
-    for g in stale_goals(chat)? { open.push("g${g.id} was proven before the last changes") }
+    for g in stale_goals(chat, plan_commit(chat)?)? { open.push("g${g.id} was proven before the last changes") }
     if open.is_empty() { return "" }
     let left = std.text.join(open, ", ")
     if left == p.reminded { return "" }
@@ -556,12 +545,12 @@ pub fn goals_left(chat: str) -> str needs { World } fails { std.sys.IoError, Fau
     "You are ending, but the plan isn't over: $left. Go on with it: plan_agree for drafts, goal_work, goal_check (without a goal: what was proven before the last changes), or goal_end with why. If only the user can go on, say so and end again."
 }
 
-/// Why a planner's branch can't be merged yet; empty if it can, or if it isn't a planner's.
-pub fn goals_in_the_way(chat: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+/// Why a planner's branch, which is at `commit`, can't be merged yet; empty if it can, or if it isn't a planner's.
+pub fn goals_in_the_way(chat: str, commit: str) -> str needs { World } fails { std.sys.IoError, Fault } {
     if plan_of(chat)?.is_none() { return "" }
     let open = goals_of(chat)?.filter({ g => !is_goal_over(g) }).map({ g => "g${g.id} is ${g.state}" })
     if !open.is_empty() { return "the plan isn't over: ${std.text.join(open, ", ")}" }
-    let old = stale_goals(chat)?.map({ g => "g${g.id}" })
+    let old = stale_goals(chat, commit)?.map({ g => "g${g.id}" })
     if old.is_empty() { "" } else { "${std.text.join(old, ", ")} ${if old.len() == 1 { "was" } else { "were" }} proven on an earlier commit; goal_check without a goal checks that again" }
 }
 
@@ -657,7 +646,7 @@ pub fn goals_run(chat: str, ask: Ask, call: Call) -> Option<(bool, str)> needs {
             let name = opt_arg(call.input, "goal")? ?? ""
             if !name.is_empty() { return .Some((true, check_goal(chat, ask, read_goal(chat, name)?)?)) }
             let out = ""
-            for g in stale_goals(chat)? { out.push("${check_goal(chat, ask, g)?}\n") }
+            for g in stale_goals(chat, plan_commit(chat)?)? { out.push("${check_goal(chat, ask, g)?}\n") }
             .Some((true, if out.is_empty() { "There is nothing to check again: no goal was proven before the last changes." } else { out }))
         }
         "goal_end" => .Some((true, goal_end(chat, ask, arg_str(call.input, "goal")?, arg_str(call.input, "how")?, arg_str(call.input, "why")?)?)),
@@ -681,7 +670,11 @@ pub fn goals_context(chat: str) -> Vec<Part> needs { World } fails { Fault, std.
 
 pub fn plan_json(chat: str) -> str needs { World } fails { Fault, std.sys.IoError } {
     let p = plan_of(chat)? ?? return std.json.encode(PlanJson {})
-    let old = stale_goals(chat) catch { Fault { .. } => [], _ => ? }
+    let m = meta_of(chat)?
+    let old = try {
+        // Without a word from the machine nobody knows.
+        if m.machine.is_empty() || m.branch.is_empty() { stale_goals(chat, plan_commit(chat)?)? } else if p.head.is_empty() { [] } else { stale_goals(chat, p.head)? }
+    } catch { Fault { .. } => [], _ => ? }
     let goals: Vec<GoalJson> = []
     for g in goals_of(chat)? {
         let all = criteria_of(chat, g.id)?

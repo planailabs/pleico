@@ -448,6 +448,14 @@ ALTER TABLE tasks ADD COLUMN machine TEXT NOT NULL DEFAULT '';
 ALTER TABLE worktrees ADD COLUMN machine TEXT NOT NULL DEFAULT '';
 "#
 
+const TREES_THERE: str = r#"
+-- What a call for no task is about; and how far a machine has come with one that takes effect.
+ALTER TABLE machine_calls ADD COLUMN project TEXT NOT NULL DEFAULT '';
+ALTER TABLE machine_calls ADD COLUMN begun TEXT NOT NULL DEFAULT '';
+-- Where a planner's branch on another machine was when pleico last heard of it.
+ALTER TABLE plans ADD COLUMN head TEXT NOT NULL DEFAULT '';
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -472,6 +480,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 22, name: "states", up: STATES },
         sql.Migration { version: 23, name: "goals", up: GOALS },
         sql.Migration { version: 24, name: "computers", up: COMPUTERS },
+        sql.Migration { version: 25, name: "trees there", up: TREES_THERE },
     ]
     // One that comes before what was applied already could never run, and the driver doesn't say so.
     if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'schema_migrations'")? > 0 {

@@ -6,6 +6,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fakeProvider, anthropic, start } from "./helpers.mjs";
 import { open, skip } from "./cdp.mjs";
+import { laptop } from "./machines-setup.mjs";
 
 const git = (dir, ...args) => execFileSync("git", ["-c", "user.name=Me", "-c", "user.email=me@example.com", ...args], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trimEnd();
 
@@ -78,6 +79,37 @@ test("worktrees on the page", { concurrency: true, skip }, async (t) => {
       await page.click("Transcript");
       await page.see("You discarded the branch");
       assert.equal(git(s.workspace, "branch"), "* main");
+      page.close();
+    }),
+
+    t.test("on another machine: made, looked at, merged and removed", async () => {
+      const s = await laptop([change("from there"), "Done there."], { project: { default_action: "allow" } });
+      git(s.folder, "init", "-q", "-b", "main");
+      writeFileSync(path.join(s.folder, "a.txt"), "old line\n");
+      git(s.folder, "add", "-A"); git(s.folder, "commit", "-qm", "first");
+      await s.login(); await s.serve();
+      const page = await open(s.base);
+      await page.visit("project/p/worktrees");
+      await page.click("New worktree");
+      await page.type("#edit-dialog [name=name]", "far");
+      await page.js(`document.querySelector("#edit-dialog [name=machine]").value = "laptop"`);
+      await page.click("Save");
+      await page.see("far: 0 commits ahead of main, 0 behind · on laptop");
+      const { id } = await s.post("/api/chats", { project: "p", prompt: "go", worktree: "far" });
+      await s.ends(id);
+      await page.visit("project/p/settings");
+      await page.visit("project/p/worktrees");
+      await page.see("far: 1 commits ahead of main, 0 behind · on laptop");
+      await page.click("Changes");
+      await page.see("a.txt: 1 added, 1 removed");
+      await page.click("Close");
+      await page.click("Merge");
+      await page.click("Save");
+      await page.see("laptop merges it as soon as it can");
+      await page.see("far: 0 commits ahead of main, 1 behind");
+      assert.equal(git(s.folder, "show", "main:a.txt"), "from there");
+      await page.click("Remove");
+      await page.see("Removed far. Its branch far stays.");
       page.close();
     }),
 

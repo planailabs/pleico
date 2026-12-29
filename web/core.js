@@ -2,9 +2,16 @@
 export const $ = (id) => document.getElementById(id);
 
 export async function api(path, body) {
-  const res = await fetch("/api" + path, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json", "x-pleico": "1" }, body: JSON.stringify(body) });
+  let res = await fetch("/api" + path, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json", "x-pleico": "1" }, body: JSON.stringify(body) });
   if (res.status === 401) location.reload(); // The session is over; the server sends the login page.
-  const data = await res.json();
+  let data = await res.json();
+  // Another machine does it, and the server doesn't wait for that. Whoever called this can.
+  for (let ms = 50; res.status === 202 && data.call; ms = Math.min(ms * 2, 1000)) {
+    if (!data.here) throw new Error(data.away);
+    await sleep(ms);
+    res = await fetch(`/api/machines/calls/${data.call}`);
+    data = await res.json();
+  }
   if (!res.ok) throw new Error(data.error ?? res.statusText);
   return data;
 }
