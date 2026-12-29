@@ -349,7 +349,7 @@ fn depth_of(chat: str) -> u64 needs { World } {
     }
 }
 
-fn is_under(chat: str, top: str) -> bool needs { World } {
+fn is_under(chat: str, top: str) -> bool needs { sql.Db } {
     let at = chat.clone()
     for _ in 0..DEEPEST + 1 {
         at = (meta_of(at) catch { _ => return false }).parent.clone()
@@ -437,30 +437,94 @@ pub fn raise_budget(chat: str, id: str, input: str) needs { World } fails { Faul
 
 @derive(sql.Row) struct Hit { task: str, kind: str, text: str }
 
-/// Searches conversations: this task's, or all of its project's.
-pub fn search_history(chat: str, pattern: str, all: bool) -> str needs { World } fails { Fault, std.sys.IoError } {
-    let wanted = std.text.lower(pattern.trim())
-    if wanted.is_empty() { fail Fault { message: "the pattern is empty" } }
-    let project = meta_of(chat)?.project
-    let whose = if all { sql"task IN (SELECT id FROM tasks WHERE project = $project)" } else { sql"task = $chat" }
-    let found = rows<Hit>(sql"SELECT task, kind, text FROM events WHERE $whose AND kind IN ('user', 'assistant', 'tool_result', 'compact') ORDER BY task DESC, id")?
-    let out = ""
-    let at = ""
-    let hits: u64 = 0
-    for h in found {
-        if h.task != at {
-            at = h.task.clone()
-            hits = 0
-        }
-        for line in h.text.lines() {
-            if hits >= (if all { 5 } else { 60 }) || !std.text.lower(line).contains(wanted) { continue }
-            hits += 1
-            if hits == 1 && all { out.push("${describe(at, meta_of(at)?)}\n") }
-            out.push("  ${h.kind}: ${clip(line, 300)}\n")
-        }
-        if out.len() > 25000 { break }
+/// Whose conversations a search is about. `abroad` is set if they are another project's: `project:ID`,
+/// or `project:*` for all of them. What decides about a call and what runs it both ask this.
+struct HistoryScope { task: str = "", project: str = "", everywhere: bool = false, abroad: str = "" }
+
+fn history_scope(chat: str, input: str) -> HistoryScope needs { sql.Db } fails { Fault, std.sys.IoError } {
+    let task = opt_arg(input, "task")? ?? ""
+    let project = opt_arg(input, "project")? ?? ""
+    let all = arg_bool(input, "all", false)?
+    let own = meta_of(chat)?.project
+    if !task.is_empty() {
+        if !project.is_empty() || all { fail Fault { message: "give a task or a project, not both" } }
+        if !is_id(task) || !task_exists(task)? { fail Fault { message: "there is no task called $task" } }
+        let theirs = meta_of(task)?.project
+        return HistoryScope { task, abroad: if theirs == own || is_under(task, chat) { "" } else { "project:$theirs" } }
     }
-    if out.is_empty() { "Nothing found." } else { out }
+    if project == "all" { return HistoryScope { everywhere: true, abroad: "project:*" } }
+    if !project.is_empty() && project != own {
+        let _ = read_project(project)?
+        return HistoryScope { project, abroad: "project:$project" }
+    }
+    if all || !project.is_empty() { HistoryScope { project: own } } else { HistoryScope { task: chat.clone() } }
+}
+
+const HITS_A_PAGE: u64 = 50
+const HITS_A_TASK: u64 = 5
+const TASKS_A_PAGE: u64 = 20
+
+/// The lines of a task's conversation that contain `wanted`, which is in lower case.
+fn hits_in(task: str, hidden: Vec<str>, wanted: str) -> Vec<str> needs { sql.Db } fails { std.sys.IoError } {
+    // SQLite only knows the case of ASCII letters, so other words have to be looked for here alone.
+    let ascii = true
+    for i in 0..wanted.len() { if wanted.byte(i) >= 128 { ascii = false } }
+    let likely = if ascii { sql"instr(lower(text), $wanted) > 0" } else { sql"1 = 1" }
+    let out: Vec<str> = []
+    // What secret_get gave is there as it was, and the secret may have been replaced since, so that nothing would hide it.
+    for h in rows<Hit>(sql"SELECT task, kind, text FROM events WHERE task = $task AND kind IN ('user', 'assistant', 'tool_result', 'compact') AND name <> 'secret_get' AND $likely ORDER BY id")? {
+        // Before it is cut into lines, and looked through: a search must not tell what is hidden either.
+        for line in mask_texts(hidden, h.text).lines() { if std.text.lower(line).contains(wanted) { out.push("  ${h.kind}: ${clip(line, 300)}\n") } }
+    }
+    out
+}
+
+/// Searches conversations: this task's or another's, all of a project's, or all there are.
+pub fn search_history(chat: str, input: str, rules: Vec<Rule>) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let wanted = std.text.lower(arg_str(input, "pattern")?.trim())
+    if wanted.is_empty() { fail Fault { message: "the pattern is empty" } }
+    let page = std.num.max(arg_u64(input, "page", 1)?, 1)
+    let scope = history_scope(chat, input)?
+    if !scope.task.is_empty() {
+        let m = meta_of(scope.task)?
+        let hidden = hidden_texts(m.project)?
+        let hits = hits_in(scope.task, hidden, wanted)?
+        if hits.is_empty() { return "Nothing found." }
+        let pages = (hits.len() + HITS_A_PAGE - 1) / HITS_A_PAGE
+        if page > pages { fail Fault { message: "there are only $pages pages" } }
+        let from = (page - 1) * HITS_A_PAGE
+        let head = if scope.task == chat { "" } else { "${mask_texts(hidden, describe(scope.task, m))}\n" }
+        return "$head${std.text.join(hits.slice(from, std.num.min(from + HITS_A_PAGE, hits.len())), "")}[${hits.len()} lines${if pages > 1 { ", page $page of $pages" } else { "" }}]"
+    }
+    let out = ""
+    let of = ""
+    let hidden = hidden_texts("")?
+    let found: u64 = 0
+    let more = false
+    let left_out: Vec<str> = []
+    for t in tasks_where(if scope.everywhere { sql"1 = 1" } else { sql"project = ${scope.project}" })? {
+        let p = t.1.project
+        // A search of all of them must not reach what a rule keeps from a search of that one.
+        if scope.everywhere && first_fit(rules, "search_history", "", "project:$p") is .Some(r) && !r.target.is_empty() && one_of(r.action, ["ask", "deny"]) {
+            if !left_out.contains(p) { left_out.push(p.clone()) }
+            continue
+        }
+        if p != of {
+            hidden = hidden_texts(p)?
+            of = p.clone()
+        }
+        let hits = hits_in(t.0, hidden, wanted)?
+        if hits.is_empty() { continue }
+        found += 1
+        if found <= (page - 1) * TASKS_A_PAGE { continue }
+        if found > page * TASKS_A_PAGE { more = true; break }
+        out.push("${mask_texts(hidden, describe(t.0, t.1))}\n${std.text.join(hits.slice(0, std.num.min(hits.len(), HITS_A_TASK)), "")}")
+        if hits.len() > HITS_A_TASK { out.push("  (${hits.len() - HITS_A_TASK} more; search with task to see them)\n") }
+    }
+    if out.is_empty() { out = if page > 1 { "Nothing more found.\n" } else { "Nothing found.\n" } }
+    if more { out.push("[page $page; more tasks are on page ${page + 1}]\n") }
+    if !left_out.is_empty() { out.push("[left out by a rule: ${std.text.join(left_out, ", ")}]\n") }
+    out.trim_end()
 }
 
 test "budgets add up what was read and written, and name the limit" {

@@ -96,6 +96,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
     let task = r#""task":{"type":"string","description":"The task's id"}"#
     let scope = r#""scope":{"type":"string","enum":["global","project"]}"#
     let file = r#""file":{"type":"string","description":"Such as topics/build.md or folders/web.md"}"#
+    let place = r#""cwd":{"type":"string","description":"The folder to run in; the workspace without it"},"stdin":{"type":"string","description":"All of its standard input"}"#
     [
         ToolSpec {
             name: "ask",
@@ -109,8 +110,13 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "edit_file",
-            description: "Replace old_text, which must occur exactly once in the file, with new_text.",
-            schema: "{\"type\":\"object\",\"properties\":{$path,\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}",
+            description: "Change a part of a file. $EDIT_HELP",
+            schema: "{\"type\":\"object\",\"properties\":{$path,$EDIT_SCHEMA},\"required\":[\"path\"]}",
+        },
+        ToolSpec {
+            name: "find_files",
+            description: "Find files by name, at most 500. pattern is one as in .gitignore: *.ts at any depth, src/*.ts only there, src/**/*.ts below. What .gitignore names is left out.",
+            schema: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\",\"description\":\"The folder to look in; the workspace without it\"}},\"required\":[\"pattern\"]}",
         },
         ToolSpec {
             name: "job_input",
@@ -119,8 +125,8 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "job_kill",
-            description: "End a job or terminal, with everything it started.",
-            schema: "{\"type\":\"object\",\"properties\":{$job},\"required\":[\"job\"]}",
+            description: "End a job or terminal, with everything it started. With a signal it gets only that, such as INT, or HUP to read its settings again.",
+            schema: "{\"type\":\"object\",\"properties\":{$job,\"signal\":{\"type\":\"string\",\"enum\":[\"TERM\",\"INT\",\"HUP\",\"QUIT\",\"KILL\",\"USR1\",\"USR2\",\"STOP\",\"CONT\"]}},\"required\":[\"job\"]}",
         },
         ToolSpec {
             name: "job_list",
@@ -129,13 +135,13 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "job_output",
-            description: "The last lines of a job's output (tail, default 200), or only those that contain pattern.",
-            schema: "{\"type\":\"object\",\"properties\":{$job,\"pattern\":{\"type\":\"string\"},\"tail\":{\"type\":\"integer\"}},\"required\":[\"job\"]}",
+            description: "The last lines of a job's output (tail, default 200), or only those that contain pattern, or the lines with the numbers from to to (400 without to).",
+            schema: "{\"type\":\"object\",\"properties\":{$job,\"pattern\":{\"type\":\"string\"},\"tail\":{\"type\":\"integer\"},\"from\":{\"type\":\"integer\"},\"to\":{\"type\":\"integer\"}},\"required\":[\"job\"]}",
         },
         ToolSpec {
             name: "job_start",
             description: "Run a bash script in the background: a server, a watcher, a long build. You get its id at once, and a message when it ends.",
-            schema: r#"{"type":"object","properties":{"script":{"type":"string"},"name":{"type":"string"},"devshell":{"type":"boolean"}},"required":["script"]}"#,
+            schema: "{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},$place,\"devshell\":{\"type\":\"boolean\"}},\"required\":[\"script\"]}",
         },
         ToolSpec {
             name: "job_wait",
@@ -154,8 +160,8 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "memory_edit",
-            description: "Replace old_text, which must occur exactly once in a memory file, with new_text.",
-            schema: "{\"type\":\"object\",\"properties\":{$scope,$file,\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"scope\",\"file\",\"old_text\",\"new_text\"]}",
+            description: "Change a part of a memory file. $EDIT_HELP",
+            schema: "{\"type\":\"object\",\"properties\":{$scope,$file,$EDIT_SCHEMA},\"required\":[\"scope\",\"file\"]}",
         },
         ToolSpec {
             name: "memory_read",
@@ -199,23 +205,23 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "search",
-            description: "Search file contents with a ripgrep regular expression.",
-            schema: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},$path},\"required\":[\"pattern\",\"path\"]}",
+            description: "Search file contents with a ripgrep regular expression, in any case unless it has capitals. 100 matches a page. What .gitignore names is left out, unless path is that file.",
+            schema: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\",\"description\":\"A folder or file; the workspace without it\"},\"glob\":{\"type\":\"string\",\"description\":\"Only in files that fit, as for find_files\"},\"context\":{\"type\":\"integer\",\"description\":\"Lines to show around each match, at most 10\"},\"page\":{\"type\":\"integer\"}},\"required\":[\"pattern\"]}",
         },
         ToolSpec {
             name: "search_history",
-            description: "Find lines that contain a text (any case) in this whole conversation, also from before a compaction, or with all in every task of the project.",
-            schema: r#"{"type":"object","properties":{"pattern":{"type":"string"},"all":{"type":"boolean"}},"required":["pattern"]}"#,
+            description: "Find lines that contain a text (any case) in this whole conversation, also from before a compaction. With all: in every task of this project, a few lines each; with task: in that one; with project: in every task of another project, or of all of them. Another project's conversations are read only with approval.",
+            schema: r#"{"type":"object","properties":{"pattern":{"type":"string"},"all":{"type":"boolean"},"task":{"type":"string","description":"A task's id"},"project":{"type":"string","description":"A project's id, or all"},"page":{"type":"integer"}},"required":["pattern"]}"#,
         },
         ToolSpec {
             name: "shell",
             description: "Run a bash script in the workspace and return its output and exit status. After timeout_s (default 600) it goes on as a background job. Prefer the file tools for reading and editing: they need no approval inside the workspace.",
-            schema: r#"{"type":"object","properties":{"script":{"type":"string"},"timeout_s":{"type":"integer"},"devshell":{"type":"boolean","description":"false: outside the project's nix dev shell"}},"required":["script"]}"#,
+            schema: "{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"},$place,\"timeout_s\":{\"type\":\"integer\"},\"devshell\":{\"type\":\"boolean\",\"description\":\"false: outside the project's nix dev shell\"}},\"required\":[\"script\"]}",
         },
         ToolSpec {
             name: "sleep",
-            description: "Wait some seconds, at most a week, before looking at something outside again. A message to you ends it early.",
-            schema: r#"{"type":"object","properties":{"seconds":{"type":"integer"}},"required":["seconds"]}"#,
+            description: "Wait before looking at something outside again: some seconds, or until a time, at most a week. A message to you ends it early.",
+            schema: r#"{"type":"object","properties":{"seconds":{"type":"integer"},"until":{"type":"string","description":"HH:MM, the next one on this machine's clock, or a time with its zone, such as 2026-10-09T15:00:00+02:00"}}}"#,
         },
         ToolSpec {
             name: "task_cancel",
@@ -314,6 +320,51 @@ pub fn arg_str(input: str, key: str) -> str fails { Fault } {
     v ?? fail Fault { message: "missing argument $key" }
 }
 
+/// An argument that may be left out, but not be something else than a string.
+pub fn opt_arg(input: str, key: str) -> Option<str> fails { Fault } {
+    let bytes = std.bytes.of_str(input)
+    let c = std.json.Cursor.new(bytes.view_of())
+    c.opt_str(key) catch { _ => fail Fault { message: "$key must be a string" } }
+}
+
+pub fn opt_number(input: str, key: str) -> Option<u64> fails { Fault } {
+    let bytes = std.bytes.of_str(input)
+    let c = std.json.Cursor.new(bytes.view_of())
+    c.opt_u64(key) catch { _ => fail Fault { message: "$key must be a whole number" } }
+}
+
+/// A field that is in some object twice. One reader takes the first and another the last, so what the
+/// user is shown could be something else than what runs.
+pub fn said_twice(input: str) -> str {
+    let bytes = std.bytes.of_str(input)
+    twice_in(std.json.Cursor.new(bytes.view_of()), 0) catch { _ => "" }
+}
+
+fn twice_in(c: std.json.Cursor, depth: u64) -> str fails { std.json.Bad } {
+    if depth > 50 { return "(too deep to tell)" }
+    match c.kind()? {
+        .Object => {
+            let seen: std.Set<str> = std.Set.new()
+            let at = c.clone()
+            while at.next_field()? is .Some(f) {
+                let key = f.key_str()?
+                if !seen.insert(key.clone()) { return key }
+                let below = twice_in(f.value, depth + 1)?
+                if !below.is_empty() { return below }
+            }
+        }
+        .Array => {
+            let at = c.clone()
+            while at.next_elem()? is .Some(e) {
+                let below = twice_in(e, depth + 1)?
+                if !below.is_empty() { return below }
+            }
+        }
+        _ => {}
+    }
+    ""
+}
+
 pub fn arg_u64(input: str, key: str, fallback: u64) -> u64 fails { Fault } {
     let bytes = std.bytes.of_str(input)
     let c = std.json.Cursor.new(bytes.view_of())
@@ -358,18 +409,6 @@ fn read_file(path: str, offset: u64, limit: u64) -> str needs { std.sys.Fs } fai
     out
 }
 
-fn edit_file(path: str, old: str, new: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Fault } {
-    std.sys.write_text(path, replace_once(std.sys.Fs.read_text(path)?, old, new, path)?)?
-}
-
-fn replace_once(text: str, old: str, new: str, path: str) -> str fails { Fault } {
-    if old.is_empty() { fail Fault { message: "old_text is empty" } }
-    let at = text.find(old) catch { _ => fail Fault { message: "old_text does not occur in $path" } }
-    let after = at + old.len()
-    if (text.find_from(old, after) ?? 0) > 0 { fail Fault { message: "old_text occurs more than once in $path; include more context" } }
-    "${text[0..at]}$new${text[after..text.len()]}"
-}
-
 /// The environment for tools: the agent's own, minus its credentials.
 pub fn tool_env() -> Vec<str> needs { std.sys.Env, sql.Db } {
     let out: Vec<str> = []
@@ -386,9 +425,9 @@ pub fn forget(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
 }
 
-/// Runs a program to its end with output going to `out_file`. Its process group is noted in
-/// `run/ID.child`, so that Stop reaches everything it started.
-pub fn run_logged(chat: str, move cmd: std.sys.Command, timeout_s: u64) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
+/// Runs a program to its end with output going to `run/ID.out`. Its process group is noted in
+/// `run/ID.child`, so that Stop reaches everything it started. `Unknown`: it took too long.
+fn run_to_file(chat: str, move cmd: std.sys.Command, timeout_s: u64) -> std.sys.Exit needs { World } fails { std.sys.IoError } {
     let out_file = run_file(chat, "out")
     let child_file = run_file(chat, "child")
     std.sys.write_text(out_file, "")?
@@ -415,7 +454,13 @@ pub fn run_logged(chat: str, move cmd: std.sys.Command, timeout_s: u64) -> (bool
         }
     }
     forget(child_file)?
-    let text = keep_result(chat, std.text.from_utf8_lossy(std.sys.Fs.read(out_file)?), MAX_OUTPUT)?
+    status
+}
+
+/// The same, with what the model gets to see of it.
+pub fn run_logged(chat: str, move cmd: std.sys.Command, timeout_s: u64) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
+    let status = run_to_file(chat, move cmd, timeout_s)?
+    let text = keep_result(chat, std.text.from_utf8_lossy(std.sys.Fs.read(run_file(chat, "out"))?), MAX_OUTPUT)?
     let ok = status is .Code(c) && c == 0
     let note = match status {
         .Code(c) => "exit status $c",
@@ -459,7 +504,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
             }
             "edit_file" => {
                 let path = full_path(workspace, arg_str(call.input, "path")?)
-                edit_file(path, arg_str(call.input, "old_text")?, arg_str(call.input, "new_text")?)?
+                std.sys.write_text(path, change_text(std.sys.Fs.read_text(path)?, call.input, path)?)?
                 (true, "edited $path")
             }
             "list_files" => {
@@ -470,22 +515,17 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 names.sort()
                 (true, clip(std.text.join(names, "\n"), MAX_OUTPUT))
             }
-            "search" => {
-                let cmd = command("rg", ["--line-number", "--no-heading", "--max-columns=300", "--no-config", "-e", arg_str(call.input, "pattern")?, "--", full_path(workspace, arg_str(call.input, "path")?)])
-                cmd.env = .Some(tool_env())
-                // ripgrep exits with 1 when nothing matched, which is a fine answer.
-                let r = run_logged(chat, move cmd, 60)?
-                (r.0 || r.1.ends_with("[exit status 1]"), r.1)
-            }
-            "shell" => shell_tool(chat, call.id, workspace, ask.project, arg_str(call.input, "script")?, std.num.clamp(arg_u64(call.input, "timeout_s", 600)?, 1, 86400), arg_bool(call.input, "devshell", true)?)?,
+            "search" => (true, search_files(chat, workspace, call)?),
+            "find_files" => (true, find_files(chat, workspace, call)?),
+            "shell" => shell_tool(chat, call.id, folder_for(workspace, call.input)?, ask.project, arg_str(call.input, "script")?, opt_arg(call.input, "stdin")?, std.num.clamp(arg_u64(call.input, "timeout_s", 600)?, 1, 86400), arg_bool(call.input, "devshell", true)?)?,
             "job_start" => {
                 let script = arg_str(call.input, "script")?
                 let name = arg_str(call.input, "name") ?? one_line(script, 60)
-                let id = start_job(Job { chat: chat.clone(), name, script, cwd: workspace.clone(), project: ask.project.id.clone(), devshell: arg_bool(call.input, "devshell", true)? }, true)?
+                let id = start_job(Job { chat: chat.clone(), name, script, cwd: folder_for(workspace, call.input)?, stdin: opt_arg(call.input, "stdin")?, project: ask.project.id.clone(), devshell: arg_bool(call.input, "devshell", true)? }, true)?
                 (true, "Started job $id.")
             }
             "job_list" => (true, job_list_text(chat)?),
-            "job_output" => (true, job_read(chat, arg_str(call.input, "job")?, arg_str(call.input, "pattern") ?? "", arg_u64(call.input, "tail", 200)?)?),
+            "job_output" => (true, job_read(chat, arg_str(call.input, "job")?, arg_str(call.input, "pattern") ?? "", arg_u64(call.input, "tail", 200)?, arg_u64(call.input, "from", 0)?, arg_u64(call.input, "to", 0)?)?),
             "job_wait" => (true, job_wait(chat, arg_str(call.input, "job")?, arg_u64(call.input, "timeout_s", 600)?)?),
             "job_input" => {
                 let id = arg_str(call.input, "job")?
@@ -496,11 +536,12 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
             "job_kill" => {
                 let id = arg_str(call.input, "job")?
                 let _ = own_job(chat, id)?
+                if opt_arg(call.input, "signal")? is .Some(s) { return (true, signal_job(id, s)?) }
                 let _ = advance_job(id, .Watch)?
                 kill_job(id)?
                 (true, "ended")
             }
-            "sleep" => (true, sleep_tool(chat, arg_u64(call.input, "seconds", 60)?)?),
+            "sleep" => (true, sleep_tool(chat, call)?),
             "terminal_open" => {
                 let id = terminal_open(chat, workspace, ask.project, arg_str(call.input, "script") ?? "", arg_u64(call.input, "rows", 30)?, arg_u64(call.input, "cols", 110)?)?
                 (true, "Opened terminal $id.\n${quiet_screen(id, 500)?}")
@@ -525,7 +566,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 (true, "kept")
             }
             "read_result" => (true, read_result(chat, arg_str(call.input, "id")?, arg_str(call.input, "pattern") ?? "", arg_u64(call.input, "from", 1)?)?),
-            "search_history" => (true, search_history(chat, arg_str(call.input, "pattern")?, arg_bool(call.input, "all", false)?)?),
+            "search_history" => (true, search_history(chat, call.input, ask.project.rules)?),
             "task_spawn" => (true, task_spawn(chat, call.input)?),
             "task_wait" => (true, task_wait(chat, arg_str(call.input, "task")?, arg_u64(call.input, "timeout_s", 600)?)?),
             "task_list" => (true, task_list(chat, arg_bool(call.input, "all", false)?)?),
@@ -562,7 +603,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
             "memory_edit" => {
                 let scope = arg_str(call.input, "scope")?
                 let file = arg_str(call.input, "file")?
-                let text = replace_once(memory_read(ask.project, scope, file)?, arg_str(call.input, "old_text")?, arg_str(call.input, "new_text")?, file)?
+                let text = change_text(memory_read(ask.project, scope, file)?, call.input, file)?
                 memory_change(ask.project, scope, file, .Some(text), "")?
                 (true, "changed")
             }
@@ -602,13 +643,7 @@ test "relative paths stay under the workspace, and dot-dot is resolved" {
     assert full_path("/w", "/etc/passwd") == "/etc/passwd"
 }
 
-test "edit_file wants exactly one match" {
-    provide { std.sys.MemFs } {
-        std.sys.write_text("/f", "one two one")?
-        let twice: Option<()> = try edit_file("/f", "one", "1")
-        let never: Option<()> = try edit_file("/f", "three", "3")
-        assert twice.is_none() && never.is_none()
-        edit_file("/f", "two", "2")?
-        assert std.sys.Fs.read_text("/f")? == "one 2 one"
-    }
+test "a field that is there twice is found, however it is written" {
+    assert said_twice(r#"{"script":"ls","cwd":"a"}"#) == "" && said_twice(r#"{"script":"ls","script":"rm x"}"#) == "script" && said_twice(r#"{"script":"ls","\u0073cript":"rm x"}"#) == "script"
+    assert said_twice(r#"{"a":[{"b":1},{"b":1,"c":{"d":1,"d":2}}]}"#) == "d" && said_twice(r#"{"a":{"x":1},"b":{"x":1}}"#) == "" && said_twice("not json") == ""
 }

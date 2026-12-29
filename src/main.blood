@@ -325,7 +325,7 @@ fn up() -> u8 needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } 
 }
 
 /// Runs a command that works on the database.
-fn with_database(verb: str, args: Vec<str>) -> u8 needs { std.sys.Host, http.HostLookup, http.Tls, sql.Db, pty.PtySys, std.os.Libc } fails { Fault, std.sys.IoError, std.Malformed, http.RouteConflict } {
+fn with_database(verb: str, args: Vec<str>) -> u8 needs { std.sys.Host, http.HostLookup, http.Tls, sql.Db, pty.PtySys, std.os.Libc, std.sys.ProcSys } fails { Fault, std.sys.IoError, std.Malformed, http.RouteConflict } {
     if CLI_VERBS.to_vec().contains(verb) { return cli_main(args)? }
     match verb {
         "up" => up()?,
@@ -355,7 +355,7 @@ fn with_database(verb: str, args: Vec<str>) -> u8 needs { std.sys.Host, http.Hos
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, pty.PtySys, std.os.Libc, Lite } {
+    provide { std.sys.Host, http.DnsLookup, http.tls.Live, pty.PtySys, std.os.Libc, std.sys.ProcSys, Lite } {
         let args = std.os.args()
         let verb = if args.is_empty() { "" } else { args[0].clone() }
         try {

@@ -33,6 +33,6 @@ Subtasks in the same folder see each other's changes. For changes side by side, 
 - `ask` for what only the user can decide, with likely answers as options.
 - `todo` for work with several steps: the user sees it, and it survives compaction.
 - `note_set` for ids, decisions and results you will need later; `note_get` after a compaction.
-- At 80% of the model's window the conversation is compacted into a summary and the last messages. `search_history` still finds everything from before, and with `all` in every task of the project.
+- At 80% of the model's window the conversation is compacted into a summary and the last messages. `search_history` still finds everything from before, with `all` in every task of the project, or with `task` in one. `project` (an id, or `all`) looks through another project's tasks, which has to be approved; their secrets stay hidden.
 - A result that was cut names an id: `read_result` reads the rest.
 - End with a short report: what you did, what you checked, what is left.

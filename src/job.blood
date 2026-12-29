@@ -26,6 +26,8 @@ pub struct Job {
     ended: str = "",
     /// The model's call it belongs to, until its result is in the log.
     call: str = "",
+    /// All that it reads. None: whatever `job_input` sends.
+    stdin: Option<str> = .None,
 }
 
 pub fn job_log(id: str) -> str needs { std.sys.Env } { std.path.join(data_dir(), "jobs/$id.log") }
@@ -88,7 +90,7 @@ pub fn start_job(move j: Job, background: bool) -> str needs { World } fails { F
     // Often the first line of the script, which may have a secret in it.
     j.name = mask(j.project, j.name)?
     std.sys.write_text(job_log(id), "")?
-    let _ = change(sql"INSERT INTO jobs (id, task, name, script, cwd, project, devshell, terminal, lines, cols, created, personal, background, call) VALUES ($id, ${j.chat}, ${j.name}, ${j.script}, ${j.cwd}, ${j.project}, ${j.devshell}, ${j.terminal}, ${j.rows}, ${j.cols}, ${now_ms()}, ${j.personal}, $background, ${j.call})")?
+    let _ = change(sql"INSERT INTO jobs (id, task, name, script, cwd, project, devshell, terminal, lines, cols, created, personal, background, call, stdin) VALUES ($id, ${j.chat}, ${j.name}, ${j.script}, ${j.cwd}, ${j.project}, ${j.devshell}, ${j.terminal}, ${j.rows}, ${j.cols}, ${now_ms()}, ${j.personal}, $background, ${j.call}, ${j.stdin})")?
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: run_file(id, "log"), append: true }, stderr: .MergeStdout, own_group: false, reset_sigpipe: true, detached: true }
     let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "job", id.clone()]), options)?
     let _ = bash.wait()?
@@ -99,25 +101,52 @@ fn send_input(id: str, kind: str, text: str) needs { sql.Db } fails { std.sys.Io
 
 /// Passes input on to a job.
 pub fn job_input(id: str, text: str, close: bool) needs { World } fails { Fault, std.sys.IoError } {
-    if job_state(read_job(id)?) != "running" { fail Fault { message: "job $id has ended" } }
+    let j = read_job(id)?
+    if job_state(j) != "running" { fail Fault { message: "job $id has ended" } }
+    if j.stdin.is_some() { fail Fault { message: "job $id got all of its input when it was started" } }
     if !text.is_empty() { send_input(id, "text", text)? }
     if close { send_input(id, "close", "")? }
 }
 
 pub fn kill_job(id: str) needs { World } fails { Fault, std.sys.IoError } { kill_jobs([read_job(id)?])? }
 
+/// The signals a task may send to its jobs.
+const SIGNALS: [str; 9] = ["TERM", "INT", "HUP", "QUIT", "KILL", "USR1", "USR2", "STOP", "CONT"]
+
+/// Sends a job just this signal, and says what came of it.
+fn signal_job(id: str, signal: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    if !SIGNALS.to_vec().contains(signal) { fail Fault { message: "the signal is one of ${std.text.join(SIGNALS.to_vec(), ", ")}" } }
+    let pid = group_of(id)?
+    // Whoever causes the end needn't be told of it. But it may well go on.
+    if pid < 2 || !advance_job(id, .Watch)? {
+        let state = job_state(read_job(id)?)
+        return if state == "running" { fail Fault { message: "it has not begun yet; try again" } } else { "It has ended already: $state" }
+    }
+    kill_group(pid, signal)
+    for _ in 0..50 {
+        if !read_job(id)?.ended.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    if advance_job(id, .Unwatch)? { "Sent $signal. It is still running." } else { "Sent $signal, and it ended: ${read_job(id)?.ended}" }
+}
+
+/// The process group of a running job; 0 if it has ended.
+fn group_of(id: str) -> u64 needs { World } fails { Fault, std.sys.IoError } {
+    // It may not have noted it yet.
+    for _ in 0..50 {
+        if job_state(read_job(id)?) != "running" || exists(run_file(id, "pid")) { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    if job_state(read_job(id)?) != "running" { return 0 }
+    std.num.parse_u64((std.sys.Fs.read_text(run_file(id, "pid")) ?? "").trim()) ?? 0
+}
+
 /// Ends jobs, all at once and without waiting long, because the server does this too: what doesn't
 /// listen is killed two seconds later by a process of its own.
 fn kill_jobs(jobs: Vec<Job>) needs { World } fails { Fault, std.sys.IoError } {
     let pids: Vec<u64> = []
     for j in jobs {
-        // It may not have noted its process group yet.
-        for _ in 0..50 {
-            if job_state(read_job(j.id)?) != "running" || exists(run_file(j.id, "pid")) { break }
-            std.sys.Clock.sleep(std.time.millis(20))
-        }
-        if job_state(read_job(j.id)?) != "running" { continue }
-        let pid = std.num.parse_u64((std.sys.Fs.read_text(run_file(j.id, "pid")) ?? "").trim()) ?? 0
+        let pid = group_of(j.id)?
         if pid < 2 { continue }
         // An interactive shell only listens to the end of its terminal.
         if j.terminal { kill_group(pid, "HUP") }
@@ -168,7 +197,10 @@ fn next_inputs(id: str) -> Vec<Input> needs { sql.Db } fails { std.sys.IoError }
 }
 
 /// `pleico job ID`
-pub fn job_main(id: str) -> u8 needs { World, pty.PtySys, std.os.Libc } fails { Fault, std.sys.IoError, std.Malformed } {
+pub fn job_main(id: str) -> u8 needs { World, pty.PtySys, std.os.Libc, std.sys.ProcSys } fails { Fault, std.sys.IoError, std.Malformed } {
+    // What bash puts into the background ignores INT and QUIT, and hands that on to the command, which
+    // couldn't be interrupted then. 0 is the default handler.
+    for signal in [2i32, 3] { let _ = std.sys.ProcSys.signal(signal, 0) }
     let j = read_job(id)?
     let lock = std.sys.Fs.open(run_file(id, "lock"), .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move lock)
@@ -192,12 +224,18 @@ pub fn job_main(id: str) -> u8 needs { World, pty.PtySys, std.os.Libc } fails { 
         cmd.env = .Some(env)
     }
     // The command notes its own process group before it does anything, so none runs unrecorded.
-    let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; exec \"$$@\"", "bash", run_file(id, "pid"), cmd.program.clone()]
+    let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; exec \"$$@\"", "bash", run_file(id, "pid")]
+    if j.stdin is .Some(text) {
+        // From a file, because a pipe would hold up this process for as long as nobody reads it.
+        std.sys.write_text(run_file(id, "stdin"), text)?
+        for a in ["bash", "-c", "exec < \"$$1\" || exit; shift; exec \"$$@\"", "bash", run_file(id, "stdin")] { args.push(a.clone()) }
+    }
+    args.push(cmd.program.clone())
     for a in cmd.args { args.push(a.clone()) }
     let how = if j.terminal { run_terminal(id, j, cmd, args)? } else { run_command(id, cmd, args)? }
     // `lost_jobs` was faster if this process was asleep, and has told the task.
     let first = advance_job(id, .End { how: how.clone() })?
-    for f in ["pid", "lock", "log"] { forget(run_file(id, f))? }
+    for f in ["pid", "lock", "log", "stdin"] { forget(run_file(id, f))? }
     let now = read_job(id)?
     if !first || !end_is_news(now) { return 0 }
     let what = if j.terminal { "Terminal" } else { "Job" }
@@ -348,10 +386,19 @@ fn own_job(chat: str, id: str) -> Job needs { World } fails { Fault, std.sys.IoE
     j
 }
 
+/// The folder that a call wants its command to run in: where it really is.
+fn folder_for(workspace: str, input: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let wanted = opt_arg(input, "cwd")? ?? ""
+    if wanted.is_empty() { return workspace.clone() }
+    let dir = full_path(workspace, wanted)
+    if !is_folder(dir)? { fail Fault { message: "$dir is not a folder" } }
+    real_path(dir)
+}
+
 /// Runs a script and waits for it; past the time limit, or when the user says so, it goes on in
 /// the background.
-pub fn shell_tool(chat: str, call: str, workspace: str, project: Project, script: str, timeout_s: u64, devshell: bool) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
-    let id = start_job(Job { chat: chat.clone(), name: one_line(script, 60), script: script.clone(), cwd: workspace.clone(), project: project.id.clone(), devshell, call: call.clone() }, false)?
+pub fn shell_tool(chat: str, call: str, folder: str, project: Project, script: str, stdin: Option<str>, timeout_s: u64, devshell: bool) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
+    let id = start_job(Job { chat: chat.clone(), name: one_line(script, 60), script: script.clone(), cwd: folder.clone(), stdin: stdin.clone(), project: project.id.clone(), devshell, call: call.clone() }, false)?
     await_job(chat, id, project, timeout_s)?
 }
 
@@ -402,12 +449,38 @@ pub fn job_list_text(chat: str) -> str needs { World } fails { std.sys.IoError }
     if out.is_empty() { "No jobs." } else { out }
 }
 
-pub fn job_read(chat: str, id: str, pattern: str, tail: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
+/// Longer output isn't read from the start, which numbering its lines would need.
+/// ponytail: held in memory; read it piece by piece if somebody needs lines of more.
+const MOST_NUMBERED: u64 = 50000000
+
+/// `from`, `to`: the numbers of the first and last line; 0 if they weren't given.
+pub fn job_read(chat: str, id: str, pattern: str, tail: u64, from: u64, to: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
     let j = own_job(chat, id)?
+    if from > 0 || to > 0 {
+        if std.sys.Fs.stat(job_log(id))?.len > MOST_NUMBERED { fail Fault { message: "the output is too long to count its lines; use tail or pattern" } }
+        return "${line_range(job_output(id, j.project, MOST_NUMBERED)?, pattern, from, to)?}\n[${job_state(j)}]"
+    }
     let lines = job_output(id, j.project, 4000000)?.split("\n")
     if !pattern.is_empty() { lines.retain({ l => std.text.lower(l).contains(std.text.lower(pattern)) }) }
     let from = if lines.len() > tail { lines.len() - tail } else { 0 }
     "${clip(std.text.join(lines.slice(from, lines.len()), "\n"), 30000)}\n[${job_state(j)}]"
+}
+
+fn line_range(text: str, pattern: str, from: u64, to: u64) -> str fails { Fault } {
+    let lines = text.split("\n")
+    if lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    let first = std.num.max(from, 1)
+    if to > 0 && to < first { fail Fault { message: "to is before from" } }
+    if first > lines.len() { return "(there are ${lines.len()} lines so far)" }
+    let last = std.num.min(if to > 0 { to } else { first + 399 }, lines.len())
+    let wanted = std.text.lower(pattern)
+    let out = ""
+    for i in first - 1..last {
+        if !wanted.is_empty() && !std.text.lower(lines[i]).contains(wanted) { continue }
+        out.push("${i + 1}\t${clip(lines[i], 2000)}\n")
+        if out.len() > 25000 { last = i + 1; break }
+    }
+    "$out(lines $first to $last of ${lines.len()}${if last < lines.len() { "; from ${last + 1} reads on" } else { "" }})"
 }
 
 pub fn job_wait(chat: str, id: str, timeout_s: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
@@ -421,18 +494,51 @@ pub fn job_wait(chat: str, id: str, timeout_s: u64) -> str needs { World } fails
     }
     let _ = advance_job(id, .Unwatch)?
     for x in read_inbox(chat)? { if x.1.from == "job:$id" { drop_message(x.0)? } }
-    job_read(chat, id, "", 200)?
+    job_read(chat, id, "", 200, 0, 0)?
 }
 
-/// Waits for time to pass. A message to the task ends it early.
-pub fn sleep_tool(chat: str, seconds: u64) -> str needs { World } fails { std.sys.IoError } {
+const LONGEST_SLEEP: u64 = 604800000
+
+/// The time that `until` means in a call made at `made`.
+fn wake_time(until: str, made: u64) -> u64 needs { std.sys.Clock } fails { Fault } {
+    let said = until.trim()
+    let wrong = "until is a time such as 15:30, or with its date and zone such as 2026-10-09T15:00:00+02:00"
+    if said.len() <= 5 {
+        let parts = said.split(":")
+        if parts.len() != 2 || parts[1].len() != 2 { fail Fault { message: wrong } }
+        for i in 0..said.len() { if said.byte(i) != ':' && (said.byte(i) < '0' || said.byte(i) > '9') { fail Fault { message: wrong } } }
+        let hour = std.num.parse_u64(parts[0]) catch { _ => fail Fault { message: wrong } }
+        let minute = std.num.parse_u64(parts[1]) catch { _ => fail Fault { message: wrong } }
+        if hour > 23 || minute > 59 { fail Fault { message: wrong } }
+        return next_local_time("$minute $hour * * *", made)?
+    }
+    let at = (std.time.parse_rfc3339(said) catch { _ => fail Fault { message: wrong } }).ns / 1000000
+    if at <= made.to_i64() { fail Fault { message: "$said has passed" } }
+    if at.to_u64() - made > LONGEST_SLEEP { fail Fault { message: "$said is more than a week away" } }
+    at.to_u64()
+}
+
+/// When the model made a call.
+fn made_at(chat: str, call: str) -> u64 needs { World } fails { Fault, std.sys.IoError } {
+    let at = now_ms()
+    // Some providers use an id again in a later reply, so the last one counts.
+    for e in read_events(chat)? { if e.kind == "assistant" && e.calls.find_index({ c => c.id == call }).is_some() { at = e.at } }
+    at
+}
+
+/// Waits for time to pass. A message to the task ends it early. After its turn has died it runs again:
+/// seconds are counted anew, but a time stays what it was when the call was made.
+pub fn sleep_tool(chat: str, call: Call) -> str needs { World } fails { Fault, std.sys.IoError } {
     let start = now_ms()
-    let end = start + std.num.min(seconds, 604800) * 1000
+    let until = opt_arg(call.input, "until")? ?? ""
+    let seconds = opt_number(call.input, "seconds")?
+    if !until.is_empty() && seconds.is_some() { fail Fault { message: "give seconds or until, not both" } }
+    let end = if until.is_empty() { start + std.num.min(seconds ?? 60, LONGEST_SLEEP / 1000) * 1000 } else { wake_time(until, made_at(chat, call.id)?)? }
     while now_ms() < end {
         if !read_inbox(chat)?.is_empty() { return "Woken by a message after ${(now_ms() - start) / 1000} seconds." }
         std.sys.Clock.sleep(std.time.millis(300))
     }
-    "Slept $seconds seconds."
+    if until.is_empty() { "Slept ${(end - start) / 1000} seconds." } else { "It is $until now (${show_time(end)})." }
 }
 
 pub fn terminal_open(chat: str, workspace: str, project: Project, script: str, rows: u64, cols: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
@@ -461,6 +567,24 @@ pub fn prune_jobs() needs { World } fails { std.sys.IoError } {
         forget(job_log(j.id))?
         let _ = change(sql"DELETE FROM jobs WHERE id = ${j.id}")?
     }
+}
+
+test "a time to wake up is the next one after the call" {
+    provide { std.sys.Clock.Fixed } {
+        let made: u64 = 1767225600000
+        let clock = next_local_time("30 15 * * *", made)?
+        assert wake_time("15:30", made)? == clock && clock > made && clock - made <= 86400000
+        // Asked again later, for the same call, it is still that one; after it, the next day's.
+        assert wake_time(" 15:30 ", clock)? == clock + 86400000 && wake_time("9:05", made)? > made
+        assert wake_time("2026-01-01T02:00:00+01:00", made)? == made + 3600000
+        for bad in ["", "24:00", "12:60", "12:5", "1530", "a:bc", "+1:30", "soon", "2026-01-01", "2026-01-01T00:00:00Z", "1960-01-01T00:00:00Z", "2026-01-09T00:00:00Z"] { assert (try wake_time(bad, made)).is_err() }
+    }
+}
+
+test "lines of an output by their numbers" {
+    let text = "a\nb\nab\nd\n"
+    assert line_range(text, "", 2, 3)? == "2\tb\n3\tab\n(lines 2 to 3 of 4; from 4 reads on)" && line_range(text, "", 0, 1)?.starts_with("1\ta\n(lines 1 to 1")
+    assert line_range(text, "B", 1, 0)? == "2\tb\n3\tab\n(lines 1 to 4 of 4)" && line_range(text, "", 9, 0)?.contains("4 lines so far") && (try line_range(text, "", 3, 2)).is_err() && line_range("", "", 1, 0)?.contains("0 lines")
 }
 
 test "keys" {

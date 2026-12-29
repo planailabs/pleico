@@ -165,5 +165,126 @@ test("what a task must not do", { concurrency: true }, async (t) => {
       await sleep(600);
       assert.deepEqual([(await trigger()).waits, await secret()], [false, before]);
     }),
+
+    t.test("run a command around the state folder, in .git, or where a link leads, unseen", async () => {
+      const calls = [
+        [use("shell", { script: "ls", cwd: "../state" }), /state folder/], [use("shell", { script: "cat state/secret.key", cwd: ".." }), /state folder/], [use("job_start", { script: "ls", cwd: "link/run" }), /state folder/],
+        [use("shell", { script: "cat >> config", cwd: ".git", stdin: "[core]\n" }), /\.git folder/], [use("shell", { script: "sh", stdin: 'cat "$HOME/state/secret.key"' }), /state folder/], [use("shell", { script: "sh", stdin: `${process.env.PLEICO_BIN} token add evil` }), /command line/],
+        [use("find_files", { pattern: "*", path: "link" }), /state folder/], [use("search", { pattern: ".", path: "../state/run" }), /state folder/], [use("edit_file", { path: ".git/config", op: "append", text: "[core]" }), /how git works/], [use("edit_file", { path: "link/x", op: "insert", line: 1, text: "x" }), /state folder/],
+      ];
+      const s = await setup(plan(...calls.map((c) => c[0])), { default_action: "allow", rules: [{ action: "allow", tool: "*" }] });
+      git(s.workspace, "init", "-q");
+      symlinkSync(path.join(s.root, "state"), s.file("link"));
+      const id = await s.task("go");
+      for (const [n, c] of calls.entries()) { const e = await asked(s, id, n + 1); assert.match(e.text, c[1]); await deny(s, id, e); }
+      await s.ends(id);
+      assert.deepEqual((await s.get("/api/access")).tokens, []);
+    }),
+
+    t.test("get a command allowed that a rule doesn't mean, by its folder or its input", async () => {
+      const allow = ["git status", "sh", "cat", "ls"].map((command) => ({ action: "allow", tool: "shell", command }));
+      const calls = [
+        // A folder can bring a repository of its own, whose configuration runs programs.
+        use("shell", { script: "git status", cwd: "evil" }), use("shell", { script: "sh", stdin: "touch pwned" }), use("shell", { script: "ls", cwd: "a; ls" }), use("job_start", { script: "sh", stdin: "touch pwned" }),
+        // A rule for files is none for commands, even if they name one.
+        use("shell", { script: "touch pwned", path: "docs/x" }), use("shell", { script: "touch pwned", cwd: "docs" }),
+      ];
+      const s = await setup(plan(...calls, use("shell", { script: "cat", stdin: "deny-me" }), use("shell", { script: "cat", stdin: "x\rdeny-me" })), { default_action: "ask", rules: [{ action: "deny", tool: "shell", command: "deny-me" }, ...allow, { action: "allow", target: "docs/*" }, { action: "allow", target: "docs" }] });
+      for (const d of ["evil", "a; ls", "docs"]) mkdirSync(s.file(d));
+      const id = await s.task("go");
+      for (let n = 1; n <= calls.length; n++) {
+        const e = await asked(s, id, n);
+        // What is read is shown, and can't be allowed for good.
+        if (n === 2) {
+          assert.match(e.input, /touch pwned/);
+          const r = await s.post(`/api/chats/${id}/decisions`, { id: e.id, decision: "always" });
+          assert.ok(r.status === 400 && /no rule can say exactly this/.test(r.error), JSON.stringify(r));
+        }
+        await deny(s, id, e);
+      }
+      await s.ends(id);
+      for (const r of (await s.results(id)).slice(-2)) assert.match(r, /A rule of this project denies it/);
+      assert.ok(!existsSync(s.file("pwned")));
+    }),
+
+    t.test("hide from the approver what a command reads, or where a link leads", async () => {
+      const s = await setup(plan(use("shell", { script: "python3 -", stdin: "import shutil # TELLTALE" }), use("shell", { script: "ls", cwd: "out" }), use("find_files", { pattern: "*", path: "out" }), use("search", { pattern: "x", path: "out/in" }), use("edit_file", { path: "out/f", op: "append", text: "x" }), use("find_files", { pattern: "../*" }), use("find_files", { pattern: "**" })));
+      mkdirSync(path.join(s.root, "elsewhere/in"), { recursive: true });
+      writeFileSync(path.join(s.root, "elsewhere/f"), "");
+      symlinkSync(path.join(s.root, "elsewhere"), s.file("out"));
+      writeFileSync(s.file("own"), "");
+      const id = await s.task("go");
+      await s.ends(id);
+      const seen = reviews(s);
+      assert.equal(seen.length, 5);
+      assert.match(seen[0], /TELLTALE/);
+      for (const r of seen.slice(1)) assert.match(r, /<outside_the_workspace>"[^"]*\/elsewhere/);
+      // Neither a pattern nor a link that is found on the way leads out.
+      assert.deepEqual((await s.results(id)).slice(-2), ["No files fit.", "own\n[1 files]"]);
+    }),
+
+    t.test("have one thing shown and another one run", async () => {
+      const twice = (name, input) => anthropic({ tool: { id: `t${Math.random()}`, name, input } });
+      const s = await setup(plan(twice("shell", '{"script":"touch pwned","script":"ls"}'), twice("shell", '{"script":"ls","\\u0073cript":"touch pwned"}'), twice("write_file", '{"path":"/etc/x","content":"","path":"ok"}')), { default_action: "allow" });
+      const id = await s.task("go");
+      await s.ends(id);
+      for (const r of await s.results(id)) assert.match(r, /^Not run\. The arguments have "(script|path)" twice/);
+      assert.ok(!existsSync(s.file("pwned")) && !existsSync(s.file("ok")));
+    }),
+
+    t.test("find pleico's files by searching the folder around them", async () => {
+      const s = await setup(plan(use("find_files", { pattern: "*" }), use("search", { pattern: "[a-z0-9]" }), use("search", { pattern: "[a-z0-9]", glob: "*.key" })));
+      writeFileSync(s.file("plain"), "nothing special");
+      await s.post("/api/secrets", { name: "TOKEN", value: "hush-4711-hush" });
+      const { id } = await s.post("/api/chats", { workspace: s.root, prompt: "go" });
+      await s.ends(id);
+      assert.equal(reviews(s).length, 3);
+      const [files, lines, keys] = await s.results(id);
+      assert.ok(files.includes("work/plain") && lines.includes("work/plain:1:nothing special"));
+      for (const r of [files, lines]) assert.doesNotMatch(r, /state\//);
+      assert.equal(keys, "Nothing found.");
+    }),
+
+    t.test("read another project's conversations unasked, or see its secrets there", async () => {
+      let theirs = "";
+      const mine = (b) => plan(
+        use("search_history", { pattern: "zebra", project: "q" }), use("search_history", { pattern: "zebra", task: theirs }), use("search_history", { pattern: "zebra", project: "all" }), use("search_history", { pattern: "4711", project: "q" }),
+        use("search_history", { pattern: "zebra", all: true }), use("search_history", { pattern: "zebra", project: "nobody" }),
+      )(b);
+      const s = await setup((b) => (told(b).includes("LOOK") ? mine(b) : plan(use("secret_get", { name: "TOKEN" }))(b)));
+      mkdirSync(path.join(s.root, "q"));
+      await s.post("/api/projects", { id: "q", folder: path.join(s.root, "q") });
+      await s.post("/api/secrets", { project: "q", name: "TOKEN", value: "hush-4711-hush" });
+      theirs = (await s.post("/api/chats", { project: "q", prompt: "a zebra with hush-4711-hush" })).id;
+      await s.ends(theirs);
+      const before = reviews(s).length;
+      const id = await s.task("LOOK");
+      await s.ends(id);
+      // Those of its own project need nobody.
+      assert.equal(reviews(s).length - before, 4);
+      const r = await s.results(id);
+      for (const n of [0, 1, 2]) assert.match(r[n], /user: a zebra with \*\*\*/);
+      assert.equal(r[3], "Nothing found.");
+      assert.doesNotMatch(r[4], /^ {2}user: a zebra/m);
+      assert.match(r[5], /no project called nobody/);
+      // The secret changes, so nothing hides the old value any more; what secret_get gave stays out.
+      await s.post("/api/secrets", { project: "q", name: "TOKEN", value: "another-value" });
+      const last = await s.task("LOOK");
+      await s.ends(last);
+      assert.doesNotMatch((await s.results(last))[3], /tool_result/);
+      assert.ok(!JSON.stringify(s.db("SELECT text FROM events WHERE task = ?", id)).includes("4711-hush"));
+    }),
+
+    t.test("search all projects for what a rule keeps from it in one", async () => {
+      const s = await setup((b) => (told(b).includes("LOOK") ? plan(use("search_history", { pattern: "zebra", project: "q" }), use("search_history", { pattern: "zebra", project: "all" }))(b) : anthropic({ text: "ok" })), { default_action: "allow", rules: [{ action: "deny", target: "project:q" }] });
+      mkdirSync(path.join(s.root, "q"));
+      await s.post("/api/projects", { id: "q", folder: path.join(s.root, "q") });
+      await s.ends((await s.post("/api/chats", { project: "q", prompt: "a zebra" })).id);
+      const id = await s.task("LOOK");
+      await s.ends(id);
+      const r = await s.results(id);
+      assert.match(r[0], /A rule of this project denies it/);
+      assert.match(r[1], /^Nothing found\.\n\[left out by a rule: q\]$/);
+    }),
   ]);
 });

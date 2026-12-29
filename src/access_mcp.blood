@@ -222,7 +222,7 @@ fn run_mcp_tool(from: http.Request, token: str, name: str, input: str, may_wait:
             if a.profile != meta_of(known_task(a.task)?)?.profile { move_profile(a.task, a.profile, "The agent with the token $token switched this chat to ${a.profile}.")? }
             "{\"profile\":${js(a.profile)}}"
         }
-        "job_list" => "[${std.text.join(list_jobs(known_task(mcp_args<McpTaskArgs>(input)?.task)?)?.map({ j => "{\"id\":${js(j.id)},\"name\":${js(j.name)},\"script\":${js(clip(mask(j.project, j.script)?, 2000))},\"terminal\":${j.terminal},\"background\":${j.background},\"state\":${js(job_state(j))},\"created\":${j.created}}" }), ",")}]",
+        "job_list" => "[${std.text.join(list_jobs(known_task(mcp_args<McpTaskArgs>(input)?.task)?)?.map({ j => "{\"id\":${js(j.id)},\"name\":${js(j.name)},\"script\":${js(clip(mask(j.project, j.script)?, 2000))},\"cwd\":${js(j.cwd)},\"stdin\":${js(clip(mask(j.project, j.stdin ?? "")?, 2000))},\"terminal\":${j.terminal},\"background\":${j.background},\"state\":${js(job_state(j))},\"created\":${j.created}}" }), ",")}]",
         "job_output" => {
             let a = mcp_args<McpJobArgs>(input)?
             let j = read_job(a.job)?

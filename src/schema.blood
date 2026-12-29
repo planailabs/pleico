@@ -314,6 +314,18 @@ ALTER TABLE triggers ADD COLUMN phase TEXT GENERATED ALWAYS AS (CASE
     ELSE 'on' END) VIRTUAL;
 "#
 
+const TOOLS: str = r#"
+-- All that a command reads, if its call said so.
+ALTER TABLE jobs ADD COLUMN stdin TEXT;
+-- Kinds of work that may search get the tool that finds files as well.
+UPDATE settings SET value = json_set(value, '$.kinds', json((
+    SELECT json_group_array(json(CASE
+        WHEN EXISTS (SELECT 1 FROM json_each(k.value, '$.tools') t WHERE t.value = 'search') AND NOT EXISTS (SELECT 1 FROM json_each(k.value, '$.tools') t WHERE t.value = 'find_files')
+        THEN json_insert(k.value, '$.tools[#]', 'find_files') ELSE k.value END))
+    FROM json_each(settings.value, '$.kinds') k)))
+WHERE name = 'config' AND json_valid(value) AND json_type(value, '$.kinds') = 'array';
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -331,10 +343,26 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 13, name: "phases", up: PHASES },
         sql.Migration { version: 14, name: "recovery", up: RECOVERY },
         sql.Migration { version: 15, name: "machines", up: MACHINES },
+        sql.Migration { version: 20, name: "tools", up: TOOLS },
     ]
     let _ = sql.migrate(all.view_of()) catch {
         sql.Error.MigrationMismatch { version } => fail std.sys.IoError { kind: .Invalid, path: "pleico.db: migration $version is not the one that was applied" },
         e => fail std.sys.IoError { kind: .Invalid, path: "pleico.db: the migration failed: $e" },
+    }
+}
+
+test "kinds that may search may find files after an update, and nothing else changes" {
+    provide { std.sys.Host, Lite, Store(":memory:") } {
+        migrate()?
+        let c = default_config()
+        for k in mut c.kinds { k.tools.retain({ t => t != "find_files" }) }
+        let _ = change(sql"ALTER TABLE jobs DROP COLUMN stdin")?
+        save_config(c)?
+        sql.exec_script(TOOLS)?
+        let now = read_config()?
+        for k in now.kinds { assert k.tools.contains("find_files") == k.tools.contains("search") }
+        for k in mut now.kinds { k.tools.retain({ t => t != "find_files" }) }
+        assert std.json.encode(now) == std.json.encode(c)
     }
 }
 

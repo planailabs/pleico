@@ -52,6 +52,7 @@ Every chat is a task. You can write to it while it works, and it reads your mess
 
 - **Subtasks:** the agent can hand work to subtasks, which report back to it. The approver judges their calls by what *you* asked for.
 - **Queue:** limit how many tasks run at once, for everything or per project.
+- **Earlier conversations:** a task can search those of its own project. For another project's, the approver or you are asked, and that project's secrets stay hidden.
 - **Budgets:** tokens, dollars or minutes per task pause it when they are used up; a project can also have a price per day.
 - **Worktrees:** tasks make larger changes in a git worktree of their own. Per project, a reviewer, you, or nobody decides on the merge. A project can also keep long-lived worktrees that chats start in.
 - **Pause** lets running calls finish, **Stop** kills them, and **Cancel** ends the task and its subtasks for good.

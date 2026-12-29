@@ -66,8 +66,8 @@ pub struct Config {
 }
 
 fn default_config() -> Config {
-    let look: Vec<str> = ["read_file", "list_files", "search", "shell", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_title"]
-    let research: Vec<str> = ["read_file", "list_files", "search", "*__*", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_title"]
+    let look: Vec<str> = ["read_file", "list_files", "find_files", "search", "shell", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_title"]
+    let research: Vec<str> = ["read_file", "list_files", "find_files", "search", "*__*", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_title"]
     Config {
         providers: [
             Provider { name: "anthropic", kind: "anthropic" },
