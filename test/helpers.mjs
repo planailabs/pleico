@@ -84,7 +84,7 @@ export function anthropic({ thinking, unsigned, text, tool, tokens = 100, stop }
   return out;
 }
 
-export const verdict = (decision) => anthropic({ text: JSON.stringify({ decision, reason: "because" }) });
+export const verdict = (decision, reason = "because") => anthropic({ text: JSON.stringify({ decision, reason }) });
 export const isReview = (body) => (body.system?.[0]?.text ?? body.instructions ?? "").startsWith(REVIEWER);
 
 /** The Node service, in this process, with a state folder that `start` can use as well. */

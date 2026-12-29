@@ -2,7 +2,7 @@
 // what was changed by whom. The server makes the diagrams' text, and Mermaid draws it.
 import { $, api, button, el, go, keep, link, section, sleep } from "./core.js";
 import { markdown } from "./markdown.js";
-import { config, editItem } from "./settings.js";
+import { config, editItem, profileOptions } from "./settings.js";
 import { ago, isActive, loadTasks, tasks } from "./tasks.js";
 
 const DEPTHS = [["1", "1 level"], ["2", "2 levels"], ["3", "3 levels"], ["4", "4 levels"], ["50", "All levels"]];
@@ -290,7 +290,7 @@ export async function systemMap(box, project, first) {
   function mapIt(key) {
     editItem(key ? `Update ${of(key).title}` : "Map the system", [
       { key: "what", label: "What to look at above all", type: "textarea", rows: 4, hint: `A task reads the project's files and ${key ? "brings this entry, what is in it and its edges up to date" : "writes down what the system is made of; what is there already it corrects"}. Empty: what it finds` },
-      { key: "profile", label: "Model profile", type: "select", options: [["", "The usual one"], ...config.profiles.map((p) => p.name)] },
+      { key: "profile", label: "Model profile", type: "select", options: profileOptions("The usual one") },
     ], { what: "", profile: "" }, async (out) => { go(`task/${(await ask("map", { part: key, ...out })).id}`); }, { save: "Start" });
   }
 

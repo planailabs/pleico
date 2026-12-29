@@ -1,6 +1,6 @@
 // Cron entries, triggers with webhooks, and git sync: a tab of the project for each.
 import { api, button, el, following, link, section, sure } from "./core.js";
-import { config, editItem } from "./settings.js";
+import { config, editItem, profileOptions } from "./settings.js";
 import { BUSY, knownLocks } from "./services.js";
 import { loadMachines, placesOf } from "./machines.js";
 
@@ -10,7 +10,7 @@ const OVERLAP = [["skip", "Skip the new one"], ["queue", "Let the new one wait"]
 /** Fields that say what a task does. A project's cron entries and triggers have them in common. */
 const work = (project, def) => [
   { key: "title", label: "Title of the task", required: true },
-  { key: "profile", label: "Model profile", type: "select", options: [["", "The usual one"], ...config.profiles.map((p) => p.name)] },
+  { key: "profile", label: "Model profile", type: "select", options: profileOptions("The usual one") },
   { key: "kind", label: "Kind of work", type: "select", options: [["", "The usual one"], ["-", "Any"], ...config.kinds.map((k) => k.name)] },
   { key: "state_json", label: "state.json its state machine begins with", type: "json", rows: 3, hint: 'Only for a kind of work with a state machine: a JSON object, such as {"repo": "owner/name"}' },
   { key: "overlap", label: "While the last task is still going", type: "select", options: OVERLAP, hint: "A paused task counts as going" },

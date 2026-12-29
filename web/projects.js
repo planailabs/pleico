@@ -1,6 +1,6 @@
 // Projects, and what the agent knows in them: skills, rules and memory.
 import { addPage, api, button, el, following, go, link, panel, section, tabs } from "./core.js";
-import { config, defaultProvider, editForm, editItem } from "./settings.js";
+import { config, defaultProvider, editForm, editItem, profileOptions } from "./settings.js";
 import { isActive, loadTasks, treeRows } from "./tasks.js";
 import { newTask } from "./new.js";
 import { worktrees } from "./worktrees.js";
@@ -20,7 +20,7 @@ const ACTIONS = [["auto", "Let the approver decide"], ["allow", "Allow"], ["ask"
 const fields = () => [
   { key: "name", label: "Name" },
   { key: "folder", label: "Folder", required: true },
-  { key: "profile", label: "Model profile", type: "select", options: [["", "The default"], ...config.profiles.map((p) => p.name)] },
+  { key: "profile", label: "Model profile", type: "select", options: profileOptions("The default") },
   { key: "kind", label: "Kind of work of its tasks", type: "select", options: [["", "The usual one"], ...config.kinds.map((k) => k.name)] },
   { key: "devshell", label: "Nix dev shell", type: "select", options: [["auto", "If there is a flake.nix"], ["on", "Always"], ["off", "Never"]] },
   { key: "devshell_attr", label: "Name of the dev shell", hint: "Empty: the default one" },
@@ -141,28 +141,33 @@ addPage("project", async (box, id, tab = "tasks", ...rest) => {
 
 const row = (title, about) => { const d = el("div", "item"), t = el("div"); t.append(el("strong", "", title), el("div", "note", about)); d.append(t); return d; };
 
+/** What the index says of each file. */
+const aboutOf = (index) => Object.fromEntries([...index.matchAll(/^- \[[^\]]*\]\(([^)]+)\)(?: — )?(.*)$/gm)].map(([, file, about]) => [file, about]));
+
 export const memory = panel(async (body, project) => {
-  const { memory: files } = await api("/knowledge", { id: project }), s = section(project ? "Memory" : "Memory of every project", button("New memory file", () => openMemory(project, "")));
-  s.append(...files.map((f) => { const d = row(f, ""), b = button("Open", () => openMemory(project, f)); b.setAttribute("aria-label", `Open ${f}`); d.append(b); return d; }));
+  const { memory: files, folder, index } = await api("/knowledge", { id: project }), about = aboutOf(index), s = section(project ? "Memory" : "Memory of every project", button("New memory file", () => openMemory(project, "", "")));
+  s.append(el("p", "note", `In ${folder}. Every task gets the index, and reads a file when it needs it.`));
+  s.append(...files.map((f) => { const d = row(f, about[f] ?? ""), b = button("Open", () => openMemory(project, f, about[f] ?? "")); b.setAttribute("aria-label", `Open ${f}`); d.append(b); return d; }));
   if (!files.length) s.append(el("p", "note", "Empty. The agent keeps notes here for later chats, and you can add some yourself."));
+  if (index) { const d = el("details"); d.append(el("summary", "", "The index, as tasks get it"), el("pre", "", index)); s.append(d); }
   body.replaceChildren(s);
 });
 
 const skills = panel(async (body, project) => {
-  const k = await api("/knowledge", { id: project }), first = section("Skills"), second = section("Rules for the agent");
-  first.append(...(k.skills.length ? k.skills.map((s) => row(s.name, `${s.description} · ${s.dir}`)) : [el("p", "note", "None found in .agents/skills, .claude/skills or your home folder.")]));
-  second.append(...(k.rules.length ? k.rules.map((r) => row(r.name, `${r.when} · ${r.path}`)) : [el("p", "note", "None found in .agents/rules.")]));
+  const k = await api("/knowledge", { id: project }), first = section("Skills"), second = section("Rules for the agent"), unfold = (title, node) => { const d = el("details"); d.append(el("summary", "", title), node); return d; };
+  first.append(...(k.skills.length ? k.skills.map((s) => { const r = row(s.name, `${s.description} · ${s.dir}`); if (s.files.length > 1) r.firstChild.append(unfold(`${s.files.length} files`, el("pre", "", s.files.join("\n")))); return r; }) : [el("p", "note", "None found in .agents/skills, .claude/skills or your home folder.")]));
+  second.append(...(k.rules.length ? k.rules.map((r) => { const d = row(r.name, `${r.when} · ${r.path}`); d.firstChild.append(unfold(`Read ${r.name}`, el("pre", "", r.body || "(empty)"))); return d; }) : [el("p", "note", "None found in .agents/rules.")]));
   body.replaceChildren(first, second);
 });
 
-async function openMemory(project, file) {
+async function openMemory(project, file, about) {
   await memory.attempt(async () => {
     const text = file ? (await api("/memory/read", { project, file })).text : "";
     editItem(file ? `Memory: ${file}` : "New memory file", [
       { key: "file", label: "File", required: true, fixed: !!file, hint: "Such as topics/build.md" },
       { key: "about", label: "Its line in the index", hint: file ? "Empty: as it is" : "" },
       { key: "text", label: "Text", type: "textarea", rows: 14 },
-    ], { file, about: "", text }, async (out) => { await api("/memory/write", { project, ...out }); await memory.refresh(); },
+    ], { file, about, text }, async (out) => { await api("/memory/write", { project, ...out }); await memory.refresh(); },
     file && { label: "Remove", final: true, run: async () => { await api("/memory/remove", { project, file }); await memory.refresh(); } });
   });
 }

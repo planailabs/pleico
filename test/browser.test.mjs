@@ -176,10 +176,10 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.click("Add");
       await page.click("Policy");
       await page.click("Add a rule");
-      await page.js(`{ const r = [...document.querySelectorAll(".rule")].at(-1); r.querySelector("[name=action]").value = "ask"; r.querySelector("[name=command]").value = "touch *"; }`);
+      await page.js(`{ const r = document.querySelector(".rule"); r.querySelector("[name=action]").value = "ask"; r.querySelector("[name=command]").value = "touch *"; }`);
       await page.click("Save");
       await page.see("Saved.");
-      assert.deepEqual((await s.get("/api/projects"))[0].rules.at(-1), { action: "ask", tool: "shell", command: "touch *", target: "" });
+      assert.deepEqual((await s.get("/api/projects"))[0].rules[0], { action: "ask", tool: "shell", command: "touch *", target: "" });
       await page.click("Memory");
       await page.click("New memory file");
       await page.type("#edit-dialog [name=file]", "topics/tone.md");

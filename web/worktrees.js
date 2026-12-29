@@ -1,5 +1,5 @@
 // The worktrees a project keeps: long-lived branches in folders of their own that tasks can start in.
-import { api, button, el, keep, link, panel, section, sure } from "./core.js";
+import { api, button, el, keep, link, panel, redraw, section, sure } from "./core.js";
 import { editItem } from "./settings.js";
 import { postDiff, showDiff } from "./diff.js";
 
@@ -45,7 +45,7 @@ async function draw() {
   }));
   if (!r.worktrees.length) s.append(el("p", "note", r.problem ? `${r.problem}.` : "None yet. One is a branch in a folder of its own, for a feature or a release that takes many tasks."));
   s.append(said);
-  body.replaceChildren(s);
+  redraw(body, s);
   // Only a machine can say how its worktrees stand, so that comes later.
   for (const m of machines) (async () => {
     const mine = standing[m.name] ?? [];
@@ -57,8 +57,8 @@ async function draw() {
       adopt.hidden = !adoptable.length;
     } catch (e) { for (const x of mine) x.textContent = e.message; }
   })();
-  // A merge on a machine is on its way: show what comes of it.
-  if (r.worktrees.some((w) => w.machine && /^is (about to be|being) merged/.test(w.merge))) keep(s, 1000, () => attempt(draw));
+  // A merge is on its way, or waits: show what comes of it.
+  if (r.worktrees.some((w) => /^is .*merged/.test(w.merge))) keep(s, 1000, () => worktrees.attempt(draw));
 }
 
 function merge(w) {

@@ -31,7 +31,7 @@ Start it with `systemctl --user enable --now pleico`; `loginctl enable-linger` k
 ## The page
 
 - **Inbox:** what waits for you (approvals, questions, merges, scripts and state machines to allow, failed tasks), what goes on, and what is new.
-- **Quick prompt** starts a task for any project. **Search** looks through every task's conversation, for words or a regular expression.
+- **Quick prompt** starts a task for any project. A template fills in the form, shows its prompt as it will be, and leaves everything to change. **Search** looks through every task's conversation, for words or a regular expression.
 - **Projects:** each has its tasks, templates, worktrees, git sync, cron entries, triggers, services, locks, policy, memory, skills, MCP servers, secrets and settings in tabs.
 - **A task** shows what it waits for on top, then how it stands, its reports, todo list and subtasks, and in tabs the transcript, jobs, terminals, changes and working memory. Terminals are real ones, with colours, full-screen programs and the size of the window; a job's output shows as it comes, the last 1000 lines first. ↓ follows the end of the page.
 - **State machines** has the functions that decide how the tasks of a kind of work go on.
@@ -74,7 +74,7 @@ Every chat is a task. You can write to it while it works, and it reads your mess
 - **State machines:** a kind of work can go by a JavaScript function of yours. Before every request it looks at the conversation and decides which instructions, context, tools and model come next, for example fix, review and repeat until the reviewer agrees. It can keep JSON, ask the internet, run commands, start subtasks and ask you. You write it on the page **State machines**, try it there on the conversation of an earlier task, and choose it for a kind of work in the settings. A task that goes by one shows its states, and each of its contexts by itself.
 - **Queue:** limit how many tasks run at once, for everything or per project. Tasks that repair something wait until their project is otherwise idle.
 - **Earlier conversations:** a task can search those of its own project. For another project's, the approver or you are asked, and that project's secrets stay hidden.
-- **Budgets:** tokens, dollars or minutes per task pause it when they are used up; a project can also have a price per day.
+- **Budgets:** tokens, dollars or minutes per task pause it when they are used up, and it waits in your inbox for more; a project can also have a price per day.
 - **Worktrees:** tasks make larger changes in a git worktree of their own. Per project, a reviewer, you, or nobody decides on the merge. A project can also keep long-lived worktrees that chats start in.
 - **Pause** lets running calls finish, **Stop** kills them, and **Cancel** ends the task and its subtasks for good.
 

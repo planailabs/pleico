@@ -64,6 +64,18 @@ fn folders_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+/// What is in a skill's folder, by path relative to it: 100 files at most, and nothing behind a link.
+fn files_under(dir: str, inside: str, depth: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(std.path.join(dir, inside)) catch { _ => return out } {
+        if e.name.starts_with(".") || out.len() >= 100 { continue }
+        let path = if inside.is_empty() { e.name.clone() } else { "$inside/${e.name}" }
+        if e.kind is .File { out.push(path) } else if e.kind is .Dir && depth < 3 { for f in files_under(dir, path, depth + 1) { if out.len() < 100 { out.push(f.clone()) } } }
+    }
+    out.sort()
+    out
+}
+
 /// The markdown files under a folder, by path relative to it.
 pub fn markdown_under(dir: str, inside: str, depth: u64) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []

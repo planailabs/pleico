@@ -1,14 +1,16 @@
 // What the page has in common everywhere, and the smaller things on a task's and a project's pages.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
 import { anthropic, fakeProvider, isReview, start, verdict } from "./helpers.mjs";
 import { answers, told, use, wait } from "./services-setup.mjs";
 import { open, shot, skip } from "./cdp.mjs";
 
-async function site(answer = () => anthropic({ text: "ok" })) {
-  const p = await fakeProvider((b) => (isReview(b) ? verdict("allow") : answer(b, told(b), answers(b))));
+async function site(answer = () => anthropic({ text: "ok" }), project = {}, review = () => verdict("allow")) {
+  const p = await fakeProvider((b) => (isReview(b) ? review(b) : answer(b, told(b), answers(b))));
   const s = await start({ ANTHROPIC_BASE_URL: p.url });
-  await s.post("/api/projects", { id: "p", name: "My site", folder: s.workspace, devshell: "off", rules: [{ action: "allow", tool: "*", command: "", target: "" }] });
+  await s.post("/api/projects", { id: "p", name: "My site", folder: s.workspace, devshell: "off", rules: [{ action: "allow", tool: "*", command: "", target: "" }], ...project });
   const page = await open(s.base);
   const task = async (prompt, more) => { const r = await s.post("/api/chats", { project: "p", prompt, ...more }); assert.ok(r.id, r.error); return r.id; };
   const state = async (id) => (await s.get(`/api/chats/${id}/events/0`)).task.state;
@@ -67,6 +69,164 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.until("the question", `!!document.querySelector('[aria-label="Remove for good? MY_KEY of Every project"]')`);
       assert.equal((await s.get("/api/secrets")).length, 1);
       await page.until("the button as it was", `!!${b} && !document.querySelector("[data-sure]")`);
+      page.close();
+    }),
+
+    t.test("a task over its budget waits for more, in the inbox and on its page", async () => {
+      const s = await site((b, all, n) => (n < 2 ? anthropic({ tool: { id: `t${n}`, name: "shell", input: { script: "true" } }, tokens: 100 }) : anthropic({ text: "All done.", tokens: 10 })), { budget: { tokens: 50, cost: 0, minutes: 0 } }), { page } = s;
+      const id = await s.task("dear");
+      await s.reach(id, "paused");
+      await page.until("the count", `document.getElementById("waiting").textContent === "1"`);
+      await page.until("it to wait", `[...document.querySelectorAll("#page section")].find((x) => x.innerText.startsWith("Waiting for you")).innerText.includes("over its budget: it used 105 of 50 tokens")`);
+      await page.visit(`task/${id}`);
+      await page.see("Its budget is used up: 105 of 50 tokens.");
+      await page.type("[name=more-tokens]", "20");
+      await shot(page, "budget");
+      // What is typed stays, whatever else is drawn.
+      await s.post(`/api/chats/${id}/title`, { text: "Another" });
+      await page.until("the title", `document.getElementById("title").textContent === "Another"`);
+      assert.equal(await page.js(`document.querySelector("[name=more-tokens]").value`), "20");
+      await page.click("Raise it and go on");
+      // 125 are enough for one more step, and then it asks again.
+      await page.see("Its budget is used up: 210 of 125 tokens.");
+      await page.type("[name=more-tokens]", "500");
+      await page.click("Raise it and go on");
+      await page.see("All done.");
+      await page.until("nothing to wait for", `document.getElementById("pinned").hidden && document.getElementById("waiting").hidden`);
+      page.close();
+    }),
+
+    t.test("the command that a task waits for, with its output, and what was judged", async () => {
+      const script = "echo first-line; # a long one, so that its name can't be all of it, with an END-OF-IT\nwhile ! test -e go; do sleep 0.05; done";
+      const s = await site((b, all, n) => [use("shell", { script: "touch nothing-here" }), use("shell", { script: `echo KEY=$KEY; ${script}` })][n] ?? anthropic({ text: "**Bold** end" }), { rules: [] }, (b) => (JSON.stringify(b).includes("touch nothing-here") ? verdict("deny", "it <b>removes</b>") : verdict("allow", "it only waits")));
+      await s.post("/api/secrets", { project: "p", name: "KEY", value: "hunter2-secret" });
+      const { page } = s, id = await s.task("# Look\nat *this* <i>x</i>\nand that");
+      await page.visit(`task/${id}`);
+      await page.see("The task waits for a command");
+      await page.until("its output", `document.querySelector("#command .output")?.innerText.includes("KEY=***\\nfirst-line")`);
+      await page.until("the time", `/running for [2-9] s/.test(document.querySelector("#command .time").textContent)`);
+      assert.ok(await page.js(`document.querySelector("#command > pre").textContent.includes("END-OF-IT")`));
+      // One's own words are markdown, with lines as they were written.
+      assert.deepEqual(await page.js(`[document.querySelector("#log .user h1").textContent, document.querySelector("#log .user em").textContent, document.querySelector("#log .user i"), document.querySelectorAll("#log .user br").length]`), ["Look", "this", null, 1]);
+      assert.equal(await page.js(`document.querySelector("#judged summary").textContent`), "2 calls judged: 1 refused");
+      await page.js(`document.querySelector("#judged").open = true`);
+      await page.see("Refused shell · it <b>removes</b>");
+      await shot(page, "command");
+      await page.click("Jobs");
+      await page.until("the command in the list", `document.querySelector("#jobs-body details pre")?.textContent.includes("END-OF-IT")`);
+      // Several messages that wait are taken back at once.
+      for (const text of ["one", "two"]) await s.post(`/api/chats/${id}/messages`, { text });
+      await page.sure("Take all of them back");
+      await wait("them to go", async () => (await s.get(`/api/chats/${id}/events/0`)).task.messages.length === 0);
+      await page.click("Transcript");
+      await page.js(`[...document.querySelectorAll("#command button")].find((b) => b.textContent === "Move to background").click()`);
+      await page.until("it to go", `document.getElementById("command").hidden`);
+      await s.reach(id, "done");
+      writeFileSync(path.join(s.workspace, "go"), "");
+      page.close();
+    }),
+
+    t.test("rules are put in order, and a new one comes first", async () => {
+      const rules = ["a", "b"].map((command) => ({ action: "allow", tool: "shell", command, target: "" })), s = await site(undefined, { rules }), { page } = s;
+      await page.visit("project/p/policy");
+      const order = () => page.js(`[...document.querySelectorAll(".rule [name=command]")].map((i) => i.value).join()`), press = (n, label) => page.js(`{ const b = document.querySelectorAll('[aria-label="${label}"]')[${n}]; b.focus(); b.click(); }`);
+      await page.until("the rules", `document.querySelectorAll(".rule").length === 2`);
+      await press(1, "Move this rule up");
+      assert.equal(await order(), "b,a");
+      assert.equal(await page.js(`document.activeElement.getAttribute("aria-label")`), "Move this rule up");
+      await press(0, "Move this rule up");
+      await press(1, "Move this rule down");
+      assert.equal(await order(), "b,a");
+      await press(0, "Move this rule down");
+      await page.click("Add a rule");
+      await page.js(`document.querySelector(".rule [name=command]").value = "new"`);
+      assert.equal(await order(), "new,a,b");
+      await shot(page, "rules");
+      await page.click("Save");
+      await page.see("Saved.");
+      assert.deepEqual((await s.get("/api/projects"))[0].rules.map((r) => r.command), ["new", "a", "b"]);
+      page.close();
+    }),
+
+    t.test("a template fills the form, which can be changed, and shows its prompt", async () => {
+      const s = await site(undefined, { locking: { known: [{ name: "deploy", about: "" }] } }), { page } = s;
+      mkdirSync(path.join(s.workspace, ".agents/skills/tidy/docs"), { recursive: true });
+      writeFileSync(path.join(s.workspace, ".agents/skills/tidy/SKILL.md"), "---\nname: tidy\ndescription: Tidies\n---\nTidy up.");
+      writeFileSync(path.join(s.workspace, ".agents/skills/tidy/docs/how.txt"), "x");
+      const text = "---\ndescription: Fixes\ntitle: Fix {{job}}\nskills: [tidy]\nlocks: [deploy]\nkind: explore\nprofile: openai\nbudget: { tokens: 700 }\nfields: [{name: job, required: true}, {name: how, default: well}, {name: now, type: checkbox}]\n---\nFix {{job}} {{how}}, {{now}}; {{other}}.";
+      assert.equal((await s.post("/api/templates/save", { id: 0, project: "p", name: "fix", text })).status, 200);
+      assert.equal((await s.post("/api/templates/save", { id: 0, project: "p", name: "plain", text: "---\ndescription: Plain\n---\nJust do it." })).status, 200);
+      await page.visit("project/p/new");
+      const pick = async (name) => { await page.until(name, `[...document.querySelectorAll("#page [name=template] option")].some((o) => o.textContent.startsWith("${name}"))`); await page.js(`{ const e = document.querySelector("#page [name=template]"); e.value = [...e.options].find((o) => o.textContent.startsWith("${name}")).value; e.onchange(); }`); };
+      const now = () => page.js(`((f) => ({ kind: f.kind.value, profile: f.profile.value, locks: f.locks.value, tokens: f.tokens.value, title: f.title.placeholder, skills: [...document.querySelectorAll(".chips button[aria-label]")].map((b) => b.textContent) }))(document.querySelector("#page form").elements)`);
+      const before = await now();
+      await pick("fix");
+      await page.type("[data-field=job]", "<b>ci</b>");
+      await page.until("the prompt", `document.querySelector("#page form details pre").textContent === "Fix <b>ci</b> well, no; {{other}}."`);
+      assert.deepEqual(await now(), { kind: "explore", profile: "openai", locks: "deploy", tokens: "700", title: "Empty: Fix <b>ci</b>", skills: ["tidy ×"] });
+      await shot(page, "template");
+      await pick("plain");
+      assert.deepEqual(await now(), before);
+      await pick("fix");
+      await page.type("[data-field=job]", "ci");
+      // What is taken out of the form doesn't come back by the template.
+      await page.js(`document.querySelector(".chips button[aria-label]").click()`);
+      await page.js(`{ const f = document.querySelector("#page form").elements; f.profile.value = ""; f.kind.value = "-"; f.locks.value = ""; }`);
+      await page.click("Start");
+      await page.until("its page", `location.hash.startsWith("#/task/")`);
+      const [t] = (await s.get("/api/chats")).filter((x) => x.title === "Fix ci"), { task, events } = await s.get(`/api/chats/${t.id}/events/0`);
+      assert.deepEqual([t.kind, t.profile, task.budget.tokens], ["", "", 700]);
+      await s.reach(t.id, "done");
+      const said = (await s.get(`/api/chats/${t.id}/events/0`)).events.filter((e) => e.kind === "user").map((e) => e.text);
+      assert.deepEqual(said, ["Fix ci well, no; {{other}}."]);
+
+      // What the agent knows here can be read.
+      mkdirSync(path.join(s.workspace, ".agents/rules"), { recursive: true });
+      writeFileSync(path.join(s.workspace, ".agents/rules/tone.md"), "Be <b>brief</b>.");
+      await page.visit("project/p/skills");
+      await page.see("Read tone");
+      await page.js(`document.querySelectorAll("#page details").forEach((d) => { d.open = true; })`);
+      await page.see("Be <b>brief</b>.");
+      await page.see("docs/how.txt");
+      assert.equal((await s.post("/api/memory/write", { project: "p", file: "topics/build.md", about: "How to build", text: "make" })).status, 200);
+      await page.visit("project/p/memory");
+      await page.see("How to build");
+      await page.see("memory/projects/p");
+      await page.js(`document.querySelector('[aria-label="Open topics/build.md"]').click()`);
+      await page.until("its line", `document.querySelector("#edit-dialog [name=about]")?.value === "How to build"`);
+      await page.type("#edit-dialog [name=about]", "How to build it");
+      await page.click("Save");
+      await page.see("How to build it");
+      await shot(page, "memory");
+      page.close();
+    }),
+
+    t.test("following the end of the page, until one goes up; and how many tasks there are beside the limit", async () => {
+      const s = await site((b, all, n) => (all.includes("LONG") ? anthropic({ text: Array(200).fill("line").join("\n\n") }) : n === 0 ? use("shell", { script: "while ! test -e go; do sleep 0.05; done" }) : anthropic({ text: "ok" }))), { page } = s;
+      const id = await s.task("LONG");
+      await s.reach(id, "done");
+      await page.visit(`task/${id}`);
+      await page.until("a long page", `document.documentElement.scrollHeight > innerHeight + 2000`);
+      const pressed = () => page.js(`document.getElementById("to-bottom").getAttribute("aria-pressed")`), frames = () => page.js(`new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(0))))`);
+      await page.js(`document.getElementById("to-bottom").click()`);
+      await frames();
+      // Growing and shrinking is no going up.
+      await page.js(`{ const d = document.createElement("div"); d.id = "more"; d.style.height = "900px"; document.getElementById("page").append(d); }`);
+      await page.until("the end again", `scrollY + innerHeight >= document.documentElement.scrollHeight - 2`);
+      await page.js(`document.getElementById("more").remove()`);
+      await frames(); await frames();
+      assert.equal(await pressed(), "true");
+      // As by the scrollbar, which makes no other event.
+      await page.js(`scrollBy(0, -300)`);
+      await page.until("it to stop", `document.getElementById("to-bottom").getAttribute("aria-pressed") === "false"`);
+
+      const busy = await s.task("wait");
+      await s.reach(busy, "running");
+      await page.visit("settings/tasks");
+      await page.see("Now 1 at work, 0 in the queue");
+      writeFileSync(path.join(s.workspace, "go"), "");
+      await page.see("Now 0 at work, 0 in the queue");
+      assert.ok(await page.js(`[...document.querySelector("#page select").options].some((o) => /^\\S+ \\(.+\\)$/.test(o.textContent))`));
       page.close();
     }),
   ]);

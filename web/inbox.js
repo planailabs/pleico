@@ -1,5 +1,5 @@
 // The inbox: what waits for the user, what goes on, and what is new.
-import { $, addPage, api, button, el, go, keep, link, section } from "./core.js";
+import { $, addPage, api, button, el, go, isAsking, isBusy, keep, link, redraw, section } from "./core.js";
 import { ago, glyph, isActive, loadTasks, nameOf, taskRow } from "./tasks.js";
 import { markdown } from "./markdown.js";
 import { askTrigger } from "./automation.js";
@@ -25,16 +25,17 @@ addPage("inbox", async (box) => {
     // It may be something else by now than what was shown.
     try { await draw(); } catch { /* the next time, then */ }
   } };
-  async function draw() {
+  /** `quiet`: nobody asked for it, so it waits for who is reading or writing. */
+  async function draw(quiet) {
     const [tasks] = await Promise.all([loadTasks(), lookAtInbox()]);
     const now = JSON.stringify([tasks, inbox, Math.floor(Date.now() / 60000)]);
-    if (now === drawn) return;
+    if (now === drawn || (quiet && (isBusy(body) || isAsking(body)))) return;
     drawn = now;
     // What was unfolded stays so.
     const unfolded = new Set([...body.querySelectorAll("details[open]")].map((d) => d.dataset.id));
 
     const waits = section("Waiting for you");
-    waits.append(...tasks.filter((t) => t.state === "waiting" || (t.state === "failed" && !t.parent)).map((t) => taskRow(t, { project: true })));
+    waits.append(...tasks.filter((t) => t.state === "waiting" || t.over || (t.state === "failed" && !t.parent)).map((t) => taskRow(t, { project: true })));
     for (const { project, trigger } of inbox.triggers) waits.append(about("Trigger", trigger.name, project, "triggers"), askTrigger(project, trigger, change));
     for (const s of inbox.services) {
       waits.append(about("Service", s.service.name, s.service.project, "services"));
@@ -48,7 +49,7 @@ addPage("inbox", async (box) => {
     if (inbox.sweep) { const p = el("p"); p.append(link(`The sweeper proposes what to do with ${inbox.sweep} old task${inbox.sweep === 1 ? "" : "s"}`, "settings/sweeper")); waits.append(p); }
     if (!inbox.count) waits.append(el("p", "note", "Nothing waits for you."));
 
-    const goes = section("Going on", button("New task", () => go("quick"), "main")), active = tasks.filter((t) => isActive(t) && t.state !== "waiting");
+    const goes = section("Going on", button("New task", () => go("quick"), "main")), active = tasks.filter((t) => isActive(t) && t.state !== "waiting" && !t.over);
     goes.append(...(active.length ? active.map((t) => taskRow(t, { project: true })) : [el("p", "note", "No task is running.")]));
 
     const seen = (n, all) => change(() => api("/notifications/seen", { id: n.id, all }));
@@ -67,10 +68,10 @@ addPage("inbox", async (box) => {
     const before = section("Recent"), over = tasks.filter((t) => !isActive(t) && t.state !== "failed" && !t.parent).sort((a, b) => b.last - a.last).slice(0, 10);
     before.append(...over.map((t) => taskRow(t, { project: true })));
     before.hidden = !over.length;
-    body.replaceChildren(waits, goes, news, before);
+    redraw(body, waits, goes, news, before);
   }
   await draw();
-  keep(box, 2000, draw);
+  keep(box, 2000, () => draw(true));
 });
 
 function about(what, name, project, tab) {

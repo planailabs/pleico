@@ -180,7 +180,6 @@ test("worktrees on the page", { concurrency: true, skip }, async (t) => {
       await page.until("the lock", `fetch("/api/locks").then((r) => r.json()).then((l) => l.length === 1)`);
       await page.visit("project/p/worktrees");
       await s.label(page, "Merge worktree side");
-      await page.js(`document.querySelector("#edit-dialog [name=strategy]").value = "squash"`);
       await page.type("#edit-dialog [name=message]", "The side work\nin two lines");
       await page.click("Save");
       await page.see("Not merged yet, because it needs a lock: deploy, held by \"HOLDER\"");
@@ -189,6 +188,8 @@ test("worktrees on the page", { concurrency: true, skip }, async (t) => {
       await page.until("the merge", `fetch("/api/worktrees", { method: "POST", headers: { "x-pleico": "1" }, body: '{"project":"p"}' }).then((r) => r.json()).then((r) => r.worktrees[0].standing.startsWith("0 commits ahead") && !r.worktrees[0].merge)`);
       assert.equal(git(s.workspace, "show", "main:a.txt"), "from side");
       assert.equal(git(s.workspace, "log", "-1", "--format=%B", "main").trim(), "The side work\nin two lines");
+      // The page hears of it by itself.
+      await page.see("side: 0 commits ahead of main");
       await s.label(page, "Tasks at once… worktree side");
       await page.js(`document.querySelector("#edit-dialog [name=exclusive]").value = "1"`);
       await shot(page, "worktrees-dialog");

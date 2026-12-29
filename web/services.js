@@ -1,6 +1,6 @@
 // Services and locks, which are tabs of a project, and the sweeper, which is in the settings.
 import { api, button, el, following, go, link, section, sure } from "./core.js";
-import { config, editItem } from "./settings.js";
+import { config, editItem, profileOptions } from "./settings.js";
 import { change as changeProject, projects } from "./projects.js";
 import { listWorktrees } from "./worktrees.js";
 
@@ -204,7 +204,7 @@ function editSweeper(s) {
     { key: "expr", label: "When", required: true, hint: "Minute, hour, day, month, weekday, in this machine's time zone. 0 9 * * 1 is Monday at 9" },
     { key: "close", label: "What it does with tasks that are superseded or no longer useful", type: "select", options: [["yes", "Close them, up to 10 a sweep"], ["no", "Only propose to close them"]], hint: "Closed ones are listed here and can be brought back; their worktrees stay" },
     { key: "older_than_days", label: "Tasks untouched for this many days", type: "number" },
-    { key: "profile", label: "Model profile", type: "select", options: [["", "The default"], ...config.profiles.map((p) => p.name)] },
+    { key: "profile", label: "Model profile", type: "select", options: profileOptions("The default") },
     { key: "prompt", label: "More instructions", type: "textarea" },
   ], { ...s, enabled: s.enabled ? "yes" : "no", close: s.close ? "yes" : "no" }, async (out) => { await api("/sweeper", { ...out, enabled: out.enabled === "yes", close: out.close === "yes" }); await load(); });
 }

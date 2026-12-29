@@ -20,6 +20,8 @@ pub struct NewTask {
     /// A prompt template that fills in what isn't said here, and what goes into its fields.
     template: str = "",
     values: std.json.Value = .Null,
+    /// Only the words are the template's; all else is as it is said here, also what is left empty.
+    settled: bool = false,
     /// Locks it has to hold before it starts, such as deploy, db:shared or global:staging.
     locks: Vec<str> = [],
     /// Limits (tokens, cost, minutes) that it doesn't take over from the project. Not for subtasks.
@@ -376,13 +378,15 @@ pub fn cancel_task(chat: str) needs { World } fails { std.sys.IoError, std.Malfo
 
 /// What a task has used. Tokens are all that were read and written, each turn anew.
 pub fn spent(events: Vec<Event>, started: u64, now: u64) -> Budget {
-    let b = Budget { minutes: if started == 0 || now < started { 0 } else { (now - started) / 60000 } }
+    let b = Budget { minutes: minutes_since(started, now) }
     for e in events {
         b.cost = b.cost + e.cost
         if e.kind == "assistant" { b.tokens = b.tokens + e.tokens }
     }
     b
 }
+
+fn minutes_since(started: u64, now: u64) -> u64 { if started == 0 || now < started { 0 } else { (now - started) / 60000 } }
 
 /// Which limit is reached, in words; empty if none.
 pub fn over_budget(used: Budget, limit: Budget) -> str {
