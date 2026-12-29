@@ -10,6 +10,7 @@ import path from "node:path";
 import { createService } from "../claude-service/server.mjs";
 import { createMcp } from "../claude-service/mcp.mjs";
 import { createPush } from "../claude-service/push.mjs";
+import { createSpeech } from "../claude-service/speech.mjs";
 
 export const bin = process.env.PLEICO_BIN ?? assert.fail("set PLEICO_BIN to a built pleico");
 const share = path.resolve(import.meta.dirname, "..");
@@ -87,12 +88,12 @@ export const verdict = (decision) => anthropic({ text: JSON.stringify({ decision
 export const isReview = (body) => (body.system?.[0]?.text ?? body.instructions ?? "").startsWith(REVIEWER);
 
 /** The Node service, in this process, with a state folder that `start` can use as well. */
-export async function startService(query) {
+export async function startService(query, speechOptions) {
   const root = mkdtempSync(path.join(tmpdir(), "pleico-e2e-"));
-  const mcp = createMcp(path.join(root, "state"));
-  const service = createService({ token: "tok", query, claudePath: () => "/bin/true", mcp, push: createPush(path.join(root, "state")) });
+  const mcp = createMcp(path.join(root, "state")), speech = createSpeech(path.join(root, "state"), speechOptions);
+  const service = createService({ token: "tok", query, claudePath: () => "/bin/true", mcp, push: createPush(path.join(root, "state")), speech });
   const port = await listen(service);
-  cleanups.push(() => { mcp.close(); service.closeAllConnections(); service.close(); rmSync(root, { recursive: true, force: true }); });
+  cleanups.push(() => { mcp.close(); speech.close(); service.closeAllConnections(); service.close(); rmSync(root, { recursive: true, force: true }); });
   return { PLEICO_CLAUDE_URL: `http://127.0.0.1:${port}`, PLEICO_CLAUDE_TOKEN: "tok", PLEICO_DATA: path.join(root, "state") };
 }
 

@@ -12,6 +12,8 @@ You say what you have in mind; an agent, the **collector**, does the rest in the
 
 A component isn't a task. A task is an agent's run, which you start on a component, and there may be several.
 
+**The recorder** (in the navigation, or `#/recorder` as a bookmark on a phone) has only a large microphone: press it, speak, press it again, read or correct the text, and send it. It needs speech to text (`pleico-speech`), and the browser gives the microphone only on https or localhost.
+
 ## What the collector does
 
 1. It looks whether something like it is there already, and adds to that instead of writing it down twice. Two ideas that turn out to be one are merged.

@@ -25,6 +25,7 @@ pleico runs coding agents for one user, on their own machine, through a web page
 | Automation | Tasks that start by the clock, by a script or a webhook; git sync | `pleico-automation` |
 | Services, locks, sweeper | Commands that always run; tasks that wait for each other | `pleico-services` |
 | Secrets, notifications | Tokens for commands; news when the page is closed | `pleico-secrets` |
+| Speech to text | Dictating prompts: engines, models, what happens to the audio | `pleico-speech` |
 | Access | Password, API tokens, the MCP API, the command line | `pleico-access` |
 | Jobs | Commands in the background, and terminals | `pleico-jobs` |
 | Deploy | pleico building and replacing itself | `pleico-deploy` |

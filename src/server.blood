@@ -237,6 +237,7 @@ pub fn all_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     states_routes(mut b)?
     machines_routes(mut b)?
     ideas_routes(mut b)?
+    speech_routes(mut b)?
     outreach_routes(mut b)?
     access_routes(mut b)?
     b.add(.Post, "/api/jobs/{id}/input", 61)?
@@ -293,6 +294,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
     if id >= 240 && id < 250 { return states_route(req)? }
     if id >= 250 && id < 260 { return machines_route(req)? }
     if id >= 260 && id < 270 { return ideas_route(req)? }
+    if id >= 270 && id < 280 { return speech_route(req)? }
     if id >= 190 && id < 220 { return outreach_route(req)? }
     if id >= 220 && id < 250 { return access_route(req)? }
     match id {

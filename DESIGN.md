@@ -14,7 +14,7 @@ pleico runs coding agents for one user on their own machine, and is developed by
 | `job ID` | One shell command, background job or terminal | its command |
 | `attend RUN` | Looks after one run of a service | its command |
 | `automation ID`, `fetch ID`, `send` | One run of a trigger, sync or merge that had to wait, one fetch, one round of sending | itself; for a trigger that watches, its script |
-| `claude-service` | Node: Claude subscriptions, MCP servers, Web Push | a deploy, after its open turns |
+| `claude-service` | Node: Claude subscriptions, MCP servers, Web Push, state machines, speech to text | a deploy, after its open turns |
 
 Everything but `up`, `serve` and the Node service is detached. systemd ends a unit with all its processes, detached or not, so the unit needs `KillMode=process`; `up` warns if it has another. A Blood trap (an index out of bounds) ends the whole process, so it must not be the server's, and a turn has to survive the restart that its own deploy causes.
 
@@ -212,6 +212,20 @@ A reviewer's "no" is kept (`reviews`, by commit and merge message), so the same 
 - **MCP servers** (`claude-service/mcp.mjs`): the Node service holds the credentials and makes the calls. The tool list comes from the `mcp_tools` table, which changes only when a server does. A server's "read-only" hints are not trusted. A server with many tools, or one the user chose, isn't in the list: a task looks with `mcp_find` and calls with `mcp_use`. Both are always the same, so finding tools doesn't change what is in front of the history. `meant` unwraps the call before anything judges, runs or logs it.
 - **Notifications** (`outreach_notify.blood`): `notify` only writes rows; `pleico send` sends them. What keeps failing is news once, when it begins.
 - **Buttons on Web Push:** each has a token of 32 random bytes for one answer to one request, good for a day. `pleico send` makes it for each message, so it is nowhere but in there: not in the log, the page's API or what goes through apprise; `action_tokens` has its hash. `press` checks it, looks whether the task still waits for exactly that request, and decides, in one statement. The trigger `decided` then takes all tokens of the request away, whoever decided. Every refusal is the same answer. The text shows the whole call in front of the reason, masked and with invisible characters spelled out. If it is longer than `SHOWN_WHOLE`, nothing that agrees is offered, only "Deny". A merge shows its branches and message, not the change.
+
+## Speech to text
+
+The page records (`web/speech.js`), pleico passes the audio on (`speech.blood`), and the Node service has it transcribed (`claude-service/speech.mjs`): by `whisper-server`, which it runs itself, by a server elsewhere, or by DeepSeek.
+
+- **Audio and its text are private.** They are only ever in memory: no file, no log, no error message has them, and they go nowhere but to the chosen engine. A redirect is not followed, or the engine could send them on, with the key.
+- **In pieces, because no engine takes a stream.** `Cutter` cuts at pauses, and where it is quietest after 25 seconds without one. In doubt sound counts as speech, since a piece too many costs little and a lost word a lot. Whisper makes up words for noises, so its server gets a model that tells speech from other sounds.
+- **One piece after the other,** so they come out in order. The page keeps a piece until its text is there. One that fails stays first in line, and is tried again with the next, or when the user says so.
+- **The server never waits.** The route gives the audio to the Node service and has an id back; the page asks for the text with it. A service that doesn't know the id is a new one after a deploy, and the page sends the piece again.
+- **`whisper-server`** listens on 127.0.0.1, starts with the first piece and ends after ten idle minutes, because a model takes much memory. It is tied to the Node service by a pipe (`KEEPER`), so it ends with it, even if that is killed. What it prints is only looked at until it listens.
+- **Models** are only downloaded when the user says so, from whisper.cpp's repository at a fixed commit, and compared with the size and SHA-256 in `MODELS`. What there is of one is read from the disk (`stateOf`), not kept. `whisper-server` isn't part of pleico's package: with ffmpeg and llama.cpp it would add 1 GB.
+- **Keys** are with those of the providers, as `speech:ENGINE`. One for a server elsewhere is forgotten when the address changes.
+- What is dictated goes into the text box and is never sent by itself. The text boxes use `dictation` in `web/dictate.js`.
+- The microphone needs https or localhost. pleico sends no `Permissions-Policy`, whose default allows the microphone to the page itself; a proxy that sends one has to leave `microphone=(self)`. The recording worklet comes from `web/`, so the page's policy stays as it was.
 
 ## Access
 

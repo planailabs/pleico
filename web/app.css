@@ -187,3 +187,19 @@ dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
 .goal.dropped { opacity: .75; }
 .criteria { padding-left: 20px; }
 .criteria li { margin-bottom: 8px; }
+/* Dictating. */
+.dictation { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.dictation meter { width: 90px; }
+.dictation button { margin-right: 6px; }
+.dictate { margin: -4px 0 12px; }
+/* The recorder: nothing but a microphone and what it heard. */
+body.alone #nav, body.alone .jump { display: none; }
+.leave { position: fixed; top: 14px; left: 18px; font-size: 13.5px; color: var(--dim); }
+.recorder { min-height: 82vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 26px; }
+.recorder .mic { --level: 0; width: min(46vw, 220px); height: min(46vw, 220px); border-radius: 50%; padding: 0; display: grid; place-items: center; color: var(--accent); border: 3px solid var(--accent); background: var(--panel); box-shadow: 0 0 0 calc(var(--level) * 34px) color-mix(in srgb, var(--accent) 22%, transparent); transition: box-shadow .1s linear; }
+.recorder .mic.on { color: var(--bg); background: var(--accent); }
+.recorder .mic svg { width: 46%; height: 46%; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.recorder textarea { width: min(100%, 680px); max-height: 38vh; border: 0; background: none; resize: none; font-size: 20px; line-height: 1.5; text-align: center; }
+.recorder textarea:read-only { outline: 0; }
+.recorder p { margin: 0; text-align: center; }
+@media (prefers-reduced-motion: reduce) { .recorder .mic { transition: none; } }

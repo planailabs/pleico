@@ -53,7 +53,7 @@ Every chat is a task. You can write to it while it works, and it reads your mess
 
 - **Subtasks:** the agent can hand work to subtasks, which report back to it. The approver judges their calls by what *you* asked for.
 - **Planner:** for larger work. It splits what you want into goals with checks, you agree, and workers reach them in branches of their own. pleico runs the checks itself, before the work and after it, and only they make a goal proven. The report begins with what was not reached.
-- **Ideas:** say what you have in mind, and an agent writes it down, finds what is like it, clears up contradictions, asks little, and makes components of it: pieces of work with priorities and dependencies, on which you start a task or a planner.
+- **Ideas:** say what you have in mind, typed or into the **recorder**, which has nothing but a microphone, and an agent writes it down, finds what is like it, clears up contradictions, asks little, and makes components of it: pieces of work with priorities and dependencies, on which you start a task or a planner.
 - **Other machines:** a task can work on your laptop or another server instead of where pleico runs. `pleico local` there connects out to pleico, takes calls, and has limits of its own that nobody can change from outside.
 - **State machines:** a kind of work can go by a JavaScript function of yours. Before every request it looks at the conversation and decides which instructions, context, tools and model come next, for example fix, review and repeat until the reviewer agrees. It can keep JSON, ask the internet, run commands, start subtasks and ask you. You write it on the page **State machines**, try it there on the conversation of an earlier task, and choose it for a kind of work in the settings. A task that goes by one shows its states, and each of its contexts by itself.
 - **Queue:** limit how many tasks run at once, for everything or per project. Tasks that repair something wait until their project is otherwise idle.
@@ -75,6 +75,16 @@ Scripts that a task wrote or that came with a repository run only after you have
 ## Library
 
 **Templates** are prompts with fields, from `.agents/templates` or kept by pleico. **Plugins** are git repositories whose skills, rules and templates every task gets; add only what you trust. **Design a prompt** works a rough goal out with you, and proposes a task, or also cron entries, triggers and skills; you change what you like, tick what you want, and create it in one go. **Docs** explain pleico, to you and to the agent.
+
+## Dictating
+
+Text boxes for prompts have a button **Dictate**: speak, and the text comes in where the cursor is, piece by piece while you go on. You can change it, and nothing is sent by itself. Choose an engine under **Speech to text** in the settings, or with `pleico speech`:
+
+- **Whisper** on the computer pleico runs on. The audio stays there. It needs `whisper-server` on `PATH`, from whisper.cpp (`whisper-cpp` in Nix and Homebrew; it isn't part of pleico, because it takes 1 GB there), and a model, which pleico downloads when you say so: 78 MB to 3.1 GB.
+- **A server elsewhere:** a `whisper-server`, or anything that speaks OpenAI's transcription API.
+- **DeepSeek**, for $0.116 an hour by its price list, with an API key.
+
+pleico never writes audio to the disk or a log. Browsers give the microphone only to pages with https, or on localhost, and a proxy must not forbid it with a `Permissions-Policy` header.
 
 ## Notifications and secrets
 
