@@ -5,8 +5,8 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { pleico, sleep } from "./helpers.mjs";
-import { laptop } from "./machines-setup.mjs";
-import { told } from "./services-setup.mjs";
+import { laptop } from "./laptop.mjs";
+import { told, wait } from "./services-setup.mjs";
 
 test("connecting, and what the token is good for", async () => {
   const s = await laptop([]);
@@ -83,6 +83,15 @@ test("secrets go there only if the user says so, and stay hidden", async () => {
   assert.equal(readFileSync(path.join(s.folder, "seen2"), "utf8"), "[hunter2-hunter2]\n");
   assert.ok(!JSON.stringify(r.events).includes("hunter2") && JSON.stringify(r.events).includes("[***]"));
   assert.ok(!JSON.stringify(s.db("SELECT * FROM machine_calls")).includes("hunter2") && !JSON.stringify(s.db("SELECT * FROM secrets")).includes("hunter2"));
+  // With the next call they aren't gone for a moment, in which a command would start without them.
+  s.db("CREATE TABLE seen_gone (name TEXT)");
+  s.db("CREATE TRIGGER seen_gone AFTER DELETE ON secrets BEGIN INSERT INTO seen_gone VALUES (old.name); END");
+  await s.ends(await s.task("TWO again"));
+  assert.deepEqual(s.db("SELECT name FROM seen_gone"), []);
+  assert.equal((await pleico(s.state, ["machine", "secrets", "laptop", "p", "off"])).code, 0);
+  await s.ends(await s.task("ONE more"));
+  assert.equal(readFileSync(path.join(s.folder, "seen1"), "utf8"), "[]\n");
+  assert.equal(s.db("SELECT name FROM secrets").length, 0);
 });
 
 test("the machine's own limits", async () => {
@@ -152,4 +161,67 @@ test("subtasks work where their task does, and elsewhere only if the user says s
   assert.equal(readFileSync(path.join(s.folder, "kid"), "utf8"), `${s.folder}\n`);
   assert.match((await s.post("/api/chats", { project: "p", machine: "nowhere", prompt: "x" })).error, /has no folder for the project p/);
   assert.match((await s.post("/api/machines/remove", { name: "nowhere" })).error, /no machine/);
+});
+
+test("cron entries and triggers start tasks there, their scripts run here, and a task needs the user's word for that", async () => {
+  const s = await laptop((b, n) => {
+    const all = told(b);
+    if (all.includes("SETUP")) return n === 0 ? ["cron_add", { expr: "0 3 * * *", title: "Theirs", prompt: "NIGHTLY", machine: "laptop" }] : n === 1 ? ["trigger_add", { name: "theirs", every: "1h", script: "true", title: "x", prompt: "y", machine: "laptop" }] : "ok";
+    const file = all.includes("NIGHTLY") ? "nightly" : "event";
+    return n === 0 ? ["shell", { script: `pwd >> ${file}` }] : "done there";
+  });
+  await s.login(); await s.serve();
+  const p = async () => (await s.get("/api/automation")).find((x) => x.id === "p");
+  const ok = async (to, body) => { const r = await s.post(to, body); assert.ok(r.status < 300, `${to}: ${r.error}`); return r; };
+  const started = (origin, n = 1) => wait(`${n} tasks of ${origin}`, async () => { const all = (await s.get("/api/chats")).filter((t) => t.origin.startsWith(origin)); return all.length === n && all; });
+  const there = (name) => readFileSync(path.join(s.folder, name), "utf8");
+
+  const def = { expr: "0 3 * * *", title: "Nightly", prompt: "NIGHTLY", overlap: "parallel", machine: "laptop" };
+  assert.match((await s.post("/api/crons", { project: "p", id: "", def: { ...def, machine: "nowhere" } })).error, /has no folder for the project p/);
+  const { id } = await ok("/api/crons", { project: "p", id: "", def });
+  s.serverDb("UPDATE crons SET next_run = 1 WHERE id = ?", id);
+  const [nightly] = await started(`cron:${id}`);
+  assert.equal(nightly.machine, "laptop");
+  await s.ends(nightly.id);
+  assert.equal(there("nightly"), `${s.folder}\n`);
+
+  // The script looks at the server's folder, and the task that it starts works in the machine's.
+  await ok("/api/triggers", { project: "p", name: "t", def: { every: "1h", title: "Event", prompt: "EVENT", machine: "laptop", script: `pwd > script-ran; echo '{"key":"one"}'` } });
+  await ok("/api/triggers/action", { project: "p", name: "t", action: "run", hash: "" });
+  const [event] = await started("trigger:");
+  await s.ends(event.id);
+  assert.equal(there("event"), `${s.folder}\n`);
+  assert.equal(readFileSync(path.join(s.workspace, "script-ran"), "utf8"), `${s.workspace}\n`);
+  assert.ok(!existsSync(path.join(s.folder, "script-ran")) && !existsSync(path.join(s.workspace, "event")));
+
+  // Its time comes while the machine is away: the task waits for it, and nothing fails.
+  await s.down();
+  s.serverDb("UPDATE crons SET next_run = 1 WHERE id = ?", id);
+  const late = (await started(`cron:${id}`, 2)).find((t) => t.id !== nightly.id);
+  await sleep(300);
+  assert.ok(!["done", "failed"].includes((await s.look(late.id)).task.state));
+  assert.equal(there("nightly"), `${s.folder}\n`);
+  await s.serve();
+  await s.ends(late.id);
+  assert.equal(there("nightly"), `${s.folder}\n`.repeat(2));
+
+  // The approver would allow everything here, but isn't asked.
+  const { id: task } = await ok("/api/chats", { project: "p", prompt: "SETUP" });
+  const asked = (n) => s.until(task, `question ${n}`, (r) => r.events.filter((e) => e.kind === "approval_request").length === n).then((r) => r.events.filter((e) => e.kind === "approval_request").at(-1));
+  const cron = await asked(1);
+  assert.match(cron.text, /another machine of yours, laptop/);
+  assert.equal((await p()).crons.length, 1);
+  await ok(`/api/chats/${task}/decisions`, { id: cron.id, decision: "allow", reason: "" });
+  const trigger = await asked(2);
+  assert.match(trigger.text, /another machine of yours, laptop/);
+  assert.equal((await p()).crons.find((c) => c.def.title === "Theirs").def.machine, "laptop");
+  await ok(`/api/chats/${task}/decisions`, { id: trigger.id, decision: "deny", reason: "" });
+  await s.ends(task);
+  assert.deepEqual((await p()).triggers.map((t) => t.name), ["t"]);
+
+  // Taken back there, the folder is no place for the next run, and the entry says so.
+  assert.equal((await s.local(["remove", "--", "p"])).code, 0);
+  await wait("the server to know", async () => !(await s.get("/api/machines"))[0].checkouts.length);
+  s.serverDb("UPDATE crons SET next_run = 1 WHERE id = ?", id);
+  await wait("the problem", async () => /has no folder for the project p/.test((await p()).crons.find((c) => c.id === id).problem));
 });

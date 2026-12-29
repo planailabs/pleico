@@ -10,6 +10,7 @@ import { templatePanel } from "./library.js";
 import { vault } from "./outreach.js";
 import { mcp } from "./mcp.js";
 import { systemMap } from "./graph.js";
+import { folders } from "./machines.js";
 
 export let projects = [];
 export async function loadProjects() { projects = await api("/projects"); }
@@ -90,6 +91,7 @@ const TABS = {
   graph: ["Map", (box, p, key) => systemMap(box, p, key)],
   templates: ["Templates", (box, p) => templatePanel.show(box, p.id)],
   worktrees: ["Worktrees", (box, p) => worktrees.show(box, p)],
+  machines: ["Machines", (box, p) => folders.show(box, p)],
   sync: ["Sync", (box, p) => syncs.show(box, p)],
   cron: ["Cron", (box, p) => crons.show(box, p)],
   triggers: ["Triggers", (box, p) => triggers.show(box, p)],

@@ -26,8 +26,9 @@ const USAGE: str = r#"usage: pleico COMMAND
   template        list, show
   idea            what you have in mind: add, list, show, remove
   component       pieces of work from ideas: list, show, done, start, split, remove
-  machine         other machines for tasks: list, add, renew, remove, secrets
-  local           on such a machine: login, logout, add, remove, list, status, serve
+  machine         other machines for tasks: list, add, renew, remove, secrets, build
+  local           on such a machine: login, logout, add, remove, list, status, serve,
+                  install, uninstall, stop, update
   graph           the map of a project's system: show, search, mermaid, map, types, export,
                   import, history, undo
   state-machine   functions that steer tasks: list, show, save, allow, try, remove
@@ -60,6 +61,7 @@ fn serve(p: u16, honor_restart: bool) -> u8 needs { World, std.sys.Signals, std.
     check_exposure()?
     prune_jobs()?
     prune_calls()?
+    set_setting("version", own_version()?)?
     let addr = if env_or("PLEICO_LISTEN_ALL", "") == "1" { http.ANY_ADDR } else { http.LOOPBACK }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()

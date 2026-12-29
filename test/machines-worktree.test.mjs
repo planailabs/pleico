@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFile
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pleico, sleep } from "./helpers.mjs";
-import { lastResult, laptop } from "./machines-setup.mjs";
+import { lastResult, laptop } from "./laptop.mjs";
 import { answers, told, wait } from "./services-setup.mjs";
 
 const COMMIT = "git add -A && git -c user.name=T -c user.email=t@example.com commit -qm";

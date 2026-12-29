@@ -1,0 +1,294 @@
+/// `pleico local` as a service of the user's: systemd on Linux, launchd on macOS. And how it updates
+/// itself from the server.
+///
+/// Both are told to end only the service's own process with it, never the commands of tasks, which have
+/// processes of their own.
+namespace pleico
+
+const UNIT: str = "pleico-local.service"
+const LABEL: str = "io.pleico.local"
+
+fn is_mac() -> bool needs { std.sys.Process } { system_name().starts_with("Darwin") }
+
+/// The file that makes it a service.
+fn service_file(mac: bool) -> str needs { std.sys.Env } {
+    if mac { std.path.join(home(), "Library/LaunchAgents/$LABEL.plist") } else { std.path.join(std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? std.path.join(home(), ".config"), "systemd/user/$UNIT") }
+}
+
+/// A word in a systemd unit.
+fn unit_word(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%")}\"" }
+
+fn unit_text(exe: str, env: Vec<(str, str)>) -> str {
+    let set = ""
+    for kv in env { set.push("Environment=${unit_word("${kv.0}=${kv.1}")}\n") }
+    // In a command, a dollar would begin a variable.
+    "[Unit]\nDescription=pleico: tasks may work on this machine\nStartLimitIntervalSec=0\n\n[Service]\n${set}ExecStart=${unit_word(exe).replace("$$", "$$$$")} local serve\nRestart=always\nRestartSec=10\n# Commands of tasks go on while this starts anew.\nKillMode=process\n\n[Install]\nWantedBy=default.target\n"
+}
+
+fn xml(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+fn plist_text(exe: str, env: Vec<(str, str)>, log: str) -> str {
+    let set = ""
+    for kv in env { set.push("<key>${xml(kv.0)}</key><string>${xml(kv.1)}</string>") }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>$LABEL</string>\n<key>ProgramArguments</key><array><string>${xml(exe)}</string><string>local</string><string>serve</string></array>\n<key>EnvironmentVariables</key><dict>$set</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>ThrottleInterval</key><integer>10</integer>\n<!-- Commands of tasks go on while this starts anew. -->\n<key>AbandonProcessGroup</key><true/>\n<key>StandardErrorPath</key><string>${xml(log)}</string>\n</dict></plist>\n"
+}
+
+/// What the service has to know of the shell it was installed from; its own environment has little.
+fn service_env() -> Vec<(str, str)> needs { std.sys.Env } fails { Fault } {
+    let out: Vec<(str, str)> = []
+    for name in ["PATH", "XDG_CONFIG_HOME", "XDG_STATE_HOME"] {
+        if std.sys.Env.var_non_empty(name) is .Some(v) {
+            if v.contains("\n") { fail Fault { message: "$name has a line break in it" } }
+            out.push((name.clone(), v.clone()))
+        }
+    }
+    out
+}
+
+fn from_nix(path: str) -> bool { path.starts_with("/nix/store/") }
+
+/// The program to start. One from the Nix store by a name outside of it, because the next update has another
+/// path there, and the old one may be removed.
+fn lasting_exe() -> str needs { World } fails { Fault, std.sys.IoError } {
+    let me = self_exe()?
+    if !from_nix(me) { return me }
+    for dir in env_or("PATH", "").split(":") {
+        let path = std.path.join(dir, "pleico")
+        if !from_nix(path) && path.starts_with("/") && (std.sys.Fs.resolve(path) ?? "") == (std.sys.Fs.resolve(me) ?? me) { return path }
+    }
+    fail Fault { message: "this pleico is only in the Nix store, where the next cleanup may remove it; add it to your profile or your system's configuration first, and start it from there" }
+}
+
+/// Runs a program that has to work.
+fn must_run(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Fault } {
+    let said = "$program ${std.text.join(args, " ")}"
+    let r = std.sys.Process.run_status(command(program, args.clone())) catch { _ => fail Fault { message: "there is no $program here; run `pleico local serve` in your own way instead" } }
+    if !(r.status is .Code(c) && c == 0) { fail Fault { message: "`$said` failed: ${clip("${r.stderr}${r.stdout}".trim(), 1000)}" } }
+    r.stdout.trim().clone()
+}
+
+fn systemctl(args: Vec<str>) needs { std.sys.Process } fails { Fault } {
+    let all: Vec<str> = ["--user"]
+    for a in args { all.push(a.clone()) }
+    let _ = must_run("systemctl", all)?
+}
+
+fn mac_domain() -> str needs { std.sys.Process } fails { Fault } { "gui/${must_run("id", ["-u"])?}" }
+
+fn start_service(mac: bool) needs { World } fails { Fault, std.sys.IoError } {
+    if !mac { return systemctl(["restart", UNIT.clone()])? }
+    let domain = mac_domain()?
+    let tries: u64 = 0
+    while true {
+        // The last one may not be quite gone yet; launchd then only says that there was an error.
+        let r = try must_run("launchctl", ["bootstrap", domain.clone(), service_file(true)])
+        if r is .Ok(_) { return }
+        if r is .Err(e) && tries >= 10 { fail e.clone() }
+        tries += 1
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+}
+
+fn stop_service(mac: bool) needs { World } fails { Fault, std.sys.IoError } {
+    if !mac { return systemctl(["stop", UNIT.clone()])? }
+    // It isn't loaded after `stop`, and that is no mistake.
+    let _ = must_run("launchctl", ["bootout", "${mac_domain()?}/$LABEL"]) catch { Fault { .. } => "" }
+}
+
+fn is_serving() -> bool needs { std.sys.Fs, std.sys.Env } { is_locked(run_file("serve", "lock")) }
+
+/// Notes that the server has answered.
+fn note_connected(version: str) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } { set_setting("connected", "${now_ms()} $version")? }
+
+/// Waits until a `serve` of this version has reached the server after `since`.
+fn connects(version: str, since: u64) -> bool needs { World } fails { std.sys.IoError } {
+    let end = now_ms() + env_ms("PLEICO_CONNECT_MS", 30000)
+    while now_ms() < end {
+        let p = get_setting("connected")?.split(" ")
+        if p.len() == 2 && p[1] == version && (std.num.parse_u64(p[0]) ?? 0) >= since && is_serving() { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
+/// A time that a test makes shorter.
+fn env_ms(name: str, usual: u64) -> u64 needs { std.sys.Env } { std.num.parse_u64(env_or(name, "")) ?? usual }
+
+fn install_local() needs { World } fails { Fault, std.sys.IoError } {
+    let _ = logged_in()?
+    let mac = is_mac()
+    let file = service_file(mac)
+    if !exists(file) && is_serving() { fail Fault { message: "`pleico local serve` runs already; end it with `pleico local stop` first" } }
+    let exe = lasting_exe()?
+    std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")?
+    if exists(file) { stop_service(mac)? }
+    write_atomic(file, if mac { plist_text(exe, service_env()?, run_file("local", "log")) } else { unit_text(exe, service_env()?) })?
+    let since = now_ms()
+    if !mac {
+        systemctl(["daemon-reload"])?
+        systemctl(["enable", UNIT.clone()])?
+    }
+    start_service(mac)?
+    if !connects(own_version()?, since)? { fail Fault { message: "it is installed, but it hasn't reached the server yet; `pleico local status` says more" } }
+    tell("Installed and connected. It starts by itself when you log in.${if mac { "" } else { " To have it run without that: loginctl enable-linger" }}")
+}
+
+fn uninstall_local(forget_all: bool) needs { World } fails { Fault, std.sys.IoError } {
+    let mac = is_mac()
+    let file = service_file(mac)
+    let there = exists(file)
+    if !there && !forget_all { fail Fault { message: "it isn't installed as a service" } }
+    if there {
+        stop_service(mac)?
+        if !mac { systemctl(["disable", UNIT.clone()])? }
+        std.sys.Fs.remove(file)?
+        if !mac { systemctl(["daemon-reload"])? }
+    }
+    if forget_all {
+        if exists(local_dir()) { std.sys.Fs.remove_tree(local_dir())? }
+        tell("The service and its settings are gone. What tasks left, such as worktrees, is still in ${data_dir()}, and the program in ${std.sys.Process.self_path()?}. `pleico machine remove NAME` on the server ends the token.")
+    } else { tell("The service is gone. The settings in ${local_dir()} stay; `uninstall --forget` removes them too.") }
+}
+
+fn stop_local() needs { World } fails { Fault, std.sys.IoError } {
+    let mac = is_mac()
+    if exists(service_file(mac)) { stop_service(mac)? } else {
+        if !is_serving() { fail Fault { message: "it doesn't run" } }
+        let pid = std.num.parse_u64(read_or_empty(run_file("serve", "pid")).trim()) ?? 0
+        if pid < 2 { fail Fault { message: "it runs, but its process isn't known" } }
+        let _ = must_run("bash", ["-c", "kill -TERM \"$$1\"", "bash", "$pid"])?
+    }
+    for _ in 0..100 { if is_serving() { std.sys.Clock.sleep(std.time.millis(50)) } }
+    if is_serving() { fail Fault { message: "it still runs" } }
+    tell("Stopped. Tasks wait until it runs again; commands that are running go on.")
+}
+
+// --- Update ---
+
+/// The file for a system as `uname -sm` names it.
+fn file_for(system: str) -> str {
+    match system {
+        "Linux x86_64" => "pleico-x86_64-linux",
+        "Linux aarch64" | "Linux arm64" => "pleico-aarch64-linux",
+        "Darwin arm64" => "pleico-aarch64-macos",
+        _ => "",
+    }
+}
+
+fn ask_file(c: LocalConfig, name: str) -> http.HttpStream from {} needs { World } fails { Fault } {
+    let s = stream_open(with_secret(http.ClientRequest.get("${c.server}/download/$name"), "Authorization", "Bearer ${c.token}")?)?
+    if s.is_ok() { return s }
+    let status = s.status()
+    let said = s.read_all_text() ?? ""
+    http.HttpStream.close(move s)
+    fail Fault { message: "the server didn't give the file ($status): ${arg_str(said, "error") ?? clip(said, 300)}" }
+}
+
+/// Fetches a file and fails unless it has the sum.
+fn fetch_program(c: LocalConfig, name: str, sum: str, path: str) needs { World } fails { Fault, std.sys.IoError } {
+    let s = ask_file(c, name)?
+    defer http.HttpStream.close(move s)
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size: u64 = 0
+    while (s.next_chunk() catch { e => fail Fault { message: e.describe() } }) is .Some(piece) {
+        size += piece.len()
+        if size > 200000000 { fail Fault { message: "the server's file is too large to be pleico" } }
+        std.sys.Fs.write_all(fd, piece.view_of())?
+    }
+    std.sys.Fs.sync(fd, .Stable)?
+    if digest_of(path)? != sum { fail Fault { message: "what came isn't the file that the server's list describes (its SHA-256 is another); nothing was changed" } }
+}
+
+/// `pleico local smoke`: whether this program can do its work here. In a state folder of its own.
+fn smoke_local() needs { World } fails { Fault, std.sys.IoError } {
+    let dir = data_dir()
+    insert_task("c1", Meta { title: "smoke", workspace: dir.clone(), created: now_ms() })?
+    let r = shell_tool("c1", "t1", dir, Project { id: "" }, "echo it can run commands", .None, 20, false)?
+    if !r.0 || !r.1.contains("it can run commands") { fail Fault { message: "it can't run a command: ${clip(r.1, 500)}" } }
+    let _ = ask_server(logged_in()?, false)?
+    put_line(own_version()?)?
+}
+
+/// Has a program try itself, and returns its version.
+fn try_program(path: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let dir = std.path.join(env_or("TMPDIR", "/tmp"), "pleico-smoke-${std.sys.Process.pid()}-${now_ms()}")
+    std.sys.Fs.make_dir_all(dir)?
+    defer std.sys.Fs.remove_tree(dir) ?? ()
+    let cmd = command(path, ["local", "smoke"])
+    let env: Vec<str> = ["XDG_STATE_HOME=$dir"]
+    for kv in std.sys.Env.vars() { if !one_of(kv.0, ["XDG_STATE_HOME", "PLEICO_DATA", "PLEICO_LOCAL", "PLEICO_EXE"]) { env.push("${kv.0}=${kv.1}") } }
+    cmd.env = .Some(env)
+    cmd.timeout_ns = 60000000000
+    let r = std.sys.Process.run_status(cmd) catch { _ => fail Fault { message: "the new program doesn't start; nothing was changed" } }
+    let version = r.stdout.trim().clone()
+    if !(r.status is .Code(c) && c == 0) || version.is_empty() || version.contains(" ") { fail Fault { message: "the new program doesn't work here, so nothing was changed: ${clip("${r.stderr}".trim(), 1000)}" } }
+    version
+}
+
+fn update_local() needs { World } fails { Fault, std.sys.IoError } {
+    let c = logged_in()?
+    let me = std.sys.Process.self_path()?
+    if from_nix(me) { fail Fault { message: "this pleico is from the Nix store; update it there" } }
+    let lock = std.sys.Fs.open(run_file("update", "lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) { fail Fault { message: "it is being updated already" } }
+    let name = file_for(system_name())
+    if name.is_empty() { fail Fault { message: "there is no file for a system like this one (${system_name()})" } }
+    let list = ask_file(c, SUMS)?
+    let sums = list.read_all_text() ?? ""
+    http.HttpStream.close(move list)
+    let sum = sum_in(sums, name)
+    if sum.is_empty() { fail Fault { message: "the server has no $name" } }
+    if digest_of(me)? == sum { return tell("This is what the server has already (${own_version()?}).") }
+    // Beside it, so that it can take its place in one step.
+    let new = "$me.new"
+    defer forget(new) ?? ()
+    std.sys.write_text(new, "") catch { _ => fail Fault { message: "$me can't be replaced by you; update it the way it was installed" } }
+    fetch_program(c, name, sum, new)?
+    let _ = must_run("chmod", ["755", new.clone()])?
+    let version = try_program(new)?
+    swap_program(me, new, version)?
+}
+
+/// Puts the new program in place, and the old one back if the new one doesn't reach the server.
+fn swap_program(me: str, new: str, version: str) needs { World } fails { Fault, std.sys.IoError } {
+    let mac = is_mac()
+    let service = exists(service_file(mac))
+    let old = "$me.old"
+    forget(old)?
+    std.sys.Fs.link_os(std.path.OsPath.from_str(me), std.path.OsPath.from_str(old))?
+    // First, so that it doesn't look for itself where there is another program now.
+    if service { stop_service(mac)? }
+    let since = now_ms()
+    std.sys.Fs.rename(new, me)?
+    if !service {
+        forget(old)?
+        return tell("Updated to $version.${if is_serving() { " `pleico local serve` still is the old one; start it anew." } else { "" }}")
+    }
+    let problem = try {
+        start_service(mac)?
+        if connects(version, since)? { "" } else { "it didn't reach the server in time" }
+    } catch { Fault { message, .. } => message, _ => ? }
+    if problem.is_empty() {
+        forget(old)?
+        return tell("Updated to $version, and connected.")
+    }
+    stop_service(mac) catch { Fault { .. } => {}, _ => ? }
+    std.sys.Fs.rename(old, me)?
+    start_service(mac)?
+    fail Fault { message: "the new version was no good, so the old one is back: $problem" }
+}
+
+test "the files that make it a service say what they mean, whatever is in a path" {
+    let u = unit_text("/home/a b/100%/$$x\"y/pleico", [("PATH", "/a b:/c%d")])
+    assert u.contains("ExecStart=\"/home/a b/100%%/$$$$x\\\"y/pleico\" local serve\n") && u.contains("Environment=\"PATH=/a b:/c%%d\"\n") && u.contains("\nKillMode=process\n")
+    let p = plist_text("/a & b/<pleico>", [("PATH", "/x&y")], "/l")
+    assert p.contains("<string>/a &amp; b/&lt;pleico&gt;</string>") && p.contains("<string>/x&amp;y</string>") && p.contains("<key>AbandonProcessGroup</key><true/>")
+}
+
+test "each system has its file" {
+    assert file_for("Linux x86_64") == "pleico-x86_64-linux" && file_for("Darwin arm64") == "pleico-aarch64-macos" && file_for("Linux armv7l") == "" && file_for("Darwin x86_64") == ""
+    for p in PROGRAMS { assert ["Linux x86_64", "Linux aarch64", "Darwin arm64"].to_vec().find_index({ s => file_for(s) == p.0 }).is_some() }
+    assert from_nix("/nix/store/x/bin/pleico") && !from_nix("/home/u/nix/store/pleico")
+}

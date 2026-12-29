@@ -6,7 +6,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fakeProvider, anthropic, start } from "./helpers.mjs";
 import { open, skip } from "./cdp.mjs";
-import { laptop } from "./machines-setup.mjs";
+import { laptop } from "./laptop.mjs";
 
 const git = (dir, ...args) => execFileSync("git", ["-c", "user.name=Me", "-c", "user.email=me@example.com", ...args], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trimEnd();
 

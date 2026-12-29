@@ -287,9 +287,14 @@ fn on_which(chat: str, workspace: str) -> str needs { sql.Db } {
 
 /// Another machine that a call would start work on.
 fn other_machine(chat: str, call: Call) -> str needs { World } fails { std.sys.IoError } {
-    if call.name != "task_spawn" { return "" }
     let wanted = arg_str(call.input, "machine") ?? ""
-    if wanted == machine_of_task(chat)? { "" } else { wanted }
+    // What starts by itself works on this one unless it says so.
+    let own = match call.name {
+        "task_spawn" => machine_of_task(chat)?,
+        "cron_add" | "trigger_add" => "",
+        _ => return "",
+    }
+    if wanted == own { "" } else { wanted }
 }
 
 fn ask_model(chat: str, asks: Vec<str>, task: str, workspace: str, work: Ask, call: Call, why: str) -> Decision needs { World } {

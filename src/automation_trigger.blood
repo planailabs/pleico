@@ -27,6 +27,8 @@ pub struct TriggerDef {
     /// What a state machine finds in its state.json at first, unless the event brings an object of its
     /// own. Left out when empty for the same reason.
     @std.Json(omit_empty) state_json: Option<std.json.Value> = .None,
+    /// One of the user's other machines for its tasks. The script runs here. Left out when empty, too.
+    @std.Json(omit_empty) machine: str = "",
 }
 
 @derive(sql.Row)
@@ -88,7 +90,7 @@ fn parse_every(text: str) -> u64 fails { Fault } {
 fn check_trigger(project: Project, name: str, d: TriggerDef) needs { World } fails { Fault, std.sys.IoError } {
     if project.id.is_empty() { fail Fault { message: "only a project can have triggers" } }
     if !is_id(name) { fail Fault { message: "a trigger's name may have lowercase letters, digits and dashes" } }
-    check_work(project, d.title, d.prompt, d.profile, d.kind, d.skills, d.budget, d.overlap)?
+    check_work(project, d.title, d.prompt, d.profile, d.kind, d.skills, d.budget, d.overlap, d.machine)?
     check_locks(project.id, d.locks, d.on_busy)?
     if d.timeout < 1 || d.timeout > 3600 { fail Fault { message: "a run may take 1 to 3600 seconds" } }
     if d.mode == "webhook" {
@@ -171,7 +173,7 @@ fn remove_trigger(t: TriggerRow) needs { World } fails { Fault, std.sys.IoError 
 
 // --- From the repository ---
 
-const TRIGGER_KEYS: [str; 21] = ["prompt", "state_json", "locks", "on_busy", "description", "mode", "every", "cron", "tz", "script", "timeout", "devshell", "title", "profile", "kind", "budget", "skills", "overlap", "tokens", "cost", "minutes"]
+const TRIGGER_KEYS: [str; 22] = ["prompt", "state_json", "machine", "locks", "on_busy", "description", "mode", "every", "cron", "tz", "script", "timeout", "devshell", "title", "profile", "kind", "budget", "skills", "overlap", "tokens", "cost", "minutes"]
 
 /// The text of a file that is one, and not too big; a repository could hold a link to anything.
 fn small_text(path: str) -> str needs { std.sys.Fs } fails { Fault } {
@@ -218,7 +220,7 @@ fn read_repo_trigger(dir: str) -> TriggerDef needs { std.sys.Fs } fails { Fault 
         timeout: std.num.parse_u64(text_or(f, "timeout", "60")) catch { _ => fail Fault { message: "timeout is a number of seconds" } },
         devshell: text_or(f, "devshell", "true") != "false", title: f.text("title"), prompt: if f.has("prompt") { f.text("prompt") } else { f.body.clone() },
         profile: f.text("profile"), kind: f.text("kind"), budget, skills: f.list("skills"), overlap: text_or(f, "overlap", "skip"),
-        locks: f.list("locks"), on_busy: f.text("on_busy"), state_json: json,
+        locks: f.list("locks"), on_busy: f.text("on_busy"), state_json: json, machine: f.text("machine"),
     }
     usual_pause(mut d)
     d
@@ -364,7 +366,7 @@ fn deliver(t: TriggerRow, d: TriggerDef, e: std.json.Value, key: str) -> str nee
     let name = fill_event(if title.is_empty() { d.title.clone() } else { title }, e)
     let id = start_from(NewTask {
         project: t.project.clone(), title: if name.trim().is_empty() { "Trigger ${t.name}" } else { name },
-        profile: d.profile.clone(), kind: d.kind.clone(), budget: d.budget, skills: d.skills.clone(), locks: d.locks.clone(), on_busy: d.on_busy.clone(), state_json: json,
+        profile: d.profile.clone(), kind: d.kind.clone(), budget: d.budget, skills: d.skills.clone(), locks: d.locks.clone(), on_busy: d.on_busy.clone(), state_json: json, machine: d.machine.clone(),
     }, origin, messages)?
     let _ = change(sql"INSERT INTO trigger_tasks (task, key) VALUES ($id, ${event_text(e, "key")})")?
     if meta_of(id)?.outcome == "failed" { "task $id failed, because a lock it needs is busy" } else { "started task $id" }

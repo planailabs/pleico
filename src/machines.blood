@@ -30,6 +30,12 @@ pub fn runs_there(tool: str) -> bool { THERE.to_vec().contains(tool) }
 
 pub fn machine_of_task(chat: str) -> str needs { sql.Db } fails { std.sys.IoError } { if chat.is_empty() { "" } else { text_of(sql"SELECT machine AS value FROM tasks WHERE id = $chat")? ?? "" } }
 
+/// Whether a machine runs another version than this server, as far as both are known.
+fn other_version(m: Computer) -> bool needs { sql.Db } {
+    let mine = server_version()
+    !m.version.is_empty() && !mine.is_empty() && m.version != mine
+}
+
 // --- Calls ---
 
 /// A call for a machine: waiting, taken, done or dropped.
@@ -54,6 +60,11 @@ fn advance_call(id: str, m: CallMove) -> bool needs { sql.Db } fails { std.sys.I
 }
 
 @derive(sql.Row) struct CallAnswer { state: str, ok: bool, answer: str }
+
+/// Tasks that can't go on because their machine is away.
+fn held_up() -> Vec<str> needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
+    rows<IdRow>(sql"SELECT DISTINCT c.task AS id FROM machine_calls c JOIN machines m ON m.name = c.machine WHERE c.state IN ('waiting', 'taken') AND c.op IN ('tool', 'facts', 'context') AND m.seen <= ${now_ms().to_i64() - AWAY_MS.to_i64()}")?.map({ r => r.id.clone() })
+}
 
 /// Has a task's machine do something and waits for the answer. With a `key` it is the same call each time,
 /// also for a turn that takes over; without one it only looks at something and is asked anew.
@@ -151,7 +162,7 @@ pub fn forget_looks(chat: str) needs { sql.Db } fails { std.sys.IoError } {
 pub fn stop_there(chat: str, all: bool) needs { World } fails { Fault, std.sys.IoError } {
     let machine = machine_of_task(chat)?
     if machine.is_empty() || !is_machine(machine)? { return }
-    for c in rows<WaitingCall>(sql"SELECT id, task, project, op, input FROM machine_calls WHERE task = $chat AND state IN ('waiting', 'taken') AND op <> 'stop'")? { let _ = advance_call(c.id, if is_look(c.op) { .Drop } else { .TakeBack })? }
+    for c in rows<WaitingCall>(sql"SELECT id, task, project, op, input FROM machine_calls WHERE task = $chat AND state IN ('waiting', 'taken') AND op NOT IN ('stop', 'terminal')")? { let _ = advance_call(c.id, if is_look(c.op) { .Drop } else { .TakeBack })? }
     let _ = change(sql"INSERT INTO machine_calls (id, machine, task, op, input, at) VALUES (${new_id("x")?}, $machine, $chat, 'stop', ${if all { "all" } else { "" }}, ${now_ms()})")?
 }
 
@@ -180,12 +191,14 @@ pub fn renew_computer(name: str) -> str needs { sql.Db, std.sys.Random } fails {
     token
 }
 
-pub fn remove_computer(name: str) needs { sql.Db } fails { std.sys.IoError, Fault } {
+pub fn remove_computer(name: str) needs { World } fails { std.sys.IoError, Fault } {
     let busy = text_of(sql"SELECT title AS value FROM tasks WHERE machine = $name AND ${unfinished()} LIMIT 1")? ?? ""
     if !busy.is_empty() { fail Fault { message: "the task \"$busy\" still works on $name; stop or cancel it first" } }
     if change(sql"DELETE FROM machines WHERE name = $name")? == 0 { fail Fault { message: "there is no machine called $name" } }
     // Whoever still waits hears that nobody will answer.
     let _ = change(sql"DELETE FROM machine_calls WHERE machine = $name")?
+    let copies = std.path.join(data_dir(), "far/$name")
+    if exists(copies) { std.sys.Fs.remove_tree(copies)? }
 }
 
 pub fn checkouts_of(project: str) -> Vec<FolderOn> needs { sql.Db } fails { std.sys.IoError } { rows<FolderOn>(sql"SELECT * FROM checkouts WHERE project = $project ORDER BY machine")? }
@@ -202,7 +215,7 @@ pub fn share_secrets(project: str, machine: str, on: bool) needs { sql.Db } fail
 
 pub fn machines_text() -> str needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
     let all = list_computers()?.map({ m =>
-        "{\"name\":${js(m.name)},\"system\":${js(m.system)},\"version\":${js(m.version)},\"added\":${m.added},\"seen\":${m.seen},\"here\":${now_ms() < m.seen + AWAY_MS},\"checkouts\":${std.json.encode(rows<FolderOn>(sql"SELECT * FROM checkouts WHERE machine = ${m.name} ORDER BY project") ?? [])}}"
+        "{\"name\":${js(m.name)},\"system\":${js(m.system)},\"version\":${js(m.version)},\"added\":${m.added},\"seen\":${m.seen},\"other_version\":${other_version(m)},\"here\":${now_ms() < m.seen + AWAY_MS},\"checkouts\":${std.json.encode(rows<FolderOn>(sql"SELECT * FROM checkouts WHERE machine = ${m.name} ORDER BY project") ?? [])}}"
     })
     "[${std.text.join(all, ",")}]"
 }
@@ -210,10 +223,14 @@ pub fn machines_text() -> str needs { sql.Db, std.sys.Clock } fails { std.sys.Io
 // --- What a machine asks and answers ---
 
 @derive(std.Json) struct OfferedFolder { project: str, folder: str }
-@derive(std.Json) struct MachineAsks { version: str = "", system: str = "", have: Vec<str> = [], folders: Vec<OfferedFolder> = [], wait: bool = true }
+/// `typed`: the last of the inputs that it has got.
+@derive(std.Json) struct MachineAsks { version: str = "", system: str = "", have: Vec<str> = [], folders: Vec<OfferedFolder> = [], wait: bool = true, typed: Option<u64> = .None }
 @derive(std.Json) struct SentSecret { name: str, value: str }
 @derive(std.Json) struct SentCall { id: str, task: str, title: str = "", op: str, input: str, project: Project = Project { id: "" }, secrets: Vec<SentSecret> = [] }
-@derive(std.Json) struct MachineGets { name: str = "", calls: Vec<SentCall> = [], drop: Vec<str> = [], unknown: Vec<str> = [] }
+@derive(std.Json) struct MachineGets { name: str = "", calls: Vec<SentCall> = [], drop: Vec<str> = [], unknown: Vec<str> = [], inputs: Vec<TypedThere> = [], watch: Vec<str> = [], version: str = "" }
+
+fn MachineGets.is_nothing(g: MachineGets) -> bool { g.calls.is_empty() && g.drop.is_empty() && g.unknown.is_empty() && g.inputs.is_empty() && g.watch.is_empty() }
+
 @derive(std.Json) struct MachineAnswer { id: str, ok: bool, text: str }
 /// What happened there without being asked, such as the end of a background job.
 @derive(std.Json) struct MachineNews { id: str, task: str, text: str, from: str }
@@ -226,7 +243,7 @@ fn computer_of(req: http.Request) -> Option<str> needs { sql.Db } fails { std.sy
 
 /// Calls that a machine doesn't have yet, and those it has that nobody waits for any more.
 fn machine_gets(machine: str, a: MachineAsks) -> MachineGets needs { World } fails { std.sys.IoError, Fault } {
-    let out = MachineGets { name: machine.clone() }
+    let out = MachineGets { name: machine.clone(), version: server_version() }
     for c in rows<WaitingCall>(sql"SELECT id, task, project, op, input FROM machine_calls WHERE machine = $machine AND state IN ('waiting', 'taken') ORDER BY at, rowid LIMIT 40")? {
         if a.have.contains(c.id) || !advance_call(c.id, .Take)? { continue }
         let m = if c.task.is_empty() { Meta { title: "", workspace: "", created: 0, project: c.project.clone() } } else { meta_of(c.task) catch { Fault { .. } => continue, _ => ? } }
@@ -240,6 +257,7 @@ fn machine_gets(machine: str, a: MachineAsks) -> MachineGets needs { World } fai
     for id in a.have {
         if !is_id(id) || number_of(sql"SELECT count(*) AS value FROM machine_calls WHERE id = $id AND machine = $machine AND state IN ('waiting', 'taken')")? == 0 { out.drop.push(id.clone()) }
     }
+    far_wishes(machine, a, mut out)?
     out
 }
 
@@ -267,7 +285,7 @@ fn machine_next(req: http.Request) -> http.Response needs { World } fails { Faul
     let unknown = note_folders(machine, a)?
     let gets = machine_gets(machine, a)?
     gets.unknown = unknown
-    let now = !a.wait || !gets.calls.is_empty() || !gets.drop.is_empty() || !gets.unknown.is_empty()
+    let now = !a.wait || !gets.is_nothing()
     let answer = json_response(200, if now { std.json.encode(gets) } else { "" })
     if now { answer } else { answer.with_header(MACHINE_HOLD, machine) }
 }
@@ -280,7 +298,7 @@ fn machine_answer(req: http.Request) -> http.Response needs { World } fails { Fa
         let c = row<WaitingCall>(sql"SELECT id, task, project, op, input FROM machine_calls WHERE id = ${a.id} AND machine = $machine AND state IN ('waiting', 'taken')")? ?? continue
         // What it changed is written down first: whoever waits for the answer looks at that next.
         let (ok, answer) = if c.op.starts_with("tree_") { tree_answered(c, machine, a.ok, a.text)? } else { (a.ok, a.text.clone()) }
-        let _ = advance_call(c.id, .Done { ok, answer })?
+        if advance_call(c.id, .Done { ok, answer: answer.clone() })? && one_of(c.op, ["jobs", "terminal"]) { page_answer(machine, c, ok, answer)? }
     }
     for n in t.news {
         // Only about tasks that work there, and never in the user's name.
@@ -309,12 +327,12 @@ fn machine_look(mut h: HeldMachine) -> Option<str> needs { World } {
     }
     let last = now >= h.until || (env_or("PLEICO_SUPERVISED", "") == "1" && !(get_setting("restart") ?? "").is_empty())
     let gets = machine_gets(h.machine, h.asks) catch { _ => return .None }
-    if last || !gets.calls.is_empty() || !gets.drop.is_empty() { .Some(std.json.encode(gets)) } else { .Some("") }
+    if last || !gets.is_nothing() { .Some(std.json.encode(gets)) } else { .Some("") }
 }
 
-/// Whether a machine has been given a call in the last seconds: then the next one shouldn't wait for the
+/// Whether a machine has been given a call in the last seconds, or somebody watches a job there: then the next one shouldn't wait for the
 /// server's own rhythm.
-fn machines_busy() -> bool needs { sql.Db, std.sys.Clock } { (number_of(sql"SELECT count(*) AS value FROM machine_calls WHERE at > ${now_ms() - 10000}") ?? 0) > 0 }
+fn machines_busy() -> bool needs { sql.Db, std.sys.Clock } { far_watched() || (number_of(sql"SELECT count(*) AS value FROM machine_calls WHERE at > ${now_ms() - 10000}") ?? 0) > 0 }
 
 // --- The page and the command line ---
 
@@ -324,23 +342,31 @@ fn machines_busy() -> bool needs { sql.Db, std.sys.Clock } { (number_of(sql"SELE
 pub fn machines_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/machine/next", MACHINE_NEXT)?
     b.add(.Post, "/machine/answer", MACHINE_ANSWER)?
+    b.add(.Post, "/machine/output", MACHINE_OUTPUT)?
+    b.add(.Get, "/api/machines/files", 257)?
+    b.add(.Post, "/api/machines/build", 258)?
+    b.add(.Get, "/download/{file}", DOWNLOAD)?
     b.add(.Get, "/api/machines", 252)?
     b.add(.Post, "/api/machines", 253)?
     b.add(.Post, "/api/machines/renew", 254)?
     b.add(.Post, "/api/machines/remove", 255)?
     b.add(.Post, "/api/machines/secrets", 256)?
-    b.add(.Get, "/api/machines/calls/{id}", 257)?
+    b.add(.Get, "/api/machines/calls/{id}", 281)?
 }
 
 pub fn machines_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError } {
     match req.route_id() {
         250 => return machine_next(req)?,
         251 => return machine_answer(req)?,
+        MACHINE_OUTPUT => return machine_output(req)?,
         252 => return json_response(200, machines_text()?),
+        257 => return json_response(200, files_text()?),
+        258 => start_build()?,
+        DOWNLOAD => return download(req)?,
         253 => return json_response(201, "{\"token\":${js(add_computer(body<ComputerForm>(req)?.name)?)}}"),
         254 => return json_response(200, "{\"token\":${js(renew_computer(body<ComputerForm>(req)?.name)?)}}"),
         255 => remove_computer(body<ComputerForm>(req)?.name)?,
-        257 => return asked_answer(req.param(0) ?? "")?,
+        281 => return asked_answer(req.param(0) ?? "")?,
         256 => {
             let s = body<SecretsThere>(req)?
             share_secrets(s.project, s.machine, s.on)?
@@ -360,6 +386,8 @@ enum MachineCli {
     Renew { @cli.Command(positional: true, help: "Its name") name: str },
     @cli.Command(help: "Remove a machine. Its token stops working")
     Remove { @cli.Command(positional: true, help: "Its name") name: str },
+    @cli.Command(help: "Build the program as files that machines without Nix can fetch from here. That takes minutes")
+    Build,
     @cli.Command(help: "Say whether a project's secrets go to a machine for its commands. At first they don't")
     Secrets {
         @cli.Command(positional: true, help: "The machine") name: str,
@@ -373,6 +401,7 @@ fn machine_command(c: MachineCli) needs { World } fails { std.sys.IoError, Fault
         .Add { name } => put_line(add_computer(name)?)?,
         .Renew { name } => put_line(renew_computer(name)?)?,
         .Remove { name } => remove_computer(name)?,
+        .Build => build_files()?,
         .Secrets { name, project, to } => {
             if !one_of(to, ["on", "off"]) { fail Fault { message: "say on or off" } }
             share_secrets(project, name, to == "on")?
@@ -382,7 +411,7 @@ fn machine_command(c: MachineCli) needs { World } fails { std.sys.IoError, Fault
             let all = list_computers()?
             if all.is_empty() { tell("No machines. `pleico machine add NAME` adds one.") }
             for m in all {
-                put_line("${m.name}  ${if now_ms() < m.seen + AWAY_MS { "connected" } else if m.seen == 0 { "never connected" } else { "away for ${(now_ms() - m.seen) / 60000} minutes" }}  ${m.system}  ${m.version}")?
+                put_line("${m.name}  ${if now_ms() < m.seen + AWAY_MS { "connected" } else if m.seen == 0 { "never connected" } else { "away for ${(now_ms() - m.seen) / 60000} minutes" }}  ${m.system}  ${m.version}${if other_version(m) { ", which isn't this server's" } else { "" }}")?
                 for c in rows<FolderOn>(sql"SELECT * FROM checkouts WHERE machine = ${m.name} ORDER BY project")? { put_line("  ${c.project}  ${c.folder}${if c.secrets { "  gets the secrets" } else { "" }}")? }
             }
         }
