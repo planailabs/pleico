@@ -137,7 +137,7 @@ async function poll(mine) {
   }
 }
 
-function select(id) {
+export function select(id) {
   chat = id; next = 0; running = false; live = null; cost = 0; todo = []; used = 0; task = {}; drawTask(); open.clear();
   $("log").replaceChildren(); $("context").textContent = $("cost").textContent = "";
   location.hash = id;

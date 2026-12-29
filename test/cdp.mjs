@@ -18,6 +18,7 @@ function findBrowser() {
 const browserPath = findBrowser();
 export const skip = browserPath ? false : "no Chromium found; set PLEICO_CHROMIUM";
 let browser, profile, address;
+/** Where the browser listens, once it runs. */
 export const endpoint = () => address;
 
 before(async () => {

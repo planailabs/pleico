@@ -142,12 +142,55 @@ CREATE TABLE sweep_items (
 ) STRICT;
 "#
 
+const AUTOMATION: str = r#"
+-- made_by: empty for the user, else task:ID or repo. Times are 0 when there is none.
+CREATE TABLE crons (
+    id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE, made_by TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1, def TEXT NOT NULL, next_run INTEGER NOT NULL DEFAULT 0, last_run INTEGER NOT NULL DEFAULT 0,
+    queued INTEGER NOT NULL DEFAULT 0, problem TEXT NOT NULL DEFAULT ''
+) STRICT;
+-- approved: the hash of the definition the user allowed; waits: that isn't the one there is now.
+CREATE TABLE triggers (
+    project TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE, name TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'db', made_by TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1, def TEXT NOT NULL, approved TEXT NOT NULL DEFAULT '', waits INTEGER NOT NULL DEFAULT 1, secret TEXT NOT NULL DEFAULT '',
+    next_run INTEGER NOT NULL DEFAULT 0, last_run INTEGER NOT NULL DEFAULT 0, failures INTEGER NOT NULL DEFAULT 0,
+    repair TEXT NOT NULL DEFAULT '', problem TEXT NOT NULL DEFAULT '', PRIMARY KEY (project, name)
+) STRICT;
+-- Not tied to the trigger: one from the repository comes and goes with the branch.
+CREATE TABLE trigger_keys (
+    project TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE, name TEXT NOT NULL, key TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (project, name, key)
+) STRICT;
+-- Events that wait for the trigger's last task to end.
+CREATE TABLE trigger_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, name TEXT NOT NULL, event TEXT NOT NULL,
+    FOREIGN KEY (project, name) REFERENCES triggers (project, name) ON DELETE CASCADE
+) STRICT;
+-- The key of the event that started a task.
+CREATE TABLE trigger_tasks (task TEXT PRIMARY KEY REFERENCES tasks (id) ON DELETE CASCADE, key TEXT NOT NULL) STRICT;
+-- place: empty for the project's folder, else a persistent worktree.
+CREATE TABLE syncs (
+    project TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE, place TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, every TEXT NOT NULL,
+    strategy TEXT NOT NULL, remote TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '', last_run INTEGER NOT NULL DEFAULT 0, last_ok INTEGER NOT NULL DEFAULT 0,
+    fixer TEXT NOT NULL DEFAULT '', PRIMARY KEY (project, place)
+) STRICT;
+-- Each has a process of its own. kind: trigger or sync.
+CREATE TABLE automation_runs (
+    id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE, kind TEXT NOT NULL, name TEXT NOT NULL, input TEXT NOT NULL DEFAULT '',
+    started INTEGER NOT NULL DEFAULT 0, ended INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', output TEXT NOT NULL DEFAULT ''
+) STRICT;
+CREATE INDEX automation_runs_of ON automation_runs (project, kind, name, id);
+CREATE INDEX automation_runs_open ON automation_runs (ended) WHERE ended = 0;
+CREATE INDEX tasks_origin ON tasks (origin) WHERE origin <> '';
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
         sql.Migration { version: 2, name: "worktrees", up: WORKTREES },
         sql.Migration { version: 3, name: "library", up: LIBRARY },
         sql.Migration { version: 4, name: "services", up: SERVICES },
+        sql.Migration { version: 5, name: "automation", up: AUTOMATION },
     ]
     let _ = sql.migrate(all.view_of()) catch {
         sql.Error.MigrationMismatch { version } => fail std.sys.IoError { kind: .Invalid, path: "pleico.db: migration $version is not the one that was applied" },

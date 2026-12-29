@@ -6,8 +6,6 @@
 /// nothing slow happens in the server's tick. Only text the user has approved is ever run.
 namespace pleico
 
-/// Failures in a row before a task is started to repair it.
-const REPAIR_AFTER: u64 = 5
 /// Without a health check it counts as up once it has lived this long.
 const ALIVE_IS_UP_MS: u64 = 3000
 /// Up for this long, earlier failures are forgotten.
@@ -215,7 +213,7 @@ pub fn tend_daemons() needs { World } fails { Fault, std.sys.IoError } {
             // It needs a moment to take its lock.
             if is_locked(run_file(d.run, "lock")) || now_ms() < d.since + 5000 { continue }
             // It notes how it ended before it lets go of the lock, so look again.
-            if number_of(sql"SELECT count(*) AS value FROM services WHERE run = ${d.run}")? > 0 { end_run(d.run, "the process that looked after it was killed", true)? }
+            if number_of(sql"SELECT count(*) AS value FROM services WHERE run = ${d.run}")? > 0 { end_service_run(d.run, "the process that looked after it was killed", true)? }
         } else if !d.enabled {
             set_status(d, "stopped")?
         } else if d.approved != daemon_digest(d) {
@@ -237,7 +235,7 @@ fn launch(d: Daemon) needs { World } fails { Fault, std.sys.IoError } {
 }
 
 /// Notes how a run ended, and when to try again.
-fn end_run(run: str, how: str, failed: bool) needs { World } fails { Fault, std.sys.IoError } {
+fn end_service_run(run: str, how: str, failed: bool) needs { World } fails { Fault, std.sys.IoError } {
     let now = now_ms()
     let _ = change(sql"UPDATE service_runs SET ended = $now, how = $how WHERE id = $run")?
     if row<Daemon>(sql"SELECT * FROM services WHERE run = $run")? is .Some(d) {
@@ -450,7 +448,7 @@ pub fn service_main(run: str) -> u8 needs { World } fails { Fault, std.sys.IoErr
             std.sys.IoError { kind, path } => "${kind.message()}: $path",
         }
     }
-    end_run(run, if how.is_empty() { "it was stopped" } else { how.clone() }, !how.is_empty())?
+    end_service_run(run, if how.is_empty() { "it was stopped" } else { how.clone() }, !how.is_empty())?
     0
 }
 

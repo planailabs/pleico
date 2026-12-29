@@ -30,7 +30,7 @@ fn read_sweeper() -> Sweeper needs { sql.Db } fails { std.sys.IoError, Fault } {
 
 /// The next time an expression fits, in milliseconds. The offset is taken from the time that comes
 /// out, so the hour is right across a change of the clocks.
-fn next_time(expr: str, after_ms: u64) -> u64 needs { std.sys.Clock } fails { Fault } {
+fn next_local_time(expr: str, after_ms: u64) -> u64 needs { std.sys.Clock } fails { Fault } {
     let s = schedule.CronSchedule.parse(expr) catch { _ => fail Fault { message: "\"${clip(expr, 100)}\" is not a schedule: it needs five fields, minute hour day month weekday, such as 0 9 * * 1" } }
     let from = after_ms.to_i64() * 1000000
     let at = from
@@ -42,7 +42,7 @@ fn next_time(expr: str, after_ms: u64) -> u64 needs { std.sys.Clock } fails { Fa
 }
 
 pub fn save_sweeper(s: Sweeper) needs { World } fails { std.sys.IoError, Fault } {
-    let next = next_time(s.expr, now_ms())?
+    let next = next_local_time(s.expr, now_ms())?
     if s.older_than_days < 1 || s.older_than_days > 3650 { fail Fault { message: "a task is old after at least a day" } }
     if !s.profile.is_empty() { let _ = read_config()?.profile(s.profile)? }
     set_setting("sweeper", std.json.encode(s))?
@@ -53,7 +53,7 @@ pub fn save_sweeper(s: Sweeper) needs { World } fails { std.sys.IoError, Fault }
 pub fn tend_sweeper() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     let next = get_setting("sweeper_next")?
     if next.is_empty() || (std.num.parse_u64(next) ?? 0) > now_ms() { return }
-    set_setting("sweeper_next", "${next_time(read_sweeper()?.expr, now_ms())?}")?
+    set_setting("sweeper_next", "${next_local_time(read_sweeper()?.expr, now_ms())?}")?
     let _ = sweep_now() catch { Fault { .. } => "", _ => ? }
 }
 
@@ -258,9 +258,9 @@ pub fn sweeper_json() -> str needs { World } fails { Fault, std.sys.IoError } {
 test "a schedule gives its next time, in the machine's own zone" {
     provide { std.sys.Clock.Fixed } {
         let now: u64 = 1767225600000
-        let next = next_time("30 * * * *", now)?
+        let next = next_local_time("30 * * * *", now)?
         assert next > now && next <= now + 3600000 && next % 60000 == 0
-        for bad in ["", "* * * *", "61 * * * *", "0 0 30 2 *"] { assert (try next_time(bad, now)).is_err() }
+        for bad in ["", "* * * *", "61 * * * *", "0 0 30 2 *"] { assert (try next_local_time(bad, now)).is_err() }
     }
 }
 

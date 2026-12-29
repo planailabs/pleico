@@ -1,0 +1,237 @@
+/// Git sync: a branch that is checked out, in the project's folder or a persistent worktree, follows
+/// its remote. A round fetches, takes over what is new and pushes. What git can't do by itself goes
+/// to a task. Off until the user switches it on; no task can.
+namespace pleico
+
+@derive(sql.Row, std.Json)
+struct Sync {
+    project: str, place: str = "", enabled: bool = false, every: str = "15m",
+    /// rebase, merge or ff-only
+    strategy: str = "rebase",
+    /// Empty: what the branch follows, else origin and the same name.
+    remote: str = "", branch: str = "",
+    /// For the task that sorts things out.
+    notes: str = "",
+    /// ok, skipped, fixing, stuck or error
+    status: str = "", message: str = "", last_run: u64 = 0, last_ok: u64 = 0, fixer: str = "",
+}
+
+/// The remote and network can hang; nothing else in a round takes long.
+const LONGEST_ROUND_MS: u64 = 900000
+
+const SYNC_WISH: str = "Keep this checkout in sync with its remote. Resolve what stops that, the conflicts or the uncommitted changes, and leave the checkout clean. Don't push."
+
+fn check_sync(s: Sync) fails { Fault } {
+    if !one_of(s.strategy, ["rebase", "merge", "ff-only"]) { fail Fault { message: "the strategy is rebase, merge or ff-only" } }
+    if parse_every(s.every)? < 60000 { fail Fault { message: "it can sync every minute at most" } }
+    for name in [s.remote.clone(), s.branch.clone()] { if !name.is_empty() { check_ref(name)? } }
+}
+
+fn save_sync(s: Sync) needs { World } fails { Fault, std.sys.IoError } {
+    let project = read_project(s.project)?
+    if project.id.is_empty() { fail Fault { message: "only a project can be synced" } }
+    check_sync(s)?
+    let _ = branch_of(sync_folder(project, s.place)?)?
+    let _ = change(sql"INSERT INTO syncs (project, place, enabled, every, strategy, remote, branch, notes) VALUES (${s.project}, ${s.place}, ${s.enabled}, ${s.every}, ${s.strategy}, ${s.remote}, ${s.branch}, ${s.notes}) ON CONFLICT (project, place) DO UPDATE SET enabled = excluded.enabled, every = excluded.every, strategy = excluded.strategy, remote = excluded.remote, branch = excluded.branch, notes = excluded.notes")?
+}
+
+fn sync_folder(project: Project, place: str) -> str needs { sql.Db } fails { std.sys.IoError, Fault } { if place.is_empty() { project.folder.clone() } else { find_worktree(project.id, place)?.path } }
+
+/// Every place of a project, with its settings or the usual ones.
+fn list_syncs(project: Project) -> Vec<Sync> needs { sql.Db } fails { std.sys.IoError } {
+    let out: Vec<Sync> = []
+    let places: Vec<str> = [""]
+    for w in list_worktrees(project.id)? { places.push(w.name.clone()) }
+    for place in places { out.push(row<Sync>(sql"SELECT * FROM syncs WHERE project = ${project.id} AND place = $place")? ?? Sync { project: project.id.clone(), place: place.clone() }) }
+    out
+}
+
+struct FromRepo { notes: str = "", problem: str = "" }
+
+/// The checkout's own `.agents/sync.md` may set how, but neither whether nor where to: a task can
+/// write that file, and mustn't be able to push with it.
+fn apply_sync_file(mut s: Sync, folder: str) -> FromRepo needs { std.sys.Fs } {
+    let path = std.path.join(folder, ".agents/sync.md")
+    if !exists(path) { return FromRepo {} }
+    try {
+        let text = small_text(path)?
+        let f = read_front(text)
+        if text.starts_with("---") { only_keys(f, ["every", "strategy"])? }
+        let changed = s.clone()
+        changed.every = text_or(f, "every", s.every)
+        changed.strategy = text_or(f, "strategy", s.strategy)
+        check_sync(changed)?
+        s = changed
+        FromRepo { notes: f.body.clone() }
+    } catch { Fault { message, .. } => FromRepo { problem: ".agents/sync.md is ignored: $message" } }
+}
+
+// --- A round ---
+
+enum Round { Fine { text: str }, Failed { text: str }, Conflict { how: str, text: str }, Dirty { text: str } }
+
+/// Hooks stay out: what was just fetched could bring some, and nobody has allowed them.
+fn sync_git(dir: str, args: Vec<str>) -> Ran needs { World } fails { std.sys.IoError } { git(dir, joined(["-c", "core.hooksPath=/dev/null"], args))? }
+
+fn commits(dir: str, range: str) -> u64 needs { World } fails { std.sys.IoError, Fault } {
+    let r = must(dir, ["rev-list", "--count", range.clone()])?
+    std.num.parse_u64(r.trim()) catch { _ => fail Fault { message: "git can't count the commits in $range: $r" } }
+}
+
+/// Whether a rebase or a merge was left half done.
+fn in_progress(dir: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    for x in [("rebase-merge", "rebase"), ("rebase-apply", "rebase"), ("MERGE_HEAD", "merge")] {
+        if exists(full_path(dir, must(dir, ["rev-parse", "--git-path", x.0.clone()])?.trim())) { return x.1.clone() }
+    }
+    ""
+}
+
+fn configured(dir: str, key: str, fallback: str) -> str needs { World } fails { std.sys.IoError } {
+    let r = git(dir, ["config", "--get", key.clone()])?
+    if r.ok && !r.out.is_empty() && r.out != "." { r.out } else { fallback.clone() }
+}
+
+fn sync_round(dir: str, s: Sync) -> Round needs { World } fails { std.sys.IoError, Fault } {
+    let half = in_progress(dir)?
+    if !half.is_empty() { return .Conflict { how: half, text: must(dir, ["status"])? } }
+    let here = branch_of(dir)?
+    if !must(dir, ["status", "--porcelain"])?.is_empty() { return .Dirty { text: must(dir, ["status"])? } }
+    let remote = if s.remote.is_empty() { configured(dir, "branch.$here.remote", "origin")? } else { s.remote.clone() }
+    let merge = configured(dir, "branch.$here.merge", here)?
+    let there = if s.branch.is_empty() { if merge.starts_with("refs/heads/") { merge[11..merge.len()].clone() } else { merge } } else { s.branch.clone() }
+    check_ref(remote)?
+    check_ref(there)?
+    if !git(dir, ["remote", "get-url", remote.clone()])?.ok { fail Fault { message: "there is no remote called $remote" } }
+    let known = "refs/remotes/$remote/$there"
+    let fetched = sync_git(dir, ["fetch", "--quiet", remote.clone(), "+refs/heads/$there:$known"])?
+    if !fetched.ok {
+        // A branch that isn't there yet will be with the push. Anything else is trouble.
+        let heads = sync_git(dir, ["ls-remote", "--heads", remote.clone(), "refs/heads/$there"])?
+        if !heads.ok || !heads.out.trim().is_empty() { return .Failed { text: "git fetch: ${clip(fetched.out, 1500)}" } }
+    }
+    let new = if fetched.ok { commits(dir, "HEAD..$known")? } else { 0 }
+    if new > 0 {
+        let who: Vec<str> = if git(dir, ["config", "user.email"])?.ok { [] } else { ["-c", "user.name=pleico", "-c", "user.email=pleico@localhost"] }
+        let how: Vec<str> = if s.strategy == "rebase" { ["rebase", known.clone()] } else if s.strategy == "merge" { ["merge", "--no-edit", known.clone()] } else { ["merge", "--ff-only", known.clone()] }
+        let r = sync_git(dir, joined(who, how))?
+        if !r.ok {
+            let left = in_progress(dir)?
+            if !left.is_empty() { return .Conflict { how: left, text: must(dir, ["status"])? } }
+            return .Failed { text: if s.strategy == "ff-only" { "$here and $remote/$there have both moved on, which ff-only can't bring together" } else { "git ${s.strategy}: ${clip(r.out, 1500)}" } }
+        }
+    }
+    let ahead = if fetched.ok { commits(dir, "$known..HEAD")? } else { 1 }
+    if ahead > 0 {
+        let r = sync_git(dir, ["push", "--quiet", remote.clone(), "HEAD:refs/heads/$there"])?
+        if !r.ok { return .Failed { text: "git push: ${clip(r.out, 1500)}" } }
+    }
+    let said: Vec<str> = []
+    if new > 0 { said.push("Took over $new commits from $remote/$there.") }
+    if ahead > 0 { said.push(if fetched.ok { "Pushed $ahead commits to $remote/$there." } else { "Pushed $here as the new branch $remote/$there." }) }
+    .Fine { text: if said.is_empty() { "In sync with $remote/$there." } else { std.text.join(said, " ") } }
+}
+
+fn find_sync(project: str, place: str) -> Sync needs { sql.Db } fails { std.sys.IoError, Fault } { row<Sync>(sql"SELECT * FROM syncs WHERE project = $project AND place = $place")? ?? fail Fault { message: "there are no sync settings for this place yet; save them first" } }
+
+fn set_sync(s: Sync, status: str, message: str, fixer: str) needs { World } fails { std.sys.IoError } {
+    let _ = change(sql"UPDATE syncs SET status = $status, message = ${clip(message, 3000)}, fixer = $fixer, last_run = ${now_ms()}, last_ok = CASE $status WHEN 'ok' THEN ${now_ms()} ELSE last_ok END WHERE project = ${s.project} AND place = ${s.place}")?
+}
+
+fn is_over(task: str) -> bool needs { sql.Db } fails { std.sys.IoError } { number_of(sql"SELECT count(*) AS value FROM tasks WHERE id = $task AND state <> 'cancelled' AND (active = 1 OR wake > 0 OR state = 'paused')")? == 0 }
+
+/// `pleico automation ID` for a sync.
+fn run_sync(r: AutomationRun) needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let project = read_project(r.project)?
+    let s = find_sync(r.project, r.name)?
+    let dir = sync_folder(project, s.place)?
+    let file = apply_sync_file(mut s, dir)
+    let at_work = number_of(sql"SELECT count(*) AS value FROM tasks WHERE workspace = $dir AND parent IS NULL AND state <> 'cancelled' AND (active = 1 OR wake > 0 OR state = 'paused')")?
+    if at_work > 0 {
+        set_sync(s, "skipped", "$at_work tasks work there or are paused; the next round tries again.", "")?
+        return end_run(r, "", "skipped")?
+    }
+    let result = try { sync_round(dir, s)? } catch { Fault { message, .. } => Round.Failed { text: message }, _ => ? }
+    let needs_task = match result {
+        .Fine { text } => {
+            set_sync(s, "ok", text, "")?
+            return end_run(r, "", text)?
+        }
+        .Failed { text } => {
+            set_sync(s, "error", text, "")?
+            return end_run(r, text, "")?
+        }
+        .Conflict { how, text } => ("The $how stopped on conflicts. Resolve them so that both sides keep what they meant, finish the $how, and run the tests that bear on it. If it can't be resolved sensibly, abort it and say why.", text.clone()),
+        .Dirty { text } => ("There are uncommitted changes, and no task works there. Commit what belongs to the branch, remove what is junk, stash what you can't tell, and say what you did.", text.clone()),
+    }
+    if !s.fixer.is_empty() {
+        set_sync(s, "stuck", "Task ${s.fixer} ended, but the checkout still isn't clean. Sync again once it is, or to have another task try.", "")?
+        return end_run(r, "stuck", needs_task.1)?
+    }
+    let messages: Vec<Message> = [Message { text: if s.notes.trim().is_empty() { SYNC_WISH.clone() } else { "$SYNC_WISH\n\n${s.notes.trim()}" } }]
+    messages.push(Message { from: "pleico", text: "${needs_task.0} When you are done, pleico looks again and pushes.\n\ngit status says:\n${clip(needs_task.1, 6000)}${if file.notes.is_empty() { "" } else { "\n\nNotes from the repository's .agents/sync.md:\n${file.notes}" }}" })
+    let kind = if read_config()?.kind("code").name.is_empty() { "" } else { "code" }
+    try {
+        let id = start_from(NewTask { project: project.id.clone(), worktree: s.place.clone(), kind, title: "Sync ${if s.place.is_empty() { project.name.clone() } else { s.place.clone() }} with its remote" }, "git-sync:${project.id}/${s.place}", messages)?
+        set_sync(s, "fixing", "Task $id sorts it out. ${needs_task.0}", id)?
+        end_run(r, "", "started task $id")?
+    } catch {
+        Fault { message, .. } => {
+            set_sync(s, "error", "It needs a task, which didn't start: $message", "")?
+            end_run(r, message, "")?
+        }
+        _ => ?,
+    }
+}
+
+/// A round because the user asked for one, which also gets a stuck sync going again.
+fn sync_now(project: str, place: str) needs { World } fails { Fault, std.sys.IoError } {
+    let s = find_sync(project, place)?
+    if !s.fixer.is_empty() && !is_over(s.fixer)? { fail Fault { message: "task ${s.fixer} still works on it" } }
+    if open_runs("sync", project, place)? > 0 { fail Fault { message: "it is syncing already" } }
+    let _ = add_run("sync", project, place, "")?
+}
+
+fn sync_tick() needs { World } fails { Fault, std.sys.IoError } {
+    for s in rows<Sync>(sql"SELECT * FROM syncs WHERE enabled = 1 AND status <> 'stuck'")? {
+        if !s.place.is_empty() && number_of(sql"SELECT count(*) AS value FROM worktrees WHERE project = ${s.project} AND name = ${s.place}")? == 0 {
+            // It went with its worktree.
+            let _ = change(sql"DELETE FROM syncs WHERE project = ${s.project} AND place = ${s.place}")?
+            continue
+        }
+        if s.fixer.is_empty() {
+            // The time first: the file is only read when a round may be due.
+            if now_ms() < s.last_run + 60000 { continue }
+            let now = s.clone()
+            let _ = apply_sync_file(mut now, sync_folder(read_project(s.project)?, s.place)?)
+            if now_ms() < s.last_run + parse_every(now.every)? { continue }
+        } else if !is_over(s.fixer)? { continue }
+        if open_runs("sync", s.project, s.place)? == 0 { let _ = add_run("sync", s.project, s.place, "")? }
+    }
+}
+
+fn sync_json(s: Sync, project: Project) -> str needs { World } fails { std.sys.IoError } {
+    let branch = ""
+    let problem = ""
+    try {
+        let dir = sync_folder(project, s.place)?
+        branch = branch_of(dir)?
+        problem = apply_sync_file(mut s.clone(), dir).problem
+    } catch { Fault { message, .. } => { problem = message }, _ => ? }
+    "{\"settings\":${std.json.encode(s)},\"branch\":${js(branch)},\"problem\":${js(problem)},\"running\":${open_runs("sync", s.project, s.place)? > 0}}"
+}
+
+test "a file in the repository can say how, not whether or where to" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w/.agents")?
+        std.sys.write_text("/w/.agents/sync.md", "---\nstrategy: merge\nevery: 5m\n---\nRun make after.")?
+        let s = Sync { project: "p" }
+        let f = apply_sync_file(mut s, "/w")
+        assert s.strategy == "merge" && s.every == "5m" && f.notes == "Run make after." && f.problem.is_empty()
+        for bad in ["---\nenabled: true\n---\n", "---\nremote: evil\n---\n", "---\nstrategy: force\n---\n", "---\nevery: 1s\n---\n"] {
+            std.sys.write_text("/w/.agents/sync.md", bad)?
+            let t = Sync { project: "p" }
+            let g = apply_sync_file(mut t, "/w")
+            assert g.problem.contains("ignored") && t.strategy == "rebase" && !t.enabled && t.remote.is_empty() && t.every == "15m"
+        }
+    }
+}
