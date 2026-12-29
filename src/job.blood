@@ -126,6 +126,12 @@ pub fn job_main(id: str) -> u8 needs { World, pty.PtySys, std.os.Libc } fails { 
     }
     let project = read_project(j.project) catch { Fault { .. } => Project { id: "" }, _ => ? }
     let cmd = project_shell(project, scratch_dir(j.chat), j.cwd, j.script, j.devshell)
+    // Tells pleico's command line that this isn't the user.
+    if !j.personal {
+        let env: Vec<str> = cmd.env.clone() ?? []
+        env.push("PLEICO_TASK=${j.chat}")
+        cmd.env = .Some(env)
+    }
     // The command notes its own process group before it does anything, so none runs unrecorded.
     let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; exec \"$$@\"", "bash", run_file(id, "pid"), cmd.program.clone()]
     for a in cmd.args { args.push(a.clone()) }

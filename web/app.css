@@ -67,3 +67,8 @@ nav .chat .state { color: var(--accent); }
 #jobs-dialog { width: min(1000px, 96vw); }
 .places { margin-top: auto; padding-top: 12px; display: flex; flex-wrap: wrap; gap: 6px; }
 .places button { font-size: 13.5px; padding: 4px 9px; }
+.login { display: grid; grid-template-columns: 1fr; place-content: center; justify-items: center; }
+.login form { width: min(320px, 90vw); display: grid; gap: 12px; }
+.login h1 { font-size: 20px; margin: 0; }
+.login input { display: block; width: 100%; margin-top: 3px; }
+.login p { margin: 0; }

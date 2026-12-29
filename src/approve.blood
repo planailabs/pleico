@@ -67,7 +67,7 @@ pub fn target_of(workspace: str, tools: Vec<ToolSpec>, call: Call) -> str needs 
 /// Calls only a person may approve: anything that names the agent's own state folder,
 /// where approvals and settings live.
 pub fn needs_person(state_dir: str, call: Call) -> bool {
-    call.input.contains(state_dir) || call.input.contains("PLEICO_DATA") || call.input.contains("/decisions/")
+    call.input.contains(state_dir) || call.input.contains("PLEICO_DATA") || call.input.contains("/decisions/") || call.input.contains("PLEICO_TASK")
 }
 
 /// Anything but a clean answer means asking the user.

@@ -58,14 +58,14 @@ pub fn redirect_for(origin: str, host: str) -> str fails { Fault } {
 
 fn add_server(req: http.Request) needs { World } fails { Fault, std.sys.IoError } {
     let s = body<NewServer>(req)?
-    let redirect = redirect_for(s.origin, req.header("host") ?? "")?
+    let redirect = redirect_for(s.origin, host_seen(s.origin, req.header("host") ?? ""))?
     let _ = service_ask("/mcp/add", "{\"name\":${js(s.name)},\"url\":${js(s.url)},\"auth\":${js(s.auth)},\"token\":${js(s.token)},\"clientId\":${js(s.client_id)},\"clientSecret\":${js(s.client_secret)},\"redirect\":${js(redirect)}}")?
 }
 
 fn act_on_server(req: http.Request) needs { World } fails { Fault, std.sys.IoError } {
     let a = body<ServerAction>(req)?
     if !one_of(a.action, ["refresh", "remove", "sign-in"]) { fail Fault { message: "unknown action" } }
-    let redirect = redirect_for(a.origin, req.header("host") ?? "")?
+    let redirect = redirect_for(a.origin, host_seen(a.origin, req.header("host") ?? ""))?
     let _ = service_ask("/mcp/${a.action}", "{\"name\":${js(a.name)},\"redirect\":${js(redirect)}}")?
 }
 
@@ -144,7 +144,7 @@ pub fn is_trusted(host: str, extra_host: str, is_get: bool, marker: str) -> bool
     known && (is_get || marker == "1")
 }
 
-pub layer Web: http.App needs { World } {
+pub layer Web: http.App needs { World, Caller } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 0)?
         b.add(.Get, "/healthz", 1)?
@@ -203,9 +203,11 @@ pub layer Web: http.App needs { World } {
 
     fn handle(mut req: http.Request) -> http.Response {
         if http.unmatched_response(req) is .Some(answer) { return answer }
-        let trusted = is_trusted(req.header("host") ?? "", env_or("PLEICO_HOST", ""), req.method() is .Get, req.header("x-pleico") ?? "")
+        let trusted = is_trusted(req.header("host") ?? "", env_or("PLEICO_HOST", ""), req.method() is .Get || is_for_programs(req.route_id()), req.header("x-pleico") ?? "")
         if !trusted { return error_response(403, "This server only answers its own page. Set PLEICO_HOST to allow another host name.") }
-        try { route(req)? } catch {
+        try {
+            if refuse(req)? is .Some(answer) { answer } else { route(req)? }
+        } catch {
             Fault { message, .. } => error_response(400, message),
             std.sys.IoError { kind, path } => error_response(500, "${kind.message()}: $path"),
             std.Malformed { .. } => error_response(500, "a file is not valid UTF-8"),
@@ -222,7 +224,12 @@ fn asset(file: str) -> http.Response needs { World } fails { std.sys.IoError, st
     http.Response.text(200, std.sys.Fs.read_text(path)?).with_content_type("$kind; charset=utf-8").with_header("Cache-Control", "no-cache").with_header("X-Content-Type-Options", "nosniff")
 }
 
-fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
+/// A page as a whole, which may load nothing from elsewhere.
+fn page(file: str) -> http.Response needs { World } fails { std.sys.IoError, std.Malformed } {
+    asset(file)?.with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+}
+
+fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
     let chat = if is_chat_route(req.route_id()) { req.param(0) ?? "" } else { "" }
     if is_chat_route(req.route_id()) {
         if !is_id(chat) || !task_exists(chat)? { return error_response(404, "there is no such chat") }
@@ -236,11 +243,8 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
     if id >= 190 && id < 220 { return outreach_route(req)? }
     if id >= 220 && id < 250 { return access_route(req)? }
     match id {
-        0 => {
-            asset("index.html")?
-                .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-        }
-        1 => http.Response.text(200, "ok ${std.sys.Process.self_path()?}\n"),
+        0 => page("index.html")?,
+        1 => http.Response.text(200, if has_password()? { "ok\n" } else { "ok ${std.sys.Process.self_path()?}\n" }),
         2 => json_response(200, list_chats()?),
         3 => {
             let id = create_task(body<NewTask>(req)?, "", "")?

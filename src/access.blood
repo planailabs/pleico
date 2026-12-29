@@ -1,10 +1,252 @@
-/// Login, API tokens, pleico's own MCP API and the command line.
+/// Who may use pleico: the password with its sessions, and the API tokens for `/mcp`
+/// (`access_mcp.blood`). The command line is in `access_cli.blood`.
+///
+/// Without a password everybody who reaches the port may do everything, so pleico then only listens
+/// on this machine and only answers to its names.
 namespace pleico
 
-/// Tools this part adds. Their order and text are part of every request, so keep them stable.
+@derive(std.Json) struct Login { password: str }
+@derive(std.Json) struct NewToken { name: str }
+
+const LOGIN: u32 = 220
+pub const MCP: u32 = 230
+
+/// Routes that need no session, although there is a password. Everything else does.
+const OPEN: [u32; 4] = [
+    1, // health, which then says nothing but ok
+    15, // back from a sign-in at an MCP server: another site sends the browser here, so there is no cookie
+    LOGIN,
+    MCP, // needs a token
+]
+
+/// Routes that other programs post to, not the page. Each checks a secret of its own.
+const FOR_PROGRAMS: [u32; 1] = [MCP]
+
+/// What the login page needs before there is a session.
+const LOGIN_FILES: [str; 2] = ["login.js", "app.css"]
+
+const COOKIE: str = "pleico_session"
+const SESSION_MS: u64 = 30 * 24 * 3600 * 1000
+const TRIES: i64 = 5
+const TRIES_MS: u64 = 60000
+
+// --- The password ---
+
+/// Argon2id: memory in KiB, rounds, lanes. They are stored with each hash, so they can be raised.
+const MEMORY: u32 = 65536
+const ROUNDS: u32 = 3
+
+fn stretch(password: str, salt: [u8], memory: u32, rounds: u32) -> str fails { Fault } {
+    let tag = std.crypto.argon2id(std.bytes.of_str(password).view_of(), salt, memory, rounds, 1, 32) catch { _ => fail Fault { message: "the password can't be hashed" } }
+    std.text.to_hex(tag)
+}
+
+fn salt_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Fault } { std.sys.Random.bytes(n) catch { _ => fail Fault { message: "no random numbers available" } } }
+
+pub fn has_password() -> bool needs { sql.Db } fails { std.sys.IoError } { !get_setting("password")?.is_empty() }
+
+/// Sets the password and ends all sessions: whoever knew the old one is out.
+pub fn set_password(password: str) needs { sql.Db, std.sys.Random } fails { std.sys.IoError, Fault } {
+    if password.len() < 8 { fail Fault { message: "the password needs at least 8 characters" } }
+    if password.len() > 1000 { fail Fault { message: "the password is too long" } }
+    let salt = salt_bytes(16)?
+    set_setting("password", "argon2id:$MEMORY:$ROUNDS:${std.text.to_hex(salt)}:${stretch(password, salt.view_of(), MEMORY, ROUNDS)?}")?
+    end_sessions()?
+}
+
+fn is_password(password: str, stored: str) -> bool fails { Fault } {
+    let damaged = Fault { message: "the stored password is damaged; set it again with `pleico passwd`" }
+    let p = stored.split(":")
+    if p.len() != 5 || p[0] != "argon2id" || password.len() > 1000 { fail damaged }
+    let salt = std.text.from_hex(p[3]) catch { _ => fail damaged }
+    let memory = std.num.parse_u32(p[1]) catch { _ => fail damaged }
+    let rounds = std.num.parse_u32(p[2]) catch { _ => fail damaged }
+    same_text(stretch(password, salt.view_of(), memory, rounds)?, p[4])
+}
+
+fn same_text(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of()) }
+
+/// What is kept of a session or token. They are random enough to need no slow hash.
+fn hash_of(secret: str) -> str { std.text.to_hex(std.crypto.sha256(std.bytes.of_str(secret).view_of()).to_vec()) }
+
+/// Refuses to be reachable for others without a password.
+pub fn check_exposure() needs { sql.Db, std.sys.Env } fails { std.sys.IoError, Fault } {
+    if has_password()? { return }
+    let why = if env_or("PLEICO_LISTEN_ALL", "") == "1" { "PLEICO_LISTEN_ALL" } else if !env_or("PLEICO_HOST", "").is_empty() { "PLEICO_HOST" } else { return }
+    fail Fault { message: "$why makes pleico reachable for others, so it needs a password first. Set one with `pleico passwd`." }
+}
+
+// --- Whose request it is ---
+
+/// The connection a request came in on.
+pub service Caller {
+    /// Its other end, as an IPv4 address.
+    fn address() -> str
+}
+
+fn set_noted(last: std.sync.Shared<std.sync.Atomic<i32>>, fd: i32) { std.sync.Shared.with<std.sync.Atomic<i32>, ()>(last, { a => a.store(fd, .Release) }) }
+fn noted(last: std.sync.Shared<std.sync.Atomic<i32>>) -> i32 { std.sync.Shared.with<std.sync.Atomic<i32>, i32>(last, { a => a.load(.Acquire) }) }
+
+/// The server handles a request right after it read from or wrote to its connection, so the last
+/// connection it touched is the request's. `http` itself doesn't tell who is calling.
+pub layer Noting(last: std.sync.Shared<std.sync.Atomic<i32>>): std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        set_noted(last, fd.borrow().raw_fd())
+        std.sys.Net.recv_upto(fd, mut into, max_bytes)?
+    }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        set_noted(last, fd.borrow().raw_fd())
+        std.sys.Net.send_from(fd, tx, from)?
+    }
+    ..
+}
+
+pub layer LastNoted(last: std.sync.Shared<std.sync.Atomic<i32>>): Caller needs { std.os.Libc } {
+    fn address() -> str {
+        let fd: std.os.Fd = std.os.from_raw(noted(last))
+        defer { let _ = std.os.into_raw(move fd) }
+        let n = std.os.peer_addr(fd) catch { _ => return "unknown" }
+        "${n >> 24}.${(n >> 16) & 255}.${(n >> 8) & 255}.${n & 255}"
+    }
+}
+
+/// Whether the reverse proxy named in PLEICO_PROXY passed this request on. Only its headers count;
+/// anybody else could write into them what they like.
+fn from_proxy(address: str) -> bool needs { std.sys.Env } { address == env_or("PLEICO_PROXY", "-") }
+
+/// Who is trying to log in. A proxy adds the address it sees at the end of X-Forwarded-For.
+fn address_of(req: http.Request) -> str needs { Caller, std.sys.Env } {
+    let direct = Caller.address()
+    if !from_proxy(direct) { return direct }
+    let chain = (req.header("x-forwarded-for") ?? "").split(",")
+    let seen = chain[chain.len() - 1].trim()
+    if seen.is_empty() || seen.len() > 60 { direct } else { seen.clone() }
+}
+
+/// The name in an address such as `https://pleico.example:8443`.
+fn host_in(origin: str) -> str {
+    let from = (origin.find("://") catch { _ => return "" }) + 3
+    origin[from..origin.len()].clone()
+}
+
+/// The Host the browser used. A proxy may pass on another one, or lose the port, but the page knows
+/// its address, and it may be the one that PLEICO_HOST allows.
+pub fn host_seen(origin: str, host: str) -> str needs { std.sys.Env } {
+    let at = host_in(origin)
+    let own = env_or("PLEICO_HOST", "")
+    if !own.is_empty() && (at == own || at.starts_with("$own:")) && !has_any(at, "/?#@") { at } else { host.clone() }
+}
+
+// --- Sessions ---
+
+fn cookie_of(req: http.Request) -> str {
+    for c in (req.header("cookie") ?? "").split(";") {
+        let c = c.trim()
+        if c.starts_with("$COOKIE=") { return c[COOKIE.len() + 1..c.len()].clone() }
+    }
+    ""
+}
+
+fn has_session(req: http.Request) -> bool needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
+    let cookie = cookie_of(req)
+    if cookie.is_empty() { return false }
+    let hash = hash_of(cookie)
+    let now = now_ms()
+    let seen = number_of(sql"SELECT coalesce(max(seen), 0) AS value FROM sessions WHERE hash = $hash AND created > ${now - SESSION_MS}")?.to_u64()
+    if seen == 0 { return false }
+    if now > seen + 60000 { let _ = change(sql"UPDATE sessions SET seen = $now WHERE hash = $hash")? }
+    true
+}
+
+pub fn end_sessions() needs { sql.Db } fails { std.sys.IoError } { let _ = change(sql"DELETE FROM sessions")? }
+
+fn session_cookie(req: http.Request, value: str, seconds: u64) -> str {
+    // The page's own address says whether there is TLS, wherever that ends.
+    let secure = (req.header("origin") ?? "").starts_with("https://") || req.header("x-forwarded-proto") == .Some("https")
+    "$COOKIE=$value; Path=/; Max-Age=$seconds; HttpOnly; SameSite=Strict${if secure { "; Secure" } else { "" }}"
+}
+
+fn log_in(req: http.Request) -> http.Response needs { World, Caller } fails { Fault, std.sys.IoError } {
+    let given = body<Login>(req)?.password
+    let stored = get_setting("password")?
+    if stored.is_empty() { fail Fault { message: "there is no password; set one with `pleico passwd`" } }
+    let address = address_of(req)
+    let now = now_ms()
+    let _ = change(sql"DELETE FROM login_failures WHERE at <= ${now - TRIES_MS}")?
+    if number_of(sql"SELECT count(*) AS value FROM login_failures WHERE address = $address")? >= TRIES {
+        return error_response(429, "Too many wrong passwords. Wait a minute.").with_header("Retry-After", "60")
+    }
+    if !is_password(given, stored)? {
+        let _ = change(sql"INSERT INTO login_failures (address, at) VALUES ($address, $now)")?
+        return error_response(403, "This is not the password.")
+    }
+    let secret = random_token()?
+    let _ = change(sql"DELETE FROM sessions WHERE created <= ${now - SESSION_MS}")?
+    let _ = change(sql"INSERT INTO sessions (hash, created, seen, address, agent) VALUES (${hash_of(secret)}, $now, $now, $address, ${clip(req.header("user-agent") ?? "", 300)})")?
+    json_response(200, "{}").with_header("Set-Cookie", session_cookie(req, secret, SESSION_MS / 1000))
+}
+
+/// Answers a request that may not go on; `None` lets it through.
+pub fn refuse(req: http.Request) -> Option<http.Response> needs { World } fails { std.sys.IoError, std.Malformed } {
+    let id = req.route_id()
+    for r in OPEN { if r == id { return .None } }
+    if !has_password()? || has_session(req)? { return .None }
+    if id == 0 { return .Some(page("login.html")?) }
+    if id == 18 {
+        let file = req.param(0) ?? ""
+        for f in LOGIN_FILES { if file == f { return .None } }
+    }
+    .Some(error_response(401, "Log in first."))
+}
+
+pub fn is_for_programs(id: u32) -> bool {
+    for r in FOR_PROGRAMS { if r == id { return true } }
+    false
+}
+
+// --- API tokens ---
+
+@derive(sql.Row, std.Json) pub struct ApiToken { name: str, created: u64, used: u64 }
+
+/// Makes a token. This is the only time anybody sees it.
+pub fn add_token(name: str) -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { std.sys.IoError, Fault } {
+    if !is_id(name) || name.len() > 40 { fail Fault { message: "a token's name may have lowercase letters, digits and dashes" } }
+    if number_of(sql"SELECT count(*) AS value FROM api_tokens WHERE name = $name")? > 0 { fail Fault { message: "there already is a token called $name" } }
+    let token = "pleico_${random_token()?}"
+    let _ = change(sql"INSERT INTO api_tokens (name, hash, created) VALUES ($name, ${hash_of(token)}, ${now_ms()})")?
+    token
+}
+
+pub fn list_tokens() -> Vec<ApiToken> needs { sql.Db } fails { std.sys.IoError } { rows<ApiToken>(sql"SELECT name, created, used FROM api_tokens ORDER BY name")? }
+
+pub fn revoke_token(name: str) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if change(sql"DELETE FROM api_tokens WHERE name = $name")? == 0 { fail Fault { message: "there is no token called $name" } }
+}
+
+/// The name of the token a request carries.
+pub fn token_of(req: http.Request) -> Option<str> needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
+    let hash = hash_of(req.bearer() ?? return .None)
+    let name = text_of(sql"SELECT name AS value FROM api_tokens WHERE hash = $hash")? ?? return .None
+    let now = now_ms()
+    let _ = change(sql"UPDATE api_tokens SET used = $now WHERE hash = $hash AND used < ${now - 60000}")?
+    .Some(name)
+}
+
+// --- This part's place in pleico ---
+
+@derive(sql.Row) struct SessionRow { hash: str, created: u64, seen: u64, address: str, agent: str }
+
+fn access_state(req: http.Request) -> str needs { World } fails { std.sys.IoError } {
+    let mine = hash_of(cookie_of(req))
+    let sessions = rows<SessionRow>(sql"SELECT * FROM sessions WHERE created > ${now_ms() - SESSION_MS} ORDER BY seen DESC")?.map({ s =>
+        "{\"created\":${s.created},\"seen\":${s.seen},\"address\":${js(s.address)},\"agent\":${js(s.agent)},\"current\":${s.hash == mine}}"
+    })
+    "{\"password\":${has_password()?},\"sessions\":[${std.text.join(sessions, ",")}],\"tokens\":${std.json.encode(list_tokens()?)}}"
+}
+
+/// Tools this part adds: none. A task has no business with logins and tokens.
 pub fn access_tools() -> Vec<ToolSpec> { [] }
 
-/// Runs one of them; `None` if the call isn't for this part.
 pub fn access_run(chat: str, workspace: str, ask: Ask, call: Call) -> Option<(bool, str)> needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     let _ = (chat.len(), workspace.len(), ask.tools.len(), call.name.len())
     .None
@@ -18,12 +260,35 @@ pub fn access_is_free(chat: str, workspace: str, project: Project, call: Call) -
 
 /// Routes 220 to 249.
 pub fn access_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    let _ = b.len()
+    b.add(.Post, "/api/login", LOGIN)?
+    b.add(.Post, "/api/logout", 221)?
+    b.add(.Get, "/api/access", 222)?
+    b.add(.Post, "/api/access/end-sessions", 223)?
+    b.add(.Post, "/api/access/tokens", 224)?
+    b.add(.Post, "/api/access/tokens/revoke", 225)?
+    b.add(.Post, "/mcp", MCP)?
 }
 
-pub fn access_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let _ = req.route_id()
-    error_response(404, "not found")
+pub fn access_route(req: http.Request) -> http.Response needs { World, Caller } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
+    match req.route_id() {
+        220 => log_in(req)?,
+        221 => {
+            let _ = change(sql"DELETE FROM sessions WHERE hash = ${hash_of(cookie_of(req))}")?
+            json_response(200, "{}").with_header("Set-Cookie", session_cookie(req, "", 0))
+        }
+        222 => json_response(200, access_state(req)?),
+        223 => {
+            end_sessions()?
+            json_response(200, "{}")
+        }
+        224 => json_response(201, "{\"token\":${js(add_token(body<NewToken>(req)?.name)?)}}"),
+        225 => {
+            revoke_token(body<NewToken>(req)?.name)?
+            json_response(200, "{}")
+        }
+        230 => mcp_route(req)?,
+        _ => error_response(404, "not found"),
+    }
 }
 
 /// Called by the server twice a second; it has to return quickly.
@@ -33,4 +298,43 @@ pub fn access_tick() needs { World } fails { Fault, std.sys.IoError, std.Malform
 pub fn access_context(chat: str, workspace: str, project: Project) -> Vec<Part> needs { World } fails { Fault, std.sys.IoError } {
     let _ = (chat.len(), workspace.len(), project.id.len())
     []
+}
+
+test "a password is told from others, and only its hash is kept" {
+    provide { std.sys.Host, Lite, Store(":memory:") } {
+        migrate()?
+        assert !has_password()?
+        let short: Option<()> = try set_password("short")
+        assert short.is_none()
+        set_password("correct horse")?
+        let kept = get_setting("password")?
+        assert !kept.contains("correct") && is_password("correct horse", kept)? && !is_password("correct horsf", kept)?
+        let broken: Option<bool> = try is_password("x", "argon2id:1")
+        assert broken.is_none()
+    }
+}
+
+test "tokens are kept as hashes and can be revoked" {
+    provide { std.sys.Host, Lite, Store(":memory:") } {
+        migrate()?
+        let token = add_token("laptop")?
+        assert text_of(sql"SELECT hash AS value FROM api_tokens")? == .Some(hash_of(token)) && list_tokens()?.len() == 1
+        let again: Option<str> = try add_token("laptop")
+        assert again.is_none()
+        revoke_token("laptop")?
+        let gone: Option<()> = try revoke_token("laptop")
+        assert gone.is_none() && list_tokens()?.is_empty()
+    }
+}
+
+test "without a password pleico stays on this machine" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, std.sys.Env.Fixed(std.sys.EnvMap.from([("PLEICO_HOST", "pleico.example")])?), Lite, Store(":memory:") } {
+        migrate()?
+        let open: Option<()> = try check_exposure()
+        assert open.is_none()
+        set_password("correct horse")?
+        check_exposure()?
+        assert host_seen("https://pleico.example", "127.0.0.1:7717") == "pleico.example" && host_seen("https://pleico.example:8443", "pleico.example") == "pleico.example:8443"
+        assert host_seen("https://pleico.example.evil.com", "x") == "x" && host_seen("https://pleico.example:1@evil.com", "x") == "x" && host_seen("https://evil.example", "x") == "x"
+    }
 }

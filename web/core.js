@@ -3,6 +3,7 @@ export const $ = (id) => document.getElementById(id);
 
 export async function api(path, body) {
   const res = await fetch("/api" + path, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json", "x-pleico": "1" }, body: JSON.stringify(body) });
+  if (res.status === 401) location.reload(); // The session is over; the server sends the login page.
   const data = await res.json();
   if (!res.ok) throw new Error(data.error ?? res.statusText);
   return data;

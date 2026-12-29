@@ -8,6 +8,15 @@ const USAGE: str = r#"usage: pleico COMMAND
   claude-service  run only the Claude service
   turn CHAT       run one turn of a chat in the foreground (--compact: only compact it)
   smoke           check that this build can serve its page
+
+  passwd          set the password of the web page
+  token           API tokens for the MCP API: add, list, revoke
+  task            start, list, show, message, stop, cancel, wait
+  project         list, add, remove
+  config          print the configuration
+  status          show whether the server runs and what the tasks do
+
+`pleico COMMAND --help` says more about the lower half.
 "#
 
 /// Exit status by which the server asks `up` to start the current release.
@@ -24,29 +33,39 @@ fn port() -> u16 needs { std.sys.Env } fails { Fault } {
     n.to_u16()
 }
 
-fn serve(p: u16, honor_restart: bool) -> u8 needs { World, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+fn serve(p: u16, honor_restart: bool) -> u8 needs { World, std.sys.Signals, std.os.Libc } fails { Fault, std.sys.IoError, http.RouteConflict } {
     migrate()?
+    check_exposure()?
     prune_jobs()?
     let addr = if env_or("PLEICO_LISTEN_ALL", "") == "1" { http.ANY_ADDR } else { http.LOOPBACK }
-    let listener = http.listen_on(addr, p)?
-    defer std.sys.Net.close(move listener) ?? ()
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
+    let options = http.ServerConfig { addr, port: p, tick_ms: .Some(500), drain_ms: 2000, config: http.Config { max_body: 8 * 1024 * 1024 } }
+    let (server, handle) = http.BoundServer.bind(options)?
+    handle.release()
     std.sys.Stdio.eprintln("pleico: http://127.0.0.1:$p")
-    let restart = false
-    provide { Web } {
-        let options = http.ServeOptions { addr, tick_ms: .Some(500), drain_ms: 2000, config: http.Config { max_body: 8 * 1024 * 1024 } }
-        http.serve_on_signals(listener, signals, options, { _ =>
-            tend_now()
-            if honor_restart && !(get_setting("restart") ?? "").is_empty() {
-                restart = true
-                http.TickAction.Stop
-            } else {
-                http.TickAction.Continue
-            }
-        })?
+    let last = std.sync.Shared.new_atomic<i32>(-1)
+    defer std.sync.Shared.release<std.sync.Atomic<i32>>(move last)
+    provide { LastNoted(last), http.WorkerLane.None, http.PipeLane.None, http.SseHub.None, Web, Site, Ticks(honor_restart) } {
+        provide { Noting(last) } { server.run_on_signals(signals)? }
     }
+    let restart = honor_restart && !get_setting("restart")?.is_empty()
     if restart { RESTART } else { 0 }
+}
+
+/// Does what is due twice a second, and ends the server when a deploy asks for it.
+layer Ticks(honor_restart: bool): http.Ticker needs { World } {
+    let asked: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn on_tick(now: u64) -> http.TickAction {
+        let _ = now
+        tend_now()
+        if !honor_restart || (get_setting("restart") ?? "").is_empty() { return .Continue }
+        // One more round, in which those who wait for a task get an answer.
+        if asked.load(.Acquire) { return .Stop }
+        asked.store(true, .Release)
+        .Continue
+    }
 }
 
 /// GETs a path of a local server; `None` if it doesn't answer with a 200.
@@ -106,7 +125,7 @@ fn smoke() -> u8 needs { Machine } fails { Fault, std.sys.IoError } {
     let dir = std.path.join(env_or("TMPDIR", "/tmp"), "pleico-smoke-${std.sys.Process.pid()}-${now_ms()}")
     std.sys.Fs.make_dir_all(dir)?
     defer std.sys.Fs.remove_tree(dir) ?? ()
-    let child = spawn_self(self_exe()?, ["serve"], ["PLEICO_PORT=$p", "PLEICO_DATA=$dir"])?
+    let child = spawn_self(self_exe()?, ["serve"], ["PLEICO_PORT=$p", "PLEICO_DATA=$dir", "PLEICO_LISTEN_ALL=", "PLEICO_HOST="])?
     let ok = loop (tries: u64 = 0) {
         if probe(p, "/") is .Some(page) { break page.contains("<title>pleico") }
         if tries > 50 { break false }
@@ -227,6 +246,7 @@ fn run_release(signals: std.sys.SignalWatcher, p: u16, after_deploy: bool) -> bo
 
 fn up() -> u8 needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } {
     migrate()?
+    check_exposure()?
     let p = port()?
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
@@ -242,6 +262,7 @@ fn up() -> u8 needs { World, std.sys.Signals } fails { Fault, std.sys.IoError } 
 
 /// Runs a command that works on the database.
 fn with_database(verb: str, args: Vec<str>) -> u8 needs { std.sys.Host, http.HostLookup, http.Tls, sql.Db, pty.PtySys, std.os.Libc } fails { Fault, std.sys.IoError, std.Malformed, http.RouteConflict } {
+    for v in CLI_VERBS { if v == verb { return cli_main(args)? } }
     match verb {
         "up" => up()?,
         "serve" => serve(port()?, env_or("PLEICO_SUPERVISED", "") == "1")?,
@@ -265,7 +286,7 @@ pub fn main() -> u8 {
                 // These two must leave the database alone: `smoke` tries out a build that isn't live yet.
                 "claude-service" => claude_service()?,
                 "smoke" => smoke()?,
-                "up" | "serve" | "turn" | "job" => {
+                "up" | "serve" | "turn" | "job" | "passwd" | "token" | "task" | "project" | "config" | "status" => {
                     open_data_dir()?
                     provide { Store(database_file()) } { with_database(verb, args)? }
                 }
