@@ -24,7 +24,9 @@ enum Cli {
     @cli.Command(help: "Look through every task's conversation")
     Search {
         @cli.Command(positional: true, help: "Plain text, in any case") text: str,
+        @cli.Command(help: "It is a regular expression, as ripgrep has them") regex: bool,
         @cli.Command(help: "Only in this task, and all that is found") task: Option<str>,
+        @cli.Command(help: "More of what was found", default: "1") page: u64,
         @cli.Command(help: "Print JSON") json: bool,
     },
     @cli.Command(help: "Projects")
@@ -616,7 +618,7 @@ pub fn cli_main(args: Vec<str>) -> u8 needs { World, FullScreen } fails { std.sy
                 mention_server()?
             } else { for t in mcp_tools() { put_line("${t.name}  ${t.description}\n    ${t.schema}")? } }
         }
-        .Search { text, task, json } => show_found(text, task ?? "", json)?,
+        .Search { text, regex, task, page, json } => show_found(Wanted { text: text.clone(), regex, task: task.clone() ?? "", page }, json)?,
         .Worktree(w) => worktree_command(w)?,
         .Sync(s) => return sync_command(s)?,
         .Cron(c) => cron_command(c)?,

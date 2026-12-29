@@ -405,12 +405,12 @@ fn notify_command(c: NotifyCli) needs { World } fails { std.sys.IoError, Fault }
 
 // --- Search ---
 
-fn show_found(text: str, task: str, json: bool) needs { World } fails { std.sys.IoError, Fault } {
-    if !task.is_empty() { let _ = known_task(task)? }
-    let found = search_all(Wanted { text: text.clone(), task: task.clone() })?
+fn show_found(w: Wanted, json: bool) needs { World } fails { std.sys.IoError, Fault } {
+    if !w.task.is_empty() { let _ = known_task(w.task)? }
+    let found = search_all(w, new_id("q")?)?
     if json { return put_line(found)? }
-    let all = parsed(found)?
-    if all.len() == 0 { tell("Nothing found.") }
+    let all = parsed(found)?.get("tasks") ?? .Null
+    if all.len() == 0 { tell(if w.page > 1 { "Nothing more found." } else { "Nothing found." }) }
     for i in 0..all.len() {
         let t = all.at(i) ?? continue
         let project = event_text(t, "project")
@@ -421,4 +421,5 @@ fn show_found(text: str, task: str, json: bool) needs { World } fails { std.sys.
             put_line("    ${event_text(h, "kind")}: ${event_text(h, "text")}")?
         }
     }
+    if event_text(parsed(found)?, "more") == "true" { tell("There is more: --page ${w.page + 1}") }
 }

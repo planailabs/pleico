@@ -49,7 +49,7 @@ fn page_tools() -> Vec<PageTool> {
         PageTool { route: 64, name: "terminal_resize", about: "Give a terminal another size.", of: "job", input: input_of<Size>() },
         PageTool { route: 27, name: "inbox", about: "What waits for the user, besides tasks: scripts to allow, proposals of the sweeper, and new notifications.", reads: true },
         PageTool { route: 28, name: "notification_seen", about: "Mark a notification as seen; with all, those before it too.", input: input_of<Seen>() },
-        PageTool { route: 29, name: "search", about: "Search what was said in all tasks, or in one.", input: input_of<Wanted>(), reads: true },
+        PageTool { route: 29, name: "search", about: "Search what was said in all tasks, a few lines of each, or in one, all of them; plain text or a regular expression, a page at a time.", input: input_of<Wanted>(), reads: true },
         PageTool { route: 19, name: "project_list", about: "The projects with all their settings.", reads: true },
         PageTool { route: 20, name: "project_save", about: "Add a project, or replace all settings of the one with this id. Start from what project_list has.", input: input_of<Project>() },
         PageTool { route: 21, name: "project_remove", about: "Forget a project and its secrets, services, triggers and cron entries. Its folder, tasks and memory stay.", input: input_of<ProjectName>() },

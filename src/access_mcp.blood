@@ -241,6 +241,13 @@ fn run_mcp_tool(from: http.Request, token: str, name: str, input: str, may_wait:
             "{\"state\":${js(job_state(j))},\"from\":$from,\"output\":${js(out)}}"
         }
         "graph_read" | "graph_types" | "graph_write" => graph_call(own_graph(arg_str(input, "project")?)?.id, if token == "terminal" { "" } else { "api:$token" }, name, input)?,
+        // The page asks again by itself; here the response waits.
+        "search" => {
+            let w = mcp_args<Wanted>(input)?
+            if token == "terminal" { search_all(w, new_id("q")?)? } else {
+                search_soon(w)? ?? if may_wait { return .Later(LONGEST_SEARCH_MS / 1000 + 10) } else { fail Fault { message: "the search isn't done yet; ask for the same again" } }
+            }
+        }
         _ => run_page_tool(from, name, input)? ?? fail Fault { message: "there is no tool $name" },
     }
     .Now(text)

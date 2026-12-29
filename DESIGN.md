@@ -13,7 +13,7 @@ pleico runs coding agents for one user on their own machine, and is developed by
 | `turn ID` | One turn of a task: asks the model and runs its calls until it has nothing more to do | itself |
 | `job ID` | One shell command, background job or terminal | its command |
 | `attend RUN` | Looks after one run of a service | its command |
-| `automation ID`, `fetch ID`, `send` | One run of a trigger, sync or merge that had to wait or happens on another machine, one fetch, one round of sending | itself; for a trigger that watches, its script |
+| `automation ID`, `fetch ID`, `send`, `seek KEY` | One run of a trigger, sync or merge that had to wait or happens on another machine, one fetch, one round of sending, one search | itself; for a trigger that watches, its script |
 | `claude-service` | Node: Claude subscriptions, MCP servers, Web Push, state machines, speech to text | a deploy, after its open turns |
 
 Everything but `up`, `serve` and the Node service is detached. systemd ends a unit with all its processes, detached or not, so the unit needs `KillMode=process`; `up` warns if it has another. A Blood trap (an index out of bounds) ends the whole process, so it must not be the server's, and a turn has to survive the restart that its own deploy causes.
@@ -286,7 +286,7 @@ The page records (`web/speech.js`), pleico passes the audio on (`speech.blood`),
 
 `/mcp` takes an API token, whose holder can do **everything the page can**, also change rules, read secrets and make more tokens. Their words are the user's: the user made the token for an agent of theirs. Tasks have tools made for agents (`access_mcp.blood`); every other route is a tool as it is (`access_api.blood`), with its schema from the type the route reads. A test fails for a route that is neither a tool nor left out for a reason. `Site` holds the responses of waiting calls, and of those who watch a job, open and asks again, because the server has one thread. `http` doesn't say who is calling, so `Noting` records which connection a request came on.
 
-The command line (`access_cli*.blood`) works on the database and calls what the routes call. What only the tick does, it writes down, and says so if no server answers; MCP servers go through the Node service. It refuses to run in a task's shell, and `runs_pleico` sends such commands to the user: a new command goes into `CLI_VERBS`. Names of internal processes (`attend`, `fetch`, `send`) must not be those of commands. Text that the user is about to allow is printed through `visible`, so that nothing in it can hide on a terminal, and what they allow is the digest of what was printed.
+The command line (`access_cli*.blood`) works on the database and calls what the routes call. What only the tick does, it writes down, and says so if no server answers; MCP servers go through the Node service. It refuses to run in a task's shell, and `runs_pleico` sends such commands to the user: a new command goes into `CLI_VERBS`. Names of internal processes (`attend`, `fetch`, `send`, `seek`) must not be those of commands. Text that the user is about to allow is printed through `visible`, so that nothing in it can hide on a terminal, and what they allow is the digest of what was printed.
 
 ## The page
 
@@ -298,7 +298,8 @@ The command line (`access_cli*.blood`) works on the database and calls what the 
 - A task's page (`task.js`) asks for new events since the last; what waits for the user is pinned on top and moves into the conversation once it is settled. Going to another page and back keeps the page with its draft.
 - **Contexts on a task's page:** everything in the conversation knows its context, and choosing one only hides the rest, so what comes later or moves (a settled question) finds its place whatever is shown. What is in view, the state and its profile are kept for each context while the events come in (`follow` in `task.js`), by the same rules as `frame_until`; the facts on top are those of the context the task is in.
 - **A task's script in the inbox** (`askMachine` in `states.js`) is shown as a change of the script that is allowed, and the hash sent is that of what was shown. If the server refuses it, the page says so and draws what there is now.
-- `overview.blood` has what spans tasks: the list, the inbox, search.
+- `overview.blood` has what spans tasks: the list and the inbox.
+- **Search** (`overview_search.blood`) may have hundreds of megabytes to read, so a process of its own does it, `pleico seek KEY`. The route answers 202 until it is done, and the page asks the same again; `/mcp` holds the response meanwhile. Regular expressions go to ripgrep, whose engine takes time in proportion to the text whatever the pattern is, with a limit all the same. Texts are masked before anything looks at them.
 
 ## Deploy
 

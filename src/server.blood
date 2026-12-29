@@ -401,7 +401,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
             mark_seen(req)?
             json_response(200, "{}")
         }
-        29 => json_response(200, search_all(body<Wanted>(req)?)?),
+        29 => if search_soon(body<Wanted>(req)?)? is .Some(text) { json_response(200, text) } else { json_response(202, "{\"again\":true}") },
         40 => {
             // Running calls finish; the turn looks before its next step.
             pause_task(chat)?

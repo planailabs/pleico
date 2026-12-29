@@ -345,7 +345,7 @@ test("with a server", { concurrency: true }, async (t) => {
       assert.ok(all.some((e) => e.text.includes("Hold it well.")) && all.some((e) => e.kind === "user" && e.text === "Paint the shed = big."));
       assert.match(await s.ok(["task", "transcript", id]), /\[answer\] blue[^]*You: deny\. not today[^]*\[assistant\] The end\./);
       assert.match(await s.ok(["search", "THE END"]), new RegExp(`^${id} {2}done {2}Paint shed = big {2}\\[p\\]\\n {4}assistant: The end\\.`));
-      assert.equal((await s.json("search", "user answered: BLUE", "--task", id))[0].id, id);
+      assert.equal((await s.json("search", "user answered: BLUE", "--task", id)).tasks[0].id, id);
       await Promise.all([
         s.no(["task", "transcript", "c1"], /no task c1/),
         s.no(["task", "deny", id], /doesn't wait/),

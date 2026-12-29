@@ -12,6 +12,8 @@ export async function api(path, body) {
     res = await fetch(`/api/machines/calls/${data.call}`);
     data = await res.json();
   }
+  // It isn't done yet, and whoever asks for the same again gets it once it is.
+  if (res.status === 202 && data.again) { await sleep(150); return api(path, body); }
   if (!res.ok) throw new Error(data.error ?? res.statusText);
   return data;
 }

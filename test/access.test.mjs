@@ -259,6 +259,10 @@ test("an outside agent starts a task, decides what it asks, and reads how it wen
   const three = await call("task_wait", { task, timeout_s: 20 });
   assert.deepEqual([three.state, three.report, three.requests.length, three.used.tokens > 0], ["done", "The report.", 0, true]);
 
+  // A search is done by another process, and its response waits for that.
+  const found = await call("search", { text: "^paint", regex: true });
+  assert.deepEqual(found.tasks.map((t) => [t.id, t.hits[0].text]), [[task, "Paint it"]]);
+  await assert.rejects(call("search", { text: "a(b", regex: true }), /unclosed group/);
   await call("task_message", { task, text: "Second" });
   const four = await call("task_wait", { task, timeout_s: 20 });
   await call("task_decide", { task, request: four.requests[0].id, decision: "deny", reason: "not today" });
