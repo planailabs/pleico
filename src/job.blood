@@ -232,12 +232,21 @@ fn run_terminal(id: str, j: Job, cmd: std.sys.Command, args: Vec<str>) -> str ne
     let size = pty.WinSize.new(j.rows.to_u16(), j.cols.to_u16())
     let options = pty.SpawnOptions { cwd: j.cwd.clone(), env: .Clear(env), ..pty.SpawnOptions.new(size) }
     let t = pty.Pty.spawn("bash", args.view_of(), options)?
+    // A write that waits for room would wait for ever if the program first wants its output read, so
+    // what doesn't go in at once stays here.
+    if t.wait_handle().as_raw_fd() is .Some(fd) { std.os.fcntl_nonblocking(fd, true) ?? () }
+    let typed = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    let busy: u64 = 0
     let status: Option<pty.ExitStatus> = .None
     let buffer = std.bytes.Bytes.new()
     while true {
         buffer.clear()
-        let got: Option<u64> = try t.read_within(mut buffer, std.time.millis(40))
-        if buffer.len() > 0 { append_bytes(job_log(id), buffer.view_of()) ?? () }
+        let got: Option<u64> = try t.read_within(mut buffer, std.time.millis(if now_ms() < busy { 5 } else { 40 }))
+        if buffer.len() > 0 {
+            append_bytes(job_log(id), buffer.view_of()) ?? ()
+            busy = now_ms() + 1000
+        }
         if got is .Some(n) && n == 0 { break }
         if buffer.len() == 0 {
             status = t.try_wait()
@@ -249,7 +258,13 @@ fn run_terminal(id: str, j: Job, cmd: std.sys.Command, args: Vec<str>) -> str ne
                 let lines = std.num.parse_u64(parts[0]) ?? j.rows
                 let cols = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? j.cols } else { j.cols }
                 t.resize(pty.WinSize.new(lines.to_u16(), cols.to_u16())) ?? ()
-            } else if i.kind == "text" { t.write_all(std.bytes.of_str(i.text)) ?? () }
+            } else if i.kind == "text" { typed.push_str(i.text) }
+            busy = now_ms() + 1000
+        }
+        if sent < typed.len() { sent += t.write_some(typed.view_range(sent, std.num.min(sent + 1024, typed.len()))) ?? 0 }
+        if sent > 0 && sent == typed.len() {
+            typed.clear()
+            sent = 0
         }
     }
     match t.close() {

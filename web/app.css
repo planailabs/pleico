@@ -102,8 +102,19 @@ th { font-weight: 600; color: var(--dim); font-size: 13.5px; }
 details.report { border-width: 0 0 0 3px; border-radius: 0; }
 .todo { list-style: none; padding: 0; margin: 0; }
 .todo .done, .todo .cancelled { color: var(--dim); text-decoration: line-through; }
-#job-screen { background: #101113; color: #e4e4e1; border-radius: 8px; padding: 10px 12px; height: 440px; max-height: 60dvh; overflow: auto; white-space: pre; }
-#job-screen .cursor { background: #e4e4e1; color: #101113; }
+.output { background: #101113; color: #e4e4e1; border-radius: 8px; padding: 10px 12px; height: 440px; max-height: 60dvh; overflow: auto; }
+#job-screen .note button { padding: 1px 8px; }
+#job-screen .note button[aria-pressed=true] { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+.terminal { padding: 0; overflow: hidden; resize: vertical; }
+/* Here, because the library takes this into account when it counts rows and columns. */
+.terminal .xterm { height: 100%; padding: 10px 0 10px 12px; }
+.output.terminal .xterm-viewport { background: none; overflow: hidden; }
+.terminal textarea { min-height: 0; resize: none; }
+.terminal:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+.bold { font-weight: 700; }
+.faint { opacity: .65; }
+.italic { font-style: italic; }
+.underline { text-decoration: underline; }
 .diff details { margin-bottom: 8px; }
 .diff pre div { padding-left: 6px; border-left: 3px solid transparent; }
 .diff .add { background: light-dark(#e2f3e4, #17321c); border-left: 3px solid light-dark(#2c7a39, #6cc47a); }

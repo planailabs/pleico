@@ -37,7 +37,7 @@ fn mcp_tools() -> Vec<McpTool> {
         McpTool { name: "task_budget", description: "Set a task's limits. 0 removes one; what is left out stays. A task that was paused by its budget needs task_resume afterwards.", schema: "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\"},$budget},\"required\":[\"task\"]}" },
         McpTool { name: "task_profile", description: "Move a task to another model profile.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"profile":{"type":"string"}},"required":["task","profile"]}"# },
         McpTool { name: "job_list", description: "The commands, background jobs and terminals of a task.", reads: true, schema: r#"{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}"# },
-        McpTool { name: "job_output", description: "The end of a job's output, or a terminal's screen.", reads: true, schema: r#"{"type":"object","properties":{"job":{"type":"string"},"bytes":{"type":"integer","minimum":1,"maximum":200000,"description":"Default 20000"}},"required":["job"]}"# },
+        McpTool { name: "job_output", description: "The end of a job's output, or a terminal's screen. For what came earlier in a job, call it with before = from of the last answer.", reads: true, schema: r#"{"type":"object","properties":{"job":{"type":"string"},"bytes":{"type":"integer","minimum":1,"maximum":200000,"description":"Default 20000"},"before":{"type":"integer","minimum":0,"description":"Only what is before this place in the output"}},"required":["job"]}"# },
     ]
     for t in page_tools() { all.push(McpTool { name: t.name.clone(), description: t.about.clone(), schema: t.schema(), reads: t.reads }) }
     all
@@ -108,7 +108,7 @@ pub fn is_settled(id: str) -> bool needs { World } fails { std.sys.IoError, Faul
 @derive(std.Json) struct McpBudgetArgs { task: str, tokens: Option<u64> = .None, cost: Option<f64> = .None, minutes: Option<u64> = .None }
 @derive(std.Json) struct McpProfileArgs { task: str, profile: str }
 @derive(std.Json) struct McpMemoryArgs { project: str = "", file: str = "" }
-@derive(std.Json) struct McpJobArgs { job: str, bytes: u64 = 20000 }
+@derive(std.Json) struct McpJobArgs { job: str, bytes: u64 = 20000, before: Option<u64> = .None }
 @derive(std.Json) struct McpEvent { n: i64, kind: str, text: str, @std.Json(omit_empty) thinking: str, name: str, input: str, error: bool, at: u64 }
 
 fn mcp_args<T: std.Json>(input: str) -> T fails { Fault } { std.json.decode<T>(input) catch { b => fail Fault { message: "bad arguments: ${b.format()}" } } }
@@ -226,8 +226,10 @@ fn run_mcp_tool(from: http.Request, token: str, name: str, input: str, may_wait:
         "job_output" => {
             let a = mcp_args<McpJobArgs>(input)?
             let j = read_job(a.job)?
-            let out = if j.terminal { screen_of(j.id, j, 500)?.text } else { job_output(j.id, j.project, std.num.clamp(a.bytes, 1, 200000))? }
-            "{\"state\":${js(job_state(j))},\"output\":${js(out)}}"
+            if j.terminal { return .Now("{\"state\":${js(job_state(j))},\"output\":${js(screen_of(j.id, j, 500)?.text)}}") }
+            let most = std.num.clamp(a.bytes, 1, 200000)
+            let (from, out) = earlier_output(j, a.before ?? std.u64.MAX, most, most)?
+            "{\"state\":${js(job_state(j))},\"from\":$from,\"output\":${js(out)}}"
         }
         _ => run_page_tool(from, name, input)? ?? fail Fault { message: "there is no tool $name" },
     }
@@ -297,14 +299,29 @@ fn mcp_route(req: http.Request) -> http.Response needs { World, Caller } fails {
 
 struct HeldCall { from: http.Request, conn: u64, token: str, version: mcp.Version, message: Vec<u8>, until: u64, next: u64, sign: u64 }
 
-/// The page's server (`Web`), and the responses that wait for a task.
-pub layer Site: http.Exchange needs { http.App, World, Caller } {
+/// The page's server (`Web`), the responses that wait for a task, and those that follow a job.
+/// `watching` is told how many watch a job.
+pub layer Site(watching: std.sync.Shared<std.sync.Atomic<i32>>): http.Exchange needs { http.App, World, Caller } {
     let waits: std.sync.Mutex<Vec<HeldCall>> = std.sync.Mutex.new<Vec<HeldCall>>([])
+    let viewers: std.sync.Mutex<Vec<Viewer>> = std.sync.Mutex.new<Vec<Viewer>>([])
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
         let _ = body
+        if req.route_id() == LIVE {
+            let answer = http.App.handle(mut req)
+            let mark = answer.header(LIVE_MARK) ?? return .Reply(answer)
+            let v = viewer_of(mark, meta.conn_id.raw(), req)
+            let held = std.sync.Mutex.with<Vec<Viewer>, bool>(viewers, { mut all =>
+                if all.len() >= MAX_VIEWERS { return false }
+                all.push(v.clone())
+                set_noted(watching, all.len().to_i32())
+                true
+            })
+            if !held { return .Reply(error_response(503, "Too many jobs are being watched already.")) }
+            return .Pull { head: live_head() }
+        }
         if req.route_id() != MCP { return .Reply(http.App.handle(mut req)) }
         let message = req.body_bytes().to_vec()
         let version = mcp_version(req) ?? mcp.Version.latest_handshake()
@@ -326,6 +343,22 @@ pub layer Site: http.Exchange needs { http.App, World, Caller } {
         let _ = flight
         let conn = meta.conn_id.raw()
         let now = now_ms()
+        let watched = std.sync.Mutex.with<Vec<Viewer>, Option<Viewer>>(viewers, { mut all =>
+            let i = all.find_index({ v => v.conn == conn }) ?? return .None
+            .Some(all[i].clone())
+        })
+        if watched is .Some(v) {
+            if now < v.next { return .Wait }
+            let v = v.clone()
+            let step = live_pull(mut v, mut out)
+            // Whoever is behind gets a few pieces in a row, but the more there are, the fewer.
+            v.burst = if step is .More { v.burst + 1 } else { 0 }
+            let rests = step is .More && v.burst * noted(watching).to_u64() >= BURST
+            if rests { v.burst = 0 }
+            if rests || step is .Wait { v.next = now + LOOK_NS / 1000000 }
+            std.sync.Mutex.with<Vec<Viewer>, ()>(viewers, { mut all => if all.find_index({ x => x.conn == conn }) is .Some(i) { all[i] = v.clone() } })
+            return if rests { .Wait } else { step }
+        }
         let found = std.sync.Mutex.with<Vec<HeldCall>, Option<HeldCall>>(waits, { mut all =>
             let i = all.find_index({ w => w.conn == conn }) ?? return .None
             if now < all[i].next { return .Some(HeldCall { message: [], ..all[i].clone() }) }
@@ -358,6 +391,10 @@ pub layer Site: http.Exchange needs { http.App, World, Caller } {
         let _ = reason
         let conn = meta.conn_id.raw()
         std.sync.Mutex.with<Vec<HeldCall>, ()>(waits, { mut all => all.retain({ w => w.conn != conn }) })
+        std.sync.Mutex.with<Vec<Viewer>, ()>(viewers, { mut all =>
+            all.retain({ v => v.conn != conn })
+            set_noted(watching, all.len().to_i32())
+        })
     }
 }
 
