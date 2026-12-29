@@ -258,8 +258,8 @@ test("persistent worktrees there: made, worked in, merged, adopted, removed", as
   assert.match((await pleico(s.state, ["worktree", "list", "--project", "p"], { env: { PLEICO_PORT: new URL(s.base).port } })).out, /on laptop, which is away/);
   await s.serve();
   await wait("the second merge", () => existsSync(path.join(s.folder, "two.txt")));
-  assert.equal(s.git("log", "--format=%s"), "Merge feature\nMerge feature\nfirst");
   await wait("the merge to be over", async () => (await s.kept("feature")).merge === "");
+  assert.equal(s.git("log", "--format=%s"), "Merge feature\nMerge feature\nfirst");
   assert.equal((await s.post("/api/worktrees/share", { project: "p", name: "feature", exclusive: false })).status, 200);
   writeFileSync(path.join(w.path, "lost"), "x");
   await s.post("/api/worktrees/merge", { project: "p", name: "feature" });
