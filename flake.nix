@@ -28,8 +28,9 @@
         });
       devShells = each (pkgs: {
         default = pkgs.mkShell {
-          # Blood links SQLite from here, into the binary.
-          LIBRARY_PATH = "${self.packages.${pkgs.stdenv.hostPlatform.system}.sqliteStatic}/lib";
+          # Blood links SQLite from here, into the binary. Not LIBRARY_PATH: clang looks in /usr/lib before that,
+          # and a shared SQLite there isn't found at run time.
+          NIX_CFLAGS_LINK = "-L${self.packages.${pkgs.stdenv.hostPlatform.system}.sqliteStatic}/lib";
           packages = [
             self.packages.${pkgs.stdenv.hostPlatform.system}.blood
             pkgs.llvmPackages_19.clang

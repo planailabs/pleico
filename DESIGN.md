@@ -285,7 +285,7 @@ The command line (`access_cli*.blood`) works on the database and calls what the 
 
 `deploy.blood`: build a commit with Nix, which runs the tests, try the result (`smoke`), switch the `current` link, ask for a restart. `up` goes back to `previous` if the new release doesn't get healthy.
 
-SQLite is linked into the binary. The linker must not see the shared library, or nothing finds it at run time; hence `nix/sqlite-static.nix` and `LIBRARY_PATH`. `vendor/pty` is Blood's own package, unchanged but for its tests: Blood refuses C code of external packages when the system's headers are in the Nix store.
+SQLite is linked into the binary. The linker must not see the shared library, or nothing finds it at run time; hence `nix/sqlite-static.nix`, which the dev shell passes as `-L`: clang looks in `/usr/lib` before `LIBRARY_PATH`. The builds in the sandbox have no `/usr/lib`, so `LIBRARY_PATH` is enough there. `vendor/pty` is Blood's own package, unchanged but for its tests: Blood refuses C code of external packages when the system's headers are in the Nix store.
 
 ## Files for other machines
 
