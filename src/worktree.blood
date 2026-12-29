@@ -194,7 +194,7 @@ pub fn worktree_merge(chat: str, ask: Ask, strategy: str, message: str) -> (bool
     }
     if asks_person {
         let id = new_id("g")?
-        append_event(chat, Event { kind: "merge_request", id: id.clone(), name: "${m.branch} into ${m.base}", text: text.clone(), input: clip(change_of(m.workspace, m.base, false)?, 200000) })?
+        append_event(chat, Event { kind: "merge_request", id: id.clone(), name: "${m.branch} into ${m.base}", text: text.clone(), input: clip(mask_for(chat, change_of(m.workspace, m.base, false)?)?, 200000) })?
         let answer = wait_for_user(chat, id, "a merge")?
         let ok = one_line(answer, 20) == "allow"
         let why = answer[one_line(answer, 20).len()..answer.len()].trim().clone()

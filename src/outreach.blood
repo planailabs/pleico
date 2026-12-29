@@ -1,36 +1,60 @@
-/// Notifications, secrets, and MCP servers of single projects.
+/// Notifications, secrets, and MCP servers of single projects. The first two are in files of their
+/// own; the servers are the Node service's (`mcp.mjs`), and here is only what a task is told of them.
 namespace pleico
 
 /// Tools this part adds. Their order and text are part of every request, so keep them stable.
-pub fn outreach_tools() -> Vec<ToolSpec> { [] }
+pub fn outreach_tools() -> Vec<ToolSpec> { secret_tools() }
 
 /// Runs one of them; `None` if the call isn't for this part.
 pub fn outreach_run(chat: str, workspace: str, ask: Ask, call: Call) -> Option<(bool, str)> needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
-    let _ = (chat.len(), workspace.len(), ask.tools.len(), call.name.len())
-    .None
+    let _ = workspace.len()
+    secret_run(chat, ask.project, call)?
 }
 
 /// Whether a call needs no approval. `None`: no opinion.
 pub fn outreach_is_free(chat: str, workspace: str, project: Project, call: Call) -> Option<bool> needs { World } {
-    let _ = (chat.len(), workspace.len(), project.id.len(), call.name.len())
-    .None
+    let _ = (chat.len(), workspace.len(), project.id.len())
+    match call.name {
+        "secret_list" | "secret_get" => .Some(true),
+        "secret_set" | "secret_remove" => .Some(false),
+        _ => .None,
+    }
 }
 
 /// Routes 190 to 219.
 pub fn outreach_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    let _ = b.len()
+    // At the root, because a service worker only looks after pages below its own path.
+    b.add(.Get, "/sw.js", 190)?
+    b.add(.Get, "/api/notifications", 191)?
+    b.add(.Post, "/api/notifications/channel", 192)?
+    b.add(.Post, "/api/notifications/remove", 193)?
+    b.add(.Post, "/api/notifications/test", 194)?
+    b.add(.Get, "/api/notifications/key", 195)?
+    b.add(.Post, "/api/notifications/address", 196)?
+    b.add(.Get, "/api/secrets", 200)?
+    b.add(.Post, "/api/secrets", 201)?
+    b.add(.Post, "/api/secrets/remove", 202)?
+    b.add(.Post, "/api/secrets/show", 203)?
 }
 
 pub fn outreach_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let _ = req.route_id()
+    let id = req.route_id()
+    if id == 190 { return asset("sw.js")? }
+    if id >= 191 && id <= 196 { return notify_route(req)? }
+    if id >= 200 && id <= 203 { return secret_route(req)? }
     error_response(404, "not found")
 }
 
 /// Called by the server twice a second; it has to return quickly.
-pub fn outreach_tick() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {}
+pub fn outreach_tick() needs { World } fails { Fault, std.sys.IoError, std.Malformed } { notify_tick()? }
+
+@derive(sql.Row) struct ServerAbout { name: str, description: str }
 
 /// What this part adds to a task's context.
 pub fn outreach_context(chat: str, workspace: str, project: Project) -> Vec<Part> needs { World } fails { Fault, std.sys.IoError } {
-    let _ = (chat.len(), workspace.len(), project.id.len())
-    []
+    let _ = (chat.len(), workspace.len())
+    let out = secret_context(project.id)?
+    let servers = rows<ServerAbout>(sql"SELECT name, description FROM mcp_servers WHERE enabled = 1 AND description <> '' AND (project IS NULL OR project = ${project.id}) ORDER BY name")?
+    if !servers.is_empty() { out.push(Part { name: "MCP servers", text: "What the user says about the servers behind some of your tools:\n${std.text.join(servers.map({ s => "- ${s.name}: ${s.description}" }), "\n")}" }) }
+    out
 }

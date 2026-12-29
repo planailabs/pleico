@@ -1,0 +1,234 @@
+/// Notifications: what a task has to tell the user when the page isn't open. `notify` only writes
+/// them down, with a delivery for each channel that wants them. `pleico notify`, a short-lived
+/// process that the server starts when something is due, sends them; what fails is tried again later.
+/// Web Push goes through the Node service, everything else through the `apprise` program.
+namespace pleico
+
+/// After this many tries a delivery is given up, a few hours after the first.
+const MOST_TRIES: u64 = 10
+
+@derive(sql.Row) struct Notification { id: i64, kind: str, title: str, body: str, task: str, at: u64 }
+@derive(sql.Row) struct Channel { id: str, type: str, name: str, target: str, kinds: str, enabled: bool }
+@derive(sql.Row) struct Delivery { notification: i64, channel: str, tries: u64 }
+@derive(sql.Row) struct Fate { notification: i64, name: str, state: str, tries: u64, problem: str }
+@derive(std.Json) struct PostedChannel { id: str = "", type: str, name: str, target: str = "", kinds: Vec<str> = [], enabled: bool = true }
+@derive(std.Json) struct ChannelId { id: str }
+@derive(std.Json) struct PageAddress { address: str }
+@derive(std.Json) struct PushKeys { p256dh: str, auth: str }
+@derive(std.Json) struct Subscription { endpoint: str, keys: PushKeys }
+
+// --- Writing them down ---
+
+/// Tells the user something. `kind` decides which channels get it: done, failed, waiting, budget,
+/// model, secret, or whatever the caller calls it. `task` is a task's id to link to, or empty.
+pub fn notify(kind: str, title: str, body: str, task: str) needs { World } fails { std.sys.IoError } {
+    // Being unable to look for secrets must not keep the news itself back, only its text.
+    let texts: Option<Vec<str>> = try { Option.Some(hidden_texts(text_of(sql"SELECT project AS value FROM tasks WHERE id = $task")? ?? "")?) } catch { _ => Option.None }
+    let head = match texts {
+        .Some(t) => one_line(mask_texts(t, title), 200),
+        .None => "pleico: $kind",
+    }
+    let text = match texts {
+        .Some(t) => clip(mask_texts(t, body), 4000),
+        .None => "The details can't be shown here, because the secrets can't be read. Look at the page.",
+    }
+    let id = number_of(sql"INSERT INTO notifications (kind, title, body, task, at) VALUES ($kind, $head, $text, $task, ${now_ms()}) RETURNING id AS value")?
+    let _ = change(sql"INSERT INTO deliveries (notification, channel) SELECT $id, id FROM notify_channels WHERE enabled = 1 AND (kinds = '[]' OR EXISTS (SELECT 1 FROM json_each(kinds) WHERE value = $kind))")?
+}
+
+/// The same about a task. A subtask reports to its parent, so the user hears of it only when it
+/// waits for them.
+pub fn notify_task(chat: str, kind: str, title: str, body: str) needs { World } fails { Fault, std.sys.IoError } {
+    if kind != "waiting" && !meta_of(chat)?.parent.is_empty() { return }
+    notify(kind, title, body, chat)?
+}
+
+/// The end of a turn. What the user did themselves is no news to them.
+pub fn notify_end(chat: str, outcome: str, report: str) needs { World } fails { Fault, std.sys.IoError } {
+    if !one_of(outcome, ["done", "failed"]) { return }
+    let last = text_of(sql"SELECT kind AS value FROM events WHERE task = $chat ORDER BY id DESC LIMIT 1")? ?? ""
+    if last == "compact" { return }
+    let title = meta_of(chat)?.title
+    notify_task(chat, outcome, if outcome == "done" { "Done: $title" } else { "Failed: $title" }, report)?
+}
+
+/// A task has asked the user something: `id` is that of the event with the question.
+pub fn notify_waiting(chat: str, id: str, what: str) needs { World } fails { std.sys.IoError } {
+    let title = text_of(sql"SELECT title AS value FROM tasks WHERE id = $chat")? ?? chat.clone()
+    let about = text_of(sql"SELECT CASE WHEN name = '' THEN text ELSE name || char(10) || text END AS value FROM events WHERE task = $chat AND ref = $id ORDER BY id DESC LIMIT 1")? ?? ""
+    notify("waiting", "$title waits for $what", about, chat)?
+}
+
+// --- Sending ---
+
+/// Starts the sender if something is due.
+pub fn notify_tick() needs { World } fails { std.sys.IoError } {
+    if number_of(sql"SELECT count(*) AS value FROM deliveries WHERE state = 'waiting' AND due <= ${now_ms()}")? == 0 || is_locked(run_file("notify", "lock")) { return }
+    let log: std.sys.Stream = .File { path: run_file("notify", "log"), append: false }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true }
+    let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "notify"]), options)?
+    let _ = bash.wait()?
+}
+
+/// `pleico notify`: sends everything that is due, one after the other.
+pub fn notify_main() -> u8 needs { World } fails { Fault, std.sys.IoError } {
+    let lock = std.sys.Fs.open(run_file("notify", "lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // The server takes it for an instant to see whether anybody has it.
+    let mine = loop (tries: u64 = 0) {
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Ok(_) { break true }
+        if tries == 20 { break false }
+        std.sys.Clock.sleep(std.time.millis(10))
+        continue(tries + 1)
+    }
+    if !mine { return 0 }
+    let month: u64 = 2592000000
+    let _ = change(sql"DELETE FROM notifications WHERE at < ${now_ms().to_i64() - month.to_i64()}")?
+    while row<Delivery>(sql"SELECT notification, channel, tries FROM deliveries WHERE state = 'waiting' AND due <= ${now_ms()} ORDER BY due, notification LIMIT 1")? is .Some(d) {
+        let problem = try {
+            deliver(d)?
+            ""
+        } catch {
+            Fault { message, .. } => clip(message, 1000),
+            std.sys.IoError { kind, path } => "${kind.message()}: $path",
+        }
+        let tries = d.tries + 1
+        let state = if problem.is_empty() { "sent" } else if tries >= MOST_TRIES { "failed" } else { "waiting" }
+        let _ = change(sql"UPDATE deliveries SET state = $state, tries = $tries, due = ${now_ms() + pause_after(tries)}, problem = $problem WHERE notification = ${d.notification} AND channel = ${d.channel}")?
+    }
+    0
+}
+
+/// 2 seconds, then three times as long after each try, up to an hour.
+fn pause_after(tries: u64) -> u64 { loop (n: u64 = 1, ms: u64 = 2000) { if n >= tries || ms >= 3600000 { break std.num.min(ms, 3600000) }; continue(n + 1, ms * 3) } }
+
+fn channel(id: str) -> Channel needs { sql.Db } fails { Fault, std.sys.IoError } { row<Channel>(sql"SELECT id, type, name, target, kinds, enabled FROM notify_channels WHERE id = $id")? ?? fail Fault { message: "there is no such channel any more" } }
+
+fn channel_place(id: str) -> str { "channel\n$id" }
+
+fn deliver(d: Delivery) needs { World } fails { Fault, std.sys.IoError } {
+    let c = channel(d.channel)?
+    let n = row<Notification>(sql"SELECT id, kind, title, body, task, at FROM notifications WHERE id = ${d.notification}")? ?? fail Fault { message: "the notification is gone" }
+    let address = get_setting("address")?
+    if c.type == "push" {
+        // Push services take 4 KB at most.
+        let payload = "{\"id\":${n.id},\"title\":${js(n.title)},\"body\":${js(clip(n.body, 1200))},\"task\":${js(n.task)}}"
+        let subject = if address.starts_with("https://") { address.clone() } else { "mailto:pleico@example.com" }
+        let answer = service_ask("/push/send", "{\"subscription\":${c.target},\"payload\":${js(payload)},\"subject\":${js(subject)},\"urgent\":${one_of(n.kind, ["waiting", "failed"])}}")?
+        let bytes = std.bytes.of_str(answer)
+        // The browser took its subscription back; its deliveries go with the channel.
+        if std.json.Cursor.new(bytes.view_of()).bool_or("gone", false) ?? false { let _ = change(sql"DELETE FROM notify_channels WHERE id = ${c.id}")? }
+        return
+    }
+    let url = open_sealed(channel_place(c.id), c.target)?
+    let link = if address.is_empty() { "" } else if n.task.is_empty() { "\n\n$address/" } else { "\n\n$address/#${n.task}" }
+    // By way of a file, because every user of the machine can read a command line.
+    let file = run_file("notify", "urls")
+    std.sys.write_text(file, "$url\n")?
+    defer std.sys.Fs.remove(file) ?? ()
+    let text = if n.body.trim().is_empty() && link.is_empty() { n.title.clone() } else { "${n.body}$link".trim() }
+    let cmd = command("apprise", ["-v", "-i", "text", "-c", file.clone(), "-t", n.title.clone(), "-b", text])
+    cmd.env = .Some(tool_env())
+    std.sys.timeout(mut cmd, 60000000000)
+    let r = std.sys.Process.run_status(cmd) catch { _ => fail Fault { message: "apprise can't be run; is it installed, and on the PATH of `pleico up`?" } }
+    if r.timed_out { fail Fault { message: "apprise took longer than a minute" } }
+    if !(r.status is .Code(code) && code == 0) { fail Fault { message: "apprise: ${clip("${r.stderr}\n${r.stdout}".trim(), 800).replace(url, "***")}" } }
+}
+
+// --- The page ---
+
+/// `tgram://***`: which service it is, and nothing that would let anybody use it.
+fn masked_url(url: str) -> str { "${url[0..url.find("://") ?? 0]}://***" }
+
+fn save_channel(c: PostedChannel) needs { World } fails { Fault, std.sys.IoError } {
+    if c.name.trim().is_empty() { fail Fault { message: "the channel needs a name" } }
+    let kinds: Vec<str> = []
+    for k in c.kinds { if !k.trim().is_empty() { kinds.push(k.trim()) } }
+    let name = one_line(c.name, 60)
+    if !c.id.is_empty() {
+        let old = channel(c.id)?
+        let target = if c.target.is_empty() || old.type == "push" { old.target.clone() } else { seal(channel_place(c.id), checked_url(c.target)?)? }
+        let _ = change(sql"UPDATE notify_channels SET name = $name, target = $target, kinds = ${std.json.encode(kinds)}, enabled = ${c.enabled} WHERE id = ${c.id}")?
+        return
+    }
+    let id = new_id("n")?
+    let target = match c.type {
+        "push" => {
+            let s = std.json.decode<Subscription>(c.target) catch { _ => fail Fault { message: "the browser sent no usable subscription" } }
+            if !s.endpoint.starts_with("https://") || s.keys.p256dh.is_empty() || s.keys.auth.is_empty() { fail Fault { message: "the browser sent no usable subscription" } }
+            // The same browser again.
+            let _ = change(sql"DELETE FROM notify_channels WHERE type = 'push' AND json_extract(target, '$$.endpoint') = ${s.endpoint}")?
+            std.json.encode(s)
+        }
+        "apprise" => seal(channel_place(id), checked_url(c.target)?)?,
+        _ => fail Fault { message: "a channel is push or apprise" },
+    }
+    let _ = change(sql"INSERT INTO notify_channels (id, type, name, target, kinds, enabled, created) VALUES ($id, ${c.type}, $name, $target, ${std.json.encode(kinds)}, ${c.enabled}, ${now_ms()})")?
+}
+
+/// The URL becomes a line of a file that apprise reads, where other lines could mean other things.
+fn checked_url(typed: str) -> str fails { Fault } {
+    let url = typed.trim()
+    let end = url.find("://") ?? 0
+    let ok = end > 0 && url.len() < 4000
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= ' ' || b == 127 || (i < end && !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9'))) { ok = false }
+    }
+    if !ok { fail Fault { message: "that is not a URL for apprise, such as tgram://BOT_TOKEN/CHAT_ID or ntfy://TOPIC" } }
+    url
+}
+
+fn list_channels() -> str needs { World } fails { std.sys.IoError } {
+    let all: Vec<str> = []
+    for c in rows<Channel>(sql"SELECT id, type, name, target, kinds, enabled FROM notify_channels ORDER BY created, id")? {
+        let shown = if c.type == "push" { "" } else {
+            try { masked_url(open_sealed(channel_place(c.id), c.target)?) } catch { Fault { message, .. } => message }
+        }
+        let endpoint = if c.type == "push" { (std.json.decode<Subscription>(c.target) ?? Subscription { endpoint: "", keys: PushKeys { p256dh: "", auth: "" } }).endpoint.clone() } else { "" }
+        all.push("{\"id\":${js(c.id)},\"type\":${js(c.type)},\"name\":${js(c.name)},\"about\":${js(shown)},\"endpoint\":${js(endpoint)},\"kinds\":${c.kinds},\"enabled\":${c.enabled}}")
+    }
+    "[${std.text.join(all, ",")}]"
+}
+
+fn list_history() -> str needs { sql.Db } fails { std.sys.IoError } {
+    let fates = rows<Fate>(sql"SELECT d.notification, c.name, d.state, d.tries, d.problem FROM deliveries d JOIN notify_channels c ON c.id = d.channel WHERE d.notification IN (SELECT id FROM notifications ORDER BY id DESC LIMIT 100) ORDER BY c.created, c.id")?
+    let all = rows<Notification>(sql"SELECT id, kind, title, body, task, at FROM notifications ORDER BY id DESC LIMIT 100")?.map({ n =>
+        let sent: Vec<str> = []
+        for f in fates { if f.notification == n.id { sent.push("{\"name\":${js(f.name)},\"state\":${js(f.state)},\"tries\":${f.tries},\"problem\":${js(f.problem)}}") } }
+        "{\"id\":${n.id},\"kind\":${js(n.kind)},\"title\":${js(n.title)},\"body\":${js(n.body)},\"task\":${js(n.task)},\"at\":${n.at},\"sent\":[${std.text.join(sent, ",")}]}"
+    })
+    "[${std.text.join(all, ",")}]"
+}
+
+/// Routes 191 to 196.
+pub fn notify_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError } {
+    match req.route_id() {
+        191 => return json_response(200, "{\"channels\":${list_channels()?},\"history\":${list_history()?},\"address\":${js(get_setting("address")?)}}"),
+        192 => save_channel(body<PostedChannel>(req)?)?,
+        193 => { let _ = change(sql"DELETE FROM notify_channels WHERE id = ${body<ChannelId>(req)?.id}")? }
+        194 => {
+            let c = channel(body<ChannelId>(req)?.id)?
+            let id = number_of(sql"INSERT INTO notifications (kind, title, body, at) VALUES ('test', 'A test from pleico', ${"This is how news reaches you through ${c.name}."}, ${now_ms()}) RETURNING id AS value")?
+            let _ = change(sql"INSERT INTO deliveries (notification, channel) VALUES ($id, ${c.id})")?
+            notify_tick()?
+        }
+        195 => return json_response(200, service_ask("/push/key", "{}")?),
+        _ => {
+            let typed = body<PageAddress>(req)?.address.trim()
+            while typed.ends_with("/") { typed = typed[0..typed.len() - 1].clone() }
+            if !typed.is_empty() && !((typed.starts_with("https://") || typed.starts_with("http://")) && !has_any(typed, " \n\"<>#")) { fail Fault { message: "the address starts with https:// or http://" } }
+            set_setting("address", typed)?
+        }
+    }
+    json_response(200, "{}")
+}
+
+test "tries get rarer, up to an hour" {
+    assert pause_after(1) == 2000 && pause_after(2) == 6000 && pause_after(3) == 18000 && pause_after(9) == 3600000
+}
+
+test "only one plain URL gets into apprise's file, and the page sees only its service" {
+    assert checked_url(" tgram://123:abc/42?format=text\n")? == "tgram://123:abc/42?format=text" && masked_url("tgram://123/42") == "tgram://***"
+    for bad in ["", "nonsense", "://x", "tag=json://x", "json://a\ninclude /etc/passwd", "json://a b"] { assert (try checked_url(bad)).is_err() }
+}

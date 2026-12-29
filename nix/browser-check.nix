@@ -10,6 +10,6 @@ runCommand "pleico-browser-check" {
   export HOME=$TMPDIR
   cp -r $src/* .
   ln -s ${pleico.claudeService} claude-service
-  node --test test/browser.test.mjs
+  node --test test/*browser.test.mjs
   touch $out
 ''

@@ -1,5 +1,6 @@
 :root { color-scheme: light dark; --bg: light-dark(#fafaf8, #17181a); --panel: light-dark(#f0f0ec, #1f2123); --line: light-dark(#d9d9d2, #35383b); --text: light-dark(#1d1e20, #e4e4e1); --dim: light-dark(#5f6266, #a0a4a8); --accent: light-dark(#8c2f2b, #e58a80); --bad: light-dark(#b3261e, #ff8a80); }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body { margin: 0; height: 100dvh; display: grid; grid-template-columns: 250px 1fr; font: 15px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--text); }
 nav { background: var(--panel); border-right: 1px solid var(--line); padding: 12px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; }
 nav h1 { font-size: 17px; margin: 0 0 8px; }

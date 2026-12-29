@@ -30,11 +30,12 @@ pub fn service_ask(path: str, body: str) -> str needs { World } fails { Fault, s
 }
 
 /// Runs a tool of an MCP server.
-pub fn mcp_call(t: ToolSpec, input: str) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
+pub fn mcp_call(chat: str, t: ToolSpec, input: str) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
     let answer = service_ask("/mcp/call", "{\"server\":${js(t.server)},\"tool\":${js(t.tool)},\"input\":$input}")?
     let bytes = std.bytes.of_str(answer)
     let c = std.json.Cursor.new(bytes.view_of())
-    try { (!c.bool_or("error", false)?, clip(c.str_or("text", "")?, 60000)) } catch { _ => fail Fault { message: "the Node service sent JSON this app can't read" } }
+    let r = try { (!c.bool_or("error", false)?, c.str_or("text", "")?) } catch { _ => fail Fault { message: "the Node service sent JSON this app can't read" } }
+    (r.0, clip(mask_for(chat, r.1)?, 60000))
 }
 
 /// Right after a start or a deploy, the service needs a moment before it listens.
@@ -115,7 +116,7 @@ pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, limit: u64
                 "usage" => tokens = c.u64_or("tokens", 0)?,
                 "tool_call" => {
                     let call = Call { id: c.str_or("id", "")?, name: c.str_or("name", "")?, input: std.text.from_utf8_lossy(c.field("input")?.raw()?) }
-                    append_event(chat, Event { kind: "assistant", by: key.clone(), text: std.mem.take(mut text), calls: [call.clone()], tokens })?
+                    append_event(chat, Event { kind: "assistant", by: key.clone(), text: std.mem.take(mut text), calls: [without_value(call)], tokens })?
                     if ask.live { set_task(chat, sql"live = ''")? }
                     let r = handle_call(chat, meta_of(chat)?.workspace, ask, call)?
                     if r.moved { return ClaudeEnd { text: all, tokens, moved: true } }

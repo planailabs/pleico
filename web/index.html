@@ -56,10 +56,18 @@
     <fieldset>
       <legend>Add a server</legend>
       <label>Name <input name="name" required maxlength="20" placeholder="lowercase, like github"></label>
-      <label>URL <input name="url" type="url" required placeholder="https://example.com/mcp"></label>
-      <label>Authentication
-        <select name="auth"><option value="oauth">OAuth sign-in<option value="bearer">Bearer token<option value="none">None</select>
+      <label>For <select name="project"></select></label>
+      <label>What it is for <input name="description" maxlength="500" placeholder="Agents read this, too"></label>
+      <label>Kind
+        <select name="auth"><option value="oauth">Remote, OAuth sign-in<option value="bearer">Remote, bearer token<option value="header">Remote, a header with a secret<option value="none">Remote, no sign-in<option value="command">A program on this computer</select>
       </label>
+      <label data-for="oauth bearer header none">URL <input name="url" type="url" required placeholder="https://example.com/mcp"></label>
+      <label data-for="oauth">Scopes <input name="scopes" placeholder="Empty: what the server suggests"></label>
+      <label data-for="header">Header <input name="header" required placeholder="X-Api-Key"></label>
+      <label data-for="header">Its value <input name="header_value" required autocomplete="off" placeholder="$MY_KEY"><span class="hint">$NAME stands for the secret of that name</span></label>
+      <label data-for="command">Program <input name="command" required placeholder="npx"></label>
+      <label data-for="command">Arguments, one per line <textarea name="args" rows="3" placeholder="-y"></textarea></label>
+      <label data-for="command">Environment, one NAME=value per line <textarea name="env" rows="2" placeholder="API_KEY=$MY_KEY"></textarea><span class="hint">$NAME stands for the secret of that name. The program runs with your permissions</span></label>
       <label data-for="bearer">Token <input name="token" type="password" autocomplete="off"></label>
       <details data-for="oauth"><summary>Own OAuth client, if the server can't register one</summary>
         <label>Client ID <input name="client_id" autocomplete="off"></label>

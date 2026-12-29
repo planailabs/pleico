@@ -243,6 +243,14 @@ $("send").onsubmit = async (ev) => {
 };
 $("text").onkeydown = (ev) => { if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); $("send").requestSubmit(); } };
 
+// A link to a task, from a notification or typed in, while the page is open.
+addEventListener("hashchange", () => attempt(async () => {
+  const wanted = location.hash.slice(1);
+  if (wanted === chat) return;
+  await loadChats();
+  if (chats.some((c) => c.id === wanted)) select(wanted);
+}));
+
 export async function start(loadMore) {
   await attempt(async () => {
     await loadConfig();

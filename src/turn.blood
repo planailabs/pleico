@@ -31,7 +31,8 @@ pub fn handle_call(chat: str, workspace: str, ask: Ask, call: Call) -> Outcome n
         let d = decide(chat, workspace, ask, call)?
         if d.verdict == .Allow {
             let r = run_tool(chat, workspace, ask, call)
-            out = Outcome { ok: r.0, text: r.1 }
+            // secret_get is there to show a value; everything else hides them.
+            out = Outcome { ok: r.0, text: if call.name == "secret_get" { r.1.clone() } else { mask(ask.project.id, r.1)? } }
         } else {
             declined = true
             out.text = "Not run. ${d.reason}"
@@ -43,6 +44,7 @@ pub fn handle_call(chat: str, workspace: str, ask: Ask, call: Call) -> Outcome n
     if out.moved || stuck {
         let why = if out.moved { arg_str(call.input, "why") ?? "it asked to" } else { "${p.escalate_after} tool calls in a row failed" }
         move_profile(chat, p.escalate, "Moved up from ${p.name} to ${p.escalate}: $why")?
+        notify_task(chat, "model", "${meta_of(chat)?.title} moved up to ${p.escalate}", "From ${p.name}: $why")?
         out.moved = true
     }
     out
@@ -74,9 +76,9 @@ pub fn close_calls(chat: str) needs { sql.Db, std.sys.Clock } fails { std.sys.Io
 }
 
 /// The tools a chat has: its kind's share of all of them, and `escalate` when there is where to go.
-fn tools_for(kind: Kind, profile: Profile) -> Vec<ToolSpec> needs { World } fails { Fault, std.sys.IoError } {
+fn tools_for(project: Project, kind: Kind, profile: Profile) -> Vec<ToolSpec> needs { World } fails { Fault, std.sys.IoError } {
     let out: Vec<ToolSpec> = []
-    for t in all_tools()? { if kind.allows(t.name) { out.push(t.clone()) } }
+    for t in all_tools(project.id)? { if kind.allows(t.name) { out.push(t.clone()) } }
     if !profile.escalate.is_empty() {
         out.push(ToolSpec {
             name: "escalate",
@@ -124,7 +126,7 @@ fn compact(chat: str, workspace: str, config: Config, project: Project, kind: Ki
     if context_tokens(events) == 0 || events[events.len() - 1].kind == "compact" { fail Fault { message: "There is nothing to compact yet." } }
     append_event(chat, Event { kind: "notice", text: "Compacting the conversation…" })?
     let by = if config.compaction_profile.is_empty() { profile.clone() } else { config.profile(config.compaction_profile)? }
-    let answer = ask_once(config, by, events, workspace, system_prompt(source_dir(), kind), SUMMARY_REQUEST, tools_for(kind, profile)?)?
+    let answer = ask_once(config, by, events, workspace, system_prompt(source_dir(), kind), SUMMARY_REQUEST, tools_for(project, kind, profile)?)?
     if answer.text.trim().is_empty() { fail Fault { message: "The model returned an empty summary, so nothing was compacted." } }
     append_event(chat, Event { kind: "compact", text: answer.text.clone(), raw: recent_tail(events, profile.context_window), cost: answer.cost })?
     if !project.id.is_empty() {
@@ -156,7 +158,7 @@ fn work(chat: str, compact_only: bool) needs { World } fails { std.sys.IoError, 
                 false
             } else {
                 if needs_compaction(read_events(chat)?, profile.context_window) { compact(chat, workspace, config, project, kind, profile)? }
-                let ask = Ask { config: config.clone(), profile: profile.clone(), project: project.clone(), chat: chat.clone(), system: system_prompt(source_dir(), kind), tools: tools_for(kind, profile)?, live: true }
+                let ask = Ask { config: config.clone(), profile: profile.clone(), project: project.clone(), chat: chat.clone(), system: system_prompt(source_dir(), kind), tools: tools_for(project, kind, profile)?, live: true }
                 one_step(chat, workspace, ask, mut stand_in)?
             }
         } catch {
@@ -166,6 +168,7 @@ fn work(chat: str, compact_only: bool) needs { World } fails { std.sys.IoError, 
                 stand_in = profile.fallback.clone()
                 close_calls(chat)?
                 append_event(chat, Event { kind: "profile", name: stand_in.clone(), text: "${profile.name} failed (${clip(message, 300)}), so $stand_in takes over for this turn." })?
+                notify_task(chat, "model", "${meta.title} goes on with $stand_in", "${profile.name} failed: ${clip(message, 300)}")?
                 true
             }
             std.sys.IoError { kind: k, path } => fail std.sys.IoError { kind: k, path },
@@ -201,7 +204,7 @@ fn one_step(chat: str, start_in: str, ask: Ask, mut stand_in: str) -> bool needs
         return end.over_limit || end.moved
     }
     let r = step(ctx, ask)?
-    append_event(chat, Event { kind: "assistant", by: ask.key(), text: r.text.clone(), raw: r.raw.clone(), calls: r.calls.clone(), tokens: r.usage.total(), cost: ask.profile.cost(r.usage) })?
+    append_event(chat, Event { kind: "assistant", by: ask.key(), text: r.text.clone(), raw: raw_without_value(r.raw, r.calls)?, calls: r.calls.map({ c => without_value(c) }), tokens: r.usage.total(), cost: ask.profile.cost(r.usage) })?
     set_task(chat, sql"live = ''")?
     if !r.cut_short.is_empty() { append_event(chat, Event { kind: "notice", text: r.cut_short.clone() })? }
     let moved = false

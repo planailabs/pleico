@@ -104,8 +104,8 @@ pub fn scratch_dir(chat: str) -> str needs { std.sys.Fs, std.sys.Env } {
     dir
 }
 
-/// A bash command in a project's surroundings: its variables, and its dev shell if it has one.
-pub fn project_shell(p: Project, scratch: str, dir: str, script: str, devshell: bool) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, sql.Db } {
+/// A bash command in a project's surroundings: its variables and secrets, and its dev shell if it has one.
+pub fn project_shell(p: Project, scratch: str, dir: str, script: str, devshell: bool) -> std.sys.Command needs { std.sys.Env, std.sys.Fs, sql.Db } fails { Fault, std.sys.IoError } {
     let has_flake = std.sys.Fs.exists(std.path.join(p.folder, "flake.nix")) ?? false
     let inside = devshell && !p.id.is_empty() && (p.devshell == "on" || (p.devshell == "auto" && has_flake))
     let flake = if p.devshell_attr.is_empty() { p.folder.clone() } else { "${p.folder}#${p.devshell_attr}" }
@@ -119,6 +119,7 @@ pub fn project_shell(p: Project, scratch: str, dir: str, script: str, devshell: 
         env.retain({ e => !e.starts_with("${v.name}=") })
         env.push("${v.name}=${v.value}")
     }
+    add_secrets(p.id, mut env)?
     if !scratch.is_empty() { for v in ["TMPDIR", "TMP", "TEMP", "PLEICO_SCRATCH"] { env.push("$v=$scratch") } }
     // Nothing may wait for somebody at a terminal.
     for quiet in ["PAGER=cat", "GIT_PAGER=cat", "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0"] { env.push(quiet.clone()) }

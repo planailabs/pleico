@@ -92,16 +92,20 @@ pub fn kill_jobs_of(chat: str, all: bool) needs { World } fails { Fault, std.sys
     for j in rows<Job>(sql"SELECT * FROM jobs WHERE task = $chat AND ended = '' AND background <= $all")? { if job_state(j) == "running" { kill_job(j.id)? } }
 }
 
-pub fn job_output(id: str, limit: u64) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+/// The end of what a job of `project` printed, without that project's secrets.
+pub fn job_output(id: str, project: str, limit: u64) -> str needs { std.sys.Fs, std.sys.Env, sql.Db } fails { Fault, std.sys.IoError } {
+    let hidden = hidden_texts(project)?
+    let extra = if hidden.is_empty() { 0 } else { hidden[0].len() }
     let fd = std.sys.Fs.open(job_log(id), .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let size = std.sys.Fs.size(fd)?
-    let from = if size > limit { size - limit } else { 0 }
+    let from = if size > limit + extra { size - limit - extra } else { 0 }
     let into = std.bytes.Bytes.new()
     while into.len() < size - from {
         if std.sys.Fs.read_at(fd, from + into.len(), size - from - into.len(), mut into)? == 0 { break }
     }
-    std.text.from_utf8_lossy(into.view_of())
+    let text = std.text.from_utf8_lossy(into.view_of())
+    if from == 0 { mask_texts(hidden, text) } else { mask_tail(hidden, text, extra) }
 }
 
 // --- The runner ---
@@ -125,7 +129,15 @@ pub fn job_main(id: str) -> u8 needs { World, pty.PtySys, std.os.Libc } fails { 
         std.sys.Clock.sleep(std.time.millis(10))
     }
     let project = read_project(j.project) catch { Fault { .. } => Project { id: "" }, _ => ? }
-    let cmd = project_shell(project, scratch_dir(j.chat), j.cwd, j.script, j.devshell)
+    let cmd = project_shell(project, scratch_dir(j.chat), j.cwd, j.script, j.devshell) catch {
+        Fault { message, .. } => {
+            std.sys.write_text(job_log(id), message)?
+            set_job(id, sql"ended = 'not started'")?
+            if j.background && !j.personal { post_message(j.chat, "Job \"${j.name}\" ($id) could not start: $message", "job:$id")? }
+            return 1
+        }
+        _ => ?
+    }
     // The command notes its own process group before it does anything, so none runs unrecorded.
     let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; exec \"$$@\"", "bash", run_file(id, "pid"), cmd.program.clone()]
     for a in cmd.args { args.push(a.clone()) }
@@ -135,7 +147,7 @@ pub fn job_main(id: str) -> u8 needs { World, pty.PtySys, std.os.Libc } fails { 
     let now = read_job(id)?
     if now.personal || !now.background || now.seen { return 0 }
     let what = if j.terminal { "Terminal" } else { "Job" }
-    post_message(j.chat, "$what \"${j.name}\" ($id) ended: $how. The end of its output:\n\n${clip(job_output(id, 4000)?, 3000)}", "job:$id") catch { Fault { .. } => return 0, _ => ? }
+    post_message(j.chat, "$what \"${j.name}\" ($id) ended: $how. The end of its output:\n\n${clip(job_output(id, j.project, 4000)?, 3000)}", "job:$id") catch { Fault { .. } => return 0, _ => ? }
     0
 }
 
@@ -214,9 +226,9 @@ pub struct Screen { text: str, row: u64, col: u64 }
 
 /// The screen as text, by replaying what the terminal printed.
 /// ponytail: replays the last 1 MB each time; keep an emulator per viewer if that gets slow.
-pub fn screen_of(id: str, j: Job, scrollback: u64) -> Screen needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+pub fn screen_of(id: str, j: Job, scrollback: u64) -> Screen needs { std.sys.Fs, std.sys.Env, sql.Db } fails { Fault, std.sys.IoError } {
     let t = vt.Terminal.new(j.rows, j.cols)
-    t.feed_str(job_output(id, 1000000)?)
+    t.feed_str(job_output(id, j.project, 1000000)?)
     let out = ""
     let back = t.scrollback_len()
     for i in (if back > scrollback { back - scrollback } else { 0 })..back { out.push("${t.scrollback_row_text(i)}\n") }
@@ -291,7 +303,7 @@ pub fn shell_tool(chat: str, workspace: str, project: Project, script: str, time
         let j = read_job(id)?
         let state = job_state(j)
         if state != "running" {
-            let out = job_output(id, 20000000)?
+            let out = job_output(id, project.id, 20000000)?
             // The log has the result; the job itself is of no more use.
             let _ = change(sql"DELETE FROM jobs WHERE id = $id")?
             forget(job_log(id))?
@@ -301,7 +313,7 @@ pub fn shell_tool(chat: str, workspace: str, project: Project, script: str, time
         if moved || now_ms() > end {
             set_job(id, sql"background = 1")?
             let why = if moved { "The user moved it to the background; it may be stuck or waiting for input" } else { "It is still running after $timeout_s seconds and goes on in the background" }
-            return (true, "$why, as job $id. job_output, job_wait, job_input and job_kill take it from here, and its end comes as a message. So far:\n\n${clip(job_output(id, 20000)?, 10000)}")
+            return (true, "$why, as job $id. job_output, job_wait, job_input and job_kill take it from here, and its end comes as a message. So far:\n\n${clip(job_output(id, project.id, 20000)?, 10000)}")
         }
         std.sys.Clock.sleep(std.time.millis(pause))
         pause = std.num.min(pause * 2, 200)
@@ -317,7 +329,7 @@ pub fn job_list_text(chat: str) -> str needs { World } fails { std.sys.IoError }
 
 pub fn job_read(chat: str, id: str, pattern: str, tail: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
     let j = own_job(chat, id)?
-    let lines = job_output(id, 4000000)?.split("\n")
+    let lines = job_output(id, j.project, 4000000)?.split("\n")
     if !pattern.is_empty() { lines.retain({ l => std.text.lower(l).contains(std.text.lower(pattern)) }) }
     let from = if lines.len() > tail { lines.len() - tail } else { 0 }
     "${clip(std.text.join(lines.slice(from, lines.len()), "\n"), 30000)}\n[${job_state(j)}]"
@@ -372,7 +384,8 @@ test "keys" {
 }
 
 test "a screen is what is left after all the escapes" {
-    provide { std.sys.MemFs, std.sys.Env.Fixed(in_test_home()?) } {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(in_test_home()?), std.sys.Stdio.Null, std.sys.Clock.Live, Lite, Store(":memory:") } {
+        migrate()?
         put("/d/jobs/j1.log", "one\r\ntwo\u{1b}[1A\rONE\u{1b}[31m!")?
         let s = screen_of("j1", Job { chat: "", name: "", script: "", cwd: "", rows: 5, cols: 20 }, 0)?
         assert s.text.starts_with("ONE!\ntwo") && s.row == 0 && s.col == 4

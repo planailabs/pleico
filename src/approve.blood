@@ -65,9 +65,9 @@ pub fn target_of(workspace: str, tools: Vec<ToolSpec>, call: Call) -> str needs 
 }
 
 /// Calls only a person may approve: anything that names the agent's own state folder,
-/// where approvals and settings live.
+/// where approvals and settings live, or the routes by which the page decides and hands out secrets.
 pub fn needs_person(state_dir: str, call: Call) -> bool {
-    call.input.contains(state_dir) || call.input.contains("PLEICO_DATA") || call.input.contains("/decisions/")
+    call.input.contains(state_dir) || call.input.contains("PLEICO_DATA") || call.input.contains("/decisions/") || call.input.contains("/api/secrets") || call.input.contains("/api/mcp")
 }
 
 /// Anything but a clean answer means asking the user.
@@ -149,17 +149,18 @@ pub fn decide(chat: str, workspace: str, work: Ask, call: Call) -> Decision need
     let ruled = judge(work.project.rules, tool, script, target_of(workspace, work.tools, call)) ?? ""
     if ruled == "deny" { return Decision { verdict: .Deny, reason: "A rule of this project denies it." } }
     if ruled == "" && needs_nobody(chat, workspace, work.project, call) { return Decision { verdict: .Allow, reason: "" } }
-    if needs_person(data_dir(), call) { return ask_person(chat, call, "This call names the agent's own state folder.", 0.0)? }
+    let shown = call_for_review(work.project.id, call)?
+    if needs_person(data_dir(), call) { return ask_person(chat, shown, "This call names the agent's own state folder.", 0.0)? }
     match if ruled.is_empty() { work.project.default_action.clone() } else { ruled } {
         "allow" => return Decision { verdict: .Allow, reason: "" },
         "deny" => return Decision { verdict: .Deny, reason: "This project denies what no rule allows." },
-        "ask" => return ask_person(chat, call, "This project's rules want you to decide.", 0.0)?,
+        "ask" => return ask_person(chat, shown, "This project's rules want you to decide.", 0.0)?,
         _ => {}
     }
-    if !work.config.auto_approve { return ask_person(chat, call, "Auto-approval is off.", 0.0)? }
-    let d = ask_model(user_words(chat)?, given_task(read_events(chat)?), workspace, work, call)
+    if !work.config.auto_approve { return ask_person(chat, shown, "Auto-approval is off.", 0.0)? }
+    let d = ask_model(user_words(chat)?, given_task(read_events(chat)?), workspace, work, shown)
     match d.verdict {
-        .Ask => ask_person(chat, call, d.reason, d.cost)?,
+        .Ask => ask_person(chat, shown, d.reason, d.cost)?,
         .Allow => {
             append_event(chat, Event { kind: "approval", name: call.name.clone(), text: "Auto-approved: ${d.reason}", cost: d.cost })?
             d

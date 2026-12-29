@@ -190,6 +190,7 @@ pub fn begin_turn(chat: str) needs { World } fails { std.sys.IoError } {
 /// Records how a turn ended, and tells the parent.
 pub fn end_task(chat: str, outcome: str, report: str) needs { World } fails { Fault, std.sys.IoError } {
     set_task(chat, sql"active = 0, waiting = '', live = '', outcome = $outcome, report = ${clip(report, 20000)}")?
+    notify_end(chat, outcome, report)?
     let m = meta_of(chat)?
     if m.parent.is_empty() { return }
     let up = meta_of(m.parent) catch { _ => return }
@@ -272,6 +273,7 @@ pub fn must_stop(chat: str) -> bool needs { World } fails { std.sys.IoError, std
     if over.is_empty() { return false }
     append_event(chat, Event { kind: "notice", name: "budget", text: "Paused, because $over. Raise the budget to go on." })?
     set_task(chat, sql"state = 'paused'")?
+    notify_task(chat, "budget", "Over its budget: ${m.title}", "It is paused, because $over. Raise the budget to go on.")?
     true
 }
 

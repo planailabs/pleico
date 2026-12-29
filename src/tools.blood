@@ -5,15 +5,16 @@ namespace pleico
 @derive(sql.Row)
 pub struct ToolSpec { name: str, description: str, schema: str, server: str = "", tool: str = "", url: str = "" }
 
-/// The built-in tools plus those of the MCP servers, as the Node service last saw them.
-pub fn all_tools() -> Vec<ToolSpec> needs { sql.Db } fails { std.sys.IoError } {
+/// The built-in tools plus those of the MCP servers that a project's tasks get, as the Node service
+/// last saw them. `url` is the command for a server that runs here.
+pub fn all_tools(project: str) -> Vec<ToolSpec> needs { sql.Db } fails { std.sys.IoError } {
     let out = builtin_tools()
     for t in automation_tools() { out.push(t.clone()) }
     for t in services_tools() { out.push(t.clone()) }
     for t in library_tools() { out.push(t.clone()) }
     for t in outreach_tools() { out.push(t.clone()) }
     for t in access_tools() { out.push(t.clone()) }
-    for t in rows<ToolSpec>(sql"SELECT t.name, t.description, t.schema, t.server, t.tool, s.url FROM mcp_tools t JOIN mcp_servers s ON s.name = t.server ORDER BY t.name")? { out.push(t.clone()) }
+    for t in rows<ToolSpec>(sql"SELECT t.name, t.description, t.schema, t.server, t.tool, CASE s.auth WHEN 'command' THEN s.command ELSE s.url END AS url FROM mcp_tools t JOIN mcp_servers s ON s.name = t.server WHERE s.enabled = 1 AND (s.project IS NULL OR s.project = $project) ORDER BY t.name")? { out.push(t.clone()) }
     out
 }
 
@@ -317,7 +318,7 @@ pub fn forget(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
 
 /// Runs a program to its end with output going to `out_file`. Its process group is noted in
 /// `run/ID.child`, so that Stop reaches everything it started.
-pub fn run_logged(chat: str, move cmd: std.sys.Command, timeout_s: u64) -> (bool, str) needs { World } fails { std.sys.IoError } {
+pub fn run_logged(chat: str, move cmd: std.sys.Command, timeout_s: u64) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
     let out_file = run_file(chat, "out")
     let child_file = run_file(chat, "child")
     std.sys.write_text(out_file, "")?
@@ -378,7 +379,7 @@ pub fn shell_cmd(script: str, dir: str) -> std.sys.Command needs { std.sys.Env, 
 pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) needs { World } {
     try {
         match call.name {
-            "read_file" => (true, clip(read_file(full_path(workspace, arg_str(call.input, "path")?), arg_u64(call.input, "offset", 1)?, arg_u64(call.input, "limit", 1000)?)?, MAX_OUTPUT * 3)),
+            "read_file" => (true, clip(mask_for(chat, read_file(full_path(workspace, arg_str(call.input, "path")?), arg_u64(call.input, "offset", 1)?, arg_u64(call.input, "limit", 1000)?)?)?, MAX_OUTPUT * 3)),
             "write_file" => {
                 let path = full_path(workspace, arg_str(call.input, "path")?)
                 let content = arg_str(call.input, "content")?
@@ -512,7 +513,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 if outreach_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
                 if access_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
                 match find_tool(ask.tools, call.name) {
-                .Some(t) => mcp_call(t, call.input)?,
+                .Some(t) => mcp_call(chat, t, call.input)?,
                 .None => (false, "there is no tool called ${call.name}"),
                 }
             }

@@ -1,14 +1,19 @@
-// Remote MCP servers (Streamable HTTP) with no auth, a bearer token, or OAuth. The official SDK
-// does the protocol and all of OAuth: discovery, client registration, PKCE and token refresh.
+// MCP servers: remote ones (Streamable HTTP) with no auth, a bearer token, a header of their own, or
+// OAuth, and programs that run here (stdio). The official SDK does the protocol and all of OAuth:
+// discovery, client registration, PKCE and token refresh.
 //
 // Servers with their credentials are in `mcp_servers`; only this service reads those. `mcp_tools` has
 // the tools as of the last connect or refresh. pleico builds its requests from it, so a server that
 // is down for a moment doesn't change the prompt.
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ErrorCode, McpError as ProtocolError } from "@modelcontextprotocol/sdk/types.js";
+import { readSecrets } from "./secrets.mjs";
 import { auth, UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 
 const CALL_TIMEOUT_MS = 10 * 60 * 1000;
@@ -16,6 +21,11 @@ const SIGN_IN_WITHIN_MS = 10 * 60 * 1000;
 
 /** An error whose message is meant for the user. */
 export class McpError extends Error {}
+
+/** Puts secrets in for `$NAME` and `${NAME}`. */
+function fill(text, secrets) {
+  return text.replace(/\$(?:\{(\w+)\}|(\w+))/g, (_, a, b) => secrets.get(a ?? b) ?? (() => { throw new McpError(`There is no secret called ${a ?? b} that this server may use. Add it under Secrets.`); })());
+}
 
 function isLocal(url) {
   return ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
@@ -54,7 +64,7 @@ export function resultText(result) {
 }
 
 export function createMcp(dir) {
-  const clients = new Map(); // name -> Promise<Client>
+  const clients = new Map(); // name -> {key, client: Promise<Client>}
   const signIns = new Map(); // state -> {name, provider, expires}
   const busy = new Set();
   const signInUrls = new Map(); // name -> the page the user has to open
@@ -62,10 +72,10 @@ export function createMcp(dir) {
   // pleico makes the database and its tables; it may be a moment later than this service.
   let opened;
   const db = () => (opened ??= new DatabaseSync(path.join(dir, "pleico.db"), { timeout: 15000 }));
-  const COLUMNS = { url: "url", auth: "auth", token: "token", clientId: "client_id", clientSecret: "client_secret", registration: "registration", redirect: "redirect", tokens: "tokens", problem: "problem" };
-  const JSON_FIELDS = ["registration", "tokens"];
-  /** Fields that are empty in the database are undefined here. */
-  const fromRow = (row) => Object.fromEntries(Object.entries(COLUMNS).map(([field, column]) => [field, row[column] === "" ? undefined : JSON_FIELDS.includes(field) ? JSON.parse(row[column]) : row[column]]));
+  const COLUMNS = { url: "url", auth: "auth", token: "token", clientId: "client_id", clientSecret: "client_secret", registration: "registration", redirect: "redirect", tokens: "tokens", problem: "problem", project: "project", enabled: "enabled", description: "description", scopes: "scopes", header: "header", headerValue: "header_value", command: "command", args: "args", env: "env" };
+  const JSON_FIELDS = ["registration", "tokens", "args", "env"];
+  /** Fields that are empty or NULL in the database are undefined here. */
+  const fromRow = (row) => Object.fromEntries(Object.entries(COLUMNS).map(([field, column]) => [field, row[column] === "" || row[column] === null ? undefined : JSON_FIELDS.includes(field) ? JSON.parse(row[column]) : row[column]]));
   // Read every time: during a deploy, two of these services run side by side.
   const find = (name) => { const row = db().prepare("SELECT * FROM mcp_servers WHERE name = ?").get(name ?? ""); return row && fromRow(row); };
   const server = (name) => find(name) ?? (() => { throw new McpError(`There is no MCP server called ${name}.`); })();
@@ -92,7 +102,7 @@ export function createMcp(dir) {
       stateValue: state,
       get redirectUrl() { return redirect ?? server(name).redirect; },
       get clientMetadata() {
-        return { client_name: "pleico", redirect_uris: [this.redirectUrl], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: server(name).clientSecret ? "client_secret_post" : "none" };
+        return { client_name: "pleico", redirect_uris: [this.redirectUrl], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: server(name).clientSecret ? "client_secret_post" : "none", scope: server(name).scopes };
       },
       state: () => state,
       clientInformation: () => {
@@ -122,38 +132,92 @@ export function createMcp(dir) {
     return p;
   }
 
-  async function connect(name) {
+  /** All that a connection is made from. `key` tells whether an open one is still the right one. */
+  function settings(name) {
     const s = server(name);
+    if (!s.enabled) throw new McpError(`${name} is switched off, under MCP servers.`);
+    const secrets = readSecrets(db(), dir, s.project);
+    const headerValue = s.auth === "header" ? fill(s.headerValue, secrets) : undefined;
+    const env = Object.fromEntries((s.env ?? []).map((v) => [v.name, fill(v.value, secrets)]));
+    return { ...s, headerValue, env, key: JSON.stringify([s.url, s.auth, s.token, s.header, headerValue, s.command, s.args, env, s.project]) };
+  }
+
+  async function run(name, s, client) {
+    const folder = s.project && db().prepare("SELECT folder FROM projects WHERE id = ?").get(s.project)?.folder;
+    // The SDK passes on PATH, HOME and the like, but none of our own keys.
+    const transport = new StdioClientTransport({ command: s.command, args: s.args, env: s.env, cwd: folder ?? homedir(), stderr: "pipe" });
+    let said = "";
+    transport.stderr.on("data", (d) => { said = (said + d).slice(-1500); });
+    try { await client.connect(transport, { timeout: 60000 }); } catch (e) {
+      await client.close();
+      throw new McpError(`${name} did not start: ${e.message}${said.trim() ? `\n${said.trim()}` : ""}`);
+    }
+    return client;
+  }
+
+  async function connect(name, s, client) {
+    if (s.auth === "command") return run(name, s, client);
     const options = { requestInit: { redirect: "error" } };
     if (s.auth === "bearer") options.requestInit.headers = { Authorization: `Bearer ${s.token}` };
+    if (s.auth === "header") options.requestInit.headers = { [s.header]: s.headerValue };
     if (s.auth === "oauth") options.authProvider = provider(name);
-    const client = new Client({ name: "pleico", version: "0.1.0" });
-    client.onclose = () => clients.delete(name);
     await client.connect(new StreamableHTTPClientTransport(new URL(s.url), options), { timeout: 30000 });
     return client;
   }
 
+  function open(name) {
+    const s = settings(name), old = clients.get(name);
+    if (old?.key === s.key) return old.client;
+    if (old) drop(name);
+    const client = new Client({ name: "pleico", version: "0.1.0" });
+    const mine = { key: s.key, client: connect(name, s, client) };
+    client.onclose = () => { if (clients.get(name) === mine) clients.delete(name); };
+    clients.set(name, mine);
+    return mine.client;
+  }
+
+  /** Closing ends a local server's process. */
   function drop(name) {
     const old = clients.get(name);
     clients.delete(name);
-    old?.then((c) => c.close()).catch(() => {});
+    return old?.client.then((c) => c.close()).catch(() => {});
+  }
+
+  // Servers also change behind our back: a project is removed with its servers, a secret is replaced,
+  // or the service of the next release does the work. No program may go on running after that.
+  const sweep = setInterval(() => {
+    for (const [name, c] of clients) {
+      let same = false;
+      try { same = settings(name).key === c.key; } catch {}
+      if (!same) drop(name);
+    }
+  }, 5000);
+  sweep.unref();
+
+  /** An error's message goes to the page, the log and the model, so it must not repeat credentials. */
+  function withoutSecrets(name, text) {
+    const s = find(name);
+    let values = [s?.token];
+    try { values.push(...readSecrets(db(), dir, s?.project).values()); } catch {}
+    for (const v of values) if (v?.length >= 4) text = text.replaceAll(v, "***");
+    return text;
   }
 
   function explain(name, e) {
-    if (e instanceof McpError) return e;
+    if (e instanceof McpError) return new McpError(withoutSecrets(name, e.message));
     if (e instanceof UnauthorizedError || e?.code === 401) {
       return new McpError(server(name).auth === "oauth" ? `${name} needs you to sign in, under MCP servers.` : `${name} refused the credentials.`);
     }
-    return new McpError(`${name}: ${e?.cause?.message ?? e?.message ?? e}`);
+    return new McpError(withoutSecrets(name, `${name}: ${e?.cause?.message ?? e?.message ?? e}`));
   }
 
   async function withClient(name, use) {
     for (let attempt = 0; ; attempt++) {
-      if (!clients.has(name)) clients.set(name, connect(name));
       try {
-        return await use(await clients.get(name));
+        return await use(await open(name));
       } catch (e) {
-        drop(name);
+        // A program that merely refused a call may have work of others going on, so it stays.
+        if (!(find(name)?.auth === "command" && e instanceof ProtocolError && e.code !== ErrorCode.ConnectionClosed)) drop(name);
         // 404 means the server forgot our session, so it didn't act on the request. Nothing else
         // is tried twice: the call may have had its effect.
         if (e?.code === 404 && attempt === 0) continue;
@@ -200,20 +264,38 @@ export function createMcp(dir) {
     list: () => {
       const tools = db().prepare("SELECT server, tool FROM mcp_tools ORDER BY name").all();
       return db().prepare("SELECT * FROM mcp_servers ORDER BY name").all().map((row) => [row.name, fromRow(row)]).map(([name, s]) => ({
-        name, url: s.url, auth: s.auth, signedIn: s.auth !== "oauth" || !!s.tokens, problem: s.problem ?? "", busy: busy.has(name), signInUrl: signInUrls.get(name) ?? "",
+        name, url: s.url ?? "", auth: s.auth, project: s.project ?? "", enabled: !!s.enabled, description: s.description ?? "", scopes: s.scopes ?? "",
+        header: s.header ? `${s.header}: ${s.headerValue}` : "", command: s.command ? [s.command, ...s.args].join(" ") : "", env: (s.env ?? []).map((v) => v.name), signedIn: s.auth !== "oauth" || !!s.tokens, problem: s.problem ?? "", busy: busy.has(name), signInUrl: signInUrls.get(name) ?? "",
         tools: tools.filter((t) => t.server === name).map((t) => t.tool),
       }));
     },
 
     /** Checks and saves a server. */
-    save: ({ name, url, auth: kind, token, clientId, clientSecret }) => {
+    save: ({ name, url, auth: kind, token, clientId, clientSecret, project, description, scopes, header, headerValue, command, args, env }) => {
       if (!/^[a-z0-9][a-z0-9-]{0,19}$/.test(name ?? "")) throw new McpError("The name may have up to 20 lowercase letters, digits and dashes.");
-      if (!["none", "bearer", "oauth"].includes(kind)) throw new McpError("Unknown kind of authentication.");
+      if (!["none", "bearer", "oauth", "header", "command"].includes(kind)) throw new McpError("Unknown kind of authentication.");
       if (kind === "bearer" && !/^[\x21-\x7e]+$/.test(token ?? "")) throw new McpError("Enter the token, without spaces.");
+      if (project && !db().prepare("SELECT 1 FROM projects WHERE id = ?").get(project)) throw new McpError(`There is no project called ${project}.`);
+      const secrets = readSecrets(db(), dir, project);
+      if (kind === "header") {
+        if (!/^[A-Za-z0-9-]+$/.test(header ?? "")) throw new McpError("Enter the header's name, such as X-Api-Key.");
+        if (!/\$\w|\$\{\w/.test(headerValue ?? "")) throw new McpError("The header's value has to take its credential from a secret, such as: Token $MY_KEY");
+        if (!/^[\x20-\x7e]+$/.test(fill(headerValue, secrets))) throw new McpError("The header's value has characters that aren't allowed there.");
+      }
+      if (kind === "oauth" && !/^[\x21\x23-\x5b\x5d-\x7e ]*$/.test(scopes ?? "")) throw new McpError("Scopes are words with spaces between them.");
+      if (kind === "command") {
+        if (!command?.trim() || [command, ...args].some((a) => /[\0\n]/.test(a))) throw new McpError("Enter the program to run.");
+        for (const v of env) {
+          if (!/^[A-Za-z_]\w*$/.test(v.name)) throw new McpError(`${v.name} is not a variable's name.`);
+          fill(v.value, secrets);
+        }
+      }
       if (find(name)) throw new McpError(`There already is a server called ${name}.`);
       const own = kind === "oauth" && clientId;
-      db().prepare("INSERT INTO mcp_servers (name, url, auth, token, client_id, client_secret) VALUES (?, ?, ?, ?, ?, ?)")
-        .run(name, checkUrl(url), kind, kind === "bearer" ? token : "", own ? clientId : "", own ? clientSecret ?? "" : "");
+      db().prepare("INSERT INTO mcp_servers (name, url, auth, token, client_id, client_secret, project, description, scopes, header, header_value, command, args, env) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(name, kind === "command" ? "" : checkUrl(url), kind, kind === "bearer" ? token : "", own ? clientId : "", own ? clientSecret ?? "" : "", project || null, (description ?? "").replace(/\s+/g, " ").trim().slice(0, 500),
+          kind === "oauth" ? (scopes ?? "").split(/\s+/).filter(Boolean).join(" ") : "", kind === "header" ? header : "", kind === "header" ? headerValue : "",
+          kind === "command" ? command.trim() : "", JSON.stringify(kind === "command" ? args : []), JSON.stringify(kind === "command" ? env : []));
     },
 
     /** The slow steps, for the page: they return at once. */
@@ -224,6 +306,11 @@ export function createMcp(dir) {
       },
       refresh: (name) => void background(name, () => api.refresh(name)),
       signIn: (name, redirect) => void background(name, () => api.start.askUser(name, redirect)),
+      enable: (name) => {
+        const s = server(name);
+        update(name, { enabled: 1 });
+        if (s.auth !== "oauth" || s.tokens) api.start.refresh(name);
+      },
       askUser: async (name, redirect) => {
         const url = await api.signIn(name, redirect);
         if (url) signInUrls.set(name, url);
@@ -242,6 +329,12 @@ export function createMcp(dir) {
       drop(name);
     },
 
+    /** Its tools stay known, but no task gets them. */
+    disable: (name) => { server(name); update(name, { enabled: 0 }); drop(name); },
+
+    /** Ends all connections and programs. */
+    close: () => { clearInterval(sweep); return Promise.all([...clients.keys()].map(drop)); },
+
     refresh: (name) => { drop(name); return refresh(name); },
 
     /** Starts a sign-in; returns the page to send the user to, or "" if none is needed. */
@@ -251,7 +344,7 @@ export function createMcp(dir) {
       update(name, { tokens: undefined });
       const p = provider(name, redirect);
       try {
-        const result = await auth(p, { serverUrl: s.url });
+        const result = await auth(p, { serverUrl: s.url, scope: s.scopes });
         if (result === "AUTHORIZED") { await refresh(name); return ""; }
       } catch (e) { throw explain(name, e); }
       for (const [k, v] of signIns) if (v.expires < Date.now()) signIns.delete(k);
