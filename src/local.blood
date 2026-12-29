@@ -53,7 +53,7 @@ struct LocalConfig {
     terminal: str = "",
     /// The folders that tasks may work in, each for its project.
     folders: Vec<OfferedFolder> = [],
-    /// What file tools never touch, whatever folder it is in.
+    /// What file tools never touch, whatever folder it is in: folders, files, and patterns (`local_closed.blood`).
     closed: Vec<str> = ["~/.ssh", "~/.gnupg", "~/.aws"],
     /// Commands that are never run, with * for anything.
     never: Vec<str> = [],
@@ -65,8 +65,11 @@ fn local_file() -> str needs { std.sys.Env } { std.path.join(local_dir(), "confi
 
 fn read_local() -> LocalConfig needs { std.sys.Fs, std.sys.Env } fails { Fault } {
     let text = read_or_empty(local_file())
-    if text.is_empty() { return LocalConfig {} }
-    std.json.decode<LocalConfig>(text) catch { b => fail Fault { message: "${local_file()} can't be read: ${b.format()}" } }
+    // Only where there are no settings yet: nobody's own are changed.
+    if text.is_empty() { return LocalConfig { never: ["sudo *"] } }
+    let c = std.json.decode<LocalConfig>(text) catch { b => fail Fault { message: "${local_file()} can't be read: ${b.format()}" } }
+    for p in c.closed { if !bad_pattern(p).is_empty() { fail Fault { message: "${local_file()}, closed: ${bad_pattern(p)}" } } }
+    c
 }
 
 fn save_local(c: LocalConfig) needs { World } fails { std.sys.IoError } {
@@ -76,20 +79,6 @@ fn save_local(c: LocalConfig) needs { World } fails { std.sys.IoError } {
 }
 
 // --- Limits ---
-
-fn untilded(path: str) -> str needs { std.sys.Env } { if path == "~" { home() } else if path.starts_with("~/") { std.path.join(home(), path[2..path.len()].clone()) } else { path.clone() } }
-
-fn closed_here(c: LocalConfig) -> Vec<str> needs { std.sys.Env } {
-    let out: Vec<str> = [local_dir()]
-    for p in c.closed { out.push(untilded(p)) }
-    out
-}
-
-/// What keeps a path closed to file tools; empty if nothing does.
-fn closed_by(c: LocalConfig, path: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    for x in closed_here(c) { if is_inside(x, path) { return x.clone() } }
-    ""
-}
 
 /// Why a call isn't done here; empty if it may be. Asked for each call, whoever has allowed it.
 fn beyond_limits(c: LocalConfig, chat: str, project: Project, workspace: str, call: Call) -> str needs { std.sys.Fs, std.sys.Env } {
@@ -102,7 +91,6 @@ fn beyond_limits(c: LocalConfig, chat: str, project: Project, workspace: str, ca
         let path = full_path(workspace, p)
         let shut = closed_by(c, path)
         if !shut.is_empty() { return "this machine keeps $shut closed" }
-        for x in closed_here(c) { if one_of(call.name, ["search", "find_files"]) && is_inside(path, x) { return "this machine keeps $x closed" } }
         for s in find_skills(workspace, project) { mine.push(s.dir.clone()) }
         if mine.find_index({ m => is_inside(m, path) }).is_none() { return "$path is outside the folders that this machine lets the project work in" }
     }
@@ -452,7 +440,8 @@ pub fn local_main(args: Vec<str>) -> u8 needs { World, FullScreen } fails { Faul
             let now = logged_in()?
             let real = std.sys.Fs.resolve(untilded(folder)) catch { _ => fail Fault { message: "there is no folder $folder" } }
             if !is_folder(real)? { fail Fault { message: "$real is not a folder" } }
-            for x in now.closed { if is_inside(untilded(x), real) { fail Fault { message: "$real is in $x, which is closed" } } }
+            let shut = closed_by(now, real)
+            if !shut.is_empty() { fail Fault { message: "$real is in $shut, which is closed" } }
             if is_inside(real, local_dir()) { fail Fault { message: "$real contains pleico's settings on this machine; choose a folder of the project" } }
             now.folders.retain({ f => f.project != project })
             now.folders.push(OfferedFolder { project: project.clone(), folder: real })

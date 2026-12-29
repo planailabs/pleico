@@ -152,8 +152,10 @@ pub fn find_files(chat: str, workspace: str, call: Call) -> str needs { World } 
     if pattern.trim().is_empty() { fail Fault { message: "the pattern is empty" } }
     let state = state_below(dir)
     let from = shown_from(workspace, dir)
+    let shut = closed_below(dir)?
+    let real = real_path(dir)
     let found: Vec<str> = []
-    for f in fitting(chat, dir, if pattern.starts_with("./") { pattern[1..pattern.len()].clone() } else { pattern.clone() })?.items() { if state.is_empty() || !f.starts_with(state) { found.push("$from$f") } }
+    for f in fitting(chat, dir, if pattern.starts_with("./") { pattern[1..pattern.len()].clone() } else { pattern.clone() })?.items() { if (state.is_empty() || !f.starts_with(state)) && shut.by(std.path.join(real, f)).is_empty() { found.push("$from$f") } }
     if found.is_empty() { return "No files fit." }
     found.sort()
     let all = found.len()
@@ -176,11 +178,11 @@ pub fn search_files(chat: str, workspace: str, call: Call) -> str needs { World 
     let out = ripgrep(chat, dir, args)?
     // A file that is named is searched whatever its name, and whether it is ignored or not.
     let only: Option<std.Set<str>> = if wanted.is_empty() || file { .None } else { .Some(fitting(chat, dir, wanted)?) }
-    let blocks = blocks_of(out, only, state_below(dir), shown_from(workspace, dir), context > 0)
+    let blocks = blocks_of(out, only, state_below(dir), shown_from(workspace, dir), context > 0, closed_below(dir)?, real_path(dir))
     keep_result(chat, page_of(blocks, std.num.max(arg_u64(call.input, "page", 1)?, 1), context > 0)?, MAX_OUTPUT)?
 }
 
-fn blocks_of(out: str, only: Option<std.Set<str>>, state: str, from: str, context: bool) -> Vec<MatchBlock> {
+fn blocks_of(out: str, only: Option<std.Set<str>>, state: str, from: str, context: bool, shut: Closed, real: str) -> Vec<MatchBlock> {
     let blocks: Vec<MatchBlock> = []
     let fresh = true
     for line in out.split("\n") {
@@ -189,7 +191,7 @@ fn blocks_of(out: str, only: Option<std.Set<str>>, state: str, from: str, contex
         let end = line.find("\0") ?? line.find(": binary file matches") ?? continue
         if !line.starts_with("./") { continue }
         let name = line[2..end].clone()
-        if (only is .Some(o) && !o.contains(name)) || (!state.is_empty() && name.starts_with(state)) { continue }
+        if (only is .Some(o) && !o.contains(name)) || (!state.is_empty() && name.starts_with(state)) || !shut.by(std.path.join(real, name)).is_empty() { continue }
         let rest = line[end..line.len()].clone().replace("\0", "")
         let digits: u64 = 0
         while digits < rest.len() && rest.byte(digits) >= '0' && rest.byte(digits) <= '9' { digits += 1 }
@@ -250,11 +252,11 @@ test "a change that isn't clear says why" {
 
 test "matches come in pages, by the files that count" {
     let out = "./a\01:x\n./.st/k\01:x\n./b\02-y\n./b\03:x\n--\n./c: binary file matches (found \"\\0\")\n"
-    let one = blocks_of(out, .None, ".st/", "web/", false).map({ b => "${b.text.trim()} ${b.matches}" })
+    let one = blocks_of(out, .None, ".st/", "web/", false, Closed { entries: [] }, "/").map({ b => "${b.text.trim()} ${b.matches}" })
     assert std.text.join(one, "|") == "web/a:1:x 1|web/b-2-y 0|web/b:3:x 1|web/c: binary file matches (found \"\\0\") 1"
     let only: std.Set<str> = std.Set.new()
     let _ = only.insert("b")
-    let some = blocks_of(out, .Some(only), "", "", true)
+    let some = blocks_of(out, .Some(only), "", "", true, Closed { entries: [] }, "/")
     assert some.len() == 1 && some[0].matches == 1 && some[0].text == "b-2-y\nb:3:x\n"
     let many: Vec<MatchBlock> = []
     for i in 0..150 { many.push(MatchBlock { text: "m$i\n", matches: 1 }) }

@@ -552,10 +552,17 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
             }
             "list_files" => {
                 let names: Vec<str> = []
-                for e in std.sys.Fs.list(full_path(workspace, arg_str(call.input, "path")?))? {
+                let dir = full_path(workspace, arg_str(call.input, "path")?)
+                let shut = closed_below(dir)?
+                let real = real_path(dir)
+                let kept: u64 = 0
+                for e in std.sys.Fs.list(dir)? {
+                    if !shut.by(std.path.join(real, e.name)).is_empty() { kept += 1; continue }
                     names.push(if e.kind is .Dir { "${e.name}/" } else { e.name.clone() })
                 }
                 names.sort()
+                // Else it would look as if a name were free.
+                if kept > 0 { names.push("[$kept more that this machine keeps closed]") }
                 (true, clip(std.text.join(names, "\n"), MAX_OUTPUT))
             }
             "search" => (true, search_files(chat, workspace, call)?),

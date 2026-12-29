@@ -30,8 +30,8 @@ Then choose the machine for a new task ("Works on"), or `pleico task start --pro
 Its settings are in `~/.config/pleico-local/config.json`. Nothing that comes from the server can change them, whoever has allowed a call:
 
 - `folders`: where tasks may work. File tools stay inside.
-- `closed`: what file tools never touch, at first `~/.ssh`, `~/.gnupg`, `~/.aws`, and always its own settings.
-- `never`: commands that are never run, with `*` for anything, such as `git push*`.
+- `closed`: what file tools never touch, at first `~/.ssh`, `~/.gnupg`, `~/.aws`, and always its own settings. Folders, files, or patterns: `**/.env` or just `.env` is every file of that name, `~/code/**/*.pem` those below a folder; `*` stays within a name. Searches leave closed files out, and a folder's list says how many there are.
+- `never`: commands that are never run, with `*` for anything, such as `git push*`. At first `sudo *`.
 
 They guard against accidents. An approved command has all of your rights there, as on the server.
 

@@ -121,6 +121,31 @@ test("the user's instructions, rules and skills on the server go along; the mach
   assert.ok(!db.includes("hunter2") && !db.includes("PRIVATE") && !db.includes(Buffer.from("key=hunter2").toString("base64").slice(0, 12)));
 });
 
+test("what the machine keeps closed by a pattern can't be read, written, found or listed", async () => {
+  const refused = [["read_file", { path: ".env" }], ["read_file", { path: "deep/link" }], ["write_file", { path: "deep/.env", content: "x" }], ["edit_file", { path: ".env", old_text: "PRIVATE", new_text: "x" }], ["search", { pattern: "PRIVATE", path: ".env" }], ["list_files", { path: "vault" }], ["read_file", { path: "vault/a/b" }]];
+  const s = await laptop([...refused, ["search", { pattern: "PRIVATE", context: 1 }], ["find_files", { pattern: "**" }], ["list_files", { path: "." }], ["read_file", { path: ".env.example" }], "Done."]);
+  mkdirSync(path.join(s.folder, "deep")); mkdirSync(path.join(s.folder, "vault/a"), { recursive: true });
+  for (const [f, text] of [[".env", "KEY=PRIVATE"], [".env.example", "KEY=PRIVATE example"], ["open.txt", "PRIVATE too"], ["vault/a/b", "PRIVATE"]]) writeFileSync(path.join(s.folder, f), `${text}\n`);
+  symlinkSync("../.env", path.join(s.folder, "deep/link"));
+  await s.login();
+  const config = JSON.parse(readFileSync(s.config, "utf8"));
+  assert.deepEqual([config.closed, config.never], [["~/.ssh", "~/.gnupg", "~/.aws"], ["sudo *"]]);
+  writeFileSync(s.config, JSON.stringify({ ...config, closed: ["**/*.{a,b}"] }));
+  assert.match((await s.local(["list"])).err, /a pattern can only have \* and \*\*/);
+  writeFileSync(s.config, JSON.stringify({ ...config, closed: ["**/.env", "~/code/*/vault/**"] }));
+  await s.serve();
+  const id = await s.task("go");
+  await s.ends(id);
+  refused.forEach((c, i) => assert.match(s.results[i + 1], /Refused by the machine: this machine keeps .* closed/, JSON.stringify(c)));
+  const [search, found, list, example] = s.results.slice(refused.length + 1);
+  assert.match(search, /\.env\.example:1:KEY=PRIVATE example/); assert.match(search, /open\.txt:1:/); assert.match(search, /\[2 matches\]/);
+  assert.match(found, /\.env\.example\n/); assert.match(found, /\[2 files\]/);
+  assert.equal(list, ".env.example\ndeep/\nopen.txt\n[2 more that this machine keeps closed]");
+  assert.match(example, /PRIVATE example/);
+  assert.equal(readFileSync(path.join(s.folder, ".env"), "utf8"), "KEY=PRIVATE\n");
+  assert.ok(!existsSync(path.join(s.folder, "deep/.env")));
+});
+
 test("secrets go there only if the user says so, and stay hidden", async () => {
   const s = await laptop((b, n) => (n % 2 ? "ok" : ["shell", { script: `echo "[$TOPSECRET]" | tee seen${told(b).includes("TWO") ? 2 : 1}` }]));
   await s.post("/api/secrets", { project: "p", name: "TOPSECRET", value: "hunter2-hunter2" });
