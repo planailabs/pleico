@@ -151,10 +151,13 @@ function drawTrigger(project, t) {
 
 function showSecret(box, project, t, { secret }, send) {
   box.querySelector(".secret")?.remove();
-  const s = el("div", "secret");
+  const s = el("div", "secret"), own = el("form", "row-inline"), text = el("input");
+  text.setAttribute("aria-label", "A secret that the sender has already"); text.placeholder = "Or one that the sender has already"; text.required = true; text.minLength = 8;
+  own.append(text, el("button", "", "Use this"));
+  own.onsubmit = (ev) => { ev.preventDefault(); shown().attempt(async () => showSecret(box, project, t, await send("new-secret", { secret: text.value.trim() }), send)); };
   s.append(el("p", "note", "POST to this address. The secret goes into the webhook settings of GitHub or GitLab, or into a header Authorization: Bearer."),
     el("pre", "", `${location.origin}/hook/${project.id}/${t.name}\n${secret}`),
-    button("New secret", () => shown().attempt(async () => showSecret(box, project, t, await send("new-secret"), send))));
+    button("New secret", () => shown().attempt(async () => showSecret(box, project, t, await send("new-secret"), send))), own);
   box.querySelector("div").append(s);
 }
 

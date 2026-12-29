@@ -15,7 +15,7 @@ The prompt of a task's own cron entry never counts as the user's words, so its c
 
 ## Triggers
 
-A trigger is a script that finds out whether something happened, and what to do then. Mode `poll` runs it `every` so often (`5m`, `1h`) or by `cron`; mode `watch` runs it for good; mode `webhook` runs it when somebody calls `POST /hook/PROJECT/NAME` with the secret the page shows (GitHub's signature, GitLab's token, or a bearer token). A webhook's script gets `{key, headers, body}` on its input; without a script, the call itself is the event.
+A trigger is a script that finds out whether something happened, and what to do then. Mode `poll` runs it `every` so often (`5m`, `1h`) or by `cron`; mode `watch` runs it for good; mode `webhook` runs it when somebody calls `POST /hook/PROJECT/NAME` with the secret the page shows (GitHub's signature, GitLab's token, or a bearer token). The secret is made up, or one that the sender has already (`pleico trigger secret NAME --own`, or on the page). A webhook's script gets `{key, headers, body}` on its input; without a script, the call itself is the event.
 
 **Mode `watch`** is for scripts that listen to something: `tail -F`, a socket, a long poll. Each line counts as soon as it is printed, so the script has to flush its output. When it ends it is started again, after `every` (default `5s`) and then ever later; a minute of running resets that. It goes on when pleico restarts, and ends when the trigger is changed or switched off.
 

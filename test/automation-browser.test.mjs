@@ -79,6 +79,9 @@ test("the pages of automation", { concurrency: true, skip }, async (t) => {
       await page.see(secret);
       await page.click("New secret");
       await page.until("another secret", `!document.body.innerText.includes("${secret}")`);
+      await page.type(".secret input", "sender-has-it");
+      await page.click("Use this");
+      await page.see("/hook/site/ci\nsender-has-it");
       // Between pleico and the repository, there and back.
       await label(page, "Move to the repository ci");
       await label(page, "Move to pleico ci");
