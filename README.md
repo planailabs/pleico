@@ -51,6 +51,7 @@ A project is a folder with its own rules, memory, environment, dev shell and mod
 Every chat is a task. You can write to it while it works, and it reads your message before its next step.
 
 - **Subtasks:** the agent can hand work to subtasks, which report back to it. The approver judges their calls by what *you* asked for.
+- **Planner:** for larger work. It splits what you want into goals with checks, you agree, and workers reach them in branches of their own. pleico runs the checks itself, before the work and after it, and only they make a goal proven. The report begins with what was not reached.
 - **State machines:** a kind of work can go by a JavaScript function of yours. Before every request it looks at the conversation and decides which instructions, context, tools and model come next, for example fix, review and repeat until the reviewer agrees. It can keep JSON, ask the internet, run commands, start subtasks and ask you.
 - **Queue:** limit how many tasks run at once, for everything or per project. Tasks that repair something wait until their project is otherwise idle.
 - **Earlier conversations:** a task can search those of its own project. For another project's, the approver or you are asked, and that project's secrets stay hidden.

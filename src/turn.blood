@@ -72,7 +72,7 @@ fn log_result(chat: str, call: Call, out: Outcome, by: str) needs { World } fail
 }
 
 /// Calls that change nothing, so they can be run again if nobody knows how far they came.
-const REPEATABLE: [str; 18] = ["read_file", "list_files", "find_files", "search", "load_skill", "memory_read", "memory_search", "note_get", "read_result", "search_history", "mcp_find", "job_list", "job_output", "job_wait", "sleep", "terminal_screen", "task_wait", "task_list"]
+const REPEATABLE: [str; 22] = ["plan_show", "plan_agree", "goal_check", "goal_end", "read_file", "list_files", "find_files", "search", "load_skill", "memory_read", "memory_search", "note_get", "read_result", "search_history", "mcp_find", "job_list", "job_output", "job_wait", "sleep", "terminal_screen", "task_wait", "task_list"]
 
 /// Takes care of the calls that a dead turn left without a result. A command outlives its turn, so it
 /// is waited for as if nothing had happened; what never began runs now; and of what was cut off, the
@@ -152,13 +152,20 @@ fn ask_for(chat: str, stand_in: str, every_tool: bool) -> Ask needs { World } fa
     let frame = frame_of(chat)?
     let profile = if !stand_in.is_empty() { config.profile(stand_in)? } else if !frame.profile.is_empty() { config.profile(frame.profile)? } else { config.profile_for(meta, project)? }
     let tools = sweep_tools(meta, tools_for(project, kind, profile)?)
+    // A planner without them, or a worker without its one, would be none.
+    for t in goals_tools(chat, kind)? { tools.push(t.clone()) }
     if frame.offered is .Some(only) { if !every_tool { tools.retain({ t => fits_any(only, t.name) }) } }
     if frame.system is .Some(s) { kind.prompt = s.clone() }
     let system = if frame.base { system_prompt(source_dir(), kind) } else { kind.prompt.clone() }
     Ask { config, profile, project, chat: chat.clone(), system, tools, live: true, frame }
 }
 
-fn kind_of(config: Config, meta: Meta) -> Kind { if meta.origin == "design" { design_kind() } else { config.kind(meta.kind) } }
+fn kind_of(config: Config, meta: Meta) -> Kind {
+    if meta.origin == "design" { return design_kind() }
+    let k = config.kind(meta.kind)
+    if k.planner { k.prompt = "$PLANNER\n\n${k.prompt}".trim().clone() }
+    k
+}
 
 /// What an extra question to a model brought.
 pub struct Answer { text: str, cost: f64 }
@@ -211,6 +218,8 @@ fn squeezed(events: Vec<Event>, window: u64) -> Vec<Event> {
 /// `squeeze`: the conversation doesn't fit any more, so the summary is made from a part of it.
 fn compact(chat: str, workspace: str, ask: Ask, squeeze: bool) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     let events = seen_events(chat)?
+    let lost = is_lost(chat, events)?
+    if !lost.is_empty() { fail Fault { message: lost } }
     let config = ask.config
     if context_tokens(events) == 0 || events[events.len() - 1].kind == "compact" { fail Fault { message: "There is nothing to compact yet." } }
     append_event(chat, Event { kind: "notice", text: "Compacting the conversation…" })?
@@ -306,7 +315,8 @@ fn work(chat: str, compact_only: bool) -> bool needs { World } fails { std.sys.I
 fn turn_is_over(chat: str) -> bool needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     // Only the user's own words are worth another step before a pause.
     if meta_of(chat)?.pause_after && !user_wrote(chat)? { return true }
-    let left = unfinished_work(chat)?
+    let left = goals_left(chat)?
+    if left.is_empty() { left = unfinished_work(chat)? }
     if !left.is_empty() {
         append_event(chat, Event { kind: "user", text: left, by: "pleico" })?
         return false
@@ -322,6 +332,7 @@ fn one_step(chat: str, start_in: str, ask: Ask) -> Step needs { World } fails { 
     let parts = context_parts(seen_events(chat)?, workspace, ask.project, scratch_dir(chat))
     for p in automation_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
     for p in services_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
+    for p in goals_context(chat)? { parts.push(p.clone()) }
     for p in library_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
     for p in outreach_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
     for p in access_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
@@ -377,7 +388,7 @@ fn finish(chat: str, problem: str) needs { World } fails { std.sys.IoError, std.
         let last = events[events.len() - 1]
         return end_task(chat, "paused", if last.kind == "notice" { last.text.clone() } else { "The user paused it." })?
     }
-    end_task(chat, "done", report_of(events))?
+    end_task(chat, "done", goals_report(chat, report_of(events))?)?
 }
 
 /// `pleico turn CHAT [--compact]`

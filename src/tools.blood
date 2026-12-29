@@ -654,6 +654,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 if automation_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
                 if services_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
                 if library_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
+                if goals_run(chat, ask, call)? is .Some(r) { return r.clone() }
                 if states_run(chat, ask, call)? is .Some(r) { return r.clone() }
                 if outreach_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
                 if access_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }

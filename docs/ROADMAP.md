@@ -58,7 +58,19 @@ pleico replaces [reagent](https://git.plan.ai/plan-ai/reagent): every feature be
 
 - [x] State machines: a function that decides before every request how a task goes on, with contexts of its own
 - [ ] State machines on the page: write, try and allow them, and see a task's states and contexts
-- [ ] The planner: goals with checks, which only pleico marks as proven
+- [x] The planner: goals with checks, which only pleico marks as proven
+- [ ] The planner on the page: the goals of a task, how they stand and what the checks said
+
+## 8. Ideas by voice
+
+After section 6. A **todo** is an item of a list; a task is an agent's run.
+
+- [ ] Speech to text in the Node service, with a choice of engine: `whisper-server` of whisper.cpp, which pleico starts itself, or DeepSeek. Neither takes a live stream (DeepSeek: whole files of 120 seconds and 8 MB at most, WAV or Ogg Opus), so the page cuts the recording at pauses and shows the text piece by piece
+- [ ] A microphone in the text box for prompts
+- [ ] Ideas (title, markdown, the task that collected them) and todos (title, description, dependencies, done, priority, other fields, repositories as projects or git URLs, ideas)
+- [ ] The collector: finds similar ideas, clears up what contradicts, asks little and only in the inbox, makes todos and splits them
+- [ ] The recorder, a page of its own: a large round microphone, the text as it is spoken, and a button to send it
+- [ ] The board of todos; the user starts a task or a planner on them
 
 ## Different on purpose
 

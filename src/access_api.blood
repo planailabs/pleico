@@ -33,6 +33,8 @@ fn page_tools() -> Vec<PageTool> {
         PageTool { route: 45, name: "task_unsend", about: "Take back a message the task hasn't read yet; id is the message's.", of: "task", input: input_of<MessageId>() },
         PageTool { route: 46, name: "task_rename", about: "Give a task another title.", of: "task", input: input_of<NewMessage>() },
         PageTool { route: 47, name: "task_notes", about: "A task's working memory.", of: "task", reads: true },
+        PageTool { route: 54, name: "task_plan", about: "A planner's plan: its goals, criteria, what the checks said, and findings.", of: "task", reads: true },
+        PageTool { route: 55, name: "task_goal", about: "Drop a goal of a planner, or have it worked on again (open), with why.", of: "task", input: input_of<GoalAction>() },
         PageTool { route: 50, name: "task_diff", about: "The change in a task's own worktree, compared with its base.", of: "task", reads: true },
         PageTool { route: 51, name: "task_discard", about: "Throw away a task's branch and worktree. Work that isn't merged is lost.", of: "task" },
         PageTool { route: 49, name: "terminal_open", about: "Open a terminal in a task's folder, with the user's rights. job_input types into it, job_output shows it.", of: "task" },

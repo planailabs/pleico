@@ -19,6 +19,7 @@ pleico runs coding agents for one user, on their own machine, through a web page
 | MCP servers | Tools of outside services | `pleico-mcp` |
 | Models | Providers, profiles, kinds of work, costs | `pleico-models` |
 | State machines | A function that decides before every request how a task goes on | `pleico-state-machines` |
+| Planner | Goals with checks, reached by workers and proven by pleico | `pleico-planner` |
 | Automation | Tasks that start by the clock, by a script or a webhook; git sync | `pleico-automation` |
 | Services, locks, sweeper | Commands that always run; tasks that wait for each other | `pleico-services` |
 | Secrets, notifications | Tokens for commands; news when the page is closed | `pleico-secrets` |

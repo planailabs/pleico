@@ -232,8 +232,11 @@ pub fn worktree_merge(chat: str, ask: Ask, strategy: str, message: str) -> (bool
     let s = standing(m.workspace, m.base)?
     if !s.dirty.is_empty() { fail Fault { message: "commit or remove these first:\n${s.dirty}" } }
     if s.ahead == 0 { fail Fault { message: "there is nothing to merge: ${m.branch} has no commits that ${m.base} doesn't have" } }
+    let way = goals_in_the_way(chat)?
+    if !way.is_empty() { fail Fault { message: way } }
     let text = if message.trim().is_empty() { "Merge ${m.branch}: ${m.title}" } else { message.clone() }
-    let mode = if ask.project.id.is_empty() { "approve" } else { ask.project.merge.clone() }
+    // Into a planner's own branch: the checks of the goal follow, and the user's branch gets it only after a review of the whole.
+    let mode = if m.origin == "goal" && !meta_of(m.parent)?.branch.is_empty() && meta_of(m.parent)?.workspace == m.home { "goal" } else if ask.project.id.is_empty() { "approve" } else { ask.project.merge.clone() }
     let asks_person = mode == "approve"
     if mode == "review" {
         let v = review_merge(chat, m, text)?
@@ -290,16 +293,19 @@ fn new_review(chat: str, m: Meta, message: str, before: Option<ReviewRow>) -> De
         prompt: "Decide whether this branch may be merged into ${m.base}. You are in its worktree.\n\nWhat the user asked for:\n$wish\n\nThe merge message:\n$message\n\nCommits:\n$log\n\nLook at the change with `git diff ${m.base}...HEAD`, read the code around it, and run the tests that bear on it. Send it back only for real problems: it doesn't do what was asked, it breaks something, it leaves out tests that the project would expect, or it contains something that doesn't belong. Not for taste.$earlier$adds\n\nChange nothing. End your report with one line of JSON and nothing after it: {\"decision\":\"allow\"|\"deny\"|\"ask\",\"reason\":\"what has to change, precisely, or why it is fine\"}. ask means that the user should decide.",
     }, "review", chat)?
     append_event(chat, Event { kind: "notice", text: "A reviewer looks at the change." })?
+    let d = await_verdict(id, "The review")?
+    append_event(chat, Event { kind: "approval", name: "worktree_merge", text: "Reviewer: ${if d.verdict == .Allow { "merge" } else if d.verdict == .Deny { "send it back" } else { "you decide" }}. ${d.reason}", error: d.verdict == .Deny })?
+    d
+}
+
+/// Waits for a subtask that ends with a decision.
+fn await_verdict(id: str, who: str) -> Decision needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     while true {
         let r = meta_of(id)?
         let state = state_of(r)
         // Subtasks only ever queue for the project's budget, and that may take until tomorrow.
         if state == "queued" { cancel_task(id)? }
-        if !one_of(state, ["running", "waiting"]) {
-            let d = if state == "done" { verdict_of(r.report) } else { Decision { verdict: .Ask, reason: if r.queued.is_empty() { "The review did not finish." } else { "The review could not start: ${r.queued}." } } }
-            append_event(chat, Event { kind: "approval", name: "worktree_merge", text: "Reviewer: ${if d.verdict == .Allow { "merge" } else if d.verdict == .Deny { "send it back" } else { "you decide" }}. ${d.reason}", error: d.verdict == .Deny })?
-            return d
-        }
+        if !one_of(state, ["running", "waiting"]) { return if state == "done" { verdict_of(r.report) } else { Decision { verdict: .Ask, reason: if r.queued.is_empty() { "$who did not finish." } else { "$who could not start: ${r.queued}." } } } }
         std.sys.Clock.sleep(std.time.millis(400))
     }
     Decision { verdict: .Ask, reason: "" }
@@ -314,14 +320,15 @@ fn verdict_of(report: str) -> Decision {
     d
 }
 
-/// Ends the reviews a task was waiting for when its turn was stopped or died.
+/// Ends the reviews and verifiers a task was waiting for when its turn was stopped or died.
 pub fn cancel_reviews(chat: str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
-    for t in tasks_where(sql"parent = $chat AND origin = 'review' AND ${at_work()}")? { cancel_task(t.0)? }
+    for t in tasks_where(sql"parent = $chat AND origin IN ('review', 'verify') AND ${at_work()}")? { cancel_task(t.0)? }
 }
 
 /// Removes a task's worktree and branch and takes it back to where it came from. Whether anything is
 /// lost by that was settled before. The task goes back even if the folder can't be removed.
 fn leave_worktree(chat: str, m: Meta) -> str needs { World } fails { std.sys.IoError, Fault } {
+    drop_check_place(chat, m)?
     let root = if exists(m.workspace) { top_of(m.workspace)? } else { m.workspace.clone() }
     let r = git(m.home, ["worktree", "remove", "--force", root.clone()])?
     // Squashed commits don't count as merged for git, so the branch goes by force.
@@ -371,6 +378,7 @@ pub fn discard_worktree(chat: str) needs { World } fails { std.sys.IoError, Faul
 pub fn release_worktree(chat: str) needs { World } fails { std.sys.IoError, Fault } {
     let m = meta_of(chat)?
     if m.branch.is_empty() { return }
+    drop_check_place(chat, m)?
     let kept = try {
         let s = standing(m.workspace, m.base)?
         if s.ahead == 0 && s.dirty.is_empty() {

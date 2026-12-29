@@ -50,6 +50,8 @@ pub struct Kind {
     tools: Vec<str> = [],
     /// The state machine that decides how its tasks go on; empty: the model does, until it is done.
     state_machine: str = "",
+    /// Its tasks are planners: they set goals and have others work on them; see goals.blood.
+    planner: bool = false,
 }
 
 @derive(std.Json, std.JsonSchema)
@@ -121,6 +123,7 @@ fn default_config() -> Config {
             Kind { name: "explore", description: "Find and read; change nothing", tools: look.clone(), prompt: "You explore. Find and read the code, configuration and history that answer the question, and answer with file:line references. Don't change any file." },
             Kind { name: "review", description: "Check a change or a claim", tools: look, prompt: "You review. Check the change or claim you were given, run the tests that bear on it, and report what you find, worst first, with evidence. Fix nothing." },
             Kind { name: "code", description: "Make a change with its tests", prompt: "You implement. Make the change completely, with its tests, following the conventions of the code around it." },
+            Kind { name: "planner", description: "Set goals, have them worked on, and prove them", planner: true, tools: ["read_file", "list_files", "find_files", "search", "load_skill", "memory_*", "ask", "todo", "note_*", "read_result", "search_history", "task_wait", "task_list", "task_message", "task_cancel", "task_title", "worktree_status", "worktree_diff", "worktree_merge", "plan_*", "goal_*", "finding_*"] },
             Kind { name: "research", description: "Look things up with the MCP servers", tools: research, prompt: "You research. Look things up with the MCP servers you have, compare sources, and cite where each fact comes from." },
         ],
         default_profile: "anthropic",

@@ -385,6 +385,43 @@ CREATE TABLE state_machines (
 ) STRICT;
 "#
 
+const GOALS: str = r#"
+-- A planner's plan. limits, outside, assumptions and needs are JSON lists of texts.
+CREATE TABLE plans (
+    task TEXT PRIMARY KEY REFERENCES tasks (id) ON DELETE CASCADE, outcome TEXT NOT NULL, limits TEXT NOT NULL DEFAULT '[]',
+    outside TEXT NOT NULL DEFAULT '[]', assumptions TEXT NOT NULL DEFAULT '[]', agreed INTEGER NOT NULL DEFAULT 0, reminded TEXT NOT NULL DEFAULT ''
+) STRICT;
+CREATE TABLE goals (
+    task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, id INTEGER NOT NULL, parent INTEGER NOT NULL DEFAULT 0,
+    title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', needs TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL CHECK (state IN ('draft', 'open', 'working', 'checking', 'proven', 'disproven', 'blocked', 'dropped')),
+    reason TEXT NOT NULL DEFAULT '', tries INTEGER NOT NULL DEFAULT 0, checked TEXT NOT NULL DEFAULT '', checked_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (task, id)
+) STRICT;
+CREATE TABLE criteria (
+    task TEXT NOT NULL, goal INTEGER NOT NULL, id INTEGER NOT NULL, text TEXT NOT NULL, kind TEXT NOT NULL, command TEXT NOT NULL DEFAULT '',
+    fails_first INTEGER NOT NULL DEFAULT 0, agreed INTEGER NOT NULL DEFAULT 0, failed_first INTEGER NOT NULL DEFAULT 0,
+    result TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (task, goal, id), FOREIGN KEY (task, goal) REFERENCES goals (task, id) ON DELETE CASCADE
+) STRICT;
+-- Which subtask works on which goal, and what was to be different about it.
+CREATE TABLE goal_work (
+    worker TEXT PRIMARY KEY REFERENCES tasks (id) ON DELETE CASCADE, task TEXT NOT NULL, goal INTEGER NOT NULL, approach TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL,
+    FOREIGN KEY (task, goal) REFERENCES goals (task, id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX goal_work_goal ON goal_work (task, goal);
+CREATE TABLE goal_findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, goal INTEGER NOT NULL DEFAULT 0,
+    worker TEXT NOT NULL, text TEXT NOT NULL, evidence TEXT NOT NULL, at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX goal_findings_task ON goal_findings (task, id);
+-- The user doesn't want to be asked before a planner's goals are worked on.
+ALTER TABLE tasks ADD COLUMN goals_ok INTEGER NOT NULL DEFAULT 0;
+-- The kind of work that plans, for whoever has a configuration already and none of that name.
+UPDATE settings SET value = json_insert(value, '$.kinds[#]', json('{"name":"planner","description":"Set goals, have them worked on, and prove them","planner":true,"tools":["read_file","list_files","find_files","search","load_skill","memory_*","ask","todo","note_*","read_result","search_history","task_wait","task_list","task_message","task_cancel","task_title","worktree_status","worktree_diff","worktree_merge","plan_*","goal_*","finding_*"]}'))
+WHERE name = 'config' AND json_valid(value) AND json_type(value, '$.kinds') = 'array' AND NOT EXISTS (SELECT 1 FROM json_each(value, '$.kinds') k WHERE json_extract(k.value, '$.name') = 'planner');
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -407,6 +444,7 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 20, name: "decided", up: DECIDED },
         sql.Migration { version: 21, name: "tools", up: TOOLS },
         sql.Migration { version: 22, name: "states", up: STATES },
+        sql.Migration { version: 23, name: "goals", up: GOALS },
     ]
     // One that comes before what was applied already could never run, and the driver doesn't say so.
     if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'schema_migrations'")? > 0 {

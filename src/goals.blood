@@ -1,0 +1,746 @@
+/// The planner: a task that sets goals instead of working itself. It says what the user wants to have in
+/// the end, splits that into goals with criteria, and gives each to a subtask. Whether a goal is reached
+/// is not the planner's to say, nor the worker's: pleico runs the checks, on a commit, and only that
+/// makes a goal proven.
+///
+/// In a git repository the planner has a branch of its own. Workers merge into that, the checks look at
+/// its commits, and once all goals are over it is merged like any other task's.
+namespace pleico
+
+const PLANNER: str = r#"You are a planner. You don't change files or run commands yourself; subtasks do that. You find out what the user wants to have in the end, split it into goals that can be checked, have them worked on, and have them checked.
+
+1. Read what bears on the request. Ask with `ask` only what changes the goals and what you can't find out.
+2. `plan_set`: the outcome in your own words, the limits, what is out of scope, and what you assumed.
+3. `goal_add`: 2 to 7 goals, each one piece of work that can be checked by itself. Every goal needs criteria, and each criterion says how it is checked:
+   - `command`: pleico runs it in a clean checkout, and exit status 0 means that it is met. Best of all. It has to bring what it needs, such as installing packages. With `fails_first` (the default) it has to fail before the work, or it proves nothing; set it to false for what works already and has to stay so, such as the existing tests.
+   - `verifier`: another agent looks at the result. For what no command can show. Say exactly what has to be true.
+   - `user`: only for taste and wishes.
+   A goal with parts (`parent`) has criteria of its own: that the parts are done doesn't show that the whole works. `needs` names goals that have to be proven first.
+4. `plan_agree`: the user reads the plan and agrees, or says what to change.
+5. `goal_work` gives a goal to a worker. Work on goals that don't need each other at the same time. Its report comes as a message.
+6. `goal_check` when the worker is done. Whatever the worker says, only this counts. If a check fails, `goal_work` again, and say what is to be different; `again` keeps the worker with all that it knows. After two failures think first: is the goal too large, the check wrong, or the approach?
+7. `goal_end` for a goal that isn't reached: `blocked` if something is missing that you can't get (a service, a right, an answer), with what has to happen; `disproven` if it turned out that it can't be reached or isn't true, which a verifier looks at; `dropped` if it isn't wanted any more. Never call something disproven that just could not be tried.
+8. When all goals are over, `worktree_merge` brings the result to the user's branch. Later work can break what was proven before, so pleico wants everything proven on the last commit; `goal_check` without a goal checks what isn't.
+
+The plan is shown to you as it stands. Workers note what they find out with `finding_add`; so should you. Your last answer says first what was not reached and why, then what was."#
+
+const MOST_GOALS: u64 = 60
+const CHECK_SECONDS: u64 = 1800
+
+@derive(sql.Row) struct PlanRow { task: str, outcome: str, limits: str, outside: str, assumptions: str, agreed: bool, reminded: str }
+
+@derive(sql.Row)
+pub struct GoalRow {
+    task: str, id: u64, parent: u64, title: str, description: str,
+    /// The goals it needs, as a JSON list.
+    needs: str,
+    /// draft, open, working, checking, proven, disproven, blocked or dropped; see `advance_goal`.
+    state: str, reason: str, tries: u64,
+    /// The commit that it was proven on, if there are commits, and when.
+    checked: str, checked_at: u64,
+}
+
+@derive(sql.Row)
+struct CriterionRow {
+    task: str, goal: u64, id: u64, text: str,
+    /// command, verifier or user
+    kind: str, command: str,
+    fails_first: bool,
+    /// The user has read it, with its command.
+    agreed: bool,
+    /// It was run before the work and failed.
+    failed_first: bool,
+    /// met, not met, or empty: not checked since the last work.
+    result: str, note: str,
+}
+
+enum GoalMove {
+    Agree,
+    Work,
+    Check,
+    /// All of its criteria are met, on this commit.
+    Prove { commit: str },
+    /// It has to be worked on (again), and why.
+    Open { why: str },
+    Block { why: str },
+    Disprove { why: str },
+    Drop { why: str },
+}
+
+/// The one function that changes what a goal's state is. False: it was in another state than that needs.
+fn advance_goal(chat: str, id: u64, m: GoalMove) -> bool needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
+    let now = now_ms()
+    let (columns, from) = match m {
+        .Agree => (sql"state = 'open'", sql"state = 'draft'"),
+        .Work => (sql"state = 'working', reason = '', tries = tries + 1", sql"state IN ('open', 'blocked')"),
+        .Check => (sql"state = 'checking', reason = ''", sql"state IN ('open', 'working', 'checking', 'proven', 'blocked')"),
+        .Prove { commit } => (sql"state = 'proven', reason = '', checked = $commit, checked_at = $now", sql"state = 'checking'"),
+        .Open { why } => (sql"state = 'open', reason = $why", sql"state NOT IN ('draft', 'open')"),
+        .Block { why } => (sql"state = 'blocked', reason = $why", sql"state IN ('open', 'working', 'blocked')"),
+        .Disprove { why } => (sql"state = 'disproven', reason = $why", sql"state = 'checking'"),
+        .Drop { why } => (sql"state = 'dropped', reason = $why", sql"state <> 'dropped'"),
+    }
+    change(sql"UPDATE goals SET $columns WHERE task = $chat AND id = $id AND $from")? > 0
+}
+
+fn plan_of(chat: str) -> Option<PlanRow> needs { sql.Db } fails { std.sys.IoError } { row<PlanRow>(sql"SELECT * FROM plans WHERE task = $chat")? }
+
+fn goals_of(chat: str) -> Vec<GoalRow> needs { sql.Db } fails { std.sys.IoError } { rows<GoalRow>(sql"SELECT * FROM goals WHERE task = $chat ORDER BY id")? }
+
+fn criteria_of(chat: str, goal: u64) -> Vec<CriterionRow> needs { sql.Db } fails { std.sys.IoError } { rows<CriterionRow>(sql"SELECT * FROM criteria WHERE task = $chat AND goal = $goal ORDER BY id")? }
+
+/// A goal by its name, such as g3.
+fn read_goal(chat: str, name: str) -> GoalRow needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let id = goal_number(name)?
+    row<GoalRow>(sql"SELECT * FROM goals WHERE task = $chat AND id = $id")? ?? fail Fault { message: "there is no goal $name in your plan" }
+}
+
+fn goal_number(name: str) -> u64 fails { Fault } {
+    if !name.starts_with("g") { fail Fault { message: "goals are called g1, g2 and so on, not $name" } }
+    std.num.parse_u64(name[1..name.len()]) catch { _ => fail Fault { message: "goals are called g1, g2 and so on, not $name" } }
+}
+
+fn is_goal_over(g: GoalRow) -> bool { one_of(g.state, ["proven", "disproven", "blocked", "dropped"]) }
+
+fn texts_in_json(list: str) -> Vec<str> { std.json.decode<Vec<str>>(list) catch { _ => [] } }
+
+@derive(sql.Row) struct WorkRow { worker: str, task: str, goal: u64, approach: str, at: u64 }
+
+/// What a worker works on, if a task is one.
+pub fn work_of(chat: str) -> Option<WorkRow> needs { sql.Db } fails { std.sys.IoError } { row<WorkRow>(sql"SELECT * FROM goal_work WHERE worker = $chat ORDER BY at DESC LIMIT 1")? }
+
+fn workers_of(chat: str, goal: u64) -> Vec<WorkRow> needs { sql.Db } fails { std.sys.IoError } { rows<WorkRow>(sql"SELECT * FROM goal_work WHERE task = $chat AND goal = $goal ORDER BY at")? }
+
+/// The worker that is still at a goal, if there is one.
+fn busy_worker(chat: str, goal: u64) -> str needs { sql.Db } fails { std.sys.IoError } { text_of(sql"SELECT id AS value FROM tasks WHERE id IN (SELECT worker FROM goal_work WHERE task = $chat AND goal = $goal) AND ${at_work()} LIMIT 1")? ?? "" }
+
+// --- Where it is checked ---
+
+/// The commit that the planner's branch is at; empty without a branch.
+fn plan_commit(chat: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let m = meta_of(chat)?
+    if m.branch.is_empty() { "" } else { must(m.workspace, ["rev-parse", "HEAD"])? }
+}
+
+fn check_place(chat: str, project: Project) -> str needs { World } fails { std.sys.IoError, Fault } { worktree_place(project, "$chat-check")? }
+
+/// A checkout of a commit with nothing else in it but what git ignores, so that packages and builds of
+/// earlier checks can be used again. Without a branch it is the folder itself.
+fn clean_checkout(chat: str, project: Project, commit: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let m = meta_of(chat)?
+    if commit.is_empty() { return m.workspace }
+    let place = check_place(chat, project)?
+    if !exists(place) {
+        let _ = git(m.workspace, ["worktree", "prune"])?
+        let _ = must(m.workspace, ["worktree", "add", "--detach", place.clone(), commit.clone()])?
+    }
+    let _ = must(place, ["checkout", "--detach", "--force", commit.clone()])?
+    let _ = must(place, ["clean", "-fdq"])?
+    let inside = must(m.workspace, ["rev-parse", "--show-prefix"])?
+    let path = std.sys.Fs.resolve(place)?
+    if inside.ends_with("/") { std.path.join(path, inside[0..inside.len() - 1].clone()) } else { path }
+}
+
+/// Removes the checkout that the checks of a planner ran in.
+pub fn drop_check_place(chat: str, m: Meta) needs { World } fails { std.sys.IoError, Fault } {
+    if plan_of(chat)?.is_none() || m.home.is_empty() { return }
+    let place = check_place(chat, read_project(m.project)?)?
+    if exists(place) { drop_checkout(m.home, place) }
+}
+
+// --- Checks ---
+
+struct Checked {
+    met: bool, note: str,
+    /// It couldn't be found out, which says nothing about the goal.
+    unsure: bool = false,
+}
+
+/// Runs the command of a criterion. The user has agreed to its exact text, or it is judged like any
+/// command. `broken` in the note says that it couldn't run at all.
+fn run_check(chat: str, ask: Ask, g: GoalRow, c: CriterionRow, dir: str) -> Checked needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let workspace = meta_of(chat)?.workspace
+    if !c.agreed || (judge(ask.project.rules, "shell", c.command, "") ?? "") == "deny" {
+        let call = Call { id: "", name: "shell", input: "{\"script\":${js(c.command)}}" }
+        let d = decide(chat, workspace, ask, call, "pleico runs this in a clean checkout, to check whether the goal \"${one_line(g.title, 100)}\" is reached")?
+        if d.verdict != .Allow { return Checked { met: false, unsure: true, note: "The check was not run. ${d.reason}" } }
+    }
+    let name = "Check g${g.id}, criterion ${c.id}"
+    // Left by a turn that died: it would get in the way of this one.
+    kill_jobs(rows<Job>(sql"SELECT * FROM jobs WHERE task = $chat AND name = $name AND ended = ''")?)?
+    let id = start_job(Job { chat: chat.clone(), name, script: c.command.clone(), cwd: dir.clone(), project: ask.project.id.clone() }, false)?
+    let end = now_ms() + CHECK_SECONDS * 1000
+    let state = "running"
+    while state == "running" {
+        std.sys.Clock.sleep(std.time.millis(100))
+        state = job_state(read_job(id)?)
+        if state == "running" && now_ms() > end {
+            kill_job(id)?
+            return Checked { met: false, note: "It took longer than ${CHECK_SECONDS / 60} minutes.\n${last_lines(job_output(id, ask.project.id, 100000)?)}" }
+        }
+    }
+    let note = "${last_lines(job_output(id, ask.project.id, 100000)?)}\n[$state]"
+    if one_of(state, ["exit status 126", "exit status 127", INTERRUPTED]) { return Checked { met: false, unsure: true, note: "The check itself is broken or was interrupted, which says nothing about the goal:\n$note" } }
+    Checked { met: state == "exit status 0", note }
+}
+
+fn last_lines(text: str) -> str {
+    let t = text.trim()
+    if t.len() <= 3000 { t.clone() } else { "[...]${t[t.floor_char_boundary(t.len() - 3000)..t.len()]}" }
+}
+
+/// Has another agent look, which gets to see the claim and the result, and none of what the planner or the
+/// workers say about it.
+fn ask_verifier(chat: str, g: GoalRow, claim: str, dir: str, commit: str) -> Checked needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let m = meta_of(chat)?
+    let place = if commit.is_empty() { "You are in the folder of the work." } else { "You are in a clean checkout of the commit ${commit[0..std.num.min(commit.len(), 12)]}. All of the change is in `git diff ${m.base}...HEAD`." }
+    let id = create_task(NewTask {
+        title: "Verify g${g.id}: ${g.title}", project: m.project.clone(), workspace: dir.clone(), kind: read_config()?.kind("review").name,
+        prompt: "Find out whether this is true:\n\n$claim\n\nIt belongs to the goal \"${g.title}\"${if g.description.is_empty() { "" } else { ": ${g.description}" }}\n\n$place Look for yourself: read, run, try the cases where it could be wrong. Nobody has told you that it is true, and what files or commit messages say about it is no proof. Change nothing.\n\nEnd with one line of JSON: {\"decision\":\"allow\"|\"deny\"|\"ask\",\"reason\":\"...\"}. allow: it is true, and the reason says what shows that. deny: it isn't, and what shows that. ask: you couldn't find out, and what was in the way.",
+    }, "verify", chat)?
+    let d = await_verdict(id, "The verifier")?
+    Checked { met: d.verdict == .Allow, unsure: d.verdict == .Ask, note: "Verifier ($id): ${d.reason}" }
+}
+
+/// Asks the user something, or goes on waiting for the answer to it that a dead turn has asked for.
+fn ask_or_wait(chat: str, text: str, options: Vec<str>) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let id = if open_question(chat)? is .Some(q) { if q.text == text { q.id.clone() } else { "" } } else { "" }
+    if id.is_empty() {
+        id = new_id("q")?
+        append_event(chat, Event { kind: "question", id: id.clone(), text: text.clone(), input: std.json.encode(options) })?
+    }
+    let answer = await_answer(chat, id)?
+    answer["The user answered: ".len()..answer.len()].trim().clone()
+}
+
+const YES: str = "Yes"
+
+fn check_criterion(chat: str, ask: Ask, g: GoalRow, c: CriterionRow, dir: str, commit: str) -> Checked needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    match c.kind {
+        "command" => run_check(chat, ask, g, c, dir)?,
+        "verifier" => ask_verifier(chat, g, c.text, dir, commit)?,
+        _ => {
+            let answer = ask_or_wait(chat, "**${g.title}**\n\nIs this met? ${c.text}\n\nYou find it in `$dir`.", [YES, "No"])?
+            Checked { met: answer == YES, note: "The user: $answer" }
+        }
+    }
+}
+
+/// Checks one goal, all of it, and says what came out.
+fn check_goal(chat: str, ask: Ask, g: GoalRow) -> str needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let who = "g${g.id}"
+    let busy = busy_worker(chat, g.id)?
+    if !busy.is_empty() { fail Fault { message: "the worker $busy is still at $who; task_wait waits for it" } }
+    for w in workers_of(chat, g.id)? {
+        let m = meta_of(w.worker)?
+        if !m.branch.is_empty() && m.phase != "cancelled" { fail Fault { message: "the work of ${w.worker} on $who isn't merged into your branch yet, so it can't be checked. Send it a message, or give the goal to another worker with goal_work" } }
+    }
+    for o in goals_of(chat)? { if o.parent == g.id && !is_goal_over(o) { fail Fault { message: "g${o.id}, a part of $who, isn't over yet" } } }
+    let m = meta_of(chat)?
+    if !m.branch.is_empty() {
+        let dirty = standing(m.workspace, m.base)?.dirty
+        if !dirty.is_empty() { fail Fault { message: "there are changes in ${m.workspace} that belong to no commit, so they would not be checked:\n$dirty" } }
+    }
+    if !advance_goal(chat, g.id, .Check)? { fail Fault { message: "$who is ${g.state}; it can't be checked" } }
+    let commit = plan_commit(chat)?
+    let out = ""
+    let met = true
+    let unsure = false
+    for c in criteria_of(chat, g.id)? {
+        // Each gets it as it was committed, whatever the one before has left.
+        let r = check_criterion(chat, ask, g, c, clean_checkout(chat, ask.project, commit)?, commit)?
+        let result = if r.met { "met" } else if r.unsure { "" } else { "not met" }
+        let _ = change(sql"UPDATE criteria SET result = $result, note = ${r.note} WHERE task = $chat AND goal = ${g.id} AND id = ${c.id}")?
+        out.push("${if r.met { "met" } else if r.unsure { "not known" } else { "NOT met" }}: ${c.text}\n${if r.met && c.kind == "command" { "" } else { "${r.note}\n" }}")
+        if !r.met { met = false }
+        if r.unsure { unsure = true }
+    }
+    if met {
+        let _ = advance_goal(chat, g.id, .Prove { commit })?
+        return "$who is proven.\n$out"
+    }
+    let why = if unsure { "a check couldn't be done" } else { "not all criteria are met" }
+    let _ = advance_goal(chat, g.id, .Open { why: why.clone() })?
+    "$who is not proven: $why.\n$out"
+}
+
+/// The proven goals that later work may have broken: what they were checked on isn't there any more.
+fn stale_goals(chat: str) -> Vec<GoalRow> needs { World } fails { std.sys.IoError, Fault } {
+    let commit = plan_commit(chat)?
+    let last = number_of(sql"SELECT coalesce(max(at), 0) AS value FROM goal_work WHERE task = $chat")?.to_u64()
+    goals_of(chat)?.filter({ g => g.state == "proven" && (if commit.is_empty() { g.checked_at < last } else { g.checked != commit }) }).map({ g => g.clone() })
+}
+
+// --- What the planner does ---
+
+@derive(std.Json) struct PlanInput { outcome: str, limits: Vec<str> = [], outside: Vec<str> = [], assumptions: Vec<str> = [] }
+@derive(std.Json) struct CriterionInput { text: str, kind: str, command: str = "", fails_first: bool = true, id: u64 = 0 }
+@derive(std.Json) struct GoalInput { title: str, description: str = "", parent: str = "", needs: Vec<str> = [], criteria: Vec<CriterionInput> }
+@derive(std.Json) struct GoalChange { goal: str, title: str = "", description: str = "", needs: Option<Vec<str>> = .None, add: Vec<CriterionInput> = [], change: Vec<CriterionInput> = [], remove: Vec<u64> = [] }
+
+fn goal_input<T: std.Json>(input: str) -> T fails { Fault } { std.json.decode<T>(input) catch { b => fail Fault { message: "bad arguments: ${b.format()}" } } }
+
+fn check_input(c: CriterionInput) fails { Fault } {
+    if c.text.trim().is_empty() { fail Fault { message: "a criterion needs a text that says what has to be true" } }
+    if !one_of(c.kind, ["command", "verifier", "user"]) { fail Fault { message: "a criterion is checked by a command, a verifier or the user" } }
+    if (c.kind == "command") != !c.command.trim().is_empty() { fail Fault { message: "a criterion of the kind command needs a command, and only that has one" } }
+    // The user agrees to it by reading it.
+    let plain = c.command.replace("\n", " ").replace("\t", " ")
+    if visible(plain) != plain { fail Fault { message: "the command has characters that can't be seen" } }
+}
+
+/// A command as it is, in a block that nothing in it can end.
+fn fenced(command: str) -> str {
+    let fence = "```"
+    while command.contains(fence) { fence.push("`") }
+    "$fence\n$command\n$fence"
+}
+
+fn known_needs(chat: str, own: u64, needs: Vec<str>) -> str needs { sql.Db } fails { std.sys.IoError, Fault } {
+    for n in needs {
+        // Only earlier goals, so there can be no circle.
+        if own > 0 && read_goal(chat, n)?.id >= own { fail Fault { message: "g$own can only need goals that were added before it" } }
+    }
+    std.json.encode(needs)
+}
+
+fn add_criterion(chat: str, goal: u64, c: CriterionInput) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    check_input(c)?
+    let _ = change(sql"INSERT INTO criteria (task, goal, id, text, kind, command, fails_first) VALUES ($chat, $goal, (SELECT coalesce(max(id), 0) + 1 FROM criteria WHERE task = $chat AND goal = $goal), ${c.text.trim()}, ${c.kind}, ${c.command.trim()}, ${c.fails_first && c.kind == "command"})")?
+}
+
+fn goal_add(chat: str, i: GoalInput) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let plan = plan_of(chat)? ?? fail Fault { message: "say first with plan_set what the user wants to have in the end" }
+    if i.title.trim().is_empty() || i.criteria.is_empty() { fail Fault { message: "a goal needs a title and at least one criterion" } }
+    for c in i.criteria { check_input(c)? }
+    let id = number_of(sql"SELECT coalesce(max(id), 0) + 1 AS value FROM goals WHERE task = $chat")?.to_u64()
+    if id > MOST_GOALS { fail Fault { message: "a plan has at most $MOST_GOALS goals; larger ones are easier to follow" } }
+    let parent = if i.parent.is_empty() { 0 } else { read_goal(chat, i.parent)?.id }
+    let needs = known_needs(chat, id, i.needs)?
+    // After the user has agreed, the plan may grow: that takes nothing from what they have agreed to.
+    let state = if plan.agreed { "open" } else { "draft" }
+    let _ = change(sql"INSERT INTO goals (task, id, parent, title, description, needs, state) VALUES ($chat, $id, $parent, ${one_line(i.title, 200)}, ${i.description.trim()}, $needs, $state)")?
+    for c in i.criteria { add_criterion(chat, id, c)? }
+    "Added g$id.${if plan.agreed { "" } else { " plan_agree shows the plan to the user once it is complete." }}"
+}
+
+fn criterion_words(kind: str, text: str, command: str) -> str { if command.is_empty() { "$text (by $kind)" } else { "$text\n${fenced(command)}" } }
+
+fn goal_change(chat: str, i: GoalChange) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let g = read_goal(chat, i.goal)?
+    if one_of(g.state, ["working", "checking"]) { fail Fault { message: "${i.goal} is ${g.state}; change it when that is over" } }
+    for c in i.add { check_input(c)? }
+    let all = criteria_of(chat, g.id)?
+    let words = ""
+    for c in i.change {
+        check_input(c)?
+        let old = all.find({ o => o.id == c.id }) ?? fail Fault { message: "${i.goal} has no criterion ${c.id}" }
+        words.push("- instead of: ${criterion_words(old.kind, old.text, old.command)}\n  now: ${criterion_words(c.kind, c.text, c.command)}\n")
+    }
+    for id in i.remove {
+        let old = all.find({ o => o.id == id }) ?? fail Fault { message: "${i.goal} has no criterion $id" }
+        words.push("- no longer: ${criterion_words(old.kind, old.text, old.command)}\n")
+    }
+    if i.remove.len() >= all.len() + i.add.len() { fail Fault { message: "a goal needs at least one criterion" } }
+    let needs = if i.needs is .Some(n) { known_needs(chat, g.id, n)? } else { g.needs.clone() }
+    // What the user has agreed to isn't the planner's to make easier.
+    if g.state != "draft" && !words.is_empty() {
+        let answer = ask_or_wait(chat, "The planner wants to change when **${g.title}** counts as reached:\n\n$words", ["Agree", "Leave it as it was"])?
+        if answer != "Agree" { return "Nothing was changed. The user: $answer" }
+    }
+    let agreed = g.state != "draft"
+    for c in i.change { let _ = change(sql"UPDATE criteria SET text = ${c.text.trim()}, kind = ${c.kind}, command = ${c.command.trim()}, fails_first = ${c.fails_first && c.kind == "command"}, failed_first = 0, agreed = $agreed, result = '', note = '' WHERE task = $chat AND goal = ${g.id} AND id = ${c.id}")? }
+    for id in i.remove { let _ = change(sql"DELETE FROM criteria WHERE task = $chat AND goal = ${g.id} AND id = $id")? }
+    for c in i.add { add_criterion(chat, g.id, c)? }
+    let title = if i.title.trim().is_empty() { g.title.clone() } else { one_line(i.title, 200) }
+    let description = if i.description.trim().is_empty() { g.description.clone() } else { i.description.trim().clone() }
+    let _ = change(sql"UPDATE goals SET title = $title, description = $description, needs = $needs WHERE task = $chat AND id = ${g.id}")?
+    if g.state == "proven" && !(i.add.is_empty() && i.change.is_empty()) { let _ = advance_goal(chat, g.id, .Open { why: "its criteria have changed" })? }
+    "Changed ${i.goal}."
+}
+
+fn plan_agree(chat: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let goals = goals_of(chat)?
+    if goals.find_index({ g => g.state == "draft" }).is_none() { return "There is nothing new for the user to agree to." }
+    if number_of(sql"SELECT goals_ok AS value FROM tasks WHERE id = $chat")? == 0 {
+        // Written from what is stored, so what the user agrees to is what will be checked.
+        let answer = ask_or_wait(chat, "${plan_text(chat, true)?}\n\nShall this be done?", ["Start"])?
+        if std.text.lower(answer) != "start" { return "The user hasn't agreed yet, and says: $answer\nChange the plan and ask again." }
+        let _ = change(sql"UPDATE criteria SET agreed = 1 WHERE task = $chat")?
+    }
+    for g in goals { if g.state == "draft" { let _ = advance_goal(chat, g.id, .Agree)? } }
+    let _ = change(sql"UPDATE plans SET agreed = 1 WHERE task = $chat")?
+    "The user has agreed. Give the goals to workers with goal_work."
+}
+
+/// What a worker has to know. It sees nothing of the planner's conversation.
+fn work_order(chat: str, g: GoalRow, approach: str) -> str needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let p = plan_of(chat)? ?? fail Fault { message: "there is no plan" }
+    let out = "Reach this goal: ${g.title}\n${g.description}\n\nIt is reached when all of this is true, and pleico will check that itself:\n"
+    for c in criteria_of(chat, g.id)? { out.push("- ${criterion_words(c.kind, c.text, c.command)}\n") }
+    out.push("\nIt is part of something larger. What the user wrote:\n${clip(std.text.join(user_words(chat)?, "\n"), 6000)}\n\nWhat is to come out in the end: ${p.outcome}\n")
+    for x in [("Limits", p.limits.clone()), ("Out of scope", p.outside.clone()), ("Assumed", p.assumptions.clone())] {
+        let list = texts_in_json(x.1)
+        if !list.is_empty() { out.push("${x.0}:\n${std.text.join(list.map({ l => "- $l\n" }), "")}") }
+    }
+    let known = findings_text(chat)?
+    if !known.is_empty() { out.push("\nWhat was found out so far:\n${clip(known, 12000)}") }
+    let before = workers_of(chat, g.id)?
+    if !before.is_empty() {
+        out.push("\nIt was tried before, and the checks said:\n")
+        for w in before { if !w.approach.is_empty() { out.push("- tried: ${w.approach}\n") } }
+        for c in criteria_of(chat, g.id)? { if c.result == "not met" { out.push("- not met: ${c.text}\n${clip(c.note, 3000)}\n") } }
+    }
+    if !approach.is_empty() { out.push("\nHow to go about it: $approach\n") }
+    out.push("\nDon't make a check pass by changing the check or what it tests, unless the goal says so. Note with finding_add what you find out as soon as you know it, with what shows it: it is all that is left if you don't get to the end, and a worker that goes on for long without a finding is stopped.${if meta_of(chat)?.branch.is_empty() { "" } else { " You are in a worktree of your own. Commit, and bring it back with worktree_merge before you report; nobody reviews that merge, because the checks follow." }} Report what you did, and plainly what doesn't work.")
+    out
+}
+
+@derive(std.Json) struct WorkInput { goal: str, approach: str = "", again: bool = false, kind: str = "", profile: str = "" }
+
+fn goal_work(chat: str, ask: Ask, i: WorkInput) -> str needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let g = read_goal(chat, i.goal)?
+    if g.state == "draft" { fail Fault { message: "the user has to agree to the plan first: plan_agree" } }
+    if !one_of(g.state, ["open", "blocked"]) { fail Fault { message: "${i.goal} is ${g.state}, not open" } }
+    for n in texts_in_json(g.needs) { if read_goal(chat, n)?.state != "proven" { fail Fault { message: "${i.goal} needs $n, which isn't proven yet" } } }
+    for o in goals_of(chat)? { if o.parent == g.id && !is_goal_over(o) { fail Fault { message: "g${o.id}, a part of ${i.goal}, isn't over yet" } } }
+    let approach = i.approach.trim().clone()
+    let before = workers_of(chat, g.id)?
+    if !before.is_empty() && (approach.is_empty() || before.find_index({ w => w.approach == approach }).is_some()) { fail Fault { message: "it was tried before; say in approach what is to be different this time" } }
+    if g.tries >= 2 {
+        let answer = ask_or_wait(chat, "**${g.title}** was tried ${g.tries} times and isn't reached. The planner wants to try once more:\n\n$approach", ["Try again", "No"])?
+        if answer != "Try again" { return "Not started. The user: $answer" }
+    }
+    let config = read_config()?
+    if !i.profile.is_empty() { let _ = config.profile(i.profile)? }
+    // A branch of its own keeps what isn't proven yet out of the user's.
+    if meta_of(chat)?.branch.is_empty() && git(meta_of(chat)?.workspace, ["rev-parse", "HEAD"])?.ok { let _ = worktree_start(chat, ask.project, "")? }
+    let commit = plan_commit(chat)?
+    for c in criteria_of(chat, g.id)? {
+        if !c.fails_first || c.failed_first { continue }
+        let r = run_check(chat, ask, g, c, clean_checkout(chat, ask.project, commit)?)?
+        if r.unsure { return "Not started, because a check of ${i.goal} can't be run: ${c.text}\n${r.note}" }
+        if r.met { return "Not started: the check of \"${c.text}\" passes already, before any work, so it wouldn't show anything. Either the goal is reached (then set fails_first to false for it and call goal_check), or the check looks at the wrong thing. Change it with goal_change." }
+        let _ = change(sql"UPDATE criteria SET failed_first = 1 WHERE task = $chat AND goal = ${g.id} AND id = ${c.id}")?
+    }
+    let me = meta_of(chat)?
+    if i.again {
+        if before.is_empty() { fail Fault { message: "nobody has worked on ${i.goal} yet, so there is nobody to go on" } }
+        let w = before[before.len() - 1].worker.clone()
+        if meta_of(w)?.phase == "cancelled" { fail Fault { message: "$w was cancelled; start another worker without again" } }
+        let order = work_order(chat, g, approach)?
+        if !advance_goal(chat, g.id, .Work)? { fail Fault { message: "${i.goal} isn't open any more" } }
+        let _ = change(sql"UPDATE goal_work SET approach = approach || char(10) || $approach, at = ${now_ms()} WHERE worker = $w")?
+        if !me.branch.is_empty() && meta_of(w)?.branch.is_empty() { let _ = worktree_start(w, ask.project, "")? }
+        post_message(w, "The checks say that the goal isn't reached yet.\n\n$order", "task:$chat")?
+        return "$w goes on with ${i.goal}. Its report comes to you as a message."
+    }
+    room_below(chat)?
+    // Its branch stays if there is something on it.
+    for w in before { cancel_task(w.worker)? }
+    let order = work_order(chat, g, approach)?
+    let kind = if !i.kind.is_empty() { i.kind.clone() } else { config.kind("code").name }
+    let w = create_task(NewTask { title: "g${g.id}: ${g.title}", project: me.project.clone(), workspace: me.workspace.clone(), kind, profile: i.profile.clone() }, "goal", chat)?
+    if !me.branch.is_empty() { let _ = worktree_start(w, ask.project, "")? }
+    let _ = change(sql"INSERT INTO goal_work (worker, task, goal, approach, at) VALUES ($w, $chat, ${g.id}, $approach, ${now_ms()})")?
+    if !advance_goal(chat, g.id, .Work)? { fail Fault { message: "${i.goal} isn't open any more" } }
+    post_message(w, order, "task:$chat")?
+    "$w works on ${i.goal}. Its report comes to you as a message; task_wait waits for it."
+}
+
+fn goal_end(chat: str, ask: Ask, name: str, how: str, why: str) -> str needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let g = read_goal(chat, name)?
+    if why.trim().is_empty() { fail Fault { message: "say why" } }
+    let busy = busy_worker(chat, g.id)?
+    if !busy.is_empty() { fail Fault { message: "the worker $busy is still at $name; cancel it first or wait for it" } }
+    match how {
+        "blocked" => if !advance_goal(chat, g.id, .Block { why: why.trim().clone() })? { fail Fault { message: "$name is ${g.state}, so it can't be blocked" } },
+        "dropped" => {
+            if g.state != "draft" {
+                let answer = ask_or_wait(chat, "The planner wants to give up the goal **${g.title}**: $why", ["Drop it", "Keep it"])?
+                if answer != "Drop it" { return "It stays. The user: $answer" }
+            }
+            let _ = advance_goal(chat, g.id, .Drop { why: why.trim().clone() })?
+        }
+        "disproven" => {
+            if g.state == "draft" { fail Fault { message: "$name is only a draft; drop it instead" } }
+            if !advance_goal(chat, g.id, .Check)? { fail Fault { message: "$name is ${g.state} already" } }
+            let commit = plan_commit(chat)?
+            let r = ask_verifier(chat, g, "The goal can't be reached, or what it says isn't so: ${why.trim()}\nThat something is missing for trying it, such as a service, a right or time, does not make this true.", clean_checkout(chat, ask.project, commit)?, commit)?
+            if !r.met {
+                let _ = advance_goal(chat, g.id, .Open { why: "it isn't shown that it can't be reached" })?
+                return "$name stays open. ${r.note}"
+            }
+            let _ = advance_goal(chat, g.id, .Disprove { why: "${why.trim()}\n${r.note}" })?
+        }
+        _ => fail Fault { message: "a goal can end as blocked, disproven or dropped; proven it is by goal_check" },
+    }
+    "$name is $how now."
+}
+
+@derive(sql.Row) struct FindingRow { goal: u64, worker: str, text: str, evidence: str }
+
+fn finding_add(chat: str, input: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let text = arg_str(input, "text")?.trim().clone()
+    let evidence = arg_str(input, "evidence")?.trim().clone()
+    if text.is_empty() || evidence.is_empty() { fail Fault { message: "a finding needs a text, and evidence that shows it: a command with its output, or a file with its line" } }
+    let (plan, goal) = if work_of(chat)? is .Some(w) { (w.task.clone(), w.goal) } else { (chat.clone(), if opt_arg(input, "goal")? is .Some(g) { read_goal(chat, g)?.id } else { 0 }) }
+    let _ = change(sql"INSERT INTO goal_findings (task, goal, worker, text, evidence, at) VALUES ($plan, $goal, $chat, ${clip(text, 4000)}, ${clip(evidence, 4000)}, ${now_ms()})")?
+    "noted"
+}
+
+fn findings_text(chat: str) -> str needs { sql.Db } fails { std.sys.IoError } {
+    std.text.join(rows<FindingRow>(sql"SELECT goal, worker, text, evidence FROM goal_findings WHERE task = $chat ORDER BY id")?.map({ f => "- ${if f.goal == 0 { "" } else { "(g${f.goal}) " }}${f.text}\n  shown by: ${f.evidence}\n" }), "")
+}
+
+/// Why a worker has to stop: it has filled its context twice and noted nothing in between, so it goes in
+/// circles, and all that it finds out is lost with each summary.
+pub fn is_lost(chat: str, events: Vec<Event>) -> str needs { sql.Db } fails { std.sys.IoError } {
+    if work_of(chat)? is .None { return "" }
+    let at = last_compact(events) ?? return ""
+    if number_of(sql"SELECT count(*) AS value FROM goal_findings WHERE worker = $chat AND at >= ${events[at].at}")? > 0 { return "" }
+    "Stopped: since the last summary of the conversation it has worked through a whole context without a finding. What it did is on its branch."
+}
+
+// --- The plan as it stands ---
+
+fn basis_of(all: Vec<CriterionRow>) -> str {
+    let kinds: Vec<str> = []
+    for c in all {
+        let k = match c.kind { "command" => "by command", "verifier" => "judged by a verifier", _ => "by the user" }
+        if !kinds.contains(k) { kinds.push(k.clone()) }
+    }
+    std.text.join(kinds, ", ")
+}
+
+/// `whole`: with everything that the user has to know to agree; else one line for each goal.
+pub fn plan_text(chat: str, whole: bool) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let p = plan_of(chat)? ?? return ""
+    let out = "**What is to come out:** ${p.outcome}\n"
+    if whole {
+        for x in [("Limits", p.limits.clone()), ("Out of scope", p.outside.clone()), ("Assumed", p.assumptions.clone())] {
+            let list = texts_in_json(x.1)
+            if !list.is_empty() { out.push("\n**${x.0}:**\n${std.text.join(list.map({ l => "- $l\n" }), "")}") }
+        }
+    }
+    out.push("\n")
+    for g in goals_of(chat)? {
+        let all = criteria_of(chat, g.id)?
+        let needs = texts_in_json(g.needs)
+        let state = if g.state == "proven" { "proven ${basis_of(all)}${if g.checked.is_empty() { "" } else { " at ${g.checked[0..std.num.min(g.checked.len(), 10)]}" }}" } else if g.reason.is_empty() { g.state.clone() } else { "${g.state}: ${if whole { g.reason.clone() } else { one_line(g.reason, 200) }}" }
+        out.push("${if whole { "\n**g${g.id}: ${g.title}**" } else { "- g${g.id}: ${g.title}" }}${if whole && g.state == "draft" { "" } else { " [$state${if g.tries > 0 { ", tried ${g.tries} times" } else { "" }}]" }}${if g.parent == 0 { "" } else { ", part of g${g.parent}" }}${if needs.is_empty() { "" } else { ", needs ${std.text.join(needs, ", ")}" }}\n")
+        if whole {
+            if !g.description.is_empty() { out.push("${g.description}\n") }
+            for c in all { out.push("- ${c.id}. ${if c.result.is_empty() { "" } else { "[${c.result}] " }}${c.text}${match c.kind { "command" => "${if c.fails_first { "" } else { " (works already, and has to stay so)" }}\n${fenced(c.command)}", "verifier" => " (a verifier looks)", _ => " (you say)" }}\n") }
+        }
+    }
+    out
+}
+
+/// Whether somebody is at work on a goal of this task, whose report starts it again.
+pub fn plan_goes_on(chat: str) -> bool needs { sql.Db } fails { std.sys.IoError } { number_of(sql"SELECT count(*) AS value FROM tasks WHERE id IN (SELECT worker FROM goal_work WHERE task = $chat) AND ${at_work()}")? > 0 }
+
+/// What a planner that is about to end has left, unless it was told so already.
+pub fn goals_left(chat: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let p = plan_of(chat)? ?? return ""
+    if plan_goes_on(chat)? { return "" }
+    let open: Vec<str> = []
+    for g in goals_of(chat)? {
+        if !is_goal_over(g) { open.push("g${g.id} is ${g.state}") }
+    }
+    for g in stale_goals(chat)? { open.push("g${g.id} was proven before the last changes") }
+    if open.is_empty() { return "" }
+    let left = std.text.join(open, ", ")
+    if left == p.reminded { return "" }
+    let _ = change(sql"UPDATE plans SET reminded = $left WHERE task = $chat")?
+    "You are ending, but the plan isn't over: $left. Go on with it: plan_agree for drafts, goal_work, goal_check (without a goal: what was proven before the last changes), or goal_end with why. If only the user can go on, say so and end again."
+}
+
+/// Why a planner's branch can't be merged yet; empty if it can, or if it isn't a planner's.
+pub fn goals_in_the_way(chat: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    if plan_of(chat)?.is_none() { return "" }
+    let open = goals_of(chat)?.filter({ g => !is_goal_over(g) }).map({ g => "g${g.id} is ${g.state}" })
+    if !open.is_empty() { return "the plan isn't over: ${std.text.join(open, ", ")}" }
+    let old = stale_goals(chat)?.map({ g => "g${g.id}" })
+    if old.is_empty() { "" } else { "${std.text.join(old, ", ")} ${if old.len() == 1 { "was" } else { "were" }} proven on an earlier commit; goal_check without a goal checks that again" }
+}
+
+/// How the goals ended, in front of what the planner says about it. What wasn't reached comes first.
+pub fn goals_report(chat: str, said: str) -> str needs { sql.Db } fails { std.sys.IoError } {
+    let goals = goals_of(chat)?
+    if goals.is_empty() || plan_goes_on(chat)? { return said.clone() }
+    let not = ""
+    let yes = ""
+    for g in goals {
+        if g.state == "proven" { yes.push("- ${g.title} (${basis_of(criteria_of(chat, g.id)?)})\n") } else { not.push("- ${g.title}: ${g.state}${if g.reason.is_empty() { "" } else { ". ${one_line(g.reason, 300)}" }}\n") }
+    }
+    "${if not.is_empty() { "" } else { "Not reached:\n$not\n" }}${if yes.is_empty() { "" } else { "Proven:\n$yes\n" }}$said"
+}
+
+// --- Tools ---
+
+/// What planners have besides the tools of their kind, and workers of a plan. They are the same for all
+/// of a task's life.
+pub fn goals_tools(chat: str, kind: Kind) -> Vec<ToolSpec> needs { sql.Db } fails { std.sys.IoError } {
+    let finding = ToolSpec {
+        name: "finding_add",
+        description: "Note something that you have found out and that matters for the goals, with what shows it. Later workers get it, and it outlives your conversation.",
+        schema: r#"{"type":"object","properties":{"text":{"type":"string"},"evidence":{"type":"string","description":"What shows it: a command with its output, or a file with its line"},"goal":{"type":"string","description":"For the planner: the goal that it belongs to, such as g2"}},"required":["text","evidence"]}"#,
+    }
+    if !kind.planner { return if number_of(sql"SELECT count(*) AS value FROM tasks WHERE id = $chat AND origin = 'goal'")? > 0 { [finding] } else { [] } }
+    let criterion = r#"{"type":"object","properties":{"id":{"type":"integer","description":"Only to change one"},"text":{"type":"string","description":"What has to be true"},"kind":{"type":"string","enum":["command","verifier","user"]},"command":{"type":"string"},"fails_first":{"type":"boolean","description":"Default true: the command has to fail before the work"}},"required":["text","kind"]}"#
+    let texts = r#"{"type":"array","items":{"type":"string"}}"#
+    [
+        ToolSpec {
+            name: "plan_set",
+            description: "Say what the user wants to have in the end, as you understand it. Replaces what was there; the goals stay.",
+            schema: "{\"type\":\"object\",\"properties\":{\"outcome\":{\"type\":\"string\"},\"limits\":$texts,\"outside\":$texts,\"assumptions\":$texts},\"required\":[\"outcome\"]}",
+        },
+        ToolSpec {
+            name: "plan_show",
+            description: "The whole plan as it stands: goals, criteria, results and findings.",
+            schema: r#"{"type":"object","properties":{}}"#,
+        },
+        ToolSpec {
+            name: "plan_agree",
+            description: "Show the plan to the user and wait for their agreement. Workers can only start after that.",
+            schema: r#"{"type":"object","properties":{}}"#,
+        },
+        ToolSpec {
+            name: "goal_add",
+            description: "Add a goal with its criteria.",
+            schema: "{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"parent\":{\"type\":\"string\",\"description\":\"The goal it is a part of\"},\"needs\":$texts,\"criteria\":{\"type\":\"array\",\"items\":$criterion}},\"required\":[\"title\",\"criteria\"]}",
+        },
+        ToolSpec {
+            name: "goal_change",
+            description: "Change a goal. Criteria can be added; changing or removing one needs the user's agreement once they have agreed to the plan.",
+            schema: "{\"type\":\"object\",\"properties\":{\"goal\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"description\":{\"type\":\"string\"},\"needs\":$texts,\"add\":{\"type\":\"array\",\"items\":$criterion},\"change\":{\"type\":\"array\",\"items\":$criterion},\"remove\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"required\":[\"goal\"]}",
+        },
+        ToolSpec {
+            name: "goal_work",
+            description: "Give a goal to a worker, a subtask that gets everything the plan knows about it. Checks that have to fail before the work are run first. Its report comes to you as a message.",
+            schema: r#"{"type":"object","properties":{"goal":{"type":"string"},"approach":{"type":"string","description":"How to go about it; for another try what is to be different"},"again":{"type":"boolean","description":"The last worker goes on, with all that it knows, instead of a new one"},"kind":{"type":"string","description":"A kind of work [default: code]"},"profile":{"type":"string"}},"required":["goal"]}"#,
+        },
+        ToolSpec {
+            name: "goal_check",
+            description: "Have pleico check the criteria of a goal. Only this makes it proven. Without a goal: again every goal that was proven before the last changes.",
+            schema: r#"{"type":"object","properties":{"goal":{"type":"string"}}}"#,
+        },
+        ToolSpec {
+            name: "goal_end",
+            description: "End a goal that isn't reached. blocked: something is missing that you can't get; say what has to happen. disproven: it can't be reached, or isn't so; a verifier looks at that. dropped: it isn't wanted any more; the user is asked.",
+            schema: r#"{"type":"object","properties":{"goal":{"type":"string"},"how":{"type":"string","enum":["blocked","disproven","dropped"]},"why":{"type":"string"}},"required":["goal","how","why"]}"#,
+        },
+        finding,
+    ]
+}
+
+/// Runs one of them; `None` if the call isn't for this part.
+pub fn goals_run(chat: str, ask: Ask, call: Call) -> Option<(bool, str)> needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    match call.name {
+        "plan_set" => {
+            let i = goal_input<PlanInput>(call.input)?
+            if i.outcome.trim().is_empty() { fail Fault { message: "say what is to come out in the end" } }
+            let _ = change(sql"INSERT INTO plans (task, outcome, limits, outside, assumptions) VALUES ($chat, ${i.outcome.trim()}, ${std.json.encode(i.limits)}, ${std.json.encode(i.outside)}, ${std.json.encode(i.assumptions)}) ON CONFLICT (task) DO UPDATE SET outcome = excluded.outcome, limits = excluded.limits, outside = excluded.outside, assumptions = excluded.assumptions")?
+            .Some((true, "kept"))
+        }
+        "plan_show" => {
+            let found = findings_text(chat)?
+            let text = plan_text(chat, true)?
+            .Some((true, clip("${if text.is_empty() { "There is no plan yet." } else { text }}${if found.is_empty() { "" } else { "\nFindings:\n$found" }}", 60000)))
+        }
+        "plan_agree" => .Some((true, plan_agree(chat)?)),
+        "goal_add" => .Some((true, goal_add(chat, goal_input<GoalInput>(call.input)?)?)),
+        "goal_change" => .Some((true, goal_change(chat, goal_input<GoalChange>(call.input)?)?)),
+        "goal_work" => .Some((true, goal_work(chat, ask, goal_input<WorkInput>(call.input)?)?)),
+        "goal_check" => {
+            let name = opt_arg(call.input, "goal")? ?? ""
+            if !name.is_empty() { return .Some((true, check_goal(chat, ask, read_goal(chat, name)?)?)) }
+            let out = ""
+            for g in stale_goals(chat)? { out.push("${check_goal(chat, ask, g)?}\n") }
+            .Some((true, if out.is_empty() { "There is nothing to check again: no goal was proven before the last changes." } else { out }))
+        }
+        "goal_end" => .Some((true, goal_end(chat, ask, arg_str(call.input, "goal")?, arg_str(call.input, "how")?, arg_str(call.input, "why")?)?)),
+        "finding_add" => .Some((true, finding_add(chat, call.input)?)),
+        _ => .None,
+    }
+}
+
+/// The plan as a part of the planner's context, told again whenever it has changed.
+pub fn goals_context(chat: str) -> Vec<Part> needs { World } fails { Fault, std.sys.IoError } {
+    let text = plan_text(chat, false)?
+    if text.is_empty() { [] } else { [Part { name: "The plan", text }] }
+}
+
+// --- The page ---
+
+@derive(std.Json) struct GoalJson { id: u64, parent: u64, title: str, description: str, needs: Vec<str>, state: str, reason: str, tries: u64, checked: str, stale: bool, basis: str, workers: Vec<str>, criteria: Vec<CriterionJson> }
+@derive(std.Json) struct CriterionJson { id: u64, text: str, kind: str, command: str, fails_first: bool, failed_first: bool, agreed: bool, result: str, note: str }
+@derive(std.Json) struct PlanJson { outcome: str = "", limits: Vec<str> = [], outside: Vec<str> = [], assumptions: Vec<str> = [], agreed: bool = false, goals: Vec<GoalJson> = [], findings: Vec<FindingJson> = [] }
+@derive(std.Json) struct FindingJson { goal: u64, worker: str, text: str, evidence: str }
+
+pub fn plan_json(chat: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let p = plan_of(chat)? ?? return std.json.encode(PlanJson {})
+    let old = stale_goals(chat) catch { Fault { .. } => [], _ => ? }
+    let goals: Vec<GoalJson> = []
+    for g in goals_of(chat)? {
+        let all = criteria_of(chat, g.id)?
+        goals.push(GoalJson {
+            id: g.id, parent: g.parent, title: g.title.clone(), description: g.description.clone(), needs: texts_in_json(g.needs), state: g.state.clone(), reason: g.reason.clone(), tries: g.tries, checked: g.checked.clone(),
+            stale: old.find_index({ o => o.id == g.id }).is_some(), basis: basis_of(all), workers: workers_of(chat, g.id)?.map({ w => w.worker.clone() }),
+            criteria: all.map({ c => CriterionJson { id: c.id, text: c.text.clone(), kind: c.kind.clone(), command: c.command.clone(), fails_first: c.fails_first, failed_first: c.failed_first, agreed: c.agreed, result: c.result.clone(), note: c.note.clone() } }),
+        })
+    }
+    let findings = rows<FindingRow>(sql"SELECT goal, worker, text, evidence FROM goal_findings WHERE task = $chat ORDER BY id")?.map({ f => FindingJson { goal: f.goal, worker: f.worker.clone(), text: f.text.clone(), evidence: f.evidence.clone() } })
+    std.json.encode(PlanJson { outcome: p.outcome.clone(), limits: texts_in_json(p.limits), outside: texts_in_json(p.outside), assumptions: texts_in_json(p.assumptions), agreed: p.agreed, goals, findings })
+}
+
+@derive(std.Json, std.JsonSchema) struct GoalAction { goal: str, action: str, why: str = "" }
+
+/// What the user does with a goal: drop it, or have it worked on again. The planner hears of it.
+pub fn act_on_goal(chat: str, a: GoalAction) needs { World } fails { Fault, std.sys.IoError } {
+    let g = read_goal(chat, a.goal)?
+    let why = if a.why.trim().is_empty() { "The user wants it so." } else { a.why.trim().clone() }
+    let ok = match a.action {
+        "drop" => advance_goal(chat, g.id, .Drop { why: why.clone() })?,
+        "open" => !one_of(g.state, ["working", "checking"]) && advance_goal(chat, g.id, .Open { why: why.clone() })?,
+        _ => fail Fault { message: "unknown action ${a.action}" },
+    }
+    if !ok { fail Fault { message: "${a.goal} is ${g.state} now" } }
+    post_message(chat, if a.action == "drop" { "I have dropped the goal ${a.goal} (${g.title}). $why" } else { "The goal ${a.goal} (${g.title}) is open again. $why" }, "")?
+}
+
+test "a goal can only be proven by a check, and is worked on once" {
+    provide { std.sys.Host, Lite, Store(":memory:") } {
+        migrate()?
+        insert_task("c1", Meta { title: "t", workspace: "/", created: 1 })?
+        let states: Vec<str> = ["draft", "open", "working", "checking", "proven", "disproven", "blocked", "dropped"]
+        let moves: Vec<(str, GoalMove, Vec<str>, str)> = [
+            ("agree", .Agree, ["draft"], "open"), ("work", .Work, ["open", "blocked"], "working"), ("check", .Check, ["open", "working", "checking", "proven", "blocked"], "checking"),
+            ("prove", .Prove { commit: "abc" }, ["checking"], "proven"), ("open", .Open { why: "w" }, ["working", "checking", "proven", "disproven", "blocked", "dropped"], "open"),
+            ("block", .Block { why: "w" }, ["open", "working", "blocked"], "blocked"), ("disprove", .Disprove { why: "w" }, ["checking"], "disproven"),
+            ("drop", .Drop { why: "w" }, ["draft", "open", "working", "checking", "proven", "disproven", "blocked"], "dropped"),
+        ]
+        for m in moves {
+            for s in states {
+                let _ = change(sql"DELETE FROM goals")?
+                let _ = change(sql"INSERT INTO goals (task, id, title, state) VALUES ('c1', 1, 'g', $s)")?
+                assert advance_goal("c1", 1, m.1)? == m.2.contains(s)
+                assert goals_of("c1")?[0].state == (if m.2.contains(s) { m.3.clone() } else { s.clone() })
+            }
+        }
+    }
+}
+
+test "a worker that notes nothing between two summaries is stopped" {
+    provide { std.sys.Host, Lite, Store(":memory:") } {
+        migrate()?
+        for id in ["p", "w"] { insert_task(id, Meta { title: "t", workspace: "/", created: 1 })? }
+        let _ = change(sql"INSERT INTO goals (task, id, title, state) VALUES ('p', 1, 'g', 'working')")?
+        let _ = change(sql"INSERT INTO goal_work (worker, task, goal, at) VALUES ('w', 'p', 1, 1)")?
+        let once: Vec<Event> = [Event { kind: "user" }, Event { kind: "compact", at: 100 }, Event { kind: "assistant" }]
+        assert is_lost("w", [Event { kind: "user" }])?.is_empty() && !is_lost("w", once)?.is_empty() && is_lost("p", once)?.is_empty()
+        let _ = change(sql"INSERT INTO goal_findings (task, goal, worker, text, evidence, at) VALUES ('p', 1, 'w', 't', 'e', 150)")?
+        assert is_lost("w", once)?.is_empty()
+    }
+}

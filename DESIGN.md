@@ -66,12 +66,28 @@ What has a life of its own has one list of states, and one function that moves i
 | Trigger | `phase`: off, approval, failing, on | `advance_trigger`, `automation_trigger.blood` |
 | Git sync | `status`: waiting, ok, skipped, error, fixing, stuck | `advance_sync`, `automation_sync.blood` |
 | Service | `status`: approval, starting, up, stopping, backoff, stopped | `advance_service`, `services_run.blood` |
+| Goal of a planner | `state`: draft, open, working, checking, proven, disproven, blocked, dropped | `advance_goal`, `goals.blood` |
 | Job | running or how it ended, and who hears of that | `advance_job`, `job.blood` |
 | MCP server | busy, off, problem, signing-in, signed-out, ready | `phaseOf`, `mcp.mjs`; overtaken work has no say |
 
 A `phase` is a generated column, so releases before it can go on writing what it is made from. What only decides, without keeping anything, is a function without side effects: `after_step` and `after_fault` for a turn, `Supervision.after` for `up`, `follow` for what the Agent SDK says of a turn.
 
 Not everything with a flag is one. A cron entry is on or off and may have one run queued; a delivery is waiting, sent or failed and has a single writer; a proposal of the sweeper is decided once, and an item of a design is created once. More would only be more to read. A merge is not kept either: up to the merge itself nothing has an effect, so after an interruption it is simply asked for again.
+
+## The planner
+
+A kind of work with `planner` (`goals.blood`) sets goals and has others reach them. It is built around one thing: nobody who has an interest in a goal being reached can say that it is.
+
+- **Only a check makes a goal proven.** `advance_goal` is the one function that writes a goal's state, and `Prove` comes from `checking` alone. The planner's tools have no word for it.
+- **How a criterion is checked is set when it is written:** a command, a verifier or the user. Nothing is guessed from its words, and the report names what each goal rests on.
+- **A command has to fail before the work** (`failed_first`), or it would prove nothing. Exit status 126 or 127 and an interruption say that the check is broken, which is neither a yes nor a no (`unsure`).
+- **Blocked isn't disproven.** What could not be tried is `blocked`; `disproven` takes a verifier that agrees, and it is told that a missing service or right doesn't count.
+- **What the user agrees to is written by pleico from what is stored,** with each command in full, and characters that can't be seen are refused. So `agreed` commands run without the approver; only a rule that denies them still counts. Commands added later, or without the user's yes, go through `decide`. Making a criterion easier or giving up a goal asks the user.
+- **Branches:** the planner's own, made with the first work, and one for each worker that merges into it without a review, because that branch is nobody's yet and the checks follow. Merging the planner's own is reviewed as always, and refused (`goals_in_the_way`) until all goals are over and proven on its last commit (`stale_goals`).
+- **Checks run in a checkout of their own** (`TASK-check`), brought to the commit and cleaned before each criterion, but not of what git ignores. It goes with the planner's worktree.
+- **Findings** and the goals are in the database, so workers can be thrown away. A worker that fills a context without a finding is stopped (`is_lost`), because each summary would lose what it knows.
+- **The planner's turn ends while workers work,** and their reports start it again. That is no news to anybody (`plan_goes_on`). If it ends with the plan open, it is told once (`goals_left`).
+- Checks run in the planner's turn. If it dies, `goal_check` runs again, a command left behind is killed first, and a question to the user still stands (`ask_or_wait`).
 
 ## State machines of the user's
 

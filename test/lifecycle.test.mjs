@@ -24,6 +24,7 @@ test("what something is doing is written only by its state machine", () => {
   // The columns that a state is made of, the function that writes them, and helpers that write any column.
   const machines = [
     ["tasks", "set_task", "lifecycle.blood", "advance", "active|waiting|wake|start_now|queued|holds|crashes|pause_after|state|outcome"],
+    ["goals", "", "goals.blood", "advance_goal", "state|reason|tries|checked|checked_at"],
     ["jobs", "set_job", "job.blood", "advance_job", "background|seen|ended"],
     ["automation_runs", "", "automation_run.blood", "advance_run", "started|ended|waits|waits_since|error"],
     ["triggers", "set_trigger", "automation_trigger.blood", "advance_trigger", "enabled|waits|approved|failures|ends"],

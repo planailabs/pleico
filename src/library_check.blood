@@ -4,7 +4,9 @@ namespace pleico
 
 /// Tools that only look. Those of MCP servers are judged by their names, which is good enough here:
 /// a wrong guess only skips these checks, never the approval.
-const LOOKS: [str; 30] = [
+const LOOKS: [str; 33] = [
+    // What these say depends on what others have done meanwhile.
+    "goal_check", "plan_show", "plan_agree",
     "read_*", "list_files", "find_files", "search", "search_history", "load_skill", "mcp_find",
     "*_list", "*_read", "*_search", "*_status", "*_logs", "*_get", "*_wait", "*_output", "*_diff", "*_screen",
     "*__get*", "*__list*", "*__read*", "*__search*", "*__find*", "*__fetch*", "*__query*", "*__view*", "*__show*",
