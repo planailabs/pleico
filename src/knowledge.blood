@@ -101,9 +101,7 @@ fn skill_places(workspace: str, project: Project) -> Vec<str> needs { std.sys.En
     let near: Vec<str> = [workspace.clone()]
     if !project.folder.is_empty() && project.folder != workspace { near.push(project.folder.clone()) }
     for base in near { for d in [".agents/skills", ".agent/skills", ".claude/skills", ".codex/skills"] { out.push(std.path.join(base, d)) } }
-    for d in [".agents/skills", ".claude/skills"] { out.push(std.path.join(home(), d)) }
-    out.push(std.path.join(env_or("CODEX_HOME", std.path.join(home(), ".codex")), "skills"))
-    out.push(std.path.join(data_dir(), "skills"))
+    for d in global_skill_places() { out.push(d.clone()) }
     out
 }
 
@@ -134,7 +132,11 @@ pub fn find_skills(workspace: str, project: Project) -> Vec<Skill> needs { std.s
 
 pub fn load_skill(workspace: str, project: Project, name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
     let s = find_skills(workspace, project).find({ s => s.name == name }) ?? fail Fault { message: "there is no skill called $name" }
-    let out = "Skill $name, in ${s.dir}\n\n${read_front(read_or_empty(std.path.join(s.dir, "SKILL.md"))).body}\n"
+    skill_text(s)
+}
+
+fn skill_text(s: Skill) -> str needs { std.sys.Fs } {
+    let out = "Skill ${s.name}, in ${s.dir}\n\n${read_front(read_or_empty(std.path.join(s.dir, "SKILL.md"))).body}\n"
     let files = markdown_under(s.dir, "", 0)
     files.retain({ f => f != "SKILL.md" })
     if !files.is_empty() { out.push("\nOther documents in its folder: ${std.text.join(files, ", ")}\n") }
@@ -143,6 +145,7 @@ pub fn load_skill(workspace: str, project: Project, name: str) -> str needs { st
 
 // --- Rules ---
 
+@derive(std.Json)
 pub struct AgentRule { name: str, path: str, description: str, globs: Vec<str>, always: bool, body: str }
 
 fn rules_in(place: str) -> Vec<AgentRule> needs { std.sys.Fs } {
@@ -163,8 +166,7 @@ fn rules_in(place: str) -> Vec<AgentRule> needs { std.sys.Fs } {
 pub fn find_agent_rules(workspace: str, project: Project) -> Vec<AgentRule> needs { std.sys.Fs, std.sys.Env } {
     let places: Vec<str> = [std.path.join(workspace, ".agents/rules"), std.path.join(workspace, ".agent/rules")]
     if !project.folder.is_empty() && project.folder != workspace { places.push(std.path.join(project.folder, ".agents/rules")) }
-    places.push(std.path.join(home(), ".agents/rules"))
-    places.push(std.path.join(data_dir(), "rules"))
+    for p in global_rule_places() { places.push(p.clone()) }
     let all: Vec<AgentRule> = []
     for place in places { for r in rules_in(place) { if !leads_out(workspace, project, r.path) { all.push(r.clone()) } } }
     for r in plugin_rules() { all.push(r.clone()) }
@@ -300,12 +302,13 @@ fn touched_paths(events: Vec<Event>, workspace: str) -> Vec<str> {
 }
 
 pub fn context_parts(events: Vec<Event>, workspace: str, project: Project, scratch: str) -> Vec<Part> needs { std.sys.Fs, std.sys.Env } {
-    let out = folder_parts(events, workspace, project, scratch)
+    let out = folder_parts(events, workspace, project, scratch, Given {})
     for p in kept_parts(events, workspace, project) { out.push(p.clone()) }
     out
 }
 
-/// The same for a task on another machine: what is in its folder comes from there, the rest from here.
+/// The same for a task on another machine: what is in its folder comes from there, with what the server gives
+/// for every project (`Given`), the rest from here.
 fn parts_for(chat: str, events: Vec<Event>, workspace: str, project: Project) -> Vec<Part> needs { World } fails { Fault, std.sys.IoError } {
     let machine = machine_of_task(chat)?
     if machine.is_empty() { return context_parts(events, workspace, project, scratch_dir(chat)) }
@@ -315,12 +318,15 @@ fn parts_for(chat: str, events: Vec<Event>, workspace: str, project: Project) ->
     out
 }
 
-/// What the folder of a task says: its instructions, rules and skills.
-fn folder_parts(events: Vec<Event>, workspace: str, project: Project, scratch: str) -> Vec<Part> needs { std.sys.Fs, std.sys.Env } {
+/// What the folder of a task says: its instructions, rules and skills. `given`: what the server adds on
+/// another machine, whose own are nearer.
+fn folder_parts(events: Vec<Event>, workspace: str, project: Project, scratch: str, given: Given) -> Vec<Part> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<Part> = []
     if !scratch.is_empty() { out.push(Part { name: "Where you work", text: "Your working folder is $workspace. Temporary scripts and output go into $scratch, not into the working folder." }) }
     // Instruction files, the nearest last, so that it has the last word.
-    let files: Vec<str> = [std.path.join(home(), ".agents/AGENTS.md"), std.path.join(data_dir(), "AGENTS.md"), std.path.join(workspace, "AGENTS.md")]
+    for p in given.agents { out.push(p.clone()) }
+    let files = global_agent_files()
+    files.push(std.path.join(workspace, "AGENTS.md"))
     let touched = touched_paths(events, workspace)
     for path in touched {
         let parts = path.split("/")
@@ -337,14 +343,18 @@ fn folder_parts(events: Vec<Event>, workspace: str, project: Project, scratch: s
         if !text.trim().is_empty() { out.push(Part { name: "Instructions from $f", text: clip(text, PART_LIMIT) }) }
     }
     let optional = ""
-    for r in find_agent_rules(workspace, project) {
+    let rules = find_agent_rules(workspace, project)
+    for r in given.rules { if rules.find_index({ o => o.name == r.name }).is_none() { rules.push(r.clone()) } }
+    for r in rules {
         let applies = r.always
         for g in r.globs { for p in touched { if path_fits(g, p) { applies = true } } }
         if applies { out.push(Part { name: "Rule ${r.name}", text: clip(r.body, PART_LIMIT) }) } else if r.globs.is_empty() { optional.push("- ${r.path} — ${r.description}\n") }
     }
     if !optional.is_empty() { out.push(Part { name: "More rules", text: "Read the ones that bear on your work:\n$optional" }) }
+    let known = find_skills(workspace, project).map({ s => NamedSkill { name: s.name.clone(), description: s.description.clone(), own: s.own } })
+    for s in given.skills { if known.find_index({ o => o.name == s.name }).is_none() { known.push(s.clone()) } }
     let skills = ""
-    for s in find_skills(workspace, project) { if !s.own { skills.push("- ${s.name} — ${clip(s.description, 1000)}\n") } }
+    for s in known { if !s.own { skills.push("- ${s.name} — ${clip(s.description, 1000)}\n") } }
     if !skills.is_empty() { out.push(Part { name: "Skills", text: "Load one with load_skill when its description fits the task:\n${clip(skills, PART_LIMIT)}" }) }
     out
 }

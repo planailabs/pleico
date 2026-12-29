@@ -14,6 +14,8 @@ Found in this order, the first winning on a name:
 3. `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills` (or `$CODEX_HOME/skills`), and `skills` in the state folder.
 4. Plugins.
 
+A task on another machine finds 2 and 3 on that machine, and after them those of 3 and 4 on the server. Rules and `AGENTS.md` go the same way.
+
 A good one has a description that says when to use it, steps that can be followed, and a way to check the result.
 
 # Rules

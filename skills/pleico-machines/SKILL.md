@@ -5,7 +5,7 @@ description: Tasks in pleico that work on another of the user's machines, such a
 
 # Other machines
 
-A project's tasks can work on another machine of yours instead of where pleico runs. The model, the rules, the approver, the memory and the conversation stay on the server; files, commands, instructions and skills are the machine's. The machine connects out, so nothing has to reach it from outside.
+A project's tasks can work on another machine of yours instead of where pleico runs. The model, the rules, the approver, the memory and the conversation stay on the server; files and commands are the machine's, and so are the instructions, rules and skills in the project's folder and the home folder there. Yours for every project on the server (`AGENTS.md`, rules, skills, those of plugins) go along; if both have a rule or skill of the same name, the machine's counts. A skill's files are copied into the task's temporary folder there, without hidden files and those that hold a secret. The machine connects out, so nothing has to reach it from outside.
 
 ## Connecting one
 

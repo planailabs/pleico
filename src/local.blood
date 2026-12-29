@@ -79,6 +79,18 @@ fn save_local(c: LocalConfig) needs { World } fails { std.sys.IoError } {
 
 fn untilded(path: str) -> str needs { std.sys.Env } { if path == "~" { home() } else if path.starts_with("~/") { std.path.join(home(), path[2..path.len()].clone()) } else { path.clone() } }
 
+fn closed_here(c: LocalConfig) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = [local_dir()]
+    for p in c.closed { out.push(untilded(p)) }
+    out
+}
+
+/// What keeps a path closed to file tools; empty if nothing does.
+fn closed_by(c: LocalConfig, path: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    for x in closed_here(c) { if is_inside(x, path) { return x.clone() } }
+    ""
+}
+
 /// Why a call isn't done here; empty if it may be. Asked for each call, whoever has allowed it.
 fn beyond_limits(c: LocalConfig, chat: str, project: Project, workspace: str, call: Call) -> str needs { std.sys.Fs, std.sys.Env } {
     let own = own_worktree_folder(real_path(data_dir()), real_path(workspace))
@@ -86,11 +98,11 @@ fn beyond_limits(c: LocalConfig, chat: str, project: Project, workspace: str, ca
     for f in c.folders { if f.project == project.id { mine.push(f.folder.clone()) } }
     if !own.is_empty() { mine.push(own) }
     if mine.find_index({ m => is_inside(m, workspace) }).is_none() { return "$workspace isn't a folder that this machine lets the project work in" }
-    let closed: Vec<str> = [local_dir()]
-    for p in c.closed { closed.push(untilded(p)) }
     if (try path_of(call)) is .Ok(p) && one_of(call.name, ["read_file", "write_file", "edit_file", "list_files", "find_files", "search"]) {
         let path = full_path(workspace, p)
-        for x in closed { if is_inside(x, path) || (one_of(call.name, ["search", "find_files"]) && is_inside(path, x)) { return "this machine keeps $x closed" } }
+        let shut = closed_by(c, path)
+        if !shut.is_empty() { return "this machine keeps $shut closed" }
+        for x in closed_here(c) { if one_of(call.name, ["search", "find_files"]) && is_inside(path, x) { return "this machine keeps $x closed" } }
         for s in find_skills(workspace, project) { mine.push(s.dir.clone()) }
         if mine.find_index({ m => is_inside(m, path) }).is_none() { return "$path is outside the folders that this machine lets the project work in" }
     }
@@ -246,7 +258,9 @@ fn do_call(c: WaitingCall) -> (bool, str) needs { World } fails { Fault, std.sys
             let far = beyond_limits(limits, c.task, project, f.workspace, Call { id: "", name: "", input: "{}" })
             if !far.is_empty() { fail Fault { message: "Refused by the machine: $far." } }
             let seen: Vec<Event> = [Event { kind: "assistant", calls: f.touched.map({ p => Call { id: "", name: "read_file", input: "{\"path\":${js(p)}}" } }) }]
-            (true, std.json.encode(folder_parts(seen, f.workspace, project, scratch_dir(c.task))))
+            let given = f.given.clone()
+            lay_out_rules(limits, scratch_dir(c.task), mut given)?
+            (true, std.json.encode(folder_parts(seen, f.workspace, project, scratch_dir(c.task), given)))
         }
         "facts" => {
             let t = std.json.decode<ToolThere>(c.input) catch { _ => fail unread }
@@ -260,6 +274,7 @@ fn do_call(c: WaitingCall) -> (bool, str) needs { World } fails { Fault, std.sys
             let far = beyond_limits(limits, c.task, project, t.workspace, t.call)
             if !far.is_empty() { fail Fault { message: "Refused by the machine: $far." } }
             if job_of_call(c.task, t.call.id)? is .Some(j) { return await_job(c.task, j.id, project, std.num.clamp(arg_u64(t.call.input, "timeout_s", 600) ?? 600, 1, 86400))? }
+            if t.call.name == "load_skill" && t.skill is .Some(g) { return (true, load_given(limits, t.workspace, project, scratch_dir(c.task), g)?) }
             let config = default_config()
             let profile = config.profiles[0].clone()
             run_tool(c.task, t.workspace, Ask { config, profile, project, chat: c.task.clone(), system: "" }, t.call)

@@ -72,6 +72,55 @@ test("files, commands and instructions are the machine's; the rest stays here", 
   assert.ok(s.judged.every((j) => !j.includes("a.txt")), "reading in the workspace needs nobody there either");
 });
 
+test("the user's instructions, rules and skills on the server go along; the machine's own are nearer", async () => {
+  const s = await laptop([
+    ["load_skill", { name: "tool" }], ["shell", { script: "\"$TMPDIR\"/skill-tool/bin/run" }], ["load_skill", { name: "both" }], ["load_skill", { name: "plugged" }], ["load_skill", { name: "pleico-tasks" }], ["load_skill", { name: "elsewhere" }], "Done.",
+  ]);
+  const put = (file, text, mode) => { mkdirSync(path.dirname(file), { recursive: true }); writeFileSync(file, text, { mode }); };
+  const skill = (dir, name, text) => put(path.join(dir, name, "SKILL.md"), `---\nname: ${name}\ndescription: About ${name}\n---\n${text}`);
+  const mine = path.join(s.root, ".agents");
+  put(path.join(mine, "AGENTS.md"), "SERVER INSTRUCTIONS with hunter2-hunter2");
+  put(path.join(mine, "rules/style.md"), "SERVER STYLE");
+  put(path.join(mine, "rules/rare.md"), "---\ndescription: about releases\n---\nRARE");
+  put(path.join(mine, "rules/twice.md"), "SERVER TWICE");
+  skill(path.join(mine, "skills"), "tool", "SERVER TOOL");
+  put(path.join(mine, "skills/tool/bin/run"), "#!/usr/bin/env bash\necho it runs on $PWD\n", 0o755);
+  put(path.join(mine, "skills/tool/key.txt"), "key=hunter2-hunter2");
+  put(path.join(s.root, "private"), "PRIVATE"); symlinkSync(path.join(s.root, "private"), path.join(mine, "skills/tool/link.txt"));
+  skill(path.join(mine, "skills"), "both", "SERVER BOTH");
+  put(path.join(s.state, "plugins/plug.json"), JSON.stringify({ id: "plug", url: "https://x/plug" }));
+  skill(path.join(s.state, "plugins/plug/skills"), "plugged", "FROM A PLUGIN");
+  put(path.join(s.state, "plugins/plug/rules/plugrule.md"), "PLUGIN RULE");
+  // Of a project here, this one's or another's, nothing goes along.
+  skill(path.join(s.workspace, ".agents/skills"), "elsewhere", "NOT FOR THERE");
+  put(path.join(s.home, ".agents/AGENTS.md"), "LAPTOP INSTRUCTIONS");
+  put(path.join(s.folder, ".agents/rules/twice.md"), "FAR TWICE");
+  skill(path.join(s.home, ".agents/skills"), "both", "FAR BOTH");
+  assert.equal((await s.post("/api/secrets", { project: "p", name: "TOPSECRET", value: "hunter2-hunter2" })).status, 200);
+  await s.login(); await s.serve();
+  const id = await s.task("go"), r = await s.ends(id);
+  const seen = r.events.filter((e) => e.kind === "context"), said = (name) => seen.find((e) => e.name.includes(name))?.text;
+  const order = seen.map((e) => e.name).filter((n) => n.startsWith("Instructions"));
+  assert.deepEqual(order, [`Instructions from the server's ${mine}/AGENTS.md`, `Instructions from ${s.home}/.agents/AGENTS.md`]);
+  assert.equal(said("the server's"), "SERVER INSTRUCTIONS with ***");
+  assert.deepEqual([said("Rule style"), said("Rule plugrule"), said("Rule twice")], ["SERVER STYLE", "PLUGIN RULE", "FAR TWICE"]);
+  const rare = /- (\/.*rare\.md) — about releases/.exec(said("More rules"))[1];
+  assert.equal(readFileSync(rare, "utf8"), "RARE");
+  assert.ok(rare.startsWith(path.join(s.home, "tmp/")));
+  for (const name of ["tool", "both", "plugged"]) assert.equal(said("Skills").split(`- ${name} — `).length, 2, name);
+  assert.ok(!said("Skills").includes("elsewhere"));
+  // Each part once, although they are asked for before every request.
+  assert.equal(new Set(seen.map((e) => e.name)).size, seen.length);
+  assert.match(s.results[1], /SERVER TOOL[^]*On the server only[^]*: key\.txt, link\.txt/);
+  assert.match(s.results[2], /it runs on .*code\/x/);
+  assert.ok(s.results[3].includes("FAR BOTH") && !s.results[3].includes("SERVER BOTH"));
+  assert.match(s.results[4], /FROM A PLUGIN/);
+  assert.match(s.results[5], /pleico/);
+  assert.match(s.results[6], /there is no skill called elsewhere/);
+  const db = JSON.stringify([s.db("SELECT * FROM machine_calls"), s.serverDb("SELECT input FROM machine_calls")]);
+  assert.ok(!db.includes("hunter2") && !db.includes("PRIVATE") && !db.includes(Buffer.from("key=hunter2").toString("base64").slice(0, 12)));
+});
+
 test("secrets go there only if the user says so, and stay hidden", async () => {
   const s = await laptop((b, n) => (n % 2 ? "ok" : ["shell", { script: `echo "[$TOPSECRET]" | tee seen${told(b).includes("TWO") ? 2 : 1}` }]));
   await s.post("/api/secrets", { project: "p", name: "TOPSECRET", value: "hunter2-hunter2" });
