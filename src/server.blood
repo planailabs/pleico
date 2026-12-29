@@ -1,9 +1,11 @@
 /// The web server: serves the page, reads the logs, writes user messages and starts turns.
 namespace pleico
 
-@derive(std.Json) struct NewChat { workspace: str = "" }
+@derive(std.Json) struct NewChat { workspace: str = "", profile: str = "", kind: str = "" }
+@derive(std.Json) struct NewProfile { profile: str }
+@derive(std.Json) struct NewKey { provider: str, key: str }
 @derive(std.Json) struct NewMessage { text: str }
-@derive(std.Json) struct Answer { id: str, decision: str }
+@derive(std.Json) struct PostedDecision { id: str, decision: str }
 
 fn json_response(status: u16, move body: str) -> http.Response {
     http.Response.text(status, body).with_content_type("application/json")
@@ -49,7 +51,7 @@ fn list_chats() -> str needs { World } fails { std.sys.IoError } {
     let rows: Vec<(u64, str)> = []
     for d in std.sys.Fs.list(chats_dir())? {
         let m = read_meta(d.name) catch { _ => continue }
-        rows.push((m.created, "{\"id\":${js(d.name)},\"title\":${js(m.title)},\"workspace\":${js(m.workspace)},\"running\":${is_running(d.name)}}"))
+        rows.push((m.created, "{\"id\":${js(d.name)},\"title\":${js(m.title)},\"workspace\":${js(m.workspace)},\"profile\":${js(m.profile)},\"kind\":${js(m.kind)},\"running\":${is_running(d.name)}}"))
     }
     rows.sort_by({ (a: (u64, str), b: (u64, str)) -> Ordering => b.0.cmp(a.0) })
     "[${std.text.join(rows.map({ r => r.1.clone() }), ",")}]"
@@ -71,15 +73,19 @@ fn body<T: std.Json>(req: http.Request) -> T fails { Fault } {
     std.json.decode_bytes<T>(req.body_bytes()) catch { b => fail Fault { message: "bad request body: ${b.format()}" } }
 }
 
-fn create_chat(req: http.Request) -> str needs { World } fails { Fault, std.sys.IoError } {
-    let wanted = body<NewChat>(req)?.workspace
+fn create_chat(req: http.Request) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let ask = body<NewChat>(req)?
+    let wanted = ask.workspace.clone()
+    let config = read_config()?
+    if !ask.profile.is_empty() { let _ = config.profile(ask.profile)? }
+    if !ask.kind.is_empty() && config.kind(ask.kind).name.is_empty() { fail Fault { message: "there is no kind called ${ask.kind}" } }
     let workspace = if !wanted.trim().is_empty() { wanted.trim().clone() } else if !source_dir().is_empty() { source_dir() } else { env_or("HOME", "/") }
     let dir = std.sys.Fs.resolve(workspace) catch { _ => fail Fault { message: "there is no folder $workspace" } }
     let found = std.sys.Fs.stat(dir) catch { _ => fail Fault { message: "there is no folder $workspace" } }
     if !(found.kind is .Dir) { fail Fault { message: "$workspace is not a folder" } }
     let id = "c${now_ms()}"
     std.sys.Fs.make_dir_all(std.path.join(chats_dir(), id))?
-    write_atomic(chat_file(id, "meta.json"), std.json.encode(Meta { title: "New chat", workspace: dir, created: now_ms() }))?
+    write_meta(id, Meta { title: "New chat", workspace: dir, created: now_ms(), profile: ask.profile.clone(), kind: ask.kind.clone() })?
     "{\"id\":${js(id)}}"
 }
 
@@ -122,7 +128,7 @@ fn post_message(chat: str, req: http.Request) needs { World } fails { Fault, std
     if meta.title == "New chat" {
         let line = text.trim().lines()[0].clone()
         meta.title = line[0..line.floor_char_boundary(std.num.min(line.len(), 60))].clone()
-        write_atomic(chat_file(chat, "meta.json"), std.json.encode(meta))?
+        write_meta(chat, meta)?
     }
     close_calls(chat)?
     append_event(chat, Event { kind: "user", text })?
@@ -130,7 +136,7 @@ fn post_message(chat: str, req: http.Request) needs { World } fails { Fault, std
 }
 
 fn post_decision(chat: str, req: http.Request) needs { World } fails { Fault, std.sys.IoError } {
-    let a = body<Answer>(req)?
+    let a = body<PostedDecision>(req)?
     if !is_id(a.id) || !one_of(a.decision, ["allow", "deny"]) { fail Fault { message: "bad decision" } }
     write_atomic(chat_file(chat, "decisions/${a.id}"), a.decision)?
 }
@@ -155,13 +161,16 @@ pub layer Web: http.App needs { World } {
         b.add(.Post, "/api/chats/{id}/compact", 6)?
         b.add(.Post, "/api/chats/{id}/stop", 7)?
         b.add(.Post, "/api/chats/{id}/decisions", 8)?
-        b.add(.Get, "/api/settings", 9)?
-        b.add(.Post, "/api/settings", 10)?
+        b.add(.Get, "/api/config", 9)?
+        b.add(.Post, "/api/config", 10)?
         b.add(.Post, "/api/chats/{id}/retry", 11)?
         b.add(.Get, "/api/mcp", 12)?
         b.add(.Post, "/api/mcp", 13)?
         b.add(.Post, "/api/mcp/action", 14)?
         b.add(.Get, "/oauth/callback", 15)?
+        b.add(.Post, "/api/keys", 16)?
+        b.add(.Post, "/api/chats/{id}/profile", 17)?
+        b.add(.Get, "/web/{file}", 18)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -177,6 +186,14 @@ pub layer Web: http.App needs { World } {
     }
 }
 
+/// A file of the page. `no-cache` makes browsers ask each time, so a deploy shows at once.
+fn asset(file: str) -> http.Response needs { World } fails { std.sys.IoError, std.Malformed } {
+    let kind = if file.ends_with(".js") { "text/javascript" } else if file.ends_with(".css") { "text/css" } else if file.ends_with(".html") { "text/html" } else { "" }
+    let path = std.path.join(env_or("PLEICO_SHARE", "."), "web/$file")
+    if kind.is_empty() || file.contains("/") || file.contains("..") || !std.sys.Fs.exists(path)? { return error_response(404, "not found") }
+    http.Response.text(200, std.sys.Fs.read_text(path)?).with_content_type("$kind; charset=utf-8").with_header("Cache-Control", "no-cache").with_header("X-Content-Type-Options", "nosniff")
+}
+
 fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
     let chat = if is_chat_route(req.route_id()) { req.param(0) ?? "" } else { "" }
     if is_chat_route(req.route_id()) {
@@ -186,9 +203,8 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
     }
     match req.route_id() {
         0 => {
-            let page = std.sys.Fs.read_text(std.path.join(env_or("PLEICO_SHARE", "."), "web/index.html"))?
-            http.Response.text(200, page).with_content_type("text/html; charset=utf-8")
-                .with_header("Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'")
+            asset("index.html")?
+                .with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         }
         1 => http.Response.text(200, "ok ${std.sys.Process.self_path()?}\n"),
         2 => json_response(200, list_chats()?),
@@ -210,11 +226,14 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
             post_decision(chat, req)?
             json_response(200, "{}")
         }
-        9 => json_response(200, std.json.encode(read_settings()?)),
+        9 => {
+            let c = read_config()?
+            json_response(200, "{\"config\":${std.json.encode(c)},\"keys\":${key_states(c)?}}")
+        }
         10 => {
-            let s = body<Settings>(req)?
-            s.validate()?
-            write_atomic(std.path.join(data_dir(), "settings.json"), std.json.encode(s))?
+            let c = body<Config>(req)?
+            c.validate()?
+            write_atomic(std.path.join(data_dir(), "config.json"), std.json.encode(c))?
             json_response(200, "{}")
         }
         11 => {
@@ -231,12 +250,25 @@ fn route(req: http.Request) -> http.Response needs { World } fails { Fault, std.
             json_response(202, "{}")
         }
         15 => finish_sign_in(req),
+        16 => {
+            let k = body<NewKey>(req)?
+            let _ = read_config()?.provider(k.provider)?
+            store_key(k.provider, k.key.trim())?
+            json_response(200, "{}")
+        }
+        17 => {
+            let wanted = body<NewProfile>(req)?.profile
+            let _ = read_config()?.profile(wanted)?
+            if wanted != read_meta(chat)?.profile { move_profile(chat, wanted, "You switched this chat to $wanted.")? }
+            json_response(200, "{}")
+        }
+        18 => asset(req.param(0) ?? "")?,
         _ => error_response(404, "not found"),
     }
 }
 
 /// Routes whose first parameter is a chat.
-fn is_chat_route(id: u32) -> bool { (id >= 4 && id <= 8) || id == 11 }
+fn is_chat_route(id: u32) -> bool { (id >= 4 && id <= 8) || id == 11 || id == 17 }
 
 test "only the page itself may use the API" {
     assert is_trusted("localhost:7717", "", true, "")

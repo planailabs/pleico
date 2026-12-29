@@ -4,7 +4,7 @@ namespace pleico
 @derive(Copy, Eq, Show)
 pub enum Verdict { Allow, Ask, Deny }
 
-pub struct Decision { verdict: Verdict, reason: str }
+pub struct Decision { verdict: Verdict, reason: str, cost: f64 = 0.0 }
 
 pub const APPROVER_SYSTEM: str = r#"You are the safety reviewer for a coding agent that runs with its user's full permissions on their own computer. You see what the user asked for and one tool call the agent wants to make. Judge only that call.
 
@@ -67,15 +67,15 @@ pub fn approval_question(events: Vec<Event>, workspace: str, tools: Vec<ToolSpec
 }
 
 fn ask_model(events: Vec<Event>, workspace: str, work: Ask, call: Call) -> Decision needs { World } {
-    let settings = work.settings.clone()
-    let model = if settings.approver_model.is_empty() { settings.model() } else { settings.approver_model.clone() }
     let question = approval_question(events, workspace, work.tools, call)
     // A clipped call can hide its worst part in the middle.
     if call.input.len() > 20000 && !one_of(call.name, ["write_file", "edit_file"]) { return Decision { verdict: .Ask, reason: "The call is too long to review automatically." } }
     try {
-        let ask = Ask { settings: settings.clone(), system: APPROVER_SYSTEM.clone(), extra: question }
-        let text = if settings.provider == "claude" { claude_once(ask, model)? } else { step(Context { prefix: "", items: [] }, ask, model)?.text }
-        parse_decision(text)
+        let by = if work.config.approver_profile.is_empty() { work.profile.clone() } else { work.config.profile(work.config.approver_profile)? }
+        let answer = ask_once(work.config, by, [], "/", APPROVER_SYSTEM, question, [])?
+        let d = parse_decision(answer.text)
+        d.cost = answer.cost
+        d
     } catch {
         Fault { message, .. } => Decision { verdict: .Ask, reason: "The auto-approver failed: $message" },
         std.sys.IoError { .. } => Decision { verdict: .Ask, reason: "The auto-approver failed." },
@@ -83,11 +83,11 @@ fn ask_model(events: Vec<Event>, workspace: str, work: Ask, call: Call) -> Decis
 }
 
 /// Blocks until the user has clicked Allow or Deny.
-fn ask_person(chat: str, call: Call, reason: str) -> Decision needs { World } fails { std.sys.IoError } {
+fn ask_person(chat: str, call: Call, reason: str, cost: f64) -> Decision needs { World } fails { std.sys.IoError } {
     let id = "${now_ms()}-${std.sys.Process.pid()}"
     let file = chat_file(chat, "decisions/$id")
     std.sys.Fs.make_dir_all(chat_file(chat, "decisions"))?
-    append_event(chat, Event { kind: "approval_request", id: id.clone(), name: call.name.clone(), input: call.input.clone(), text: reason.clone() })?
+    append_event(chat, Event { kind: "approval_request", id: id.clone(), name: call.name.clone(), input: call.input.clone(), text: reason.clone(), cost })?
     while !std.sys.Fs.exists(file)? { std.sys.Clock.sleep(std.time.millis(300)) }
     let answer = std.sys.Fs.read_text(file) ?? "deny"
     append_event(chat, Event { kind: "approval", id: id.clone(), text: "You: $answer" })?
@@ -96,17 +96,17 @@ fn ask_person(chat: str, call: Call, reason: str) -> Decision needs { World } fa
 
 pub fn decide(chat: str, workspace: str, work: Ask, call: Call) -> Decision needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     if is_free(workspace, call) { return Decision { verdict: .Allow, reason: "" } }
-    if !work.settings.auto_approve { return ask_person(chat, call, "Auto-approval is off.")? }
-    if needs_person(data_dir(), call) { return ask_person(chat, call, "This call names the agent's own state folder.")? }
+    if !work.config.auto_approve { return ask_person(chat, call, "Auto-approval is off.", 0.0)? }
+    if needs_person(data_dir(), call) { return ask_person(chat, call, "This call names the agent's own state folder.", 0.0)? }
     let d = ask_model(read_events(chat)?, workspace, work, call)
     match d.verdict {
-        .Ask => ask_person(chat, call, d.reason)?,
+        .Ask => ask_person(chat, call, d.reason, d.cost)?,
         .Allow => {
-            append_event(chat, Event { kind: "approval", name: call.name.clone(), text: "Auto-approved: ${d.reason}" })?
+            append_event(chat, Event { kind: "approval", name: call.name.clone(), text: "Auto-approved: ${d.reason}", cost: d.cost })?
             d
         }
         .Deny => {
-            append_event(chat, Event { kind: "approval", name: call.name.clone(), text: "Auto-denied: ${d.reason}", error: true })?
+            append_event(chat, Event { kind: "approval", name: call.name.clone(), text: "Auto-denied: ${d.reason}", error: true, cost: d.cost })?
             d
         }
     }

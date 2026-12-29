@@ -1,0 +1,345 @@
+/// Which models there are and who uses them: `config.json`, edited on the settings page.
+/// API keys live apart from it in `keys.json`, which the page can write but never read.
+namespace pleico
+
+@derive(std.Json)
+pub struct Provider {
+    name: str,
+    /// anthropic: Messages API. openai: Responses API. chat: Chat Completions, which nearly
+    /// everyone else speaks. claude: the user's subscription, through the Node service.
+    kind: str,
+    /// Empty: the vendor's own.
+    base_url: str = "",
+    /// Where to look for the key when none is stored. Empty: the vendor's usual variable.
+    key_env: str = "",
+}
+
+@derive(std.Json)
+pub struct Profile {
+    name: str,
+    provider: str,
+    model: str,
+    /// Empty: not sent, for models that don't know it.
+    effort: str = "medium",
+    context_window: u64 = 1000000,
+    max_output: u64 = 64000,
+    /// Dollars per million tokens. `cached` and `written` (to the cache) fall back to `input` at 0.
+    price_input: f64 = 0.0,
+    price_cached: f64 = 0.0,
+    price_written: f64 = 0.0,
+    price_output: f64 = 0.0,
+    /// The profile that takes over for the rest of a turn when this one's provider fails.
+    fallback: str = "",
+    /// The stronger profile a stuck chat moves to for good: when the model asks for it, or by
+    /// itself after `escalate_after` failed tool calls in a row (0: never).
+    escalate: str = "",
+    escalate_after: u64 = 0,
+}
+
+/// A role to start a chat in: its own instructions, tools and usual profile.
+@derive(std.Json)
+pub struct Kind {
+    name: str,
+    description: str = "",
+    profile: str = "",
+    prompt: str = "",
+    /// Patterns with `*` over tool names. None: every tool.
+    tools: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct Config {
+    providers: Vec<Provider>,
+    profiles: Vec<Profile>,
+    kinds: Vec<Kind> = [],
+    default_profile: str,
+    /// Empty: the profile that is doing the work.
+    approver_profile: str = "",
+    compaction_profile: str = "",
+    auto_approve: bool = true,
+}
+
+/// The settings file from before there were profiles.
+@derive(std.Json)
+struct OldSettings {
+    provider: str = "anthropic",
+    anthropic_model: str = "claude-opus-5-6",
+    openai_model: str = "gpt-6.3-astra",
+    claude_model: str = "claude-opus-5-6",
+    effort: str = "medium",
+    auto_approve: bool = true,
+    context_window: u64 = 1000000,
+}
+
+fn default_config(old: OldSettings) -> Config {
+    let look: Vec<str> = ["read_file", "list_files", "search", "shell"]
+    let research: Vec<str> = ["read_file", "list_files", "search", "*__*"]
+    Config {
+        providers: [
+            Provider { name: "anthropic", kind: "anthropic" },
+            Provider { name: "openai", kind: "openai" },
+            Provider { name: "claude-subscription", kind: "claude" },
+        ],
+        profiles: [
+            Profile {
+                name: "anthropic", provider: "anthropic", model: old.anthropic_model.clone(), effort: old.effort.clone(), context_window: old.context_window,
+                price_input: 4.0, price_cached: 0.2, price_written: 5.0, price_output: 20.0,
+            },
+            Profile { name: "openai", provider: "openai", model: old.openai_model.clone(), effort: old.effort.clone(), context_window: old.context_window, price_input: 8.0, price_output: 40.0 },
+            Profile { name: "claude", provider: "claude-subscription", model: old.claude_model.clone(), effort: old.effort.clone(), context_window: old.context_window },
+        ],
+        kinds: [
+            Kind { name: "explore", description: "Find and read; change nothing", tools: look.clone(), prompt: "You explore. Find and read the code, configuration and history that answer the question, and answer with file:line references. Don't change any file." },
+            Kind { name: "review", description: "Check a change or a claim", tools: look, prompt: "You review. Check the change or claim you were given, run the tests that bear on it, and report what you find, worst first, with evidence. Fix nothing." },
+            Kind { name: "code", description: "Make a change with its tests", prompt: "You implement. Make the change completely, with its tests, following the conventions of the code around it." },
+            Kind { name: "research", description: "Look things up with the MCP servers", tools: research, prompt: "You research. Look things up with the MCP servers you have, compare sources, and cite where each fact comes from." },
+        ],
+        default_profile: old.provider.clone(),
+        auto_approve: old.auto_approve,
+    }
+}
+
+pub fn read_config() -> Config needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
+    let path = std.path.join(data_dir(), "config.json")
+    if std.sys.Fs.exists(path)? {
+        let text = std.sys.Fs.read_text(path)?
+        return std.json.decode<Config>(text) catch { b => fail Fault { message: "config.json is damaged: ${b.format()}" } }
+    }
+    let before = std.path.join(data_dir(), "settings.json")
+    let text = if std.sys.Fs.exists(before)? { std.sys.Fs.read_text(before)? } else { "{}" }
+    default_config(std.json.decode<OldSettings>(text) catch { b => fail Fault { message: "settings.json is damaged: ${b.format()}" } })
+}
+
+pub fn Config.profile(c: Config, name: str) -> Profile fails { Fault } {
+    c.profiles.find({ p => p.name == name }) ?? fail Fault { message: "there is no profile called $name" }
+}
+
+pub fn Config.provider(c: Config, name: str) -> Provider fails { Fault } {
+    c.providers.find({ p => p.name == name }) ?? fail Fault { message: "there is no provider called $name" }
+}
+
+/// A chat's kind; an unknown or empty name is no kind at all.
+pub fn Config.kind(c: Config, name: str) -> Kind { c.kinds.find({ k => k.name == name }) ?? Kind { name: "" } }
+
+/// The profile a chat works with: its own choice, else its kind's, else the default.
+pub fn Config.profile_for(c: Config, meta: Meta) -> Profile fails { Fault } {
+    let of_kind = c.kind(meta.kind).profile
+    c.profile(if !meta.profile.is_empty() { meta.profile.clone() } else if !of_kind.is_empty() { of_kind.clone() } else { c.default_profile.clone() })?
+}
+
+fn is_name(s: str) -> bool { s.len() <= 40 && is_id(s) }
+
+/// Plain HTTP would show the key to everyone on the way, so it is for one's own network.
+pub fn is_private_host(url: str) -> bool {
+    if !url.starts_with("http://") { return false }
+    let rest = url[7..url.len()].clone()
+    let end = std.num.min(rest.find("/") ?? rest.len(), rest.find(":") ?? rest.len())
+    let host = rest[0..end].clone()
+    if host == "localhost" || host.ends_with(".local") || host.ends_with(".lan") { return true }
+    let parts: Vec<u64> = []
+    for p in host.split(".") { parts.push(std.num.parse_u64(p) catch { _ => return false }) }
+    if parts.len() != 4 { return false }
+    parts[0] == 127 || parts[0] == 10 || (parts[0] == 192 && parts[1] == 168) || (parts[0] == 172 && parts[1] >= 16 && parts[1] < 32)
+}
+
+/// Refuses what would only fail later, in the middle of somebody's work.
+pub fn Config.validate(c: Config) fails { Fault } {
+    let seen: Vec<str> = []
+    for p in c.providers {
+        if !is_name(p.name) { fail Fault { message: "a provider's name may have lowercase letters, digits and dashes: ${p.name}" } }
+        if seen.contains(p.name) { fail Fault { message: "there are two providers called ${p.name}" } }
+        seen.push(p.name.clone())
+        if !one_of(p.kind, ["anthropic", "openai", "chat", "claude"]) { fail Fault { message: "unknown kind of provider ${p.kind}" } }
+        if p.kind == "chat" && p.base_url.is_empty() { fail Fault { message: "provider ${p.name} needs a base URL, such as https://api.example.com/v1" } }
+        if !p.base_url.is_empty() && !p.base_url.starts_with("https://") && !is_private_host(p.base_url) {
+            fail Fault { message: "the base URL of ${p.name} must start with https:// (http:// only for your own network)" }
+        }
+    }
+    seen.clear()
+    for p in c.profiles {
+        if !is_name(p.name) { fail Fault { message: "a profile's name may have lowercase letters, digits and dashes: ${p.name}" } }
+        if seen.contains(p.name) { fail Fault { message: "there are two profiles called ${p.name}" } }
+        seen.push(p.name.clone())
+        let _ = c.provider(p.provider)?
+        if p.model.trim().is_empty() { fail Fault { message: "profile ${p.name} needs a model" } }
+        if !one_of(p.effort, ["", "low", "medium", "high", "xhigh", "max"]) { fail Fault { message: "unknown effort ${p.effort}" } }
+        if p.context_window < 20000 { fail Fault { message: "the context window of ${p.name} must be at least 20000 tokens" } }
+        if p.max_output < 1000 || p.max_output >= p.context_window { fail Fault { message: "the longest reply of ${p.name} must be between 1000 tokens and its context window" } }
+        if p.price_input < 0.0 || p.price_cached < 0.0 || p.price_written < 0.0 || p.price_output < 0.0 { fail Fault { message: "prices can't be negative" } }
+        for other in [p.fallback.clone(), p.escalate.clone()] {
+            if other.is_empty() { continue }
+            let _ = c.profile(other)?
+            if other == p.name { fail Fault { message: "profile ${p.name} can't fall back or escalate to itself" } }
+        }
+        if p.escalate_after > 0 && p.escalate.is_empty() { fail Fault { message: "profile ${p.name} has no profile to escalate to" } }
+    }
+    let _ = c.profile(c.default_profile)?
+    for role in [c.approver_profile.clone(), c.compaction_profile.clone()] { if !role.is_empty() { let _ = c.profile(role)? } }
+    seen.clear()
+    for k in c.kinds {
+        if !is_name(k.name) { fail Fault { message: "a kind's name may have lowercase letters, digits and dashes: ${k.name}" } }
+        if seen.contains(k.name) { fail Fault { message: "there are two kinds called ${k.name}" } }
+        seen.push(k.name.clone())
+        if !k.profile.is_empty() { let _ = c.profile(k.profile)? }
+    }
+}
+
+/// Matches a name against a pattern in which `*` stands for anything.
+pub fn glob(pattern: str, name: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return pattern == name }
+    if !name.starts_with(parts[0]) { return false }
+    let at = parts[0].len()
+    for i in 1..parts.len() - 1 {
+        at = (name.find_from(parts[i], at) catch { _ => return false }) + parts[i].len()
+    }
+    let last = parts[parts.len() - 1].clone()
+    name.len() >= at + last.len() && name.ends_with(last)
+}
+
+pub fn Kind.allows(k: Kind, tool: str) -> bool {
+    if k.tools.is_empty() || tool == "escalate" { return true }
+    for p in k.tools { if glob(p, tool) { return true } }
+    false
+}
+
+// --- Keys ---
+
+pub fn default_key_env(kind: str) -> str {
+    match kind {
+        "anthropic" => "ANTHROPIC_API_KEY",
+        "openai" => "OPENAI_API_KEY",
+        _ => "",
+    }
+}
+
+fn key_env(p: Provider) -> str { if p.key_env.is_empty() { default_key_env(p.kind) } else { p.key_env.clone() } }
+
+fn read_keys() -> Map<str, str> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
+    let path = std.path.join(data_dir(), "keys.json")
+    if !std.sys.Fs.exists(path)? { return Map.new() }
+    let text = std.sys.Fs.read_text(path)?
+    std.json.decode<Map<str, str>>(text) catch { _ => fail Fault { message: "keys.json is damaged; enter the keys again" } }
+}
+
+/// Stores a provider's key; an empty one forgets it.
+pub fn store_key(provider: str, key: str) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
+    for i in 0..key.len() { if key.byte(i) <= ' ' || key.byte(i) > '~' { fail Fault { message: "a key has no spaces, line breaks or special characters" } } }
+    let keys = read_keys()?
+    if key.is_empty() { let _ = keys.remove(provider) } else { keys.insert(provider.clone(), key.clone()) }
+    write_private(std.path.join(data_dir(), "keys.json"), std.json.encode(keys))?
+}
+
+/// The key for a provider: the stored one, else the environment's. Empty if there is none.
+pub fn find_key(p: Provider) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
+    if read_keys()?.lookup(p.name) is .Some(k) { return k.clone() }
+    let name = key_env(p)
+    if name.is_empty() { "" } else { env_or(name, "") }
+}
+
+/// For the page: where each provider's key comes from, never the key.
+pub fn key_states(c: Config) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, Fault } {
+    let keys = read_keys()?
+    let out: Vec<str> = []
+    for p in c.providers {
+        let state = if p.kind == "claude" { "subscription" } else if keys.contains(p.name) { "stored" } else if !key_env(p).is_empty() && !env_or(key_env(p), "").is_empty() { "environment" } else { "missing" }
+        out.push("${js(p.name)}:${js(state)}")
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// Variables that hold keys; tools must not see them.
+pub fn key_variables() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "PLEICO_CLAUDE_TOKEN"]
+    let c = read_config() catch { _ => return out }
+    for p in c.providers { if !p.key_env.is_empty() { out.push(p.key_env.clone()) } }
+    out
+}
+
+// --- Cost ---
+
+/// What one reply used. `input` leaves out what came from the cache or was written to it.
+@derive(Copy)
+pub struct Usage { input: u64 = 0, cached: u64 = 0, written: u64 = 0, output: u64 = 0 }
+
+pub fn Usage.total(u: Usage) -> u64 { u.input + u.cached + u.written + u.output }
+
+/// In dollars, by the profile's prices.
+pub fn Profile.cost(p: Profile, u: Usage) -> f64 {
+    let cached = if p.price_cached > 0.0 { p.price_cached } else { p.price_input }
+    let written = if p.price_written > 0.0 { p.price_written } else { p.price_input }
+    (u.input.to_f64() * p.price_input + u.cached.to_f64() * cached + u.written.to_f64() * written + u.output.to_f64() * p.price_output) / 1000000.0
+}
+
+priv fn test_config() -> Config {
+    default_config(std.json.decode<OldSettings>("{}") ?? OldSettings {})
+}
+
+test "the defaults are valid, and old settings carry over" {
+    test_config().validate()?
+    let c = default_config(std.json.decode<OldSettings>(r#"{"provider":"openai","openai_model":"m","effort":"high","auto_approve":false}"#)?)
+    c.validate()?
+    assert c.default_profile == "openai" && c.profile("openai")?.model == "m" && c.profile("openai")?.effort == "high" && !c.auto_approve
+}
+
+priv fn bad(c: Config) -> bool { (try c.validate()) is .Err(_) }
+
+test "broken configurations are refused" {
+    let c = test_config()
+    c.profiles[0].fallback = "nobody"
+    assert bad(c)
+    c.profiles[0].fallback = "anthropic"
+    assert bad(c)
+    c.profiles[0].fallback = "openai"
+    assert !bad(c)
+    c.profiles[0].escalate_after = 3
+    assert bad(c)
+    let d = test_config()
+    d.providers.push(Provider { name: "x", kind: "chat", base_url: "http://api.example.com/v1" })
+    assert bad(d)
+    d.providers[3].base_url = "http://192.168.1.4:11434/v1"
+    assert !bad(d)
+    d.providers[3].name = "openai"
+    assert bad(d)
+}
+
+test "a chat's own profile wins over its kind's and the default" {
+    let c = test_config()
+    c.kinds[0].profile = "openai"
+    assert c.profile_for(Meta { title: "", workspace: "", created: 0 })?.name == "anthropic"
+    assert c.profile_for(Meta { title: "", workspace: "", created: 0, kind: "explore" })?.name == "openai"
+    assert c.profile_for(Meta { title: "", workspace: "", created: 0, kind: "explore", profile: "claude" })?.name == "claude"
+}
+
+test "globs, and what a kind may use" {
+    assert glob("*", "x") && glob("a*c", "abc") && glob("*__*", "s__t") && glob("shell", "shell")
+    assert !glob("a*bc", "abxc") && !glob("*__*", "shell") && !glob("ab*ba", "aba") && !glob("shell", "shell2")
+    let c = test_config()
+    assert c.kind("explore").allows("shell") && !c.kind("explore").allows("write_file") && c.kind("explore").allows("escalate")
+    assert c.kind("code").allows("deploy") && c.kind("").allows("deploy") && c.kind("research").allows("docs__find")
+}
+
+test "only one's own network may use plain http" {
+    assert is_private_host("http://localhost:11434/v1") && is_private_host("http://10.0.0.2") && is_private_host("http://172.20.1.1:80/") && is_private_host("http://box.lan/v1")
+    assert !is_private_host("http://172.40.1.1") && !is_private_host("http://10.0.0.2.example.com/") && !is_private_host("http://example.com") && !is_private_host("http://1.2.3")
+}
+
+test "costs count cached input at its own price" {
+    let p = Profile { name: "p", provider: "x", model: "m", price_input: 4.0, price_cached: 0.2, price_output: 20.0 }
+    let cost = p.cost(Usage { input: 1000000, cached: 1000000, written: 1000000, output: 100000 })
+    assert cost > 10.19 && cost < 10.21
+}
+
+test "keys are stored, replaced and forgotten" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("PLEICO_DATA", "/d"), ("OPENAI_API_KEY", "from-env")])?) } {
+        std.sys.Fs.make_dir_all("/d")?
+        let p = Provider { name: "openai", kind: "openai" }
+        assert find_key(p)? == "from-env"
+        store_key("openai", "mine")?
+        assert find_key(p)? == "mine" && !key_states(test_config())?.contains("mine")
+        store_key("openai", "")?
+        assert find_key(p)? == "from-env"
+        let odd: Option<()> = try store_key("openai", "a b")
+        assert odd.is_none()
+    }
+}

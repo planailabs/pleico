@@ -23,6 +23,9 @@ nix flake check    # the browser tests as well; run it before you deploy a chang
 - **A turn is a process** (`pleico turn CHAT`), detached from the server. A Blood trap ends the whole process, so it must not be the server's; and a turn has to survive the restart its own deploy causes.
 - **The log is the state.** Server and turns share only `chats/ID/`: `events.jsonl` is append-only, `lock` is held while a turn runs, `decisions/` holds the user's answers.
 - **Requests only grow at the end** (`context.blood`). Claude refuses replayed thinking if the history before it changed. Compacted history, and history from another model, goes in as text before the first message.
+- **Models** (`config.blood`, `provider.blood`): a profile names a provider, and a provider speaks one of four protocols. `Fault.fallback` marks errors that are the provider's trouble; only those move a turn to the fallback profile. Extra questions (approver, compaction) go through `ask_once`.
+- **The page** (`web/`) is plain ES modules without a build step. Model output is only ever set as `textContent`.
+- [docs/ROADMAP.md](docs/ROADMAP.md) lists what is still to come from reagent. Tick things off in the commit that builds them.
 - **Approval** (`approve.blood`): reads inside the workspace are free, the rest goes to a reviewer model that sees only the user's messages and the call. Anything unclear goes to the user.
 - **Deploy** (`deploy.blood`, `up` in `main.blood`): build a commit, smoke-test it, switch the `current` link, restart; `up` goes back to `previous` if the release doesn't get healthy.
 - **Everything in front of the history is part of its identity** (`Ask.key`): provider, model, system prompt, tools. Changing a prompt or a tool turns existing chats into text once; that is intended.

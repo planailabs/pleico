@@ -74,8 +74,8 @@ export async function startService(query) {
   return { PLEICO_CLAUDE_URL: `http://127.0.0.1:${port}`, PLEICO_CLAUDE_TOKEN: "tok", PLEICO_DATA: path.join(root, "state") };
 }
 
-/** Starts `pleico serve` with its own state and workspace. */
-export async function start(env, settings = {}) {
+/** Starts `pleico serve` with its own state and workspace. `change` edits its configuration first. */
+export async function start(env, change) {
   const root = mkdtempSync(path.join(tmpdir(), "pleico-e2e-"));
   const workspace = path.join(root, "work");
   mkdirSync(workspace);
@@ -96,7 +96,13 @@ export async function start(env, settings = {}) {
     const r = await fetch(base + p, { method: "POST", headers: { "x-pleico": "1" }, body: JSON.stringify(body) });
     return { status: r.status, ...(await r.json()) };
   };
-  if (Object.keys(settings).length) assert.equal((await post("/api/settings", { ...(await get("/api/settings")), ...settings })).status, 200);
+  const configure = async (f) => {
+    const { config } = await get("/api/config");
+    f(config, (name) => config.profiles.find((p) => p.name === name));
+    const r = await post("/api/config", config);
+    assert.equal(r.status, 200, r.error);
+  };
+  if (change) await configure(change);
   const { id } = await post("/api/chats", { workspace });
   const events = async () => (await get(`/api/chats/${id}/events/0`)).events;
   const until = async (what, ok) => {
@@ -109,5 +115,5 @@ export async function start(env, settings = {}) {
   };
   const idle = () => until("the turn to end", (r) => !r.running && r.events.length > 1 && r.events.at(-1).kind !== "user");
   const say = async (text) => { assert.equal((await post(`/api/chats/${id}/messages`, { text })).status, 202); };
-  return { base, get, post, id, events, until, idle, say, workspace, root, child };
+  return { base, get, post, configure, id, events, until, idle, say, workspace, root, child };
 }

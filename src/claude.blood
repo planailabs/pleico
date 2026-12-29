@@ -11,7 +11,7 @@ pub fn service_file() -> str needs { std.sys.Env } { std.path.join(data_dir(), "
 
 pub fn find_service() -> Service needs { World } fails { Fault } {
     if std.sys.Env.var_non_empty("PLEICO_CLAUDE_URL") is .Some(url) { return Service { url: url.clone(), token: env_or("PLEICO_CLAUDE_TOKEN", "") } }
-    let text = std.sys.Fs.read_text(service_file()) catch { _ => fail Fault { message: "the Node service is not running; start pleico with `pleico up`" } }
+    let text = std.sys.Fs.read_text(service_file()) catch { _ => fail Fault { message: "the Node service is not running; start pleico with `pleico up`", fallback: true } }
     std.json.decode<Service>(text) catch { _ => fail Fault { message: "service.json is damaged; restart `pleico up`" } }
 }
 
@@ -49,15 +49,15 @@ fn wait_for_service(at: Service) needs { World } fails { Fault } {
         }
         std.sys.Clock.sleep(std.time.millis(200))
     }
-    fail Fault { message: "the Claude service does not answer; look at the output of `pleico up`" }
+    fail Fault { message: "the Claude service does not answer; look at the output of `pleico up`", fallback: true }
 }
 
-fn service_body(ask: Ask, model: str, workspace: str, session: str, prompt: str) -> str {
+fn service_body(ask: Ask, workspace: str, session: str, prompt: str) -> str {
     let tools: Vec<str> = []
     if !ask.tools.is_empty() {
         for t in ask.tools { tools.push("{\"name\":${js(t.name)},\"description\":${js(t.description)},\"schema\":${t.schema}}") }
     }
-    "{\"model\":${js(model)},\"effort\":${js(ask.settings.effort)},\"system\":${js(ask.system)},\"cwd\":${js(workspace)},\"session\":${js(session)},\"prompt\":${js(prompt)},\"noCalls\":${ask.no_calls},\"tools\":[${std.text.join(tools, ",")}]}"
+    "{\"model\":${js(ask.profile.model)},\"effort\":${js(if ask.profile.effort.is_empty() { "medium" } else { ask.profile.effort.clone() })},\"system\":${js(ask.system)},\"cwd\":${js(workspace)},\"session\":${js(session)},\"prompt\":${js(prompt)},\"noCalls\":${ask.no_calls},\"tools\":[${std.text.join(tools, ",")}]}"
 }
 
 /// The session to resume and the prompt to send for a context.
@@ -85,23 +85,17 @@ pub fn claude_input(ctx: Context, extra: str) -> (str, str) {
     (session, prompt)
 }
 
-/// A single answer without tool calls.
-pub fn claude_once(ask: Ask, model: str) -> str needs { World } fails { Fault, std.sys.IoError } {
-    let ended = claude_turn("", "/", Context { prefix: "", items: [] }, ask, model, 0)?
-    ended.text
-}
-
-pub struct ClaudeEnd { text: str, tokens: u64, over_limit: bool }
+pub struct ClaudeEnd { text: str, tokens: u64, over_limit: bool = false, moved: bool = false }
 
 /// Runs the SDK until it is done, or until the context passes `limit` tokens (0: no limit).
 /// With a `chat`, everything that happens goes into its log.
-pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, model: str, limit: u64) -> ClaudeEnd needs { World } fails { Fault, std.sys.IoError } {
+pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, limit: u64) -> ClaudeEnd needs { World } fails { Fault, std.sys.IoError } {
     let input = claude_input(ctx, ask.extra)
     let key = ask.key()
     let at = find_service()?
     wait_for_service(at)?
     try {
-        let s = stream_open(service_request(at, "/turn", service_body(ask, model, workspace, input.0, input.1))?)?
+        let s = stream_open(service_request(at, "/turn", service_body(ask, workspace, input.0, input.1))?)?
         defer http.HttpStream.close(move s)
         expect_ok(mut s)?
         let p = http.SseParser.new()
@@ -125,23 +119,24 @@ pub fn claude_turn(chat: str, workspace: str, ctx: Context, ask: Ask, model: str
                     append_event(chat, Event { kind: "assistant", by: key.clone(), text: std.mem.take(mut text), calls: [call.clone()], tokens })?
                     if !ask.live.is_empty() { std.sys.write_text(ask.live, "")? }
                     let r = handle_call(chat, workspace, ask, call)?
-                    if limit > 0 && tokens + r.1.len() / 3 > limit { return ClaudeEnd { text: all, tokens, over_limit: true } }
-                    let answer = "{\"id\":${js(call.id)},\"error\":${!r.0},\"text\":${js(r.1)}}"
+                    if r.moved { return ClaudeEnd { text: all, tokens, moved: true } }
+                    if limit > 0 && tokens + r.text.len() / 3 > limit { return ClaudeEnd { text: all, tokens, over_limit: true } }
+                    let answer = "{\"id\":${js(call.id)},\"error\":${!r.ok},\"text\":${js(r.text)}}"
                     let a = stream_open(service_request(at, "/tool-result", answer)?)?
                     defer http.HttpStream.close(move a)
                     expect_ok(mut a)?
                 }
-                "failed" => fail Fault { message: c.str_or("message", "the Claude service failed")? },
+                "failed" => fail Fault { message: c.str_or("message", "the Claude service failed")?, fallback: true },
                 "done" => {
                     if !chat.is_empty() { append_event(chat, Event { kind: "assistant", by: key.clone(), text, tokens })? }
-                    return ClaudeEnd { text: all, tokens, over_limit: false }
+                    return ClaudeEnd { text: all, tokens }
                 }
                 _ => {}
             }
         }
-        fail Fault { message: "the Claude service closed the connection" }
+        fail Fault { message: "the Claude service closed the connection", fallback: true }
     } catch {
-        Fault { message, .. } => fail Fault { message },
+        Fault { message, fallback, .. } => fail Fault { message, fallback },
         std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
         std.json.Bad { .. } => fail Fault { message: "the Claude service sent JSON this app can't read" },
         std.Malformed { .. } => fail Fault { message: "the chat log is not valid UTF-8" },

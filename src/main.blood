@@ -134,16 +134,6 @@ fn random_token() -> str needs { std.sys.Random } fails { Fault } {
     std.text.to_hex(std.sys.Random.bytes(24) catch { _ => fail Fault { message: "no random numbers available" } })
 }
 
-/// Writes a file that only this user can read.
-fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let f = std.sys.AtomicFile.create(path, 0o600)?
-    std.sys.AtomicFile.write_all(f, text) catch { e => {
-        std.sys.AtomicFile.abort(move f)
-        fail e
-    } }
-    std.sys.AtomicFile.commit_with(move f, .None)?
-}
-
 /// Creates the state folder and closes it to other users: chats and credentials are in there.
 fn open_data_dir() needs { World } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(chats_dir())?

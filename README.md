@@ -13,6 +13,17 @@ Run from this checkout, the agent works on its own source by default. For the Cl
 
 A reviewer model approves safe tool calls and asks you about the rest. It is a convenience, not a sandbox: approved commands run with your full permissions. Turn it off in Settings to approve every call yourself.
 
+## LLM profiles
+
+Under **Settings** you define providers (Anthropic, OpenAI, a Claude subscription, or anything that speaks Chat Completions: DeepSeek, OpenRouter, Ollama, vLLM and so on) and profiles on them: model, effort, context window, prices. Each chat has a profile, which you can change at any time in its header.
+
+- **Fallback:** when a profile's provider fails or is out of credit, another profile takes over for the rest of the turn. A request the provider rejects as wrong is not sent elsewhere.
+- **Escalation:** a chat moves to a stronger profile for good, when the model asks for it or after a number of failed tool calls in a row.
+- **Roles:** the approver and compaction can have profiles of their own.
+- **Kinds of work** give a chat instructions, a profile and a limited set of tools. `explore`, `review`, `code` and `research` are there from the start. The limit is on tools: a kind that has the shell can still change files with it.
+
+API keys entered there are stored unencrypted in the state folder, readable only by you. Without one, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or the variable you name is used.
+
 ## MCP servers
 
 Add remote MCP servers (Streamable HTTP) under **MCP servers**: with an OAuth sign-in, a bearer token, or no authentication. Their tools work with every provider and go through the same approval. For OAuth servers that can't register clients by themselves, create a client there with the redirect address `http://localhost:7717/oauth/callback` and enter its ID. Credentials are stored unencrypted in the state folder, readable only by you. Local (stdio) servers and the old SSE transport are not supported.

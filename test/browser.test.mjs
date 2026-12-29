@@ -80,7 +80,7 @@ async function open(url) {
       await send("Input.insertText", { text });
     },
     enter: () => send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" }),
-    goto: async (to) => { await send("Page.navigate", { url: to }); await until("the page", `document.readyState === "complete" && location.href.startsWith(${JSON.stringify(to)}) && !!settings`); },
+    goto: async (to) => { await send("Page.navigate", { url: to }); await until("the page", `document.readyState === "complete" && location.href.startsWith(${JSON.stringify(to)}) && document.body.dataset.ready === "1"`); },
     close: () => { ws.close(); assert.deepEqual(problems, []); },
   };
   await page.goto(url);
@@ -127,23 +127,47 @@ test("the page", { concurrency: true, skip }, async (t) => {
       page.close();
     }),
 
-    t.test("settings are kept, and bad ones refused", async () => {
+    t.test("a provider with its key, a profile on it, roles, and a chat that uses them", async () => {
+      const p = await fakeProvider((body) => [{ choices: [{ delta: { content: `I am ${body.model}` }, finish_reason: "stop" }] }, { choices: [], usage: { prompt_tokens: 1000000, completion_tokens: 0 } }]);
       const s = await start({});
       const page = await open(s.base);
+      const choose = (name, value) => page.js(`{ const e = [...document.querySelectorAll("dialog[open] [name=${name}]")].at(-1); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event("change")); }`);
       await page.click("Settings");
-      await page.type("[name=openai_model]", "some-model");
-      await page.js(`{ const f = document.querySelector("#settings-dialog form"); f.provider.value = "openai"; f.effort.value = "high"; f.auto_approve.checked = false; }`);
+      await page.click("New provider");
+      await page.type("#edit-dialog [name=name]", "local");
+      await page.type("#edit-dialog [name=base_url]", "http://example.com/v1");
+      await page.type('#edit-dialog [name="$key"]', "sk-browser");
       await page.click("Save");
-      await page.until("the dialog to close", `!document.getElementById("settings-dialog").open`);
-      const saved = await s.get("/api/settings");
-      assert.deepEqual([saved.provider, saved.openai_model, saved.effort, saved.auto_approve], ["openai", "some-model", "high", false]);
-      await page.click("Settings");
-      await page.until("the saved values", `document.querySelector("[name=openai_model]").value === "some-model" && !document.querySelector("[name=auto_approve]").checked`);
-      await page.type("[name=openai_model]", " ");
+      await page.see("must start with https://");
+      await page.type("#edit-dialog [name=base_url]", p.url);
       await page.click("Save");
-      await page.see("the model must not be empty");
-      await page.click("Cancel");
-      assert.equal((await s.get("/api/settings")).openai_model, "some-model");
+      await page.see("key stored here");
+      await page.click("New profile");
+      await page.type("#edit-dialog [name=name]", "mine");
+      await choose("provider", "local");
+      await page.type("#edit-dialog [name=model]", "my-model");
+      await page.type("#edit-dialog [name=price_input]", "2.5");
+      await page.click("Save");
+      await page.see("local / my-model");
+      await choose("default_profile", "mine");
+      await page.until("the default to be saved", `fetch("/api/config").then((r) => r.json()).then((c) => c.config.default_profile === "mine")`);
+      // Renaming carries every reference along; removing something in use is refused.
+      await page.js(`document.querySelector('[aria-label="Edit profile mine"]').click()`);
+      await page.type("#edit-dialog [name=name]", "renamed");
+      await page.click("Save");
+      await page.until("the new name", `!!document.querySelector('[aria-label="Edit profile renamed"]')`);
+      assert.equal((await s.get("/api/config")).config.default_profile, "renamed");
+      await page.js(`document.querySelector('[aria-label="Remove profile renamed"]').click()`);
+      await page.see("there is no profile called renamed");
+      await page.click("Close");
+      await page.type("#text", "who are you?");
+      await page.enter();
+      await page.see("I am my-model");
+      await page.see("$2.50");
+      assert.equal(p.requests[0].headers.authorization, "Bearer sk-browser");
+      assert.equal(await page.js(`document.getElementById("profile").value`), "renamed");
+      await page.js(`{ const e = document.getElementById("profile"); e.value = "openai"; e.dispatchEvent(new Event("change")); }`);
+      await page.see("You switched this chat to openai.");
       page.close();
     }),
 

@@ -116,10 +116,11 @@ fn edit_file(path: str, old: str, new: str) needs { std.sys.Fs } fails { std.sys
 }
 
 /// The environment for tools: the agent's own, minus its credentials.
-pub fn tool_env() -> Vec<str> needs { std.sys.Env } {
+pub fn tool_env() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<str> = []
+    let secret = key_variables()
     for kv in std.sys.Env.vars() {
-        if one_of(kv.0, ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "PLEICO_CLAUDE_TOKEN"]) { continue }
+        if secret.contains(kv.0) { continue }
         out.push("${kv.0}=${kv.1}")
     }
     out
@@ -182,7 +183,7 @@ pub fn kill_group(pid: u64, signal: str) needs { std.sys.Process } {
     let _ = std.sys.Process.run_status(command("bash", ["-c", "kill -$signal -- -$pid 2>/dev/null"])) catch { _ => return }
 }
 
-pub fn shell_cmd(script: str, dir: str) -> std.sys.Command needs { std.sys.Env } {
+pub fn shell_cmd(script: str, dir: str) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } {
     let cmd = command("bash", ["-c", script.clone()])
     cmd.cwd = dir.clone()
     cmd.env = .Some(tool_env())

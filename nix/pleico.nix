@@ -78,7 +78,8 @@ stdenv.mkDerivation {
   installPhase = ''
     runHook preInstall
     install -Dm755 pleico $out/libexec/pleico
-    install -Dm644 web/index.html $out/share/pleico/web/index.html
+    mkdir -p $out/share/pleico
+    cp -r web $out/share/pleico/
     mkdir -p $out/bin
     substitute ${./wrapper.sh} $out/bin/pleico \
       --subst-var out \

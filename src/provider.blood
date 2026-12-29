@@ -1,4 +1,4 @@
-/// The Anthropic Messages API and the OpenAI Responses API, both streamed and both stateless:
+/// The Anthropic Messages API, the OpenAI Responses API and Chat Completions, all streamed and stateless:
 /// every request carries the whole context and every reply's raw items go into the log.
 namespace pleico
 
@@ -8,14 +8,15 @@ pub struct Reply {
     /// JSON array of the provider's own output items.
     raw: str,
     calls: Vec<Call>,
-    tokens: u64,
+    usage: Usage,
     /// Set when the reply ended early, in words for the user.
     cut_short: str = "",
 }
 
 /// What to ask for besides the conversation.
 pub struct Ask {
-    settings: Settings,
+    config: Config,
+    profile: Profile,
     system: str,
     /// Text for one extra user message at the end; not part of the log.
     extra: str = "",
@@ -34,7 +35,7 @@ pub fn Ask.key(ask: Ask) -> str {
     let all = ask.system.clone()
     for t in ask.tools { all.push("\n${t.name}\n${t.description}\n${t.schema}") }
     let digest = std.crypto.sha256(std.bytes.of_str(all).view_of())
-    "${ask.settings.provider}/${ask.settings.model()}#${std.text.to_hex(digest[0..6].to_vec())}"
+    "${ask.profile.provider}/${ask.profile.model}#${std.text.to_hex(digest[0..6].to_vec())}"
 }
 
 /// A string as a JSON literal.
@@ -69,10 +70,10 @@ pub fn with_secret(move req: http.ClientRequest, name: str, value: str) -> http.
 
 pub fn stream_open(move req: http.ClientRequest) -> http.HttpStream from {} needs { World } fails { Fault } {
     let timeout = http.ClientTimeout { connect_ms: 15000, headers_ms: 600000, total_ms: 0, idle_ms: 600000 }
-    // Plain HTTP is for the local Claude service and for test servers only.
-    let local = req.url.starts_with("http://127.0.0.1:")
-    let config = http.StreamConfig { allow_http: local, allow_private_ips: local }
-    http.HttpStream.open(req.with_timeout(timeout), config) catch { e => fail Fault { message: e.describe(), retry: true } }
+    let local = is_private_host(req.url)
+    // Every URL here was entered by the user, so private addresses are fine; `is_private_host` rules plain HTTP.
+    let config = http.StreamConfig { allow_http: local, allow_private_ips: true }
+    http.HttpStream.open(req.with_timeout(timeout), config) catch { e => fail Fault { message: e.describe(), retry: true, fallback: true } }
 }
 
 /// Fails with the server's own words unless the status is 2xx.
@@ -80,11 +81,11 @@ pub fn expect_ok(mut s: http.HttpStream) needs { World } fails { Fault } {
     if s.is_ok() { return }
     let status = s.status()
     let body = s.read_all_text() ?? ""
-    fail Fault { message: "HTTP $status: ${clip(body, 2000)}", retry: status == 429 || status == 408 || status >= 500 }
+    fail Fault { message: "HTTP $status: ${clip(body, 2000)}", retry: status == 429 || status == 408 || status >= 500, fallback: !(status == 400 || status == 413 || status == 422) }
 }
 
 pub fn next_event(mut s: http.HttpStream, mut p: http.SseParser) -> Option<http.SseEvent> needs { World } fails { Fault } {
-    s.next_sse(mut p) catch { e => fail Fault { message: e.describe(), retry: true } }
+    s.next_sse(mut p) catch { e => fail Fault { message: e.describe(), retry: true, fallback: true } }
 }
 
 // --- Anthropic ---
@@ -93,7 +94,7 @@ pub fn next_event(mut s: http.HttpStream, mut p: http.SseParser) -> Option<http.
 struct Block { start: str, kind: str, text: str = "", signature: str = "", input: str = "" }
 
 /// Everything `message_start` to `message_stop` adds up to.
-pub struct AnthropicStream { blocks: Vec<Block> = [], tokens: u64 = 0, stop: str = "" }
+pub struct AnthropicStream { blocks: Vec<Block> = [], usage: Usage = Usage {}, stop: str = "" }
 
 /// Feeds one SSE data payload; returns text to show right away.
 pub fn AnthropicStream.feed(mut a: AnthropicStream, data: str) -> str fails { std.json.Bad, Fault } {
@@ -102,7 +103,7 @@ pub fn AnthropicStream.feed(mut a: AnthropicStream, data: str) -> str fails { st
     match c.str_or("type", "")? {
         "message_start" => {
             let u = c.field("message")?.field("usage")?
-            a.tokens = u.u64_or("input_tokens", 0)? + u.u64_or("cache_read_input_tokens", 0)? + u.u64_or("cache_creation_input_tokens", 0)?
+            a.usage = Usage { input: u.u64_or("input_tokens", 0)?, cached: u.u64_or("cache_read_input_tokens", 0)?, written: u.u64_or("cache_creation_input_tokens", 0)? }
             ""
         }
         "content_block_start" => {
@@ -137,7 +138,7 @@ pub fn AnthropicStream.feed(mut a: AnthropicStream, data: str) -> str fails { st
         }
         "message_delta" => {
             a.stop = c.field("delta")?.str_or("stop_reason", "")?
-            if c.opt_field("usage")? is .Some(u) { a.tokens += u.u64_or("output_tokens", 0)? }
+            if c.opt_field("usage")? is .Some(u) { a.usage.output = u.u64_or("output_tokens", 0)? }
             ""
         }
         "error" => {
@@ -181,7 +182,7 @@ pub fn AnthropicStream.finish(a: AnthropicStream) -> Reply fails { std.json.Bad,
         "model_context_window_exceeded" => "The context window is full. Compact the chat and try again.",
         _ => "",
     }
-    Reply { text, raw: "[${std.text.join(raw, ",")}]", calls, tokens: a.tokens, cut_short }
+    Reply { text, raw: "[${std.text.join(raw, ",")}]", calls, usage: a.usage, cut_short }
 }
 
 /// The `messages` array. Tool results in a row share one user message.
@@ -225,8 +226,9 @@ fn has_server_fallback(model: str) -> bool {
 }
 
 pub fn anthropic_body(ctx: Context, ask: Ask, model: str) -> str {
-    let b = "{\"model\":${js(model)},\"max_tokens\":64000,\"stream\":true,\"cache_control\":{\"type\":\"ephemeral\"}"
-    b.push(",\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":${js(ask.settings.effort)}}")
+    let b = "{\"model\":${js(model)},\"max_tokens\":${ask.profile.max_output},\"stream\":true,\"cache_control\":{\"type\":\"ephemeral\"}"
+    b.push(",\"thinking\":{\"type\":\"adaptive\"}")
+    if !ask.profile.effort.is_empty() { b.push(",\"output_config\":{\"effort\":${js(ask.profile.effort)}}") }
     if has_server_fallback(model) { b.push(",\"fallbacks\":\"default\"") }
     b.push(",\"system\":[{\"type\":\"text\",\"text\":${js(ask.system)},\"cache_control\":{\"type\":\"ephemeral\"}}]")
     if !ask.tools.is_empty() {
@@ -241,9 +243,9 @@ pub fn anthropic_body(ctx: Context, ask: Ask, model: str) -> str {
     b
 }
 
-fn anthropic_step(ctx: Context, ask: Ask, model: str) -> Reply needs { World } fails { Fault, std.sys.IoError, std.json.Bad } {
-    let key = std.sys.Env.var_non_empty("ANTHROPIC_API_KEY") ?? fail Fault { message: "ANTHROPIC_API_KEY is not set" }
-    let base = env_or("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+fn anthropic_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs { World } fails { Fault, std.sys.IoError, std.json.Bad } {
+    let model = ask.profile.model.clone()
+    let base = if at.base_url.is_empty() { env_or("ANTHROPIC_BASE_URL", "https://api.anthropic.com") } else { at.base_url.clone() }
     let req = with_secret(http.ClientRequest.post("$base/v1/messages"), "x-api-key", key)?
     req = with_secret(move req, "anthropic-version", "2026-10-21")?.with_json_body(anthropic_body(ctx, ask, model))
     if has_server_fallback(model) { req = with_secret(move req, "anthropic-beta", "server-side-fallback-2026-07-01")? }
@@ -258,7 +260,7 @@ fn anthropic_step(ctx: Context, ask: Ask, model: str) -> Reply needs { World } f
 
 // --- OpenAI ---
 
-pub struct OpenAIStream { items: Vec<str> = [], text: str = "", calls: Vec<Call> = [], tokens: u64 = 0, done: bool = false, cut_short: str = "" }
+pub struct OpenAIStream { items: Vec<str> = [], text: str = "", calls: Vec<Call> = [], usage: Usage = Usage {}, done: bool = false, cut_short: str = "" }
 
 pub fn OpenAIStream.feed(mut o: OpenAIStream, data: str) -> str fails { std.json.Bad, Fault } {
     let bytes = std.bytes.of_str(data)
@@ -281,7 +283,11 @@ pub fn OpenAIStream.feed(mut o: OpenAIStream, data: str) -> str fails { std.json
         }
         "response.completed" | "response.incomplete" => {
             let r = c.field("response")?
-            if r.opt_field("usage")? is .Some(u) { o.tokens = u.u64_or("input_tokens", 0)? + u.u64_or("output_tokens", 0)? }
+            if r.opt_field("usage")? is .Some(u) { {
+                let cached = if u.opt_field("input_tokens_details")? is .Some(d) { d.u64_or("cached_tokens", 0)? } else { 0 }
+                let input = u.u64_or("input_tokens", 0)?
+                o.usage = Usage { input: input - std.num.min(cached, input), cached, output: u.u64_or("output_tokens", 0)? }
+            } }
             o.done = true
             if r.str_or("status", "")? == "incomplete" {
                 o.cut_short = "The reply was cut short by the provider."
@@ -301,7 +307,7 @@ pub fn OpenAIStream.feed(mut o: OpenAIStream, data: str) -> str fails { std.json
 
 pub fn OpenAIStream.finish(o: OpenAIStream) -> Reply fails { Fault } {
     if !o.done { fail Fault { message: "the reply ended early", retry: true } }
-    Reply { text: o.text.clone(), raw: "[${std.text.join(o.items, ",")}]", calls: o.calls.clone(), tokens: o.tokens, cut_short: o.cut_short.clone() }
+    Reply { text: o.text.clone(), raw: "[${std.text.join(o.items, ",")}]", calls: o.calls.clone(), usage: o.usage, cut_short: o.cut_short.clone() }
 }
 
 pub fn openai_input(ctx: Context, extra: str) -> str {
@@ -329,7 +335,8 @@ pub fn openai_input(ctx: Context, extra: str) -> str {
 
 pub fn openai_body(ctx: Context, ask: Ask, model: str) -> str {
     let b = "{\"model\":${js(model)},\"stream\":true,\"store\":false,\"include\":[\"reasoning.encrypted_content\"]"
-    b.push(",\"reasoning\":{\"effort\":${js(ask.settings.effort)}},\"instructions\":${js(ask.system)}")
+    if !ask.profile.effort.is_empty() { b.push(",\"reasoning\":{\"effort\":${js(ask.profile.effort)}}") }
+    b.push(",\"max_output_tokens\":${ask.profile.max_output},\"instructions\":${js(ask.system)}")
     if !ask.tools.is_empty() {
         let tools: Vec<str> = []
         for t in ask.tools {
@@ -342,10 +349,9 @@ pub fn openai_body(ctx: Context, ask: Ask, model: str) -> str {
     b
 }
 
-fn openai_step(ctx: Context, ask: Ask, model: str) -> Reply needs { World } fails { Fault, std.sys.IoError, std.json.Bad } {
-    let key = std.sys.Env.var_non_empty("OPENAI_API_KEY") ?? fail Fault { message: "OPENAI_API_KEY is not set" }
-    let base = env_or("OPENAI_BASE_URL", "https://api.openai.com/v1")
-    let req = with_secret(http.ClientRequest.post("$base/responses"), "Authorization", "Bearer $key")?.with_json_body(openai_body(ctx, ask, model))
+fn openai_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs { World } fails { Fault, std.sys.IoError, std.json.Bad } {
+    let base = if at.base_url.is_empty() { env_or("OPENAI_BASE_URL", "https://api.openai.com/v1") } else { at.base_url.clone() }
+    let req = with_secret(http.ClientRequest.post("$base/responses"), "Authorization", "Bearer $key")?.with_json_body(openai_body(ctx, ask, ask.profile.model))
     let s = stream_open(move req)?
     defer http.HttpStream.close(move s)
     expect_ok(mut s)?
@@ -358,22 +364,168 @@ fn openai_step(ctx: Context, ask: Ask, model: str) -> Reply needs { World } fail
     o.finish()?
 }
 
-// --- Both ---
+// --- Chat Completions ---
+
+struct PartialCall { id: str = "", name: str = "", input: str = "" }
+
+pub struct ChatStream { text: str = "", thinking: str = "", calls: Vec<PartialCall> = [], usage: Usage = Usage {}, finish: str = "" }
+
+fn str_of(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    // Many servers send null where others leave a field out.
+    if c.opt_field(key)? is .Some(f) && f.kind()? == std.json.Kind.Str { f.as_str()? } else { "" }
+}
+
+pub fn ChatStream.feed(mut s: ChatStream, data: str) -> str fails { std.json.Bad, Fault } {
+    let bytes = std.bytes.of_str(data)
+    let c = std.json.Cursor.new(bytes.view_of())
+    if c.opt_field("error")? is .Some(e) && e.kind()? == std.json.Kind.Object {
+        fail Fault { message: str_of(e, "message")?, retry: true, fallback: true }
+    }
+    if c.opt_field("usage")? is .Some(u) && u.kind()? == std.json.Kind.Object {
+        let details = if u.opt_field("prompt_tokens_details")? is .Some(d) && d.kind()? == std.json.Kind.Object { d.u64_or("cached_tokens", 0) ?? 0 } else { 0 }
+        // DeepSeek has its own name for it.
+        let cached = std.num.max(details, u.u64_or("prompt_cache_hit_tokens", 0) ?? 0)
+        let input = u.u64_or("prompt_tokens", 0) ?? 0
+        s.usage = Usage { input: input - std.num.min(cached, input), cached, output: u.u64_or("completion_tokens", 0) ?? 0 }
+    }
+    let choices = c.opt_field("choices")? ?? return ""
+    if choices.kind()? != std.json.Kind.Array { return "" }
+    let choice = choices.next_elem()? ?? return ""
+    let finish = str_of(choice, "finish_reason")?
+    if !finish.is_empty() { s.finish = finish }
+    let d = choice.opt_field("delta")? ?? return ""
+    if d.kind()? != std.json.Kind.Object { return "" }
+    s.thinking.push(str_of(d, "reasoning_content")?)
+    if d.opt_field("tool_calls")? is .Some(list) && list.kind()? == std.json.Kind.Array {
+        let each = list
+        while each.next_elem()? is .Some(t) {
+            let id = str_of(t, "id")?
+            // Without an index, a new id starts a new call.
+            let next = if id.is_empty() && !s.calls.is_empty() { s.calls.len() - 1 } else { s.calls.len() }
+            let at = t.u64_or("index", next) ?? next
+            if at > 200 { fail Fault { message: "the model sent too many tool calls at once" } }
+            while s.calls.len() <= at { s.calls.push(PartialCall {}) }
+            if s.calls[at].id.is_empty() { s.calls[at].id = id }
+            if t.opt_field("function")? is .Some(f) {
+                if s.calls[at].name.is_empty() { s.calls[at].name = str_of(f, "name")? }
+                s.calls[at].input.push(str_of(f, "arguments")?)
+            }
+        }
+    }
+    let text = str_of(d, "content")?
+    s.text.push(text)
+    text
+}
+
+pub fn ChatStream.finish_reply(s: ChatStream) -> Reply fails { Fault } {
+    if s.finish.is_empty() { fail Fault { message: "the reply ended early", retry: true, fallback: true } }
+    let calls: Vec<Call> = []
+    let raw_calls: Vec<str> = []
+    for i in 0..s.calls.len() {
+        let c = s.calls[i]
+        if c.name.is_empty() { continue }
+        let input = if c.input.trim().is_empty() { "{}" } else { c.input.clone() }
+        let ok = is_json_object(input) && s.finish != "length"
+        let id = if c.id.is_empty() { "call_$i" } else { c.id.clone() }
+        calls.push(Call { id: id.clone(), name: c.name.clone(), input: if ok { input.clone() } else { "" } })
+        raw_calls.push("{\"id\":${js(id)},\"type\":\"function\",\"function\":{\"name\":${js(c.name)},\"arguments\":${js(if ok { input } else { "{}" })}}}")
+    }
+    let raw = "[{\"role\":\"assistant\",\"content\":${js(s.text)}"
+    // Reasoning models that think between tool calls want their thoughts back.
+    if !s.thinking.is_empty() && !calls.is_empty() { raw.push(",\"reasoning_content\":${js(s.thinking)}") }
+    if !raw_calls.is_empty() { raw.push(",\"tool_calls\":[${std.text.join(raw_calls, ",")}]") }
+    raw.push("}]")
+    if s.text.is_empty() && calls.is_empty() { raw = "[]" }
+    let cut_short = match s.finish {
+        "length" => "The reply hit the output limit.",
+        "content_filter" => "The provider's filter cut the reply short.",
+        _ => "",
+    }
+    Reply { text: s.text.clone(), raw, calls, usage: s.usage, cut_short }
+}
+
+/// User texts in a row become one message: some chat templates insist on taking turns.
+pub fn chat_messages(ctx: Context, ask: Ask) -> str {
+    let out: Vec<str> = ["{\"role\":\"system\",\"content\":${js(ask.system)}}"]
+    let waiting = ctx.prefix.clone()
+    if !waiting.is_empty() && (ctx.items.is_empty() || ctx.items[0].kind != "user") { waiting.push("Continue where this left off.") }
+    let first = true
+    for e in ctx.items {
+        if e.kind != "user" && one_of(e.kind, ["assistant", "tool_result"]) && !waiting.is_empty() {
+            out.push("{\"role\":\"user\",\"content\":${js(waiting)}}")
+            waiting = ""
+        }
+        match e.kind {
+            "user" => {
+                if !waiting.is_empty() && !first { waiting.push("\n\n") }
+                waiting.push(e.text)
+                first = false
+            }
+            "tool_result" => out.push("{\"role\":\"tool\",\"tool_call_id\":${js(e.id)},\"content\":${js(e.text)}}"),
+            "assistant" => if e.raw.len() > 2 { out.push(e.raw[1..e.raw.len() - 1].clone()) },
+            _ => {}
+        }
+    }
+    if !ask.extra.is_empty() {
+        if !waiting.is_empty() { waiting.push("\n\n") }
+        waiting.push(ask.extra)
+    }
+    if !waiting.is_empty() { out.push("{\"role\":\"user\",\"content\":${js(waiting)}}") }
+    "[${std.text.join(out, ",")}]"
+}
+
+pub fn chat_body(ctx: Context, ask: Ask) -> str {
+    let b = "{\"model\":${js(ask.profile.model)},\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":${ask.profile.max_output}"
+    if !ask.profile.effort.is_empty() { b.push(",\"reasoning_effort\":${js(ask.profile.effort)}") }
+    if !ask.tools.is_empty() {
+        let tools: Vec<str> = []
+        for t in ask.tools { tools.push("{\"type\":\"function\",\"function\":{\"name\":${js(t.name)},\"description\":${js(t.description)},\"parameters\":${t.schema}}}") }
+        b.push(",\"tools\":[${std.text.join(tools, ",")}]")
+        if ask.no_calls { b.push(",\"tool_choice\":\"none\"") }
+    }
+    b.push(",\"messages\":${chat_messages(ctx, ask)}}")
+    b
+}
+
+fn chat_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs { World } fails { Fault, std.sys.IoError, std.json.Bad } {
+    let req = http.ClientRequest.post("${at.base_url}/chat/completions").with_json_body(chat_body(ctx, ask))
+    // Local servers usually want no key.
+    if !key.is_empty() { req = with_secret(move req, "Authorization", "Bearer $key")? }
+    let s = stream_open(move req)?
+    defer http.HttpStream.close(move s)
+    expect_ok(mut s)?
+    let p = http.SseParser.new()
+    let c = ChatStream {}
+    while next_event(mut s, mut p)? is .Some(ev) {
+        if ev.data == "[DONE]" { break }
+        say(ask.live, c.feed(ev.data)?)?
+    }
+    c.finish_reply()?
+}
+
+// --- All of them ---
 
 /// One request, tried up to five times. Nothing is logged until a reply is complete, so a retry is safe.
-pub fn step(ctx: Context, ask: Ask, model: str) -> Reply needs { World } fails { Fault, std.sys.IoError } {
+pub fn step(ctx: Context, ask: Ask) -> Reply needs { World } fails { Fault, std.sys.IoError } {
+    let at = ask.config.provider(ask.profile.provider)?
+    let key = find_key(at) catch { _ => fail Fault { message: "the stored API keys can't be read" } }
+    if key.is_empty() && at.kind != "chat" { fail Fault { message: "there is no API key for ${at.name}: enter one in the settings", fallback: true } }
     loop (attempt: u64 = 0) {
         if !ask.live.is_empty() { std.sys.write_text(ask.live, "")? }
         let result = try {
-            if ask.settings.provider == "openai" { openai_step(ctx, ask, model)? } else { anthropic_step(ctx, ask, model)? }
+            match at.kind {
+                "openai" => openai_step(ctx, ask, at, key)?,
+                "chat" => chat_step(ctx, ask, at, key)?,
+                _ => anthropic_step(ctx, ask, at, key)?,
+            }
         } catch {
-            Fault { message, retry } => {
-                if !retry || attempt >= 4 { fail Fault { message } }
+            Fault { message, retry, fallback } => {
+                if !retry || attempt >= 4 { fail Fault { message, fallback } }
                 std.sys.Stdio.eprintln("retrying after: $message")
                 std.sys.Clock.sleep(std.time.millis([2000i64, 4000, 8000, 16000][attempt]))
                 continue(attempt + 1)
             }
-            std.json.Bad { .. } => fail Fault { message: "the provider sent JSON this app can't read" },
+            std.json.Bad { .. } => fail Fault { message: "the provider sent JSON this app can't read", fallback: true },
             std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
         }
         break result
@@ -381,11 +533,40 @@ pub fn step(ctx: Context, ask: Ask, model: str) -> Reply needs { World } fails {
 }
 
 test "the key changes with the model, the prompt and the tools" {
-    let settings = std.json.decode<Settings>("{}")?
-    let a = Ask { settings: settings.clone(), system: "s", tools: builtin_tools() }
-    let b = Ask { settings: settings.clone(), system: "s", tools: builtin_tools(), extra: "x" }
-    let c = Ask { settings: settings.clone(), system: "s" }
-    let d = Ask { settings: settings.clone(), system: "t", tools: builtin_tools() }
+    let config = test_config()
+    let profile = config.profile("anthropic")?
+    let a = Ask { config: config.clone(), profile: profile.clone(), system: "s", tools: builtin_tools() }
+    let b = Ask { config: config.clone(), profile: profile.clone(), system: "s", tools: builtin_tools(), extra: "x" }
+    let c = Ask { config: config.clone(), profile: profile.clone(), system: "s" }
+    let d = Ask { config: config.clone(), profile, system: "t", tools: builtin_tools() }
     assert a.key() == b.key() && a.key() != c.key() && a.key() != d.key()
     assert a.key().starts_with("anthropic/claude-opus-5-6#")
+}
+
+priv fn chat_reply(events: Vec<str>) -> Reply fails { std.json.Bad, Fault } {
+    let s = ChatStream {}
+    for e in events { let _ = s.feed(e)? }
+    s.finish_reply()?
+}
+
+test "chat completions: text, split calls, nulls, and usage in a chunk of its own" {
+    let r = chat_reply([
+        r#"{"choices":[{"delta":{"role":"assistant","content":null,"reasoning_content":"hm"},"finish_reason":null}],"usage":null}"#,
+        r#"{"choices":[{"delta":{"content":"Hi"}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"shell","arguments":"{\"scr"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"ipt\":\"ls\"}"}},{"index":1,"id":"b","function":{"name":"list_files","arguments":""}}]}}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":7,"prompt_cache_hit_tokens":60}}"#,
+    ])?
+    assert r.text == "Hi" && r.calls.len() == 2 && r.calls[0].input == r#"{"script":"ls"}"# && r.calls[1].input == "{}"
+    assert r.usage.input == 40 && r.usage.cached == 60 && r.usage.output == 7
+    assert r.raw.contains("reasoning_content") && r.raw.contains(r#""id":"b""#)
+}
+
+test "chat completions: cut off, broken or missing ends don't run anything" {
+    let cut = chat_reply([r#"{"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"shell","arguments":"{}"}}]},"finish_reason":"length"}]}"#])?
+    assert cut.calls[0].input == "" && !cut.cut_short.is_empty()
+    let early: Option<Reply> = try chat_reply([r#"{"choices":[{"delta":{"content":"x"}}]}"#])
+    let failed: Option<Reply> = try chat_reply([r#"{"error":{"message":"busy","code":503}}"#])
+    assert early.is_none() && failed.is_none()
 }

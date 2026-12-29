@@ -77,7 +77,7 @@ test("Anthropic and the page", { concurrency: true }, async (t) => {
         n++;
         return n === 1 ? anthropic({ thinking: "t", tool: { name: "list_files", input: { path: "." } }, tokens: 17000 }) : anthropic({ text: "finished", tokens: 900 });
       });
-      const s = await start({ ANTHROPIC_BASE_URL: p.url }, { context_window: 20000 });
+      const s = await start({ ANTHROPIC_BASE_URL: p.url }, (c, p) => { p("anthropic").context_window = 20000; p("anthropic").max_output = 2000; });
       await s.say("remember the word zebra");
       const events = await s.idle();
       assert.deepEqual(events.map((e) => e.kind), ["user", "assistant", "tool_result", "notice", "compact", "assistant"]);
@@ -162,9 +162,130 @@ test("Anthropic and the page", { concurrency: true }, async (t) => {
       assert.equal(await raw({}, "GET", "/api/chats/..%2f..%2fx/events/0"), 400);
       assert.equal(await raw({}, "GET", "/api/chats/nope/events/0"), 404);
       assert.equal((await s.post(`/api/chats/${s.id}/decisions`, { id: "../meta.json", decision: "allow" })).status, 400);
-      assert.equal((await s.post("/api/settings", { provider: "nope" })).status, 400);
+      assert.equal((await s.post("/api/config", { default_profile: "nope" })).status, 400);
+      assert.equal(await raw({}, "GET", "/web/..%2fpackage.blood"), 400);
+      assert.equal(await raw({}, "GET", "/web/index.htm"), 404);
+      assert.equal(await raw({}, "GET", "/web/core.js"), 200);
       assert.equal((await s.post("/api/chats", { workspace: "/no/such/dir" })).status, 400);
       assert.match(await (await fetch(s.base)).text(), /<title>pleico/);
+    }),
+  ]);
+});
+
+/** What a Chat Completions server streams for one reply. */
+function completion({ text, calls, usage = { prompt_tokens: 1000, completion_tokens: 100, prompt_tokens_details: { cached_tokens: 400 } } }) {
+  const chunk = (delta, finish_reason = null) => ({ choices: [{ index: 0, delta, finish_reason }] });
+  return [
+    chunk({ role: "assistant", content: null, reasoning_content: "hmm" }),
+    ...(text ? [chunk({ content: text })] : []),
+    ...(calls ?? []).map((c, index) => chunk({ tool_calls: [{ index, id: `c${index}`, type: "function", function: { name: c[0], arguments: JSON.stringify(c[1]) } }] })),
+    chunk({}, calls ? "tool_calls" : "stop"),
+    { choices: [], usage },
+  ];
+}
+
+test("LLM profiles", { concurrency: true }, async (t) => {
+  const provider = (url) => ({ name: "local", kind: "chat", base_url: `${url}/v1`, key_env: "" });
+  const profile = (name, more = {}) => ({ name, provider: "local", model: `model-${name}`, effort: "", price_input: 1, price_cached: 0.1, price_output: 10, ...more });
+  await Promise.all([
+    t.test("an OpenAI-compatible endpoint, with a stored key, a kind of work and costs", async () => {
+      const p = await fakeProvider((body) => {
+        if (body.messages[0].content.startsWith(REVIEWER)) return completion({ text: '{"decision":"allow","reason":"ok"}' });
+        return body.messages.at(-1).role === "tool" ? completion({ text: "done" }) : completion({ calls: [["shell", { script: "echo $((1+1))" }], ["write_file", { path: "x", content: "x" }]] });
+      });
+      const s = await start({}, (c) => { c.providers.push(provider(p.url)); c.profiles.push(profile("small")); });
+      assert.equal((await s.post("/api/keys", { provider: "local", key: "sk-stored" })).status, 200);
+      const { id } = await s.post("/api/chats", { workspace: s.workspace, kind: "explore", profile: "small" });
+      await s.post(`/api/chats/${id}/messages`, { text: "look" });
+      let r;
+      for (let i = 0; i < 200; i++) { r = await s.get(`/api/chats/${id}/events/0`); if (!r.running && r.events.length > 1) break; await sleep(50); }
+      assert.deepEqual(r.events.map((e) => e.kind), ["user", "assistant", "approval", "tool_result", "tool_result", "assistant"]);
+      // The kind has no write_file: neither offered nor run.
+      assert.match(r.events[4].text, /no tool called write_file/);
+      assert.equal(existsSync(path.join(s.workspace, "x")), false);
+      const [first, , second] = p.requests;
+      assert.equal(first.url, "/v1/chat/completions");
+      assert.equal(first.headers.authorization, "Bearer sk-stored");
+      assert.deepEqual(first.body.tools.map((x) => x.function.name), ["list_files", "read_file", "search", "shell"]);
+      assert.match(first.body.messages[0].content, /You explore\./);
+      assert.equal(first.body.reasoning_effort, undefined);
+      assert.deepEqual(second.body.messages.slice(0, 2), first.body.messages);
+      assert.equal(second.body.messages[2].reasoning_content, "hmm");
+      assert.deepEqual(second.body.messages.slice(3).map((m) => [m.role, m.tool_call_id]), [["tool", "c0"], ["tool", "c1"]]);
+      // 600 fresh, 400 cached, 100 out.
+      assert.ok(Math.abs(r.events[1].cost - 0.00164) < 1e-9 && Math.abs(r.events[2].cost - 0.00164) < 1e-9);
+      const shown = await s.get("/api/config");
+      assert.equal(shown.keys.local, "stored");
+      assert.ok(!JSON.stringify(shown).includes("sk-stored"));
+    }),
+
+    t.test("a failing provider hands over for the turn, down a chain and not in circles", async () => {
+      let broken = true;
+      const p = await fakeProvider((body) => (body.model === "model-c" || !broken ? completion({ text: `from ${body.model}` }) : { status: 402, error: { error: { message: "Insufficient Balance" } } }));
+      const s = await start({}, (c) => {
+        c.providers.push(provider(p.url));
+        c.profiles.push(profile("a", { fallback: "b" }), profile("b", { fallback: "c" }), profile("c", { fallback: "a" }));
+        c.default_profile = "a";
+      });
+      await s.say("one");
+      let events = await s.idle();
+      assert.deepEqual(events.map((e) => [e.kind, e.name ?? ""]), [["user", ""], ["profile", "b"], ["profile", "c"], ["assistant", ""]]);
+      assert.match(events[1].text, /a failed \(HTTP 402: .*Insufficient Balance.*so b takes over/);
+      broken = false;
+      await s.say("two");
+      await s.until("the first profile again", (r) => !r.running && r.events.at(-1).text === "from model-a");
+      // Everybody down: the error is shown once the chain is through.
+      await s.configure((c, q) => { q("a").fallback = "b"; q("b").fallback = "a"; });
+      broken = true;
+      await s.say("three");
+      events = await s.until("the error", (r) => !r.running && r.events.at(-1).kind === "error");
+      assert.match(events.at(-1).text, /Insufficient Balance/);
+    }),
+
+    t.test("a request the provider calls wrong is not sent elsewhere", async () => {
+      const p = await fakeProvider(() => ({ status: 400, error: { error: { message: "bad schema" } } }));
+      const s = await start({}, (c) => { c.providers.push(provider(p.url)); c.profiles.push(profile("a", { fallback: "b" }), profile("b")); c.default_profile = "a"; });
+      await s.say("one");
+      assert.match((await s.idle()).at(-1).text, /HTTP 400[^]*bad schema/);
+      assert.equal(p.requests.length, 1);
+    }),
+
+    t.test("escalation: after failures in a row, and when the model asks", async () => {
+      const p = await fakeProvider((body) => {
+        if (body.model === "model-weak") return completion({ calls: [["read_file", { path: "missing" }]] });
+        if (body.model === "model-mid") return completion({ calls: [["escalate", { why: "this is hard" }]] });
+        return completion({ text: "solved" });
+      });
+      const s = await start({}, (c) => {
+        c.providers.push(provider(p.url));
+        c.profiles.push(profile("weak", { escalate: "mid", escalate_after: 2 }), profile("mid", { escalate: "strong" }), profile("strong"));
+        c.default_profile = "weak";
+      });
+      await s.say("hard one");
+      const events = await s.idle();
+      assert.deepEqual(p.requests.map((r) => r.body.model), ["model-weak", "model-weak", "model-mid", "model-strong"]);
+      assert.deepEqual(events.filter((e) => e.kind === "profile").map((e) => e.text), ["Moved up from weak to mid: 2 tool calls in a row failed", "Moved up from mid to strong: this is hard"]);
+      assert.ok(!p.requests.at(-1).body.tools.some((x) => x.function.name === "escalate"));
+      assert.match(p.requests.at(-1).body.messages[1].content, /hard one[^]*missing/);
+      // For good, unlike a fallback.
+      assert.equal((await s.get("/api/chats")).find((c) => c.id === s.id).profile, "strong");
+    }),
+
+    t.test("approver and compaction use their own profiles", async () => {
+      const p = await fakeProvider((body) => {
+        if (body.model === "model-judge") return completion({ text: '{"decision":"allow","reason":"ok"}' });
+        if (body.model === "model-scribe") return completion({ text: "SUMMARY" });
+        return body.messages.at(-1).role === "tool" || body.messages.length === 2 && /SUMMARY/.test(body.messages[1].content) ? completion({ text: "done" }) : completion({ calls: [["shell", { script: "true" }]], usage: { prompt_tokens: 90000, completion_tokens: 1 } });
+      });
+      const s = await start({}, (c) => {
+        c.providers.push(provider(p.url));
+        c.profiles.push(profile("work", { context_window: 100000 }), profile("judge"), profile("scribe"));
+        Object.assign(c, { default_profile: "work", approver_profile: "judge", compaction_profile: "scribe" });
+      });
+      await s.say("go");
+      const events = await s.idle();
+      assert.deepEqual(events.map((e) => e.kind), ["user", "assistant", "approval", "tool_result", "notice", "compact", "assistant"]);
+      assert.deepEqual(p.requests.map((r) => r.body.model), ["model-work", "model-judge", "model-scribe", "model-work"]);
     }),
   ]);
 });
@@ -216,7 +337,7 @@ test("MCP servers, added in the middle of a chat, for both APIs", async () => {
   events = await s.until("the refusal", (r) => !r.running && r.events.at(-1).kind === "assistant" && r.events.some((e) => e.text?.startsWith("Auto-denied")));
   assert.equal(remote.log.calls.length, 1);
 
-  await s.post("/api/settings", { ...(await s.get("/api/settings")), provider: "openai" });
+  await s.post(`/api/chats/${s.id}/profile`, { profile: "openai" });
   await s.say("once more");
   await s.until("OpenAI's call", (r) => !r.running && remote.log.calls.length === 2);
   assert.ok(!JSON.stringify([claude.requests, openai.requests, await s.get("/api/mcp"), events]).includes("sesame"));
@@ -237,7 +358,7 @@ test("the other providers", { concurrency: true }, async (t) => {
         return done([{ type: "reasoning", id: "rs", encrypted_content: "ENC", summary: [] }, { type: "function_call", call_id: "c1", name: "shell", arguments: '{"script":"echo $((40+2))"}' }]);
       });
       const claude = await fakeProvider(() => anthropic({ text: "switched" }));
-      const s = await start({ OPENAI_BASE_URL: openai.url, ANTHROPIC_BASE_URL: claude.url }, { provider: "openai" });
+      const s = await start({ OPENAI_BASE_URL: openai.url, ANTHROPIC_BASE_URL: claude.url }, (c) => { c.default_profile = "openai"; });
       await s.say("compute");
       const events = await s.idle();
       assert.equal(events.at(-1).text, "openai done");
@@ -245,7 +366,7 @@ test("the other providers", { concurrency: true }, async (t) => {
       assert.equal(input[1].encrypted_content, "ENC");
       assert.deepEqual([input[3].call_id, input[3].output.startsWith("42\n")], ["c1", true]);
       assert.equal(openai.requests[0].headers.authorization, "Bearer secret-o");
-      await s.post("/api/settings", { ...(await s.get("/api/settings")), provider: "anthropic" });
+      await s.post(`/api/chats/${s.id}/profile`, { profile: "anthropic" });
       await s.say("and now?");
       await s.until("the switch", (r) => !r.running && r.events.at(-1).text === "switched");
       const [m] = claude.requests[0].body.messages;
@@ -271,7 +392,7 @@ test("the other providers", { concurrency: true }, async (t) => {
       };
       const remote = await fakeMcp("bearer");
       cleanups.push(remote.close);
-      const s = await start(await startService(query), { provider: "claude" });
+      const s = await start(await startService(query), (c) => { c.default_profile = "claude"; });
       const origin = s.base;
       assert.equal((await s.post("/api/mcp", { name: "srv", url: remote.url, auth: "bearer", token: "sesame", origin })).status, 202);
       await connected(s, "srv");
