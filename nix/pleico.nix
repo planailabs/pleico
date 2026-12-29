@@ -1,0 +1,93 @@
+{ lib, stdenv, stdenvNoCC, blood, buildNpmPackage, importNpmLock, nodejs_22, cacert, git, bash, coreutils, gnugrep, ripgrep }:
+let
+  fs = lib.fileset;
+  root = ../.;
+
+  # Blood's packages, pinned by package.lock. After changing dependencies, set the hash to
+  # lib.fakeHash, build, and copy the right one from the error.
+  bloodDeps = stdenvNoCC.mkDerivation {
+    name = "pleico-blood-deps";
+    src = fs.toSource { inherit root; fileset = fs.unions [ ../package.blood ../package.lock ]; };
+    nativeBuildInputs = [ blood git cacert ];
+    buildPhase = ''
+      export HOME=$TMPDIR BLOOD_PKG_CACHE=$out
+      blood pkg fetch
+      # The Git mirror isn't reproducible, and a verified cache works without it.
+      rm -rf $out/git
+    '';
+    dontInstall = true;
+    dontFixup = true;
+    outputHashMode = "recursive";
+    outputHash = "sha256-1ivAySh/4vWJRLxKV5MBvj4R90KW2lQZJLCgqzqcWZ0=";
+  };
+
+  # Without the SDK's own copies of Claude Code (300 MB per platform); see findClaude in server.mjs.
+  sdk = "node_modules/@anthropic-ai/claude-agent-sdk";
+  fullLock = lib.importJSON ../claude-service/package-lock.json;
+  lock = fullLock // {
+    packages = lib.mapAttrs (name: p: if name == sdk then removeAttrs p [ "optionalDependencies" ] else p)
+      (lib.filterAttrs (name: _: !lib.hasPrefix "${sdk}-" name) fullLock.packages);
+  };
+
+  claudeService = buildNpmPackage {
+    pname = "pleico-claude-service";
+    version = "0.1.0";
+    src = fs.toSource { root = ../claude-service; fileset = fs.fileFilter (f: f.hasExt "mjs" || f.hasExt "json") ../claude-service; };
+    nodejs = nodejs_22;
+    npmDeps = importNpmLock { package = lib.importJSON ../claude-service/package.json; packageLock = lock; };
+    npmConfigHook = importNpmLock.npmConfigHook;
+    npmInstallFlags = [ "--omit=optional" ];
+    dontNpmBuild = true;
+    doCheck = true;
+    checkPhase = "node --test";
+    installPhase = ''
+      mkdir -p $out
+      cp -r server.mjs package.json node_modules $out/
+    '';
+  };
+in
+stdenv.mkDerivation {
+  pname = "pleico";
+  version = "0.1.0";
+  src = fs.toSource { inherit root; fileset = fs.unions [ ../package.blood ../package.lock ../src ../web ../test ]; };
+  nativeBuildInputs = [ blood ];
+  nativeCheckInputs = [ nodejs_22 ripgrep ];
+
+  buildPhase = ''
+    runHook preBuild
+    export HOME=$TMPDIR/home BLOOD_PKG_CACHE=$TMPDIR/blood-deps
+    mkdir -p $HOME
+    # Blood only trusts a cache that belongs to the current user.
+    cp -r ${bloodDeps} $BLOOD_PKG_CACHE
+    chmod -R u+w,go= $BLOOD_PKG_CACHE
+    blood --frozen build pleico.main -o pleico
+    runHook postBuild
+  '';
+
+  doCheck = true;
+  checkPhase = ''
+    runHook preCheck
+    ln -s ${claudeService} claude-service
+    blood --frozen test
+    PLEICO_BIN=$PWD/pleico node --test test/*.mjs
+    runHook postCheck
+  '';
+
+  installPhase = ''
+    runHook preInstall
+    install -Dm755 pleico $out/libexec/pleico
+    install -Dm644 web/index.html $out/share/pleico/web/index.html
+    mkdir -p $out/bin
+    substitute ${./wrapper.sh} $out/bin/pleico \
+      --subst-var out \
+      --subst-var-by bash ${bash} \
+      --subst-var-by node ${nodejs_22} \
+      --subst-var-by service ${claudeService} \
+      --subst-var-by path ${lib.makeBinPath [ bash coreutils gnugrep ripgrep git ]}
+    chmod +x $out/bin/pleico
+    runHook postInstall
+  '';
+
+  passthru = { inherit bloodDeps claudeService; };
+  meta = { mainProgram = "pleico"; platforms = blood.meta.platforms; };
+}

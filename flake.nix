@@ -10,7 +10,10 @@
     in {
       packages = each (pkgs: rec {
         blood = pkgs.callPackage ./nix/blood.nix { };
+        pleico = pkgs.callPackage ./nix/pleico.nix { inherit blood; };
+        default = pleico;
       });
+      checks = each (pkgs: { inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) pleico; });
       devShells = each (pkgs: {
         default = pkgs.mkShell {
           packages = [
@@ -19,6 +22,7 @@
             pkgs.llvmPackages_19.lld
             pkgs.nodejs_22
             pkgs.git
+            pkgs.ripgrep
           ];
         };
       });
