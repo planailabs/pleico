@@ -115,6 +115,7 @@ pub fn all_tools(project: str) -> Vec<ToolSpec> needs { sql.Db } fails { std.sys
     for t in services_tools() { out.push(t.clone()) }
     for t in library_tools() { out.push(t.clone()) }
     for t in states_tools() { out.push(t.clone()) }
+    for t in critic_tools() { out.push(t.clone()) }
     for t in outreach_tools() { out.push(t.clone()) }
     for t in access_tools() { out.push(t.clone()) }
     for t in catalog_tools(project) { out.push(t.clone()) }
@@ -280,7 +281,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "task_spawn",
             description: "Hand a self-contained piece of work to a subtask that runs beside you. It sees nothing of this conversation, so the prompt has to say everything: the goal, what is known, where to look, what to report. Its report comes to you as a message. kind is one of the kinds of work: explore, review, code, research, map (draws the map of the system) or the user's own. Instead of a prompt you can name a template (see template_list), with values for its fields.",
-            schema: r#"{"type":"object","properties":{"title":{"type":"string"},"prompt":{"type":"string"},"kind":{"type":"string"},"profile":{"type":"string"},"template":{"type":"string"},"values":{"type":"object"},"state_json":{"type":"object","description":"For a kind of work with a state machine: what its state.json begins with"},"project":{"type":"string","description":"Another project than this one"},"machine":{"type":"string","description":"Another of the user's machines than yours; the user is asked"},"skills":{"type":"array","items":{"type":"string"}},"locks":{"type":"array","items":{"type":"string"},"description":"Named locks it has to hold before it starts, as for lock_acquire: deploy, db:shared, global:staging"},"on_busy":{"type":"string","enum":["wait","skip","fail"],"description":"When one of them is busy: wait for it (the usual), don't start the subtask, or have it fail"},"budget":{"type":"object","properties":{"tokens":{"type":"integer"},"cost":{"type":"number"},"minutes":{"type":"integer"}}}}}"#,
+            schema: r#"{"type":"object","properties":{"title":{"type":"string"},"prompt":{"type":"string"},"kind":{"type":"string"},"profile":{"type":"string"},"review_profile":{"type":"string","description":"The model for its critics and its merge review"},"template":{"type":"string"},"values":{"type":"object"},"state_json":{"type":"object","description":"For a kind of work with a state machine: what its state.json begins with"},"project":{"type":"string","description":"Another project than this one"},"machine":{"type":"string","description":"Another of the user's machines than yours; the user is asked"},"skills":{"type":"array","items":{"type":"string"}},"locks":{"type":"array","items":{"type":"string"},"description":"Named locks it has to hold before it starts, as for lock_acquire: deploy, db:shared, global:staging"},"on_busy":{"type":"string","enum":["wait","skip","fail"],"description":"When one of them is busy: wait for it (the usual), don't start the subtask, or have it fail"},"budget":{"type":"object","properties":{"tokens":{"type":"integer"},"cost":{"type":"number"},"minutes":{"type":"integer"}}}}}"#,
         },
         ToolSpec {
             name: "task_title",
@@ -634,7 +635,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 set_task(chat, sql"title = $title")?
                 (true, "renamed")
             }
-            "worktree_start" => (true, worktree_start(chat, ask.project, arg_str(call.input, "branch") ?? "")?),
+            "worktree_start" => (true, worktree_start(chat, ask.project, arg_str(call.input, "branch") ?? "", call.id)?),
             "worktree_status" => (true, worktree_status(chat)?),
             "worktree_diff" => (true, worktree_diff(chat, arg_bool(call.input, "stat", false)?)?),
             "worktree_merge" => worktree_merge(chat, ask, arg_str(call.input, "strategy") ?? "merge", arg_str(call.input, "message")?)?,
@@ -666,6 +667,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 if automation_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
                 if services_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
                 if library_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
+                if critic_run(chat, ask, call)? is .Some(r) { return r.clone() }
                 if ideas_run(chat, call)? is .Some(r) { return r.clone() }
                 if goals_run(chat, ask, call)? is .Some(r) { return r.clone() }
                 if states_run(chat, ask, call)? is .Some(r) { return r.clone() }

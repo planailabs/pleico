@@ -39,6 +39,19 @@ They guard against accidents. An approved command has all of your rights there, 
 
 A call waits until the machine is back, and after a minute you hear of it. Nothing fails and nothing is done twice: a command goes on through a lost connection, and its result is delivered later. If the machine itself went down in the middle of a call, the task hears "Command interrupted".
 
+## Worktrees and planners
+
+They work there as on the server:
+
+- **A task's own worktree** is in the machine's state folder, `~/.local/state/pleico-local/worktrees`, or in the repository's `.worktrees` if the project says so. The reviewer works on the same machine. You decide on merges on the page as always.
+- **Persistent worktrees:** choose the machine when you make or adopt one, on the page or with `pleico worktree add NAME --project shop --machine laptop`. A task that is started in one works on its machine. One that you adopt has to be in a folder that the machine offers.
+- **A planner** has its goals worked on and checked there. If the machine doesn't let a check run, that says nothing about the goal.
+- Nothing is merged into a branch that is checked out in a folder that the machine doesn't offer.
+
+While the machine is away, the page can't show changes, and says so. What you ask for then (a merge, discarding, removing) is done once it is back; a cancelled task's worktree also stays until then. If the machine goes down in the middle of a merge, the merge isn't made twice. One that was cut off in the middle of a squash may leave changes in the checkout, and the task tells you.
+
+`pleico machine remove` forgets what is on the machine, and deletes nothing there.
+
 ## Not there yet
 
-On other machines there are no worktrees of a task's own, persistent worktrees or planners, and the page doesn't show their terminals and jobs live. Triggers, services, cron entries and git sync always run on the server.
+The page doesn't show the terminals and jobs of other machines live. Triggers, services, cron entries and git sync always run on the server.

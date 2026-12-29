@@ -81,6 +81,27 @@ fn beyond_limits(c: LocalConfig, chat: str, project: Project, workspace: str, ca
     ""
 }
 
+/// Whether a project's tasks may work in a folder: one offered for it, or a worktree in pleico's own state folder.
+fn may_work_in(c: LocalConfig, project: Project, folder: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    !own_worktree_folder(real_path(data_dir()), real_path(folder)).is_empty() || c.folders.find_index({ f => f.project == project.id && is_inside(f.folder, folder) }).is_some()
+}
+
+/// The same limits for what git does with worktrees: every folder that it would change.
+fn beyond_tree_limits(c: LocalConfig, chat: str, project: Project, op: str, a: TreeAsk) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let all: Vec<str> = [project.folder.clone(), a.tree.path.clone(), a.tree.home.clone()]
+    for o in a.others { all.push(o.path.clone()) }
+    for p in all { if !p.is_empty() && !may_work_in(c, project, p) { return "$p isn't a folder that this machine lets the project work in" } }
+    if project.worktrees == "repo" && (one_of(op, ["tree_start", "tree_check"]) || (op == "tree_add" && !a.adopted)) {
+        let place = std.path.join(top_of(project.folder)?, ".worktrees")
+        if !may_work_in(c, project, place) { return "the project's worktrees go into $place, which is outside the folders that this machine lets it work in" }
+    }
+    if one_of(op, ["tree_merge", "tree_keep"]) && exists(project.folder) {
+        // The merge changes the files of whatever checkout has the base.
+        for w in checkouts(project.folder)? { if w.branch == a.tree.base && exists(w.path) && !may_work_in(c, project, w.path) && !is_inside(w.path, project.folder) { return "${a.tree.base} is checked out in ${w.path}, which is outside the folders that this machine lets the project work in" } }
+    }
+    if a.script.is_empty() { "" } else { beyond_limits(c, chat, project, a.tree.path, Call { id: "", name: "shell", input: "{\"script\":${js(a.script)}}" }) }
+}
+
 // --- Talking to the server ---
 
 fn tell_server(c: LocalConfig, path: str, message: str) -> str needs { World } fails { Fault } {
@@ -126,15 +147,15 @@ fn system_name() -> str needs { std.sys.Process } {
 
 /// Writes down a call, with the stand-ins that it needs, before anything is done for it.
 fn accept_call(s: SentCall) needs { World } fails { Fault, std.sys.IoError } {
-    if !is_id(s.id) || !is_id(s.task) { return }
+    if !is_id(s.id) || !(is_id(s.task) || (s.task.is_empty() && !s.project.id.is_empty())) { return }
     if !s.project.id.is_empty() && (is_folder(s.project.folder) ?? false) {
         save_project(s.project.clone())?
         // What the server doesn't send is not to be kept either.
         let _ = change(sql"DELETE FROM secrets WHERE project = ${s.project.id}")?
         for x in s.secrets { set_secret(s.project.id, x.name, x.value)? }
     }
-    if !task_exists(s.task)? { insert_task(s.task, Meta { title: s.title.clone(), workspace: s.project.folder.clone(), created: now_ms(), project: s.project.id.clone() })? }
-    if change(sql"INSERT INTO machine_calls (id, machine, task, op, input, state, at) VALUES (${s.id}, '', ${s.task}, ${s.op}, ${s.input}, 'taken', ${now_ms()}) ON CONFLICT (id) DO NOTHING")? > 0 { start_call(s.id)? }
+    if !s.task.is_empty() && !task_exists(s.task)? { insert_task(s.task, Meta { title: s.title.clone(), workspace: s.project.folder.clone(), created: now_ms(), project: s.project.id.clone() })? }
+    if change(sql"INSERT INTO machine_calls (id, machine, task, project, op, input, state, at) VALUES (${s.id}, '', ${s.task}, ${s.project.id}, ${s.op}, ${s.input}, 'taken', ${now_ms()}) ON CONFLICT (id) DO NOTHING")? > 0 { start_call(s.id)? }
 }
 
 fn start_call(id: str) needs { World } fails { std.sys.IoError } {
@@ -144,10 +165,19 @@ fn start_call(id: str) needs { World } fails { std.sys.IoError } {
     let _ = bash.wait()?
 }
 
-/// Takes care of calls whose process died, as when the computer went down.
-fn revive_calls() needs { World } fails { Fault, std.sys.IoError } {
-    for c in rows<WaitingCall>(sql"SELECT id, task, op, input FROM machine_calls WHERE state = 'taken' AND at < ${now_ms() - 5000}")? {
+/// Takes care of calls whose process died, as when the computer went down. True: there are some of which
+/// that isn't sure yet, because a process needs a moment to begin.
+fn revive_calls() -> bool needs { World } fails { Fault, std.sys.IoError } {
+    let unsure = false
+    for c in rows<WaitingCall>(sql"SELECT id, task, project, op, input FROM machine_calls WHERE state = 'taken'")? {
         if is_locked(run_file(c.id, "lock")) { continue }
+        // Looked at again, because it may have ended since.
+        let at = number_of(sql"SELECT coalesce(max(at), 0) AS value FROM machine_calls WHERE id = ${c.id} AND state = 'taken'")?.to_u64()
+        if at == 0 { continue }
+        if now_ms() < at + 5000 {
+            unsure = true
+            continue
+        }
         let again = if c.op != "tool" { true } else {
             let call = (std.json.decode<ToolThere>(c.input) catch { _ => continue }).call
             // A command outlives whoever waited for it, so its result can still be had.
@@ -156,10 +186,16 @@ fn revive_calls() needs { World } fails { Fault, std.sys.IoError } {
         let _ = change(sql"UPDATE machine_calls SET at = ${now_ms()} WHERE id = ${c.id}")?
         if again { start_call(c.id)? } else { let _ = advance_call(c.id, .Done { ok: false, answer: "Command interrupted: pleico or the computer stopped in the middle of this call, so it may have had an effect or not. Look before you repeat it." })? }
     }
+    unsure
 }
 
 fn drop_call(id: str) needs { World } fails { std.sys.IoError } {
     if !is_id(id) { return }
+    // Git isn't broken off in the middle of a merge, whoever has forgotten that it is wanted.
+    if is_locked(run_file(id, "lock")) && !is_look(text_of(sql"SELECT op AS value FROM machine_calls WHERE id = $id")? ?? "stop") {
+        std.sys.Clock.sleep(std.time.millis(200))
+        return
+    }
     kill_noted(run_file(id, "pid"))?
     let _ = change(sql"DELETE FROM machine_calls WHERE id = $id")?
     forget(run_file(id, "lock"))?
@@ -167,7 +203,7 @@ fn drop_call(id: str) needs { World } fails { std.sys.IoError } {
 
 fn do_call(c: WaitingCall) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
     let limits = read_local()?
-    let project = read_project(meta_of(c.task)?.project) catch { Fault { .. } => Project { id: "" }, _ => ? }
+    let project = read_project(if c.task.is_empty() { c.project.clone() } else { meta_of(c.task)?.project }) catch { Fault { .. } => Project { id: "" }, _ => ? }
     let unread = Fault { message: "this machine's pleico can't read what the server sent; `pleico local update` may help" }
     match c.op {
         "stop" => {
@@ -197,7 +233,26 @@ fn do_call(c: WaitingCall) -> (bool, str) needs { World } fails { Fault, std.sys
             let profile = config.profiles[0].clone()
             run_tool(c.task, t.workspace, Ask { config, profile, project, chat: c.task.clone(), system: "" }, t.call)
         }
-        _ => fail unread,
+        op => {
+            if !op.starts_with("tree_") { fail unread }
+            let a = std.json.decode<TreeAsk>(c.input) catch { _ => fail unread }
+            let far = beyond_tree_limits(limits, c.task, project, op, a)?
+            if !far.is_empty() { fail Fault { message: "Refused by the machine: $far." } }
+            if !is_look(op) { await_turn(c)? }
+            let r = tree_op(project, c.task, op, a, c.id)?
+            r.free.retain({ t => may_work_in(limits, project, t.path) })
+            (true, std.json.encode(r))
+        }
+    }
+}
+
+/// What changes a project's worktrees is done in the order in which it was asked for: a subtask's
+/// worktree goes before the one that it was made from.
+fn await_turn(c: WaitingCall) needs { World } fails { std.sys.IoError } {
+    while true {
+        let before = rows<WaitingCall>(sql"SELECT id, task, project, op, input FROM machine_calls WHERE state = 'taken' AND project = ${c.project} AND rowid < (SELECT rowid FROM machine_calls WHERE id = ${c.id})")?
+        if before.find_index({ b => !is_look(b.op) }).is_none() { return }
+        std.sys.Clock.sleep(std.time.millis(20))
     }
 }
 
@@ -206,7 +261,7 @@ fn call_main(id: str) -> u8 needs { World } fails { Fault, std.sys.IoError } {
     let lock = std.sys.Fs.open(run_file(id, "lock"), .ReadWriteCreate)?
     defer std.sys.Fs.close_quiet(move lock)
     if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Err(_) { return 0 }
-    let c = row<WaitingCall>(sql"SELECT id, task, op, input FROM machine_calls WHERE id = $id AND state = 'taken'")? ?? return 0
+    let c = row<WaitingCall>(sql"SELECT id, task, project, op, input FROM machine_calls WHERE id = $id AND state = 'taken'")? ?? return 0
     let r = try { do_call(c)? } catch {
         Fault { message, .. } => (false, message),
         std.sys.IoError { kind, path } => (false, "${kind.message()}: $path"),
@@ -241,10 +296,11 @@ fn serve_local() -> u8 needs { World } fails { Fault, std.sys.IoError } {
         try {
             // Read each time, so that a folder can be added while it runs.
             let c = logged_in()?
-            revive_calls()?
+            let unsure = revive_calls()?
             lost_jobs()?
             report_home()?
-            let g = ask_server(c, true)?
+            let g = ask_server(c, !unsure)?
+            if unsure { std.sys.Clock.sleep(std.time.millis(100)) }
             if said != "connected" {
                 std.sys.Stdio.eprintln("Connected to ${c.server} as ${g.name}.")
                 said = "connected"
@@ -270,7 +326,7 @@ fn serve_local() -> u8 needs { World } fails { Fault, std.sys.IoError } {
 
 /// A call that couldn't even be written down as it is gets that as its answer.
 fn refuse_call(s: SentCall, why: str) needs { World } fails { std.sys.IoError } {
-    if !task_exists(s.task)? { insert_task(s.task, Meta { title: s.title.clone(), workspace: "/", created: now_ms() })? }
+    if !s.task.is_empty() && !task_exists(s.task)? { insert_task(s.task, Meta { title: s.title.clone(), workspace: "/", created: now_ms() })? }
     let _ = change(sql"INSERT INTO machine_calls (id, machine, task, op, input, state, ok, answer, at) VALUES (${s.id}, '', ${s.task}, ${s.op}, '', 'done', 0, $why, ${now_ms()}) ON CONFLICT (id) DO NOTHING")?
 }
 

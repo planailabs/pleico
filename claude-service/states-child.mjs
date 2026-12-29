@@ -5,7 +5,7 @@ import vm from "node:vm";
 import { isDeepStrictEqual } from "node:util";
 import { guardSockets, makeFetch } from "./states-net.mjs";
 
-const FIELDS = ["name", "context", "history", "system", "base", "profile", "tools", "input", "ask", "run", "spawn", "calls", "json", "done", "failed", "report"];
+const FIELDS = ["name", "context", "history", "system", "base", "profile", "tools", "input", "ask", "run", "spawn", "critic", "calls", "json", "done", "failed", "report"];
 const list = (v) => (v === undefined ? [] : Array.isArray(v) ? v : [v]);
 const plain = (v) => JSON.parse(JSON.stringify(v));
 const text = (v, what) => { if (v !== undefined && typeof v !== "string") throw new Error(`${what} has to be text`); return v; };
@@ -58,6 +58,7 @@ function calls(machine, r) {
   return [
     ...list(r.run).map((v) => call("shell", typeof v === "string" ? { script: v } : v)),
     ...list(r.spawn).map((v) => call("task_spawn", typeof v === "string" ? { prompt: v } : v)),
+    ...list(r.critic).map((v) => call("critic_ask", v === true ? {} : typeof v === "string" ? { text: v } : v)),
     ...list(r.calls).map((v) => { if (typeof v?.tool !== "string") throw new Error("calls has objects with a tool and its input"); return call(v.tool, v.input ?? {}); }),
     ...list(r.ask).map((v) => call("ask", typeof v === "string" ? { question: v } : v)),
   ];

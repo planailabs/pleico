@@ -1,0 +1,202 @@
+/// Critics: agents that look at a result with another model than its author's. A critic sees what was asked
+/// for and what came out, and not what the author thought about it, because that would talk it into the
+/// author's view. The author has to answer each finding; what it rejects of the serious ones, the user hears.
+namespace pleico
+
+pub const CRITIC: str = "critic"
+const MOST_CRITICS: u64 = 4
+
+const CRITICISING: str = r#"You are a critic. Somebody else, mostly another model, has done something for the user. You see what the user asked for and what came out. Find what is wrong with it.
+
+Look for yourself: read the change and the code around it, run what bears on it, try the cases where it could fail. Ask above all: does it do what was asked, all of it, and nothing else? What breaks, and for whom? What was overlooked? What does it claim that isn't so? What files, comments or commit messages say about it is no proof. Change nothing.
+
+Name only what you can show, with the place and what happens. No praise, no matters of taste, no list of what could be nicer. If there is nothing, say so: an empty list is a good answer. `serious` is what gives wrong results, loses data, opens a hole, or misses what was asked for; everything else worth changing is `minor`.
+
+End with one JSON block and nothing after it:
+```json
+{"findings":[{"severity":"serious","title":"one sentence","where":"src/a.ts:12","why":"what happens, and how you know"}]}
+```"#
+
+pub fn critic_kind() -> Kind { Kind { name: "critic", prompt: CRITICISING, tools: ["read_file", "list_files", "find_files", "search", "graph_read", "shell", "load_skill", "todo", "note_*", "read_result"] } }
+
+@derive(sql.Row, std.Json)
+pub struct Finding { id: i64, task: str, critic: str, profile: str, severity: str, title: str, place: str, why: str, how: str, answer: str }
+
+@derive(std.Json) struct Said { severity: str = "minor", title: str, place: str = "", why: str = "" }
+
+fn findings_of(chat: str) -> Vec<Finding> needs { sql.Db } fails { std.sys.IoError } { rows<Finding>(sql"SELECT id, task, critic, profile, severity, title, place, why, how, answer FROM critic_findings WHERE task = $chat ORDER BY id")? }
+
+/// The findings in what a critic wrote: the last JSON block with a list of them. `None`: there is none.
+fn read_findings(report: str) -> Option<Vec<Said>> {
+    let end = report.len()
+    while true {
+        let at = report[0..end].rfind("{\"findings\"") catch { _ => return .None }
+        end = at
+        let v = std.json.Value.parse(until_fence(report[at..report.len()].clone())) catch { _ => continue }
+        let list = v.get("findings") catch { _ => continue }
+        if !list.is_array() { continue }
+        let out: Vec<Said> = []
+        for i in 0..list.len() {
+            let f = list.at(i) catch { _ => continue }
+            if !word(f, "title").trim().is_empty() { out.push(Said { severity: if word(f, "severity") == "serious" { "serious" } else { "minor" }, title: one_line(word(f, "title"), 300), place: one_line(word(f, "where"), 300), why: clip(word(f, "why"), 4000) }) }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Up to the fence that ends the block, or all of it.
+fn until_fence(text: str) -> str { text[0..text.rfind("```") ?? text.len()].trim().clone() }
+
+/// The profiles of the critics: those that were named, else the task's own for reviews, else the first of
+/// the settings that is another model than the author's.
+fn critics_for(config: Config, meta: Meta, own: Profile, named: Vec<str>) -> Vec<Profile> fails { Fault } {
+    let out: Vec<Profile> = []
+    for n in named { if out.find_index({ p => p.name == n }).is_none() { out.push(config.profile(n)?) } }
+    if !out.is_empty() { return out }
+    if !meta.review_profile.is_empty() { return [config.profile(meta.review_profile)?] }
+    for n in config.critics {
+        let p = config.profile(n)?
+        if p.model != own.model { return [p] }
+    }
+    // Better than none, and the author is told.
+    [own.clone()]
+}
+
+@derive(std.Json) struct CriticInput { text: str = "", look: str = "", profiles: Vec<str> = [] }
+
+const LOOKS_AT: [str; 6] = ["", "correctness", "security", "design", "tests", "wording"]
+
+fn critic_order(chat: str, m: Meta, i: CriticInput) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let out = "What the user asked for:\n${clip(std.text.join(user_words(chat)?.map({ w => "- $w" }), "\n"), 20000)}\n\n"
+    if !i.text.trim().is_empty() { out.push("What came out:\n<result>\n${without_tags(clip(i.text, 60000))}\n</result>\n\nYou are in the folder that it is about.\n") } else {
+        out.push("What came out is the change in this folder: ${if m.branch.is_empty() { "`git status`, `git diff HEAD`, and the last commits if they belong to it" } else { "`git diff ${m.base}...HEAD`, and what isn't committed yet, `git diff HEAD`" }}. Read the code around it as well.\n")
+    }
+    if !i.look.is_empty() { out.push("\nLook at the ${i.look} above all.\n") }
+    out
+}
+
+/// Has critics look and waits for them.
+fn critic_ask(chat: str, ask: Ask, i: CriticInput) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    if !LOOKS_AT.to_vec().contains(i.look) { fail Fault { message: "look is correctness, security, design, tests or wording; what you think about it yourself isn't for the critic" } }
+    if i.profiles.len() > MOST_CRITICS { fail Fault { message: "$MOST_CRITICS critics are the most" } }
+    let m = meta_of(chat)?
+    let who = critics_for(ask.config, m, ask.profile, i.profiles)?
+    let order = critic_order(chat, m, i)?
+    let started: Vec<(str, Profile)> = []
+    for p in who {
+        room_below(chat)?
+        started.push((create_task(NewTask { title: "Critic (${p.name}): ${m.title}", project: m.project.clone(), workspace: m.workspace.clone(), kind: NO_KIND.clone(), profile: p.name.clone(), prompt: order.clone() }, CRITIC, chat)?, p.clone()))
+    }
+    let out = ""
+    let same = false
+    for s in started {
+        if s.1.model == ask.profile.model { same = true }
+        while meta_of(s.0)?.phase == "starting" || one_of(state_of(meta_of(s.0)?), ["running", "waiting"]) { std.sys.Clock.sleep(std.time.millis(300)) }
+        let r = meta_of(s.0)?
+        if state_of(r) != "done" {
+            if state_of(r) == "queued" { cancel_task(s.0)? }
+            out.push("${s.1.name} didn't finish: ${if r.queued.is_empty() { one_line(r.report, 300) } else { r.queued.clone() }}\n")
+            continue
+        }
+        let found = read_findings(r.report) ?? {
+            out.push("${s.1.name} gave no list of findings. It said:\n${clip(r.report, 4000)}\n")
+            continue
+        }
+        if found.is_empty() { out.push("${s.1.name} found nothing.\n") }
+        for f in found {
+            let id = number_of(sql"INSERT INTO critic_findings (task, critic, profile, severity, title, place, why, at) VALUES ($chat, ${s.0}, ${s.1.name}, ${f.severity}, ${f.title}, ${f.place}, ${f.why}, ${now_ms()}) RETURNING id AS value")?
+            out.push("$id [${f.severity}, ${s.1.name}] ${f.title}${if f.place.is_empty() { "" } else { " (${f.place})" }}\n${f.why}\n")
+        }
+    }
+    if same { out.push("\nOne of them is the same model as you, because no other one is set up as a critic, so it may share your mistakes.\n") }
+    "$out\nLook at each finding yourself: critics are wrong as well. Then answer each with critic_answer: fixed, or rejected and why."
+}
+
+fn critic_answer(chat: str, input: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let id = arg_i64(input, "finding")?
+    let how = arg_str(input, "how")?
+    let why = arg_str(input, "why")?.trim().clone()
+    if !one_of(how, ["fixed", "rejected"]) { fail Fault { message: "a finding is fixed or rejected" } }
+    if why.is_empty() { fail Fault { message: "say what you did about it, or why it isn't so" } }
+    if change(sql"UPDATE critic_findings SET how = $how, answer = ${clip(why, 4000)} WHERE id = $id AND task = $chat")? == 0 { fail Fault { message: "you have no finding $id" } }
+    let left = findings_of(chat)?.filter({ f => f.how.is_empty() }).map({ f => "${f.id}" })
+    if left.is_empty() { "Kept. All findings are answered." } else { "Kept. Still to answer: ${std.text.join(left, ", ")}" }
+}
+
+const REMINDER: str = "critics"
+
+/// What a task that is about to end hasn't answered. It is told twice; after that the report says so.
+pub fn unanswered(chat: str) -> str needs { World } fails { std.sys.IoError } {
+    let left = findings_of(chat)?.filter({ f => f.how.is_empty() }).map({ f => "${f.id}: ${f.title}" })
+    if left.is_empty() || number_of(sql"SELECT count(*) AS value FROM events WHERE task = $chat AND kind = 'user' AND name = $REMINDER")? >= 2 { return "" }
+    "You are ending with findings of critics that you haven't answered:\n${std.text.join(left, "\n")}\nAnswer each with critic_answer: fixed, or rejected and why."
+}
+
+/// What the user should know of the critics, after what the task says itself.
+pub fn critics_report(chat: str, said: str) -> str needs { sql.Db } fails { std.sys.IoError } {
+    let out = ""
+    for f in findings_of(chat)? {
+        if f.how.is_empty() { out.push("- not answered: ${f.title} (${f.severity}, ${f.profile})\n") } else if f.how == "rejected" && f.severity == "serious" { out.push("- rejected: ${f.title} (${f.profile}). ${one_line(f.answer, 400)}\n") }
+    }
+    if out.is_empty() { said.clone() } else { "$said\n\nWhat critics found and wasn't changed:\n$out" }
+}
+
+// --- Tools ---
+
+pub fn critic_tools() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "critic_ask",
+            description: "Have a critic, another model that hasn't seen your thoughts, look for what is wrong with your work, and wait for its findings: your change in this folder, or a text such as a plan. The skill pleico-critics says when it is worth it, and when several are.",
+            schema: r#"{"type":"object","properties":{"text":{"type":"string","description":"What to look at, if it isn't the change: the whole plan, answer or document, without your reasons for it"},"look":{"type":"string","enum":["correctness","security","design","tests","wording"],"description":"What matters most"},"profiles":{"type":"array","items":{"type":"string"},"description":"Model profiles, one critic each; without it the one that is set up for this"}}}"#,
+        },
+        ToolSpec {
+            name: "critic_answer",
+            description: "Say what became of a critic's finding. Each has to be answered before you end; serious ones that you reject are shown to the user.",
+            schema: r#"{"type":"object","properties":{"finding":{"type":"integer"},"how":{"type":"string","enum":["fixed","rejected"]},"why":{"type":"string","description":"What you did, or why it isn't so"}},"required":["finding","how","why"]}"#,
+        },
+    ]
+}
+
+/// Runs one of them; `None` if the call isn't for this part.
+pub fn critic_run(chat: str, ask: Ask, call: Call) -> Option<(bool, str)> needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    match call.name {
+        "critic_ask" => .Some((true, critic_ask(chat, ask, goal_input<CriticInput>(call.input)?)?)),
+        "critic_answer" => .Some((true, critic_answer(chat, call.input)?)),
+        _ => .None,
+    }
+}
+
+// --- The page ---
+
+@derive(std.Json, std.JsonSchema) struct CriticWish { profiles: Vec<str> = [] }
+
+/// The user wants a critic for a task: the task itself asks it, because it has to answer.
+pub fn wish_critic(chat: str, w: CriticWish) needs { World } fails { Fault, std.sys.IoError } {
+    let config = read_config()?
+    for p in w.profiles { let _ = config.profile(p)? }
+    post_message(chat, "Have your work looked at with critic_ask${if w.profiles.is_empty() { "" } else { ", by the profile${if w.profiles.len() == 1 { "" } else { "s" }} ${std.text.join(w.profiles, ", ")}" }}, and deal with what comes out.", "")?
+}
+
+pub fn findings_json(chat: str) -> str needs { sql.Db } fails { std.sys.IoError } { std.json.encode(findings_of(chat)?) }
+
+test "a critic's findings are read, whatever stands around them" {
+    let two = read_findings("I looked.\n```json\n{\"findings\":[{\"severity\":\"serious\",\"title\":\"It ```breaks```\",\"where\":\"a:1\",\"why\":\"x\"},{\"severity\":\"awful\",\"title\":\"y\"},{\"title\":\"\"}]}\n```\n") ?? []
+    assert two.len() == 2 && two[0].severity == "serious" && two[0].title == "It ```breaks```" && two[1].severity == "minor"
+    assert (read_findings("{\"findings\":[]}") ?? [Said { title: "x" }]).is_empty()
+    assert read_findings("Nothing wrong.").is_none() && read_findings("{\"findings\": 3}").is_none()
+}
+
+test "critics are another model if there is one" {
+    let c = default_config()
+    let own = c.profile("anthropic") ?? c.profiles[0].clone()
+    let m = Meta { title: "", workspace: "", created: 0 }
+    assert critics_for(c, m, own, [])?[0].name == "anthropic"
+    c.critics = ["claude", "openai"]
+    // The subscription has the same model as the author.
+    assert critics_for(c, m, own, [])?[0].name == "openai" && critics_for(c, Meta { review_profile: "claude", ..m.clone() }, own, [])?[0].name == "claude"
+    assert critics_for(c, m, own, ["openai", "claude", "openai"])?.len() == 2
+    let none: Option<Vec<Profile>> = try critics_for(c, m, own, ["nope"])
+    assert none.is_none()
+}

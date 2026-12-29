@@ -49,13 +49,13 @@ fn save_sync(s: Sync) needs { World } fails { Fault, std.sys.IoError } {
     }
 }
 
-fn sync_folder(project: Project, place: str) -> str needs { sql.Db } fails { std.sys.IoError, Fault } { if place.is_empty() { project.folder.clone() } else { find_worktree(project.id, place)?.path } }
+fn sync_folder(project: Project, place: str) -> str needs { sql.Db } fails { std.sys.IoError, Fault } { if place.is_empty() { project.folder.clone() } else { worktree_here(project.id, place)?.path } }
 
 /// Every place of a project, with its settings or the usual ones.
 fn list_syncs(project: Project) -> Vec<Sync> needs { sql.Db } fails { std.sys.IoError } {
     let out: Vec<Sync> = []
     let places: Vec<str> = [""]
-    for w in list_worktrees(project.id)? { places.push(w.name.clone()) }
+    for w in list_worktrees(project.id)? { if w.machine.is_empty() { places.push(w.name.clone()) } }
     for place in places { out.push(row<Sync>(sql"SELECT * FROM syncs WHERE project = ${project.id} AND place = $place")? ?? Sync { project: project.id.clone(), place: place.clone() }) }
     out
 }
@@ -248,6 +248,8 @@ fn run_sync(r: AutomationRun) needs { World } fails { Fault, std.sys.IoError, st
 
 /// A round because the user asked for one, which also gets a stuck sync going again.
 fn sync_now(project: str, place: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    // First whether it can be synced at all: for a worktree on a machine there are never settings to save.
+    let _ = sync_folder(read_project(project)?, place)?
     let s = find_sync(project, place)?
     if !s.fixer.is_empty() && !is_over(s.fixer)? { fail Fault { message: "task ${s.fixer} still works on it" } }
     if open_runs("sync", project, place)? > 0 { fail Fault { message: "it is syncing already" } }
@@ -256,8 +258,8 @@ fn sync_now(project: str, place: str) -> str needs { World } fails { Fault, std.
 
 fn sync_tick() needs { World } fails { Fault, std.sys.IoError } {
     for s in rows<Sync>(sql"SELECT * FROM syncs WHERE enabled = 1 AND status <> 'stuck'")? {
-        if !s.place.is_empty() && number_of(sql"SELECT count(*) AS value FROM worktrees WHERE project = ${s.project} AND name = ${s.place}")? == 0 {
-            // It went with its worktree.
+        if !s.place.is_empty() && number_of(sql"SELECT count(*) AS value FROM worktrees WHERE project = ${s.project} AND name = ${s.place} AND machine = ''")? == 0 {
+            // It went with its worktree, also if one on a machine has the name now.
             let _ = change(sql"DELETE FROM syncs WHERE project = ${s.project} AND place = ${s.place}")?
             continue
         }

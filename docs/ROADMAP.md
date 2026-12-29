@@ -82,11 +82,11 @@ After section 6. A **component** is a piece of work that came out of ideas; a ta
 
 ## 10. Critics
 
-- [ ] A critic: an agent that looks at a result with another model than its author's. It sees what was asked for and what came out, not the author's reasons
-- [ ] A review profile for a task, chosen when it starts, for its critics and its merge review
-- [ ] The author answers each finding, fixed or rejected with a reason; serious ones that were rejected are in the report
-- [ ] Critics as a step of a state machine, and asked for on a task's page
-- [ ] A skill that says when one is worth it, when several, and on which models
+- [x] A critic: an agent that looks at a result with another model than its author's. It sees what was asked for and what came out, not the author's reasons
+- [x] A review profile for a task, chosen when it starts, for its critics and its merge review
+- [x] The author answers each finding, fixed or rejected with a reason; serious ones that were rejected are in the report
+- [x] Critics as a step of a state machine, and asked for on a task's page
+- [x] A skill that says when one is worth it, when several, and on which models
 
 ## Different on purpose
 

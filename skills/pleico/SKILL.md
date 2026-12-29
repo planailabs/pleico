@@ -22,6 +22,7 @@ pleico runs coding agents for one user, on their own machine, through a web page
 | Ideas and components | What you have in mind, and the pieces of work that come out of it | `pleico-ideas` |
 | Other machines | Tasks that work on a laptop or another server of yours | `pleico-machines` |
 | State machines | A function that decides before every request how a task goes on | `pleico-state-machines` |
+| Critics | Another model that looks for what is wrong with a task's work | `pleico-critics` |
 | Planner | Goals with checks, reached by workers and proven by pleico | `pleico-planner` |
 | Automation | Tasks that start by the clock, by a script or a webhook; git sync | `pleico-automation` |
 | Services, locks, sweeper | Commands that always run; tasks that wait for each other | `pleico-services` |

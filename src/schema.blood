@@ -556,6 +556,26 @@ CREATE TABLE component_tasks (
 ) STRICT;
 "#
 
+const CRITICS: str = r#"
+-- What critics found in a task's work, and what became of it. how: fixed, rejected, or empty.
+CREATE TABLE critic_findings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, critic TEXT NOT NULL, profile TEXT NOT NULL,
+    severity TEXT NOT NULL, title TEXT NOT NULL, place TEXT NOT NULL DEFAULT '', why TEXT NOT NULL DEFAULT '',
+    how TEXT NOT NULL DEFAULT '' CHECK (how IN ('', 'fixed', 'rejected')), answer TEXT NOT NULL DEFAULT '', at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX critic_findings_task ON critic_findings (task, id);
+-- The model profile for a task's critics and its merge review; empty: the usual ones.
+ALTER TABLE tasks ADD COLUMN review_profile TEXT NOT NULL DEFAULT '';
+"#
+
+const TREES_THERE: str = r#"
+-- What a call for no task is about; and how far a machine has come with one that takes effect.
+ALTER TABLE machine_calls ADD COLUMN project TEXT NOT NULL DEFAULT '';
+ALTER TABLE machine_calls ADD COLUMN begun TEXT NOT NULL DEFAULT '';
+-- Where a planner's branch on another machine was when pleico last heard of it.
+ALTER TABLE plans ADD COLUMN head TEXT NOT NULL DEFAULT '';
+"#
+
 pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
     let all: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -581,7 +601,9 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 23, name: "goals", up: GOALS },
         sql.Migration { version: 24, name: "computers", up: COMPUTERS },
         sql.Migration { version: 29, name: "ideas", up: IDEAS },
-        sql.Migration { version: 30, name: "graph", up: GRAPH },
+        sql.Migration { version: 31, name: "critics", up: CRITICS },
+        sql.Migration { version: 32, name: "trees there", up: TREES_THERE },
+        sql.Migration { version: 33, name: "graph", up: GRAPH },
     ]
     // One that comes before what was applied already could never run, and the driver doesn't say so.
     if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'schema_migrations'")? > 0 {

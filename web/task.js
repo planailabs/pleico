@@ -350,7 +350,7 @@ function rename() {
 
 // --- The parts under the conversation's tabs ---
 
-const TABS = [["transcript", "Transcript"], ["jobs", "Jobs"], ["terminals", "Terminals"], ["changes", "Changes"], ["memory", "Working memory"]];
+const TABS = [["transcript", "Transcript"], ["jobs", "Jobs"], ["terminals", "Terminals"], ["changes", "Changes"], ["critics", "Critics"], ["memory", "Working memory"]];
 // A planner's plan comes first of the parts under its conversation.
 const tabsOf = () => (isPlanner(current()?.kind) ? [TABS[0], ["goals", "Goals"], ...TABS.slice(1)] : TABS);
 
@@ -361,9 +361,32 @@ async function drawTab(tab) {
   drawContexts();
   other.replaceChildren(box);
   if (tab === "jobs" || tab === "terminals") return showJobs(box, id, tab === "terminals");
+  if (tab === "critics") { const draw = findings(box); await draw(); return keep(box, 3000, draw); }
   if (tab === "goals") return drawGoals(box, id, attempt);
   if (tab === "changes") return drawChanges(box);
   if (tab === "memory") { await drawNotes(box); keep(box, 2000, () => drawNotes(box)); }
+}
+
+/** What critics found, what became of it, and asking for one. */
+function findings(box) {
+  const row = el("div", "row-inline"), who = el("select"), list = el("div");
+  let drawn = "";
+  who.setAttribute("aria-label", "Who looks");
+  fill(who, [["", "The usual critic"], ...config.profiles.map((p) => p.name)], "");
+  row.append(who, button("Ask a critic", () => attempt(async () => { await api(`/chats/${id}/critics`, { profiles: who.value ? [who.value] : [] }); await loadTasks(); }), "main"));
+  box.append(el("p", "note", "Another model looks for what is wrong with the work. The task asks it and has to answer each finding."), row, list);
+  return async () => {
+    const all = await api(`/chats/${id}/critics`), now = JSON.stringify(all);
+    if (now === drawn) return;
+    drawn = now;
+    list.replaceChildren(...(all.length ? all.map((f) => {
+      const d = el("section", `goal ${f.how === "fixed" ? "proven" : f.how ? "dropped" : f.severity === "serious" ? "blocked" : ""}`);
+      d.append(el("h3", "", f.title), el("p", f.severity === "serious" ? "bad" : "note", [f.severity, f.place, `by ${f.profile}`].filter(Boolean).join(" · ")));
+      if (f.why) d.append(el("p", "", f.why));
+      d.append(el("p", "", f.how ? `${f.how === "fixed" ? "Fixed" : "Rejected"}: ${f.answer}` : "Not answered yet"), link("What the critic did", `task/${f.critic}`));
+      return d;
+    }) : [el("p", "note", "No critic has found anything yet.")]));
+  };
 }
 
 async function drawChanges(box) {
