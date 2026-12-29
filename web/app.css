@@ -205,3 +205,5 @@ body.alone #nav, body.alone .jump { display: none; }
 .recorder textarea:read-only { outline: 0; }
 .recorder p { margin: 0; text-align: center; }
 @media (prefers-reduced-motion: reduce) { .recorder .mic { transition: none; } }
+.say { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
+.say textarea { flex: 1 1 260px; }

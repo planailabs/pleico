@@ -14,6 +14,8 @@ A component isn't a task. A task is an agent's run, which you start on a compone
 
 **The recorder** (in the navigation, or `#/recorder` as a bookmark on a phone) has only a large microphone: press it, speak, press it again, read or correct the text, and send it. It needs speech to text (`pleico-speech`), and the browser gives the microphone only on https or localhost.
 
+**The page Ideas** shows what is being worked on right now, the components with what they need, and the ideas. There you start work on a component, split, edit and finish it.
+
 ## What the collector does
 
 1. It looks whether something like it is there already, and adds to that instead of writing it down twice. Two ideas that turn out to be one are merged.

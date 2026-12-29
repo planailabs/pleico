@@ -71,7 +71,7 @@ After section 6. A **component** is a piece of work that came out of ideas; a ta
 - [x] The collector: finds similar ideas, clears up what contradicts, asks little and only in the inbox, makes components and splits them
 - [x] The recorder, a page of its own: a large round microphone, the text as it is spoken, and a button to send it
 - [x] Starting a task or a planner on a component; the user does
-- [ ] Last of all: a page for ideas and components, with what there is and what is being worked on right now
+- [x] Last of all: a page for ideas and components, with what there is and what is being worked on right now
 
 ## 9. A map of the system
 

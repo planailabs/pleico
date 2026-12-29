@@ -13,6 +13,7 @@ import "./new.js";
 import "./mcp.js";
 import "./states.js";
 import "./recorder.js";
+import "./ideas.js";
 
 const SETTINGS = { notifications: news, plugins: pluginPanel, templates: templatePanel, tasks: general, models, speech, sweeper, machines: computers, secrets: vault, access, memory };
 addPage("settings", async (box, wanted) => {
