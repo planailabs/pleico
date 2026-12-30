@@ -13,7 +13,7 @@ Behind a reverse proxy with TLS, set `PLEICO_HOST` to the host name people use, 
 
 # API tokens and the MCP API
 
-`pleico token add NAME`, or the settings page, makes a token for another agent of the user's. It is shown once. The agent connects to `/mcp` (Streamable HTTP) with it as a bearer token, and can do everything the page can: start, follow, answer and stop tasks, and change projects, rules, scripts, secrets and settings.
+`pleico token add NAME`, or the settings page, makes a token for another agent of the user's. It is shown once. The agent connects to `/mcp` (Streamable HTTP) with it as a bearer token, and can do everything the page can (at `/mcp/code` with only two tools, for scripts; see below): start, follow, answer and stop tasks, and change projects, rules, scripts, secrets and settings.
 
 A long request (`more` in `task_get`) has to be read with `task_request` to its end before `task_decide` allows it.
 
@@ -44,3 +44,18 @@ What belongs to a project takes `--project ID`; without it, lists have those of 
 - They work on the state folder that `PLEICO_DATA` names, and a running server picks changes up at once. Without one they say that something has to wait for it. `mcp` needs `pleico up`.
 
 Exit status: 0 it worked, 1 it didn't, 2 wrong usage, 3 it needs the user (or, for `status`, no server answers), 4 a task, run or sync ended badly, 5 `task wait` ran out of time.
+
+## Scripts of an agent outside
+
+`/mcp/code` has two tools, and `/mcp` has them besides all others. `code_search` runs code that looks at `api.tools` and `api.types(...)`; `code_run` runs a script in which every tool of `/mcp` is a function that takes one object and gives its JSON:
+
+```ts
+const tasks = await task_list({ state: "waiting" });
+return await Promise.all(tasks.map(async (t) => ({ title: t.title, requests: (await task_get({ task: t.id })).requests.map((r) => r.name) })));
+```
+
+A failed call throws. At most 200 calls and a minute of computing; waiting, such as with `task_wait`, doesn't count. If the client goes away, the script ends within a minute; what it did stays done.
+
+## Questions to the client's user
+
+Before a call that removes something for good or allows something (`*_remove`, `task_discard`, `job_kill`, `token_revoke`, `task_decide` unless it denies, `trigger_action` with `allow`, and the like), pleico asks the user of the agent's program, if the program supports MCP elicitation. A no makes the call fail with "The user declined this call." A script asks once for what it does together. With a program that can't ask, the calls are made at once, as the token allows.

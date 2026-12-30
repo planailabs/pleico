@@ -140,7 +140,7 @@ fn terminal_tool(from: http.Request, name: str, input: str) -> str needs { World
             resume_task(id)?
             std.json.encode(b)
         }
-        _ => match run_mcp_tool(from, "terminal", name, input, false)? { .Now(text) => text, .Later(_) => "" },
+        _ => match run_mcp_tool(from, "terminal", name, input, false)? { .Now(text) => text, _ => "" },
     }
 }
 

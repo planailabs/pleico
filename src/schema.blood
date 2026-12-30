@@ -666,6 +666,19 @@ const CODE: str = r#"
 ALTER TABLE mcp_tools ADD COLUMN output TEXT NOT NULL DEFAULT '';
 "#
 
+const OUTSIDE: str = r#"
+-- Scripts of agents outside, each in a process of its own. seen: when somebody last waited for it.
+CREATE TABLE code_runs (
+    id TEXT PRIMARY KEY, token TEXT NOT NULL, host TEXT NOT NULL, kind TEXT NOT NULL, code TEXT NOT NULL, asks INTEGER NOT NULL,
+    seen INTEGER NOT NULL, ok INTEGER NOT NULL DEFAULT 0, answer TEXT
+) STRICT;
+-- What the user of an agent's client is asked. run: the script that waits for it, or empty. call: a digest of the call it is about.
+CREATE TABLE elicitations (
+    id TEXT PRIMARY KEY, run TEXT NOT NULL DEFAULT '', token TEXT NOT NULL, call TEXT NOT NULL, text TEXT NOT NULL,
+    at INTEGER NOT NULL, answer TEXT NOT NULL DEFAULT '' CHECK (answer IN ('', 'yes', 'no'))
+) STRICT;
+"#
+
 fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -702,6 +715,7 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 39, name: "sharing", up: SHARING },
         sql.Migration { version: 40, name: "reflections", up: REFLECTIONS },
         sql.Migration { version: 41, name: "code", up: CODE },
+        sql.Migration { version: 42, name: "outside", up: OUTSIDE },
     ]
 }
 

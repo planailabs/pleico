@@ -1,0 +1,277 @@
+/// Code mode for agents outside, over `/mcp` and alone at `/mcp/code`; and the questions that go to a
+/// client's user before something is destroyed or allowed (MCP elicitation).
+///
+/// **A script** runs in a process of its own, `pleico code ID`, which makes its calls as the server would,
+/// with the rights of the token: the server's one thread can't wait for it. The response is held back
+/// until there is an answer in `code_runs`. Nobody asks for it any more: the script ends within a minute.
+///
+/// **A question** is a row in `elicitations`. With the protocols of 2025 it goes out as an event of the held
+/// response, and the answer comes as a request of its own. With the one of 2026 the response ends with the
+/// question, and the client makes the call again with the answer. A client that can't be asked makes its
+/// calls as always: the token's holder may do whatever the page can.
+namespace pleico
+
+const RUN_SEEN_MS: u64 = 60000
+const SCRIPTS_AT_ONCE: u64 = 20
+const QUESTION_MS: u64 = 1800000
+/// A session's id says that its client can ask its user, so the server has nothing to remember.
+const CAN_ASK: str = "asks-"
+const DECLINED: str = "The user declined this call."
+
+@derive(sql.Row) struct OutsideRun { id: str, token: str, host: str, kind: str, code: str, asks: bool, seen: u64, ok: bool, answer: Option<str> }
+@derive(sql.Row) struct Elicitation { id: str, run: str, token: str, call: str, text: str, at: u64, answer: str }
+
+fn outside_code_tools() -> Vec<McpTool> {
+    let names = mcp_tools().map({ t => t.name.clone() })
+    [
+        McpTool {
+            name: "code_search",
+            description: "Look up what a code_run script can call, with code. JavaScript or TypeScript that returns something, with the global api: api.tools is a list of {name, call, description, reads, input} (input is a JSON schema), and api.types(...) gives the TypeScript declarations of the tools that fit names or regular expressions. Return only what you need, e.g. `return api.types(\"task_start\", /^job_/)` or `return api.tools.filter(t => /secret/.test(t.description)).map(t => t.call)`. The tools: ${std.text.join(names, ", ")}.",
+            schema: r#"{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}"#,
+            reads: true,
+        },
+        McpTool {
+            name: "code_run",
+            description: "Run a script that calls pleico's tools, to make many calls at once or work with long results without reading them. code is JavaScript or TypeScript: the body of an async function. Every tool is a function that takes one object and gives its JSON: `const { task } = await task_start({project: \"web\", prompt}); return await task_wait({task, timeout_s: 600})`. Look them up with code_search. A call that fails throws. Use Promise.all for calls that don't depend on each other. `return` what you want to see; console.log is shown too. What destroys or allows something is asked of the user first, if your client can do that. There is no fetch, no import and no timer. At most 200 calls and a minute of computing; waiting for calls doesn't count.",
+            schema: r#"{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}"#,
+        },
+    ]
+}
+
+/// Whether a call takes something away for good, or allows something that waits for the user's yes.
+fn destroys(tool: str, input: str) -> bool {
+    if tool.ends_with("_remove") || one_of(tool, ["task_discard", "job_kill", "lock_release", "sessions_end", "token_revoke"]) { return true }
+    if tool == "sweeper_decide" { return arg_bool(input, "accept", true) ?? true }
+    if tool == "task_decide" { return (arg_str(input, "decision") ?? "") != "deny" }
+    if tool.ends_with("_action") { return one_of(arg_str(input, "action") ?? "", ["remove", "allow", "approve"]) }
+    if tool == "design_create" { return true }
+    false
+}
+
+/// Whether any call of a tool could be one, for what clients are told of it.
+fn may_destroy(tool: str) -> bool { destroys(tool, "{\"action\":\"remove\"}") }
+
+/// What the client's user is asked about these calls.
+fn what_to_ask(token: str, calls: Vec<Call>) -> str needs { World } fails { std.sys.IoError } {
+    let out = if calls.len() == 1 { "$token wants to do this in pleico:" } else { "A script of $token wants to do these ${calls.len()} things in pleico:" }
+    for c in calls {
+        out.push("\n\n${c.name} ${visible(clip(c.input, 4000))}")
+        if c.name != "task_decide" { continue }
+        // What is allowed says more than its number.
+        let what = try { request_of(known_task(arg_str(c.input, "task")?)?, arg_str(c.input, "request")?)? } catch { Fault { .. } => continue, _ => ? }
+        out.push("\nIt allows: ${what.name} ${visible(clip(what.input, 4000))}")
+    }
+    out
+}
+
+fn put_question(run: str, token: str, call: str, text: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let id = "ask-${new_id("e")?}"
+    let _ = change(sql"DELETE FROM elicitations WHERE at < ${now_ms() - QUESTION_MS * 2}")?
+    let _ = change(sql"INSERT INTO elicitations (id, run, token, call, text, at) VALUES ($id, $run, $token, $call, $text, ${now_ms()})")?
+    id
+}
+
+fn question(id: str) -> Option<Elicitation> needs { sql.Db } fails { std.sys.IoError } { row<Elicitation>(sql"SELECT * FROM elicitations WHERE id = $id")? }
+
+fn open_questions(run: str) -> Vec<Elicitation> needs { sql.Db } fails { std.sys.IoError } { rows<Elicitation>(sql"SELECT * FROM elicitations WHERE run = $run AND run <> '' AND answer = '' ORDER BY at, id")? }
+
+/// Only who was asked can answer, and the first answer stands.
+fn answer_question(id: str, token: str, yes: bool) needs { World } fails { std.sys.IoError } {
+    let _ = change(sql"UPDATE elicitations SET answer = ${if yes { "yes" } else { "no" }} WHERE id = $id AND token = $token AND answer = ''")?
+    let _ = change(sql"UPDATE code_runs SET seen = ${now_ms()} WHERE id = (SELECT run FROM elicitations WHERE id = $id)")?
+}
+
+@derive(std.Json) struct SaidResult { action: str = "" }
+@derive(std.Json) struct SaidBack { id: str = "", method: str = "", result: SaidResult = SaidResult {} }
+
+/// Takes in a client's answer to a question. False: the message is something else.
+fn took_answer(token: str, message: [u8]) -> bool needs { World } fails { std.sys.IoError } {
+    let m = std.json.decode_bytes<SaidBack>(message) catch { _ => return false }
+    if !m.method.is_empty() || !m.id.starts_with("ask-") { return false }
+    answer_question(m.id, token, m.result.action == "accept")?
+    true
+}
+
+const ASK_SCHEMA: str = r#"{"type":"object","properties":{}}"#
+
+fn question_message(q: Elicitation) -> str { "{\"jsonrpc\":\"2.0\",\"id\":${js(q.id)},\"method\":\"elicitation/create\",\"params\":{\"mode\":\"form\",\"message\":${js(q.text)},\"requestedSchema\":$ASK_SCHEMA}}" }
+
+/// What tells a client that it needs answers first. Then it makes the same call again.
+fn questions_first(questions: Vec<Elicitation>, state: str) -> mcp.InputRequired fails { mcp.Error } {
+    let all: Vec<(str, mcp.InputRequest)> = []
+    for q in questions { all.push((q.id.clone(), .ElicitForm { message: q.text.clone(), requested_schema: mcp.JsonObject.parse(ASK_SCHEMA)? })) }
+    mcp.InputRequired { input_requests: all, request_state: .Some(state.clone()) }
+}
+
+/// The answers that come with a repeated call, and what it goes on with.
+fn answers_in(token: str, input: Option<mcp.InputContinuation>) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let c = input ?? return ""
+    let (all, state) = c.decode() catch { mcp.Error { message, .. } => fail Fault { message: "the answers can't be read: $message" } }
+    for a in all { answer_question(a.0, token, a.1 is .Accept(_))? }
+    state ?? ""
+}
+
+/// Whether the client of a call can ask its user something.
+fn can_ask(from: http.Request, version: mcp.Version, call: mcp.Tool.Call) -> bool {
+    if version.era() is .Handshake { return (from.header("mcp-session-id") ?? "").starts_with(CAN_ASK) }
+    mcp.elicitation_support(call.meta.client_capabilities).form
+}
+
+@derive(std.Json) struct HelloParams { capabilities: std.json.Value = .Null }
+@derive(std.Json) struct Hello { method: str = "", params: HelloParams = HelloParams {} }
+
+/// The id of a session with a client that can ask; empty for any other message.
+fn session_for(message: [u8]) -> str needs { std.sys.Random, std.sys.Clock } {
+    let h = std.json.decode_bytes<Hello>(message) catch { _ => return "" }
+    if h.method != "initialize" { return "" }
+    let able = mcp.elicitation_support(Option.Some(mcp.JsonObject.from_value(h.params.capabilities) catch { _ => return "" })).form
+    if able { "$CAN_ASK${new_id("s") ?? "s"}" } else { "" }
+}
+
+// --- Scripts ---
+
+fn begin_run(from: http.Request, token: str, kind: str, input: str, asks: bool) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let now = now_ms()
+    let _ = change(sql"DELETE FROM code_runs WHERE seen < ${now - 86400000}")?
+    if number_of(sql"SELECT count(*) AS value FROM code_runs WHERE answer IS NULL AND seen > ${now - RUN_SEEN_MS}")? >= SCRIPTS_AT_ONCE.to_i64() { fail Fault { message: "$SCRIPTS_AT_ONCE scripts are at work already; wait for them" } }
+    let id = new_id("x")?
+    let _ = change(sql"INSERT INTO code_runs (id, token, host, kind, code, asks, seen) VALUES ($id, $token, ${from.header("host") ?? ""}, $kind, ${arg_str(input, "code")?}, $asks, $now)")?
+    start_noted(id, ["code", id.clone()], run_file(id, "log"))?
+    id
+}
+
+/// The run that a repeated call goes on with. It has to be the same call, of the same agent.
+fn same_run(id: str, token: str, input: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let r = outside_run(id)? ?? fail Fault { message: "this script is over; run it again" }
+    if r.token != token || r.code != arg_str(input, "code")? { fail Fault { message: "the answers belong to another script" } }
+    r.id.clone()
+}
+
+fn outside_run(id: str) -> Option<OutsideRun> needs { sql.Db } fails { std.sys.IoError } { row<OutsideRun>(sql"SELECT * FROM code_runs WHERE id = $id")? }
+
+/// The script's process looks at this to know that somebody still waits.
+fn run_seen(id: str) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } { let _ = change(sql"UPDATE code_runs SET seen = ${now_ms()} WHERE id = $id AND seen < ${now_ms() - 5000}")? }
+
+/// `pleico code ID`
+pub fn code_main(id: str) -> u8 needs { World } fails { std.sys.IoError } {
+    let run = outside_run(id)? ?? return 0
+    let r = try { provide { AtTerminal } { outside_script(run)? } } catch {
+        Fault { message, .. } => (false, message),
+        std.sys.IoError { kind, path } => (false, "${kind.message()}: $path"),
+        std.Malformed { .. } => (false, "a file is not valid UTF-8"),
+    }
+    let _ = change(sql"UPDATE code_runs SET ok = ${r.0}, answer = ${r.1} WHERE id = $id AND answer IS NULL")?
+    for f in ["pid", "log"] { forget(run_file(id, f))? }
+    0
+}
+
+/// Ends a script that nobody waits for, or whose token is gone.
+fn check_wanted_still(run: OutsideRun) needs { World } fails { Fault, std.sys.IoError } {
+    let now = outside_run(run.id)? ?? fail Fault { message: "nobody waits for this script" }
+    if now.seen + RUN_SEEN_MS < now_ms() { fail Fault { message: "nobody waits for this script" } }
+    if number_of(sql"SELECT count(*) AS value FROM api_tokens WHERE name = ${run.token}")? == 0 { fail Fault { message: "the token was revoked" } }
+}
+
+struct Pending { theirs: str, call: Call, until: u64 = 0, over: bool = false }
+
+fn outside_script(run: OutsideRun) -> (bool, str) needs { World, Caller } fails { Fault, std.sys.IoError, std.Malformed } {
+    let tools = mcp_tools()
+    if run.kind == "code_search" { return search_code(specs_told(tools.map({ t => ToolSpec { name: t.name.clone(), description: t.description.clone(), schema: t.schema.clone(), reads: t.reads } }), ""), "{}", run.code)? }
+    let from = own_request("/mcp", run.host, "")?
+    let at = find_service()?
+    let s = stream_open(service_request(at, "/code/run", "{\"code\":${js(run.code)},\"tools\":[${std.text.join(tools.map({ t => js(t.name) }), ",")}]}")?)?
+    defer http.HttpStream.close(move s)
+    expect_ok(mut s)?
+    let p = http.SseParser.new()
+    let made: Vec<str> = []
+    while next_event(mut s, mut p)? is .Some(ev) {
+        if ev.event == "done" {
+            let end = read_end(ev.data)?
+            let r = end.told()
+            return if r.0 || made.is_empty() { r } else { (false, "${r.1}\n\nIt had called: ${clip(std.text.join(made, ", "), 4000)}") }
+        }
+        if ev.event != "calls" { continue }
+        let open = sent_calls(ev.data)?
+        for o in open { made.push(o.call.name.clone()) }
+        check_wanted_still(run)?
+        if run.asks { refuse_declined(run, at, mut open)? }
+        // One that waits must not keep the others from being answered.
+        while open.find_index({ o => !o.over }).is_some() {
+            for o in mut open {
+                if o.over { continue }
+                let late = o.until > 0 && now_ms() > o.until
+                let answer: Option<(bool, str)> = try {
+                    match run_mcp_tool(from, run.token, o.call.name, as_typed(o.call.name, o.call.input), !late)? {
+                        .Now(text) => .Some((true, text.clone())),
+                        .Later(seconds) => {
+                            if o.until == 0 { o.until = now_ms() + seconds * 1000 }
+                            .None
+                        }
+                        _ => .None,
+                    }
+                } catch {
+                    Fault { message, .. } => .Some((false, message)),
+                    std.sys.IoError { kind, path } => .Some((false, "${kind.message()}: $path")),
+                    std.Malformed { .. } => .Some((false, "a file is not valid UTF-8")),
+                }
+                if answer is .Some(a) {
+                    o.over = true
+                    give_result(at, if a.0 { "{\"id\":${js(o.theirs)},\"value\":${as_value(a.1)}}" } else { "{\"id\":${js(o.theirs)},\"error\":true,\"text\":${js(a.1)}}" })?
+                }
+            }
+            if open.find_index({ o => !o.over }).is_some() {
+                check_wanted_still(run)?
+                std.sys.Clock.sleep(std.time.millis(250))
+            }
+        }
+    }
+    fail Fault { message: "the Node service ended in the middle of the script; what it had called until then: ${clip(std.text.join(made, ", "), 4000)}" }
+}
+
+fn sent_calls(data: str) -> Vec<Pending> fails { Fault } {
+    let out: Vec<Pending> = []
+    try {
+        let bytes = std.bytes.of_str(data)
+        let list = std.json.Cursor.new(bytes.view_of()).field("calls")?
+        while list.next_elem()? is .Some(one) {
+            let c = sent_call(one)?
+            out.push(Pending { theirs: c.id.clone(), call: c })
+        }
+    } catch { std.json.Bad { .. } => fail Fault { message: "the Node service sent JSON this app can't read" } }
+    out
+}
+
+/// JSON as it is, and any other text as a string.
+fn as_value(text: str) -> str { if (text.starts_with("{") || text.starts_with("[")) && (try std.json.Value.parse(text)) is .Ok(_) { text.clone() } else { js(text) } }
+
+/// Asks the client's user about those of the calls that destroy or allow something. After a no they fail.
+fn refuse_declined(run: OutsideRun, at: Service, mut open: Vec<Pending>) needs { World } fails { Fault, std.sys.IoError } {
+    let calls: Vec<Call> = []
+    for o in open { if destroys(o.call.name, o.call.input) { calls.push(o.call.clone()) } }
+    if calls.is_empty() { return }
+    let id = put_question(run.id, run.token, "", what_to_ask(run.token, calls)?)?
+    let until = now_ms() + QUESTION_MS
+    let yes = loop {
+        let q = question(id)? ?? break false
+        if !q.answer.is_empty() { break q.answer == "yes" }
+        if now_ms() > until { fail Fault { message: "the user didn't answer within ${QUESTION_MS / 60000} minutes" } }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    if yes { return }
+    for o in mut open {
+        if !destroys(o.call.name, o.call.input) { continue }
+        o.over = true
+        give_result(at, "{\"id\":${js(o.theirs)},\"error\":true,\"text\":${js(DECLINED)}}")?
+    }
+}
+
+test "what a client's user is asked about first" {
+    for (tool, input) in [("project_remove", "{}"), ("trigger_action", "{\"action\":\"allow\"}"), ("service_action", "{\"action\":\"approve\"}"), ("cron_action", "{\"action\":\"remove\"}"), ("task_decide", "{\"decision\":\"always\"}"), ("task_decide", "{}"), ("sweeper_decide", "{\"accept\":true}")] { assert destroys(tool, input) }
+    for (tool, input) in [("project_list", "{}"), ("trigger_action", "{\"action\":\"run\"}"), ("task_decide", "{\"decision\":\"deny\"}"), ("task_start", "{}"), ("sweeper_decide", "{\"accept\":false}")] { assert !destroys(tool, input) }
+}
+
+priv fn hello(caps: str) -> str needs { std.sys.Random, std.sys.Clock } { session_for(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":$caps}}").view_of()) }
+
+test "only clients that can ask get a session" {
+    provide { std.sys.Host } { assert hello("{\"elicitation\":{}}").starts_with(CAN_ASK) && hello("{\"elicitation\":{\"form\":{}}}").starts_with(CAN_ASK) && hello("{}") == "" && hello("{\"elicitation\":{\"url\":{}}}") == "" }
+}

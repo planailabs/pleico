@@ -153,7 +153,7 @@ details.report { border-width: 0 0 0 3px; border-radius: 0; }
 .state .from { margin: 6px 0; }
 .state details { margin-top: 6px; }
 /* What a script called, below it. */
-.coded { margin-left: 22px; }
+#log > .coded { margin-left: 22px; }
 .stored { border: 0; padding: 0; color: var(--dim); font-size: 13.5px; }
 #contexts { margin-bottom: 14px; }
 .elsewhere { display: none; }

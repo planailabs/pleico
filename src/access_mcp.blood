@@ -17,6 +17,8 @@ const MAX_WAITS: u64 = 100
 
 const MCP_HELP: str = "pleico runs coding tasks on the user's machine. task_start gives a task to an agent there; task_wait returns when it has ended or needs a decision. If its state is waiting, look at requests: use task_decide for an approval or a merge and task_answer for a question. A task that has ended goes on when it gets a message. config_get lists the profiles and kinds of work, project_list the projects. The other tools do what the user can do on the page."
 
+const MCP_CODE_HELP: str = "pleico runs coding tasks on the user's machine. Here everything goes by scripts: code_search looks up what there is, and code_run runs a script that calls it. `const { task } = await task_start({project, prompt}); return await task_wait({task, timeout_s: 600})` gives a task to an agent there and returns when it has ended or needs a decision. If its state is waiting, look at requests, then use task_decide for an approval or a merge and task_answer for a question. A task that has ended goes on when it gets a message (task_message). config_get lists the profiles and kinds of work, project_list the projects."
+
 struct McpTool { name: str, description: str, schema: str, reads: bool = false }
 
 fn mcp_tools() -> Vec<McpTool> {
@@ -168,7 +170,13 @@ fn check_request(task: str, request: str, question: bool) -> OpenRequest needs {
 }
 
 /// The answer of a tool, or for how many seconds to wait for it.
-enum ToolAnswer { Now(str), Later(u64) }
+enum ToolAnswer {
+    Now(str), Later(u64),
+    /// A script is at work; this is its id.
+    Run(str),
+    /// The client's user is asked this first.
+    Question(str),
+}
 
 fn run_mcp_tool(from: http.Request, token: str, name: str, input: str, may_wait: bool) -> ToolAnswer needs { World, Caller } fails { Fault, std.sys.IoError, std.Malformed } {
     let text = match name {
@@ -359,34 +367,77 @@ fn json_types(schema: std.json.Value) -> Vec<str> {
 
 @derive(std.Json) struct McpMethod { method: str = "" }
 
-fn mcp_session() -> mcp.Session fails { mcp.Error } {
+fn mcp_session(code_only: bool) -> mcp.Session fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = []
-    for t in mcp_tools() { tools.push(mcp.Tool.new(t.name.clone(), t.description.clone(), mcp.Schema.parse(t.schema)?).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(t.reads) })) }
+    let all = outside_code_tools()
+    if !code_only { for t in mcp_tools() { all.push(t.clone()) } }
+    for t in all { tools.push(mcp.Tool.new(t.name.clone(), t.description.clone(), mcp.Schema.parse(t.schema)?).with_annotations(mcp.Tool.Annotations { read_only_hint: .Some(t.reads), destructive_hint: .Some(!t.reads && (t.name == "code_run" || may_destroy(t.name))) })) }
     let config = mcp.Session.Config.new("pleico", "0.1.0")
-    config.instructions = .Some(MCP_HELP)
+    config.instructions = .Some(if code_only { MCP_CODE_HELP } else { MCP_HELP })
     mcp.Session.new(move config, mcp.Catalog.new(tools: move tools)?)?
 }
 
+/// What is known already of the answer to a call that was held.
+enum Known {
+    Nothing,
+    /// The client's user said yes.
+    Allowed,
+    Result(bool, str),
+    /// The script needs these answered, and the client asks by calling again.
+    Needs(str, Vec<Elicitation>),
+}
+
 /// Answers one message. An empty text means that it needs no answer.
-fn mcp_answer(from: http.Request, token: str, version: mcp.Version, message: [u8], may_wait: bool) -> ToolAnswer needs { World, Caller } fails { Fault } {
-    let s = mcp_session() catch { mcp.Error { message, .. } => fail Fault { message: "the MCP API is broken: $message" } }
+fn mcp_answer(from: http.Request, token: str, version: mcp.Version, message: [u8], may_wait: bool, known: Known = .Nothing) -> ToolAnswer needs { World, Caller } fails { Fault } {
+    let s = mcp_session(from.route_id() == MCP_CODE) catch { mcp.Error { message, .. } => fail Fault { message: "the MCP API is broken: $message" } }
     // Clients of the older versions start with a handshake, which was in an earlier request.
     if (std.json.decode_bytes<McpMethod>(message) ?? McpMethod {}).method != "initialize" && version.era() is .Handshake {
         let _ = s.feed(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":${js(version.to_str())},\"capabilities\":{},\"clientInfo\":{\"name\":\"client\",\"version\":\"0\"}}}").view_of())
         let _ = s.take_outbound()
     }
     if s.feed(message) is .Some(event) && event is .CallTool(call) {
+        let input = as_typed(call.name, call.arguments_raw)
+        let first: Option<mcp.InputRequired> = .None
         let result = try {
-            match run_mcp_tool(from, token, call.name, as_typed(call.name, call.arguments_raw), may_wait)? {
-                .Now(text) => mcp.Tool.Result.text(text),
-                .Later(seconds) => return .Later(seconds),
+            match known {
+                .Result(ok, text) => if ok { mcp.Tool.Result.text(text.clone()) } else { mcp.Tool.Result.error(text.clone()) },
+                .Needs(run, questions) => {
+                    first = .Some(questions_first(questions, run)?)
+                    mcp.Tool.Result.text("")
+                }
+                _ => {
+                    let allowed = known is .Allowed
+                    let modern = version.era() is .Modern
+                    let state = if modern && !allowed { answers_in(token, call.input)? } else { "" }
+                    if one_of(call.name, ["code_run", "code_search"]) { return .Run(if state.is_empty() { begin_run(from, token, call.name, input, can_ask(from, version, call))? } else { same_run(state, token, input)? }) }
+                    if !allowed && destroys(call.name, input) && can_ask(from, version, call) {
+                        let about = hash_of("${call.name} $input")
+                        let q: Option<Elicitation> = if state.is_empty() { .None } else { question(state)? }
+                        // An answer counts once, and only for what was asked.
+                        if q is .Some(q) && q.token == token && q.call == about && !q.answer.is_empty() {
+                            let _ = change(sql"DELETE FROM elicitations WHERE id = ${q.id}")?
+                            if q.answer != "yes" { fail Fault { message: DECLINED } }
+                        } else {
+                            let id = put_question("", token, about, what_to_ask(token, [Call { id: "", name: call.name.clone(), input: input.clone() }])?)?
+                            if !modern { return .Question(id) }
+                            first = .Some(questions_first([question(id)? ?? fail Fault { message: "the question is gone" }], id)?)
+                        }
+                    }
+                    if first.is_some() { mcp.Tool.Result.text("") } else {
+                        match run_mcp_tool(from, token, call.name, input, may_wait)? {
+                            .Now(text) => mcp.Tool.Result.text(text),
+                            x => return x.clone(),
+                        }
+                    }
+                }
             }
         } catch {
             Fault { message, .. } => mcp.Tool.Result.error(message),
             std.sys.IoError { kind, path } => mcp.Tool.Result.error("${kind.message()}: $path"),
             std.Malformed { .. } => mcp.Tool.Result.error("a file is not valid UTF-8"),
+            mcp.Error { message, .. } => mcp.Tool.Result.error(message),
         }
-        let _ = s.reply_tool(call.id, move result)
+        if first is .Some(needs) { let _ = s.reply_input_required(call.id, needs) catch { mcp.Error { message, .. } => fail Fault { message } } } else { let _ = s.reply_tool(call.id, move result) }
     }
     let out = ""
     for o in s.take_outbound() { out.push(std.text.from_utf8_lossy(o.bytes.view_of())) }
@@ -406,15 +457,60 @@ fn mcp_route(req: http.Request) -> http.Response needs { World, Caller } fails {
     if req.header("origin") is .Some(o) && !is_trusted(host_in(o), host_names(), true, "") { return error_response(403, "This API is not for web pages.") }
     let token = token_of(req)? ?? return error_response(401, "This needs an API token: `pleico token add NAME`, sent as `Authorization: Bearer TOKEN`.").with_header("WWW-Authenticate", "Bearer")
     let version = mcp_version(req) ?? return error_response(400, "unsupported MCP-Protocol-Version")
+    if took_answer(token, req.body_bytes())? { return http.Response.empty(202) }
     match mcp_answer(req, token, version, req.body_bytes(), true)? {
-        .Now(text) => if text.is_empty() { http.Response.empty(202) } else { json_response(200, text) },
-        .Later(seconds) => json_response(200, "").with_header(HOLD, "$seconds $token"),
+        .Now(text) => {
+            let session = session_for(req.body_bytes())
+            if text.is_empty() { http.Response.empty(202) } else if session.is_empty() { json_response(200, text) } else { json_response(200, text).with_header("Mcp-Session-Id", session) }
+        }
+        .Later(seconds) => json_response(200, "").with_header(HOLD, "$seconds - $token"),
+        .Run(id) => json_response(200, "").with_header(HOLD, "$LONGEST_RUN_S $id $token"),
+        .Question(id) => json_response(200, "").with_header(HOLD, "${QUESTION_MS / 1000} $id $token"),
     }
 }
 
 // --- Holding responses back ---
 
-struct HeldCall { from: http.Request, conn: u64, token: str, version: mcp.Version, message: Vec<u8>, until: u64, next: u64, sign: u64 }
+const LONGEST_RUN_S: u64 = 86400
+
+fn one_of_routes(id: u32) -> bool { id == MCP || id == MCP_CODE }
+
+struct HeldCall { from: http.Request, conn: u64, token: str, version: mcp.Version, message: Vec<u8>, until: u64, next: u64, sign: u64,
+    /// The script or the question that it waits for; empty for a task.
+    what: str = "",
+    /// It is a stream of events, so that questions can go out before the answer.
+    events: bool = false, asked: Vec<str> = [],
+}
+
+/// A message in the form that a held response has.
+fn HeldCall.framed(w: HeldCall, text: str) -> str { if w.events { "event: message\ndata: $text\n\n" } else { text.clone() } }
+
+/// What comes next in a response that waits for a script or a question. `None`: nothing yet.
+fn held_step(mut w: HeldCall) -> Option<ToolAnswer> needs { World, Caller } fails { std.sys.IoError, Fault } {
+    let message = w.message.view_of()
+    if w.what.starts_with("ask-") {
+        let q = question(w.what)? ?? return .Some(mcp_answer(w.from, w.token, w.version, message, false, .Result(false, "The question is gone. Make the call again."))?)
+        if q.answer.is_empty() {
+            if w.asked.contains(q.id) { return .None }
+            w.asked.push(q.id.clone())
+            return .Some(.Question(question_message(q)))
+        }
+        let _ = change(sql"DELETE FROM elicitations WHERE id = ${q.id}")?
+        return .Some(mcp_answer(w.from, w.token, w.version, message, false, if q.answer == "yes" { .Allowed } else { .Result(false, DECLINED) })?)
+    }
+    let r = outside_run(w.what)? ?? return .Some(mcp_answer(w.from, w.token, w.version, message, false, .Result(false, "The script is gone. Look at what it did before you run it again."))?)
+    if r.answer is .Some(text) {
+        let _ = change(sql"DELETE FROM code_runs WHERE id = ${r.id}")?
+        return .Some(mcp_answer(w.from, w.token, w.version, message, false, .Result(r.ok, text))?)
+    }
+    run_seen(r.id)?
+    let open = open_questions(r.id)?
+    if open.is_empty() { return .None }
+    if w.version.era() is .Modern { return .Some(mcp_answer(w.from, w.token, w.version, message, false, .Needs(r.id, open))?) }
+    let q = open.find({ q => !w.asked.contains(q.id) }) ?? return .None
+    w.asked.push(q.id.clone())
+    .Some(.Question(question_message(q)))
+}
 
 /// The page's server (`Web`), the responses that wait for a task, and those that follow a job.
 /// `watching` is told how many watch a job.
@@ -452,21 +548,25 @@ pub layer Site(watching: std.sync.Shared<std.sync.Atomic<i32>>): http.Exchange n
             })
             return .Pull { head: http.ResponseHead.new(200).with_content_type("application/json") ?? http.ResponseHead.new(200) }
         }
-        if req.route_id() != MCP { return .Reply(http.App.handle(mut req)) }
+        if !one_of_routes(req.route_id()) { return .Reply(http.App.handle(mut req)) }
         let message = req.body_bytes().to_vec()
         let version = mcp_version(req) ?? mcp.Version.latest_handshake()
         let answer = http.App.handle(mut req)
         let hold = answer.header(HOLD) ?? return .Reply(answer)
         let now = now_ms()
         let cut = hold.find(" ") ?? 0
-        let w = HeldCall { from: req.clone(), conn: meta.conn_id.raw(), token: hold[cut + 1..hold.len()].clone(), version, message, until: now + (std.num.parse_u64(hold[0..cut]) ?? 1) * 1000, next: now + 400, sign: now + 20000 }
+        let rest = hold[cut + 1..hold.len()]
+        let end = rest.find(" ") ?? 0
+        let what = if rest.starts_with("- ") { "" } else { rest[0..end].clone() }
+        let events = !what.is_empty() && version.era() is .Handshake && (req.header("mcp-session-id") ?? "").starts_with(CAN_ASK)
+        let w = HeldCall { from: req.clone(), conn: meta.conn_id.raw(), token: rest[end + 1..rest.len()].clone(), version, message, until: now + (std.num.parse_u64(hold[0..cut]) ?? 1) * 1000, next: now + if what.is_empty() { 400 } else { 0 }, sign: now + 20000, what, events }
         let held = std.sync.Mutex.with<Vec<HeldCall>, bool>(waits, { mut all =>
             let room = all.len() < MAX_WAITS
             if room { all.push(w.clone()) }
             room
         })
         if !held { return .Reply(error_response(503, "Too many calls are waiting already.")) }
-        .Pull { head: http.ResponseHead.new(200).with_content_type("application/json") ?? http.ResponseHead.new(200) }
+        .Pull { head: http.ResponseHead.new(200).with_content_type(if events { "text/event-stream" } else { "application/json" }) ?? http.ResponseHead.new(200) }
     }
 
     fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
@@ -511,7 +611,7 @@ pub layer Site(watching: std.sync.Shared<std.sync.Atomic<i32>>): http.Exchange n
         let found = std.sync.Mutex.with<Vec<HeldCall>, Option<HeldCall>>(waits, { mut all =>
             let i = all.find_index({ w => w.conn == conn }) ?? return .None
             if now < all[i].next { return .Some(HeldCall { message: [], ..all[i].clone() }) }
-            all[i].next = now + 400
+            all[i].next = now + if all[i].what.is_empty() { 400 } else { 100 }
             .Some(all[i].clone())
         })
         let w = found ?? return .Abort
@@ -520,12 +620,30 @@ pub layer Site(watching: std.sync.Shared<std.sync.Atomic<i32>>): http.Exchange n
         if (number_of(sql"SELECT count(*) AS value FROM api_tokens WHERE name = ${w.token}") ?? 0) == 0 { return .Abort }
         // Before a restart everybody gets the state as it is, and can ask the next server.
         let is_last = now >= w.until || (env_or("PLEICO_SUPERVISED", "") == "1" && !(get_setting("restart") ?? "").is_empty())
+        if !w.what.is_empty() {
+            let w = w.clone()
+            let step: Option<ToolAnswer> = try {
+                if is_last { .Some(mcp_answer(w.from, w.token, w.version, w.message.view_of(), false, .Result(false, if now >= w.until { "This took too long." } else { "pleico starts anew. Look at what was done before you repeat this." }))?) } else { held_step(mut w)? }
+            } catch { _ => return .Abort }
+            let more = match step {
+                .Some(.Now(text)) => {
+                    out.push_str(w.framed(text))
+                    return .Done
+                }
+                .Some(.Question(text)) => w.framed(text),
+                _ => if now >= w.sign { if w.events { ": waiting\n\n" } else { " " } } else { return .Wait },
+            }
+            out.push_str(more)
+            w.sign = now + 20000
+            std.sync.Mutex.with<Vec<HeldCall>, ()>(waits, { mut all => if all.find_index({ x => x.conn == conn }) is .Some(i) { all[i] = w.clone() } })
+            return .Wait
+        }
         match mcp_answer(w.from, w.token, w.version, w.message.view_of(), !is_last) catch { Fault { .. } => return .Abort } {
             .Now(text) => {
                 out.push_str(text)
                 .Done
             }
-            .Later(_) => {
+            _ => {
                 if now >= w.sign {
                     // A space in front of the JSON, so that no proxy takes the connection for dead.
                     out.push_str(" ")

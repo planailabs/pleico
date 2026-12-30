@@ -50,7 +50,7 @@ function tokens(state, body) {
     sure(b, () => access.attempt(async () => { await api("/access/tokens/revoke", { name: t.name }); await access.refresh(); }));
     return item(t.name, `${t.terminal ? "Only for the terminal interface. " : ""}Made ${when(t.created)}, last used ${when(t.used)}`, b);
   });
-  return section("API tokens", el("p", "note", `With one, an agent of yours can start and steer tasks here over MCP, at ${location.origin}/mcp. What it writes counts as your words, and it may allow what tasks ask for. One for the terminal interface is only good for \`pleico local tui\` on another machine of yours, which asks for it at \`pleico local login --interactive\`.`), ...list, form, shown);
+  return section("API tokens", el("p", "note", `With one, an agent of yours can start and steer tasks here over MCP, at ${location.origin}/mcp, or at ${location.origin}/mcp/code with scripts instead of many tools. What it writes counts as your words, and it may allow what tasks ask for. One for the terminal interface is only good for \`pleico local tui\` on another machine of yours, which asks for it at \`pleico local login --interactive\`.`), ...list, form, shown);
 }
 
 export const access = panel(async (body) => {

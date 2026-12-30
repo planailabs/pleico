@@ -101,6 +101,9 @@ After section 6. A **component** is a piece of work that came out of ideas; a ta
 ## 12. Code mode
 
 - [x] Scripts of a task that call all its tools, in a sandbox, with each call judged; looking tools up with code
+- [x] The calls that a script makes together are judged together
+- [x] The same for agents outside, at `/mcp/code` and `/mcp`
+- [x] The user of an agent's program is asked before something is destroyed or allowed (MCP elicitation)
 
 ## Different on purpose
 

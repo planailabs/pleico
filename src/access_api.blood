@@ -15,12 +15,12 @@ struct PageTool {
 fn input_of<T: std.JsonSchema>() -> std.json.Value { T.json_schema() }
 
 /// Routes without a tool here, and why.
-const NOT_TOOLS: [(u32, str); 40] = [
+const NOT_TOOLS: [(u32, str); 41] = [
     (TERMINAL, "for the terminal interface, with a token of its own"),
     (MACHINE_NEXT, "for the user's other machines, with a token of their own"), (MACHINE_ANSWER, "the same"), (MACHINE_OUTPUT, "the same"), (DOWNLOAD, "a program, not text"),
     (290, "graph_read"), (291, "graph_read"), (292, "graph_read"), (293, "graph_write"), (294, "graph_types"),
     (0, "the page"), (1, "health"), (18, "the page's files"), (190, "the page's service worker"), (195, "for a browser that subscribes"),
-    (15, "where a sign-in comes back to"), (HOOK_ROUTE, "for webhooks, with a secret of its own"), (LOGIN, "a token is the login"), (221, "a token has no session"), (PRESS, "for the buttons of notifications, with tokens of their own"), (MCP, "this API"),
+    (15, "where a sign-in comes back to"), (HOOK_ROUTE, "for webhooks, with a secret of its own"), (LOGIN, "a token is the login"), (221, "a token has no session"), (PRESS, "for the buttons of notifications, with tokens of their own"), (MCP, "this API"), (MCP_CODE, "the same"),
     (108, "automation_list has it"), (134, "inbox has it"), (PIECE_IN, "audio from the page's microphone"), (PIECE_OUT, "its text"),
     (2, "task_list"), (3, "task_start"), (4, "task_transcript"), (5, "task_message"), (7, "task_stop"), (8, "task_decide"), (11, "task_resume"), (17, "task_profile"),
     (41, "task_cancel"), (43, "task_budget"), (44, "task_answer"), (48, "job_list"), (60, "job_output"), (LIVE, "a stream for the page; job_output has it"), (EARLIER, "job_output"),
@@ -188,7 +188,7 @@ layer AtTerminal: Caller { fn address() -> str { "terminal" } }
 
 /// Calls a tool for the command line.
 fn call_tool(name: str, input: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
-    provide { AtTerminal } { match run_mcp_tool(own_request("/mcp", "127.0.0.1:${env_or("PLEICO_PORT", "7717")}", "")?, "terminal", name, input, false)? { .Now(text) => text, .Later(_) => "" } }
+    provide { AtTerminal } { match run_mcp_tool(own_request("/mcp", "127.0.0.1:${env_or("PLEICO_PORT", "7717")}", "")?, "terminal", name, input, false)? { .Now(text) => text, _ => "" } }
 }
 
 /// Calls a route as the page would. `None`: there is no such tool.

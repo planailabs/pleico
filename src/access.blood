@@ -14,21 +14,22 @@ namespace pleico
 
 const LOGIN: u32 = 220
 pub const MCP: u32 = 230
+const MCP_CODE: u32 = 231
 
 /// Routes that need no session, although there is a password. Everything else does.
-const OPEN: [u32; 10] = [
+const OPEN: [u32; 11] = [
     TERMINAL, // needs a terminal's token
     DOWNLOAD, // a session or a machine's token, which it checks itself
     MACHINE_NEXT, MACHINE_ANSWER, MACHINE_OUTPUT, // each needs a machine's token
     1, // health, which then says nothing but ok
     15, // back from a sign-in at an MCP server: another site sends the browser here, so there is no cookie
     LOGIN,
-    MCP, // needs a token
+    MCP, MCP_CODE, // need a token
     PRESS, // a notification's button, with a token for just this one answer
 ]
 
 /// Routes that other programs post to, not the page. Each checks a secret of its own.
-const FOR_PROGRAMS: [u32; 5] = [MCP, TERMINAL, MACHINE_NEXT, MACHINE_ANSWER, MACHINE_OUTPUT]
+const FOR_PROGRAMS: [u32; 6] = [MCP, MCP_CODE, TERMINAL, MACHINE_NEXT, MACHINE_ANSWER, MACHINE_OUTPUT]
 
 /// What the login page needs before there is a session.
 const LOGIN_FILES: [str; 2] = ["login.js", "app.css"]
@@ -278,6 +279,7 @@ pub fn access_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Post, "/api/access/tokens", 224)?
     b.add(.Post, "/api/access/tokens/revoke", 225)?
     b.add(.Post, "/mcp", MCP)?
+    b.add(.Post, "/mcp/code", MCP_CODE)?
     b.add(.Post, "/terminal", TERMINAL)?
 }
 
@@ -301,7 +303,7 @@ pub fn access_route(req: http.Request) -> http.Response needs { World, Caller } 
             revoke_token(body<NewToken>(req)?.name)?
             json_response(200, "{}")
         }
-        230 => mcp_route(req)?,
+        230 | 231 => mcp_route(req)?,
         226 => terminal_route(req)?,
         _ => error_response(404, "not found"),
     }

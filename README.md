@@ -149,6 +149,8 @@ Set a password with `pleico passwd`. Then `PLEICO_LISTEN` names the address to l
 
 `pleico token add NAME` makes a token for another agent of yours, which then uses `https://HOST/mcp`. It can do everything the page can, so give it only to an agent you would let use the page: it can change rules and read secrets, and what it writes counts as your words.
 
+At `https://HOST/mcp/code` the agent gets two tools instead of all 139: `code_search` to look up what there is, and `code_run` to run a script that calls it, as often as it needs in one go. `/mcp` has both as well. Before something is removed or allowed, pleico asks you through the agent's program, if that supports it (MCP elicitation).
+
 The command line does what the page does with tasks and projects; `pleico` lists the commands, and `--help` explains each:
 
 ```sh
