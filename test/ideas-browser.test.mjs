@@ -11,7 +11,8 @@ test("ideas and components on the page", { skip }, async () => {
   const p = await fakeProvider((b) => {
     if (isReview(b)) return verdict("allow");
     const all = told(b), n = answers(b);
-    if (all.includes("A new thing")) return n === 0 ? use("ask", { question: "Red or blue?", options: ["red"] }) : n === 1 ? use("idea_save", { title: "Paint", content: "In red" }) : anthropic({ text: "ok" });
+    if (all.includes("Reflect on idea")) return n === 0 ? use("ask", { question: "Red or blue?", options: ["red"] }) : anthropic({ text: "ok" });
+    if (all.includes("A new thing")) return n === 0 ? use("idea_save", { title: "Paint", content: "In red" }) : n === 1 ? use("idea_link", { id: 2, to: 1 }) : anthropic({ text: "ok" });
     if (all.includes("component above") && !go) return use("shell", { script: "sleep 0.2" });
     return anthropic({ text: "ok" });
   });
@@ -53,9 +54,11 @@ test("ideas and components on the page", { skip }, async () => {
   await card(one, "being worked on");
   await page.until("it under now", `[...document.querySelectorAll("section")].some((x) => x.innerText.startsWith("Being worked on now") && x.innerText.includes("on Colours as variables"))`);
 
-  // What is said here goes to a collector, whose question one finds from here.
+  // What is said here is written down, and stays an idea until one reflects on it. A question is found from here.
   await page.type('[aria-label="A new idea"]', "A new thing");
   await page.click("Write it down");
+  await page.see("Linked to idea 1, Dark <i>mode</i>");
+  await press("Reflect on it: Paint");
   await page.until("the question", `[...document.querySelectorAll("a")].some((a) => a.textContent === "Answer")`);
   await shot("ideas", 1200); await shot("ideas", 390);
   go = true;
@@ -70,4 +73,49 @@ test("ideas and components on the page", { skip }, async () => {
   assert.equal((await s.get("/api/ideas")).components.length, 2);
   await page.js(`document.querySelector("[data-sure]").click()`);
   await wait("it to be removed", async () => (await s.get("/api/ideas")).components.length === 1);
+});
+
+test("a thought is noted on any page, with where one is", { skip }, async () => {
+  const p = await fakeProvider((b) => (isReview(b) ? verdict("allow") : answers(b) === 0 && told(b).includes("thought") ? use("idea_save", { title: "Kept", content: "x" }) : anthropic({ text: "ok" })));
+  const s = await start({ ANTHROPIC_BASE_URL: p.url });
+  await s.post("/api/projects", { id: "shop", name: "The shop", folder: s.workspace, devshell: "off" });
+  const made = await s.post("/api/graph/write", { project: "shop", nodes: [{ key: "api", type: "service", title: "API" }] });
+  assert.equal(made.status, 200, made.error);
+  const page = await open(s.base), toggle = `document.querySelector("#note-thought")`, form = `document.querySelector("#thought")`, field = `document.querySelector("#thought textarea")`;
+  const shot = async (width) => {
+    if (!process.env.SHOTS) return;
+    await page.send("Emulation.setDeviceMetricsOverride", { width, height: 800, deviceScaleFactor: 1, mobile: false });
+    writeFileSync(`${process.env.SHOTS}/thought-${width}.png`, Buffer.from((await page.send("Page.captureScreenshot")).data, "base64"));
+    await page.send("Emulation.clearDeviceMetricsOverride");
+  };
+  await page.visit("project/shop/graph/api");
+  await page.until("the entry", `!!document.querySelector(".map-entry:not([hidden])") && !!document.querySelector("[data-version]")`);
+  await page.js(`${toggle}.click()`);
+  await page.until("the place", `${form}.innerText.includes("the map of shop, entry api, version ${made.write}") && document.activeElement === ${field}`);
+  await page.type("#thought textarea", "A thought about this");
+  await shot(1200); await shot(390);
+  // What is typed stays when it is closed, and on another page.
+  await page.js(`${field}.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+  assert.deepEqual(await page.js(`[${form}.checkVisibility(), document.activeElement === ${toggle}]`), [false, true]);
+  await page.visit("projects");
+  await page.js(`${toggle}.click()`);
+  assert.deepEqual(await page.js(`[${field}.value, ${form}.innerText.includes("the map of shop, entry api")]`), ["A thought about this", true], "it belongs to where it began");
+  await page.click("Note it");
+  await page.until("that it is noted", `${form}.innerText.includes("Noted.") && ${field}.value === ""`);
+  const runs = async () => (await s.get("/api/ideas")).runs.map((r) => [r.page, r.version]);
+  await wait("the idea", async () => (await runs()).length === 1);
+  assert.deepEqual(await runs(), [["project/shop/graph/api", made.write]]);
+  await page.visit("search");
+  await page.until("the new place, while nothing is typed", `${form}.innerText.includes("I was at search")`);
+  // The place can be left out.
+  await page.js(`document.querySelector("#thought [type=checkbox]").click()`);
+  await page.type("#thought textarea", "A second thought");
+  await page.click("Note it");
+  await wait("the second idea", async () => (await runs()).length === 2);
+  assert.ok((await runs()).some(([at]) => at === ""));
+  // The page of ideas leads back to where it was said. The recorder has nothing else on it.
+  await page.visit("ideas");
+  await page.until("the way back", `[...document.querySelectorAll("#page a")].some((a) => a.textContent.startsWith("the map of shop, entry api") && a.hash === "#/project/shop/graph/api")`);
+  await page.visit("recorder");
+  await page.until("only the recorder", `!${toggle}.checkVisibility() && !${form}.checkVisibility()`);
 });

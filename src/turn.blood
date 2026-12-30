@@ -204,7 +204,7 @@ fn ask_for(chat: str, stand_in: str, every_tool: bool) -> Ask needs { World } fa
     let tools = sweep_tools(meta, tools_for(project, kind, profile)?)
     // A planner without them, or a worker without its one, would be none.
     for t in goals_tools(chat, kind)? { tools.push(t.clone()) }
-    if meta.origin == COLLECTOR { for t in ideas_tools() { tools.push(t.clone()) } }
+    if IDEA_WORK.to_vec().contains(meta.origin) { for t in ideas_tools(meta.origin) { tools.push(t.clone()) } }
     if frame.offered is .Some(only) { if !every_tool { tools.retain({ t => fits_any(only, t.name) }) } }
     // For whoever cuts a long result, also on another machine.
     let _ = change(sql"UPDATE tasks SET result_limit = ${profile.result_limit} WHERE id = $chat AND result_limit <> ${profile.result_limit}")?
@@ -215,7 +215,7 @@ fn ask_for(chat: str, stand_in: str, every_tool: bool) -> Ask needs { World } fa
 
 fn kind_of(config: Config, meta: Meta) -> Kind {
     if meta.origin == "design" { return design_kind() }
-    if meta.origin == COLLECTOR { return collector_kind(meta.title.starts_with("Split: ")) }
+    if IDEA_WORK.to_vec().contains(meta.origin) { return idea_kind(meta.origin) }
     if meta.origin == CRITIC { return critic_kind() }
     let k = config.kind(meta.kind)
     if k.planner { k.prompt = "$PLANNER\n\n${k.prompt}".trim().clone() }

@@ -625,6 +625,23 @@ const TERMINALS: str = r#"
 CREATE TABLE terminals (name TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0) STRICT;
 "#
 
+const REFLECTIONS: str = r#"
+-- Ideas that have to do with each other. The link has no direction, so the smaller number comes first.
+CREATE TABLE idea_links (
+    one INTEGER NOT NULL REFERENCES ideas (id) ON DELETE CASCADE, other INTEGER NOT NULL REFERENCES ideas (id) ON DELETE CASCADE,
+    PRIMARY KEY (one, other), CHECK (one < other)
+) STRICT;
+CREATE INDEX idea_links_other ON idea_links (other);
+-- The tasks that wrote something the user said into an idea, and those that reflected on it.
+CREATE TABLE idea_tasks (
+    idea INTEGER NOT NULL REFERENCES ideas (id) ON DELETE CASCADE, task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+    what TEXT NOT NULL CHECK (what IN ('said', 'reflected')), PRIMARY KEY (idea, task)
+) STRICT;
+CREATE INDEX idea_tasks_task ON idea_tasks (task);
+-- Where the user was when they said something: a page, and the last write of the map that it showed.
+CREATE TABLE said_at (task TEXT PRIMARY KEY REFERENCES tasks (id) ON DELETE CASCADE, page TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0) STRICT;
+"#
+
 const SHARING: str = r#"
 -- Whether only one task at a time works in a project's persistent worktrees, unless one says otherwise.
 ALTER TABLE projects ADD COLUMN exclusive_worktrees INTEGER NOT NULL DEFAULT 0;
@@ -678,6 +695,7 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 37, name: "asides", up: ASIDES },
         sql.Migration { version: 38, name: "job times", up: JOB_TIMES },
         sql.Migration { version: 39, name: "sharing", up: SHARING },
+        sql.Migration { version: 40, name: "reflections", up: REFLECTIONS },
     ]
 }
 

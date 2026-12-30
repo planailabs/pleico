@@ -297,6 +297,8 @@ export async function systemMap(box, project, first) {
   // --- Together ---
 
   const drawAll = async () => {
+    // Which version of the map a thought is about that is noted here.
+    box.dataset.version = map.last?.id ?? 0;
     index();
     if (part && !of(part)) part = "";
     if (chosen && !of(chosen)) chosen = "";

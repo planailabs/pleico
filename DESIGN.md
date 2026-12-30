@@ -120,10 +120,12 @@ A kind of work with `planner` (`goals.blood`) sets goals and has others reach th
 
 ## Ideas and components
 
-`ideas.blood`. An idea is what the user said, written down; a component is a piece of work that came out of ideas. "Task" stays the word for an agent's run, and `component_tasks` says which were started on which component.
+`ideas.blood`. An idea is what the user said, written down; a component is a piece of work that came out of ideas. An idea needn't lead to one: writing down and finding out whether there is something to do are two steps, or every passing thought would become work. "Task" stays the word for an agent's run, and `component_tasks` says which were started on which component.
 
-- **The collector** is a task with origin `ideas`. It has the tools for ideas and components and else only some for reading, so what is said to it can't do more than write things down. No other task has these tools.
-- **Whose words:** what the user said is theirs. What the collector makes of it is an agent's text, so a task that is started on a component gets it with a sender, and only a fixed sentence as the user's word. Critics and merge reviews get the component as well, marked as an agent's (`component_behind`), because that sentence only points at it.
+- **The collector** is a task with origin `ideas`. It writes down, merges and links ideas (`idea_links`), and has else only some tools for reading. It can neither ask nor make components, because it doesn't have the tools for it.
+- **Reflecting** (origin `reflect`) looks at one idea again, when the user says so and as often as they like. The task gets the idea, what is linked to it, what came of it, and which ideas are new since the last time (`idea_text`). It makes components, or writes into the idea what is missing; "nothing yet" is a good result. Splitting a component (origin `split`) has the same tools. No other task has any of these.
+- **Where it was said:** the page adds its path and the last write of the map it shows (`said_at`), and `idea_tasks` says into which ideas that went. The task gets the place with the sender `pleico`, and only what looks like a path is taken (`is_page`), so that nothing can be said with it.
+- **Whose words:** what the user said is theirs. What the collector makes of it is an agent's text, so a task that is started on a component, splits one or reflects on an idea gets it with a sender, and only a fixed sentence as the user's word. Critics and merge reviews get the component as well, marked as an agent's (`component_behind`), because that sentence only points at it.
 - **Few questions** is a limit, not only a wish in the prompt: `asked_enough` refuses the fourth.
 - **Only the user says that something is done.** A task that ended well may still have missed the point.
 - An idea's earlier texts are kept by the database (`idea_versions`), whoever changes it. Components can't need each other in a circle (`needs_deep`); a mistake in one of a component's fields changes nothing.

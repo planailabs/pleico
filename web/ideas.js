@@ -1,11 +1,12 @@
-// Ideas and components: what is being worked on right now, the pieces of work there are, and the ideas
-// behind them.
+// Ideas and components: what is being worked on right now, the pieces of work there are, and the ideas,
+// which may lead to some or not.
 import { addPage, api, button, el, fill, go, isAsking, keep, link, section, sure } from "./core.js";
 import { markdown } from "./markdown.js";
 import { loadMachines, placesOf } from "./machines.js";
 import { projects } from "./projects.js";
 import { config, editItem } from "./settings.js";
 import { ago, glyph, nameOf, WORDS } from "./tasks.js";
+import { placeName } from "./thought.js";
 
 const stateOf = (phase) => (phase === "starting" ? "running" : phase);
 const going = (run) => ["new", "queued", "starting", "running", "waiting", "paused"].includes(run.phase);
@@ -24,7 +25,7 @@ function runRow(run, about) {
 addPage("ideas", async (box) => {
   const alert = el("p", "bad"), now = el("div"), list = el("div"), all = el("div");
   alert.setAttribute("role", "alert");
-  let data = { ideas: [], components: [], collecting: [] }, drawn = "", show = "open", words = "";
+  let data = { ideas: [], components: [], collecting: [], links: [], runs: [] }, drawn = "", show = "open", words = "";
   const open = new Set();
   const attempt = async (f) => { alert.textContent = ""; try { return await f(); } catch (e) { alert.textContent = e.message; alert.scrollIntoView({ block: "center" }); } };
   const change = (path, body) => attempt(async () => { const r = await api(path, body); await load(); return r; });
@@ -33,7 +34,7 @@ addPage("ideas", async (box) => {
   form.className = "say"; said.rows = 3; said.placeholder = "What do you have in mind?"; said.setAttribute("aria-label", "A new idea");
   form.append(said, el("button", "main", "Write it down"));
   form.onsubmit = (ev) => { ev.preventDefault(); if (said.value.trim()) change("/ideas/collect", { text: said.value }).then((r) => { if (r) said.value = ""; }); };
-  const how = el("p", "note", "An agent finds what is like it, makes components of it, and asks in the inbox if it must. You can also ");
+  const how = el("p", "note", "An agent writes it down and links it to what is like it. It makes no work of it: for that, reflect on an idea, now or much later. You can also ");
   how.append(link("speak", "recorder"), ".");
   say.append(how, form);
 
@@ -102,10 +103,16 @@ addPage("ideas", async (box) => {
 
   function drawIdea(i) {
     const box = el("section", "goal"), key = `i${i.id}`, more = el("details"), row = el("div", "row-inline"), out = data.components.filter((c) => c.ideas.includes(i.id)), parts = data.ideas.filter((x) => x.merged_into === i.id);
+    const links = data.links.filter((l) => l.one === i.id || l.other === i.id).map((l) => data.ideas.find((x) => x.id === (l.one === i.id ? l.other : l.one))).filter(Boolean);
+    const runs = data.runs.filter((r) => r.idea === i.id), last = runs.find((r) => r.what === "reflected"), places = new Map(runs.filter((r) => r.page).map((r) => [r.page, r]));
     box.setAttribute("aria-label", `Idea ${i.id}: ${i.title}`);
     more.open = open.has(key); more.ontoggle = () => { if (more.open) open.add(key); else open.delete(key); };
     more.append(el("summary", "", "Read it"), markdown(i.content));
     box.append(el("h3", "", i.title), el("p", "note", [`${i.id}`, `changed ${ago(i.updated)} ago`, out.length ? `${out.filter((c) => c.done).length} of ${out.length} components done` : "no components", parts.length && `with ${parts.map((p) => p.title).join(", ")}`].filter(Boolean).join(" · ")), more);
+    if (links.length) box.append(el("p", "note", `Linked to ${links.map((x) => `idea ${x.id}, ${x.title}`).join("; ")}`));
+    if (places.size) { const p = el("p", "note", "Said at "); p.append(...[...places.values()].flatMap((r, n) => [n ? "; " : "", link(placeName(r.page, r.version), r.page)])); box.append(p); }
+    if (last) { const p = el("p", "note"); p.append(link(going(last) ? "Being reflected on" : `Reflected on ${ago(last.created)} ago`, `task/${last.task}`)); box.append(p); }
+    if (!last || !going(last)) row.append(named(button(last ? "Reflect again" : "Reflect on it", () => change("/ideas/reflect", { id: i.id })), i.title));
     row.append(named(button("Edit", () => editItem(`Edit idea ${i.id}`, [{ key: "title", label: "Title", required: true }, { key: "content", label: "Text, in markdown", type: "textarea", rows: 14 }], i, async (o) => { await api("/ideas/save", { id: i.id, title: o.title, content: o.content }); await load(); })), i.title),
       sure(named(button("Remove"), i.title), () => change("/ideas/remove", { id: i.id })));
     if (i.source) row.append(link("Where it was written down", `task/${i.source}`));
@@ -121,7 +128,7 @@ addPage("ideas", async (box) => {
     const focused = document.activeElement?.getAttribute("aria-label");
     const busy = data.components.flatMap((c) => c.runs.filter(going).map((r) => runRow(r, `on ${c.title}`)));
     const s = section("Being worked on now");
-    s.append(...busy, ...data.collecting.map((r) => runRow(r, "writing it down")));
+    s.append(...busy, ...data.collecting.map((r) => runRow(r, "on ideas")));
     if (!busy.length && !data.collecting.length) s.append(el("p", "note", "Nothing at the moment."));
     now.replaceChildren(s);
     const some = data.components.filter((c) => (show === "all" || (show === "done" ? c.done : !c.done && (show === "open" || (!lacks(c).length && !c.runs.some(going))))) && fits(c.title, c.description, c.priority, ...Object.keys(c.repos), ...Object.values(c.kv)));

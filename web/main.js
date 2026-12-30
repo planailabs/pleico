@@ -14,6 +14,7 @@ import "./mcp.js";
 import "./states.js";
 import "./recorder.js";
 import "./ideas.js";
+import "./thought.js";
 
 const SETTINGS = { notifications: news, plugins: pluginPanel, templates: templatePanel, tasks: general, models, speech, sweeper, machines: computers, secrets: vault, access, memory };
 addPage("settings", async (box, wanted) => {

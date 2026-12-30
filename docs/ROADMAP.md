@@ -68,7 +68,9 @@ After section 6. A **component** is a piece of work that came out of ideas; a ta
 - [x] Speech to text in the Node service, with a choice of engine: `whisper-server` of whisper.cpp, which pleico starts itself, or DeepSeek. Neither takes a live stream (DeepSeek: whole files of 120 seconds and 8 MB at most, WAV or Ogg Opus), so the page cuts the recording at pauses and shows the text piece by piece
 - [x] A microphone in the text box for prompts
 - [x] Ideas (title, markdown, the task that collected them) and components (title, description, dependencies, done, priority, other fields, repositories as projects or git URLs, ideas)
-- [x] The collector: finds similar ideas, clears up what contradicts, asks little and only in the inbox, makes components and splits them
+- [x] The collector: finds similar ideas, links them, and clears up what contradicts. It makes no work
+- [x] Reflecting on an idea, again and again: makes components and splits them, or says that there is nothing to do yet; asks little and only in the inbox
+- [x] Noting a thought on any page, with where one is
 - [x] The recorder, a page of its own: a large round microphone, the text as it is spoken, sent by itself; or typed, with a button to send it
 - [x] Starting a task or a planner on a component; the user does
 - [x] Last of all: a page for ideas and components, with what there is and what is being worked on right now
