@@ -108,6 +108,7 @@ fn start_from(move ask: NewTask, origin: str, messages: Vec<Message>) -> str nee
     for x in messages { all.push(Message { text: x.text.clone(), from: x.from.clone() }) }
     for x in all { queue_message(id, x.text, x.from)? }
     if refused.is_empty() { let _ = advance(id, .Message { by_user: false })? } else { refuse_task(id, refused)? }
+    keep_or_forget(id, ask.project)?
     id
 }
 

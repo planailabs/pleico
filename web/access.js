@@ -1,5 +1,5 @@
 // Who may use pleico: sessions of this page, and API tokens for other agents.
-import { $, api, button, el, panel } from "./core.js";
+import { $, api, button, el, panel, sure } from "./core.js";
 
 const when = (ms) => (ms ? new Date(ms).toLocaleString() : "never");
 
@@ -20,7 +20,7 @@ function sessions(state) {
   if (!state.password) return section("Login", el("p", "note", "There is no password, so pleico only answers on this machine. Set one with `pleico passwd` to use it from elsewhere."));
   const row = el("div", "row-inline");
   row.append(
-    button("End all sessions", () => access.attempt(async () => { await api("/access/end-sessions", {}); location.reload(); })),
+    sure(button("End all sessions"), () => access.attempt(async () => { await api("/access/end-sessions", {}); location.reload(); }), "End them all, also this one?"),
   );
   return section("Sessions", ...state.sessions.map((s) => item(s.current ? `${s.address} (this one)` : s.address, `Since ${when(s.created)}, last seen ${when(s.seen)}. ${s.agent}`)), row);
 }
@@ -45,8 +45,9 @@ function tokens(state, body) {
   };
   shown.id = "new-token";
   const list = state.tokens.map((t) => {
-    const b = button("Revoke", () => access.attempt(async () => { await api("/access/tokens/revoke", { name: t.name }); await access.refresh(); }));
+    const b = button("Revoke");
     b.setAttribute("aria-label", `Revoke ${t.name}`);
+    sure(b, () => access.attempt(async () => { await api("/access/tokens/revoke", { name: t.name }); await access.refresh(); }));
     return item(t.name, `${t.terminal ? "Only for the terminal interface. " : ""}Made ${when(t.created)}, last used ${when(t.used)}`, b);
   });
   return section("API tokens", el("p", "note", `With one, an agent of yours can start and steer tasks here over MCP, at ${location.origin}/mcp. What it writes counts as your words, and it may allow what tasks ask for. One for the terminal interface is only good for \`pleico local tui\` on another machine of yours, which asks for it at \`pleico local login --interactive\`.`), ...list, form, shown);

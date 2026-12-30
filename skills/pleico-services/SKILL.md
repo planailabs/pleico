@@ -8,9 +8,9 @@ description: Commands that pleico keeps running for a project (services), named 
 A service is a script of a project that should always run: a dev server, a database, a tunnel. pleico starts it, checks it, and starts it again when it ends or stops answering, waiting longer after each failure. After five failures in a row a task tries to repair it.
 
 - `service_add` with `name`, `script` (runs in the foreground and doesn't end), and if wanted `health` (a command that succeeds while all is well), `interval`, `ready_timeout`, `stop_timeout`, `worktree`, `devshell`, `description` and `notes` for whoever repairs it.
-- **It starts only after the user has allowed exactly this script**, in the inbox or under Services in the project. Any change to the script, the health check or the place needs that again.
+- **It starts only after the user has allowed exactly this script**, in the inbox or under Services in the project. Any change to the script, the health check or the place needs that again. If the user says no, it stays off until its text changes, and then asks again.
 - `service_list` (with a name: all about one), `service_logs`, `service_start`, `service_stop`, `service_restart`, `service_remove`.
-- `service_move` puts one into the repository (`repo`) or has pleico keep it again (`db`). It keeps running and stays allowed.
+- `service_move` puts one into the repository (`repo`) or has pleico keep it again (`db`). It keeps running and stays allowed. The user can change or remove one in the repository on the page or with `pleico service`, which writes or deletes its files; a task changes the files itself.
 
 In a repository, a service is `.agents/services/NAME/SERVICE.md` with the same settings as front matter and the notes below; `script` names a file beside it, `run` by default. (`notes` in the front matter instead is for text that begins or ends with empty space.)
 

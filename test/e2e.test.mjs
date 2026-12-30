@@ -15,12 +15,12 @@ test("Anthropic and the page", { concurrency: true }, async (t) => {
       const p = await fakeProvider((body) => {
         if (isReview(body)) return verdict("allow");
         const last = body.messages.at(-1).content.at(-1);
-        return last.type === "tool_result" ? anthropic({ text: "All done." }) : anthropic({ thinking: "hmm", text: "Writing ü.", tool: { name: "write_file", input: { path: "a/b.txt", content: "hello \"ü\"\n" } } });
+        return last.type === "tool_result" ? anthropic({ text: "All done." }) : anthropic({ thinking: "hmm", text: "Writing ü.", tool: { name: "write_file", input: { path: ".github/b.txt", content: "hello \"ü\"\n" } } });
       });
       const s = await start({ ANTHROPIC_BASE_URL: p.url });
       await s.say("write the file");
       const events = await s.idle();
-      assert.equal(readFileSync(path.join(s.workspace, "a/b.txt"), "utf8"), "hello \"ü\"\n");
+      assert.equal(readFileSync(path.join(s.workspace, ".github/b.txt"), "utf8"), "hello \"ü\"\n");
       assert.deepEqual(events.map((e) => e.kind), ["user", "assistant", "approval", "tool_result", "assistant"]);
       assert.equal(events[1].text, "Writing ü.");
       const [first, review, second] = p.requests;
@@ -29,7 +29,7 @@ test("Anthropic and the page", { concurrency: true }, async (t) => {
       assert.deepEqual(second.body.messages.slice(0, first.body.messages.length), first.body.messages);
       assert.deepEqual([second.body.system, second.body.tools], [first.body.system, first.body.tools]);
       assert.deepEqual(second.body.messages[1].content[0], { type: "thinking", thinking: "hmm", signature: "SIG" });
-      assert.deepEqual(second.body.messages[1].content[2].input, { path: "a/b.txt", content: "hello \"ü\"\n" });
+      assert.deepEqual(second.body.messages[1].content[2].input, { path: ".github/b.txt", content: "hello \"ü\"\n" });
       assert.equal(second.body.messages[2].content[0].tool_use_id, "toolu_1");
     }),
 
@@ -66,7 +66,7 @@ test("Anthropic and the page", { concurrency: true }, async (t) => {
       assert.equal(seen.filter((e) => e.kind === "tool_result").length, 1);
       await s.post(`/api/chats/${s.id}/decisions`, { id: seen.at(-1).id, decision: "allow" });
       const result = (await s.idle()).findLast((e) => e.kind === "tool_result");
-      assert.match(result.text, /PATH=[^]*\[exit status 3\]/);
+      assert.match(result.text, /PATH=[^]*\[exit status 3, [\d.]+ s\]/);
       assert.ok(result.error && !result.text.includes("secret-"));
     }),
 
@@ -452,6 +452,43 @@ test("tasks", { concurrency: true }, async (t) => {
       assert.match(events.findLast((e) => e.kind === "tool_result").text, /done[^]*SUB-REPORT/);
     }),
 
+    t.test("a subtask has not ended before its report is with the parent", async () => {
+      const p = await fakeProvider((body) => {
+        if (isReview(body)) return verdict("allow");
+        const all = texts(body).join("\n");
+        if (!all.includes("parent")) return anthropic({ text: "SUB-REPORT" });
+        if (all.includes("SUB-REPORT")) return anthropic({ text: "got it" });
+        return last(body).type === "tool_result" ? anthropic({ text: "I wait" }) : anthropic({ tool: { name: "task_spawn", input: { title: "x", prompt: "SUB-PROMPT" } } });
+      });
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      const db = new DatabaseSync(path.join(s.state, "pleico.db"));
+      db.exec("PRAGMA busy_timeout = 5000; CREATE TRIGGER no_news BEFORE INSERT ON messages WHEN new.text LIKE 'Subtask %' BEGIN SELECT RAISE(ABORT, 'not now'); END");
+      await s.say("parent");
+      const sub = () => db.prepare("SELECT id, phase, outcome FROM tasks WHERE parent <> ''").get();
+      const said = () => db.prepare("SELECT count(*) AS n FROM events WHERE task = ? AND kind = 'assistant' AND text = 'SUB-REPORT'").get(sub()?.id ?? "").n;
+      for (let i = 0; i < 300 && !said(); i++) await sleep(30);
+      assert.ok(said());
+      // It can't tell anybody, so it isn't done either, and is taken up again.
+      for (let i = 0; i < 20; i++) { assert.notEqual(sub().outcome, "done"); await sleep(20); }
+      db.exec("DROP TRIGGER no_news"); db.close();
+      const events = await s.until("the report", (r) => !r.running && r.events.at(-1).text === "got it");
+      assert.equal(events.filter((e) => e.kind === "user" && e.text.includes("SUB-REPORT")).length, 1);
+    }),
+
+    t.test("a write that nobody could judge whole comes to the user, unless it needs no judging", async () => {
+      const long = "x".repeat(21000), p = await fakeProvider((body) => {
+        if (isReview(body)) return verdict("allow");
+        const n = body.messages.filter((m) => m.role === "assistant").length;
+        return n < 2 ? anthropic({ tool: { id: `w${n}`, name: "write_file", input: { path: ["plain.txt", ".envrc"][n], content: long } } }) : anthropic({ text: "end" });
+      });
+      const s = await start({ ANTHROPIC_BASE_URL: p.url });
+      await s.say("go");
+      const asked = (await s.until("the question", (r) => r.events.at(-1).kind === "approval_request")).at(-1);
+      assert.match(asked.text, /too long to review automatically/);
+      assert.equal(readFileSync(path.join(s.workspace, "plain.txt"), "utf8"), long);
+      assert.ok(!existsSync(path.join(s.workspace, ".envrc")) && !p.requests.some((r) => isReview(r.body)));
+    }),
+
     t.test("the queue: limits hold, order is kept, and one can jump it", async () => {
       const p = await fakeProvider((body) => (isReview(body) ? verdict("allow") : last(body).type === "tool_result" ? anthropic({ text: "end" }) : slow("sleep 1.2")));
       const s = await start({ ANTHROPIC_BASE_URL: p.url }, (c) => { c.max_tasks = 1; });
@@ -504,8 +541,7 @@ test("tasks", { concurrency: true }, async (t) => {
       });
       const s = await start({ ANTHROPIC_BASE_URL: p.url });
       await s.say("go");
-      const asked = (await s.until("the question", (r) => r.events.at(-1).kind === "question")).at(-1);
-      assert.equal(await state(s, s.id), "waiting");
+      const asked = (await s.until("the question", (r) => r.events.at(-1).kind === "question" && r.task.state === "waiting")).at(-1);
       await s.post(`/api/chats/${s.id}/answer`, { id: asked.id, text: "green" });
       const events = await s.idle();
       const results = events.filter((e) => e.kind === "tool_result").map((e) => e.text);
@@ -562,7 +598,7 @@ test("tasks", { concurrency: true }, async (t) => {
       const events = await s.until("the job's end", (r) => !r.running && r.events.at(-1).text === "all seen");
       const results = events.filter((e) => e.kind === "tool_result").map((e) => e.text);
       assert.match(results[0], /still running after 1 seconds[^]*as job[^]*early/);
-      assert.match(results[3], /ready\ngot:hey\n[^]*\[exit status 4\]/);
+      assert.match(results[3], /ready\ngot:hey\n[^]*\[exit status 4, [\d.]+ s\]/);
       const told = events.filter((e) => e.kind === "user" && e.by?.startsWith("job:"));
       assert.equal(told.length, 1);
       assert.match(told[0].text, /ended: exit status 0[^]*early\nlate/);
@@ -571,7 +607,7 @@ test("tasks", { concurrency: true }, async (t) => {
     t.test("terminals: typed into by the task, and by the user, across a restart of the server", async () => {
       const p = await fakeProvider((body) => {
         if (isReview(body)) return verdict("allow");
-        const n = body.messages.filter((m) => m.role === "assistant").length, id = /Opened terminal (\S+)\./.exec(texts(body).join("\n"))?.[1];
+        const n = body.messages.filter((m) => m.role === "assistant").length, id = /Opened terminal (\S+) in /.exec(texts(body).join("\n"))?.[1];
         if (n === 0) return anthropic({ tool: { id: "o", name: "terminal_open", input: { script: "PS1='$ ' exec bash --norc -i" } } });
         if (n === 1) return anthropic({ tool: { id: "s", name: "terminal_send", input: { job: id, keys: "tty -s && echo is-a-$((40+2))<enter>" } } });
         return anthropic({ text: "end" });

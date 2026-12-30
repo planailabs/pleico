@@ -119,12 +119,14 @@ fn await_call(id: str, machine: str, chat: str) -> (bool, str) needs { World } f
 
 fn last_seen(machine: str) -> u64 needs { sql.Db } fails { std.sys.IoError } { number_of(sql"SELECT coalesce(max(seen), 0) AS value FROM machines WHERE name = $machine")?.to_u64() }
 
-/// What a machine needs to do a call.
-@derive(std.Json) struct ToolThere { call: Call, workspace: str }
+/// What a machine needs to do a call. `limit`: the longest result that is shown whole; 0: the usual.
+/// `skill`: for load_skill, the server's of that name.
+@derive(std.Json) struct ToolThere { call: Call, workspace: str, skill: Option<GivenSkill> = .None, limit: u64 = 0 }
 
 /// Runs a tool where the task works.
 pub fn run_there(chat: str, workspace: str, call: Call) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
-    on_machine(chat, "tool", std.json.encode(ToolThere { call: call.clone(), workspace: workspace.clone() }), "tool ${call.id}")?
+    let skill: Option<GivenSkill> = if call.name == "load_skill" { given_skill(arg_str(call.input, "name")?, hidden_texts(meta_of(chat)?.project)?) } else { .None }
+    on_machine(chat, "tool", std.json.encode(ToolThere { call: call.clone(), workspace: workspace.clone(), skill, limit: number_of(sql"SELECT result_limit AS value FROM tasks WHERE id = $chat")?.to_u64() }), "tool ${call.id}")?
 }
 
 /// What a decision about a call has to know about files, and only the machine that has them can say.
@@ -143,11 +145,11 @@ pub fn facts_there(chat: str, workspace: str, call: Call) -> Option<Facts> needs
     .Some(std.json.decode<Facts>(r.1) catch { _ => fail Fault { message: "the machine sent an answer this version can't read; `pleico local update` may help" } })
 }
 
-@derive(std.Json) struct FolderThere { workspace: str, touched: Vec<str> }
+@derive(std.Json) struct FolderThere { workspace: str, touched: Vec<str>, given: Given = Given {} }
 
 /// The instructions, rules and skills in a task's folder on a machine.
 pub fn parts_there(chat: str, workspace: str, touched: Vec<str>) -> Vec<Part> needs { World } fails { Fault, std.sys.IoError } {
-    let r = on_machine(chat, "context", std.json.encode(FolderThere { workspace: workspace.clone(), touched: touched.clone() }), "")?
+    let r = on_machine(chat, "context", std.json.encode(FolderThere { workspace: workspace.clone(), touched: touched.clone(), given: given_now(touched, hidden_texts(meta_of(chat)?.project)?) }), "")?
     if !r.0 { fail Fault { message: r.1 } }
     std.json.decode<Vec<Part>>(r.1) catch { _ => fail Fault { message: "the machine sent an answer this version can't read; `pleico local update` may help" } }
 }

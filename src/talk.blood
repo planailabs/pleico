@@ -81,26 +81,25 @@ pub fn set_note(chat: str, name: str, value: str) needs { sql.Db } fails { std.s
 
 // --- Long results ---
 
-/// Shortens a result for the model and keeps all of it for `read_result`.
-pub fn keep_result(chat: str, whole: str, max: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
+/// Shortens a result for the model and keeps all of it for `read_result`. The task's profile may have
+/// another limit than the usual one.
+pub fn keep_result(chat: str, whole: str, usual: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
     // Before it is cut: half a secret wouldn't be recognized.
     let text = mask_for(chat, whole)?
+    let own = number_of(sql"SELECT result_limit AS value FROM tasks WHERE id = $chat")?.to_u64()
+    let max = if own > 0 { own } else { usual }
     if text.len() <= max { return text.clone() }
     let id = new_id("r") catch { _ => return clip(text, max) }
     let _ = change(sql"INSERT INTO results (id, task, text) VALUES ($id, $chat, $text)")?
     "${clip(text, max)}\n[This was cut. read_result with id $id has all of it.]"
 }
 
-pub fn read_result(chat: str, id: str, pattern: str, from: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
+pub fn read_result(chat: str, id: str, pattern: str, from: u64, context: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
     let kept = text_of(sql"SELECT text AS value FROM results WHERE id = $id AND task = $chat")? ?? fail Fault { message: "there is no kept result $id" }
     let lines = kept.split("\n")
-    let out = ""
-    let wanted = std.text.lower(pattern)
-    for i in std.num.max(from, 1) - 1..lines.len() {
-        if !wanted.is_empty() && !std.text.lower(lines[i]).contains(wanted) { continue }
-        out.push("${i + 1}\t${clip(lines[i], 2000)}\n")
-        if out.len() > 25000 { return "$out(more from line ${i + 2})" }
-    }
+    let last = lines.len()
+    let out = numbered(lines, pattern, from, mut last, std.num.min(context, 20), 25000)?
+    if last < lines.len() { return "$out(more from line ${last + 1})" }
     if out.is_empty() { "Nothing there." } else { out }
 }
 

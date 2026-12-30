@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fakeProvider, anthropic, start } from "./helpers.mjs";
-import { open, skip } from "./cdp.mjs";
+import { open, shot, skip } from "./cdp.mjs";
 import { laptop } from "./laptop.mjs";
 
 const git = (dir, ...args) => execFileSync("git", ["-c", "user.name=Me", "-c", "user.email=me@example.com", ...args], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trimEnd();
@@ -108,7 +108,7 @@ test("worktrees on the page", { concurrency: true, skip }, async (t) => {
       await page.see("laptop merges it as soon as it can");
       await page.see("far: 0 commits ahead of main, 1 behind");
       assert.equal(git(s.folder, "show", "main:a.txt"), "from there");
-      await page.click("Remove");
+      await page.sure("Remove worktree far");
       await page.see("Removed far. Its branch far stays.");
       page.close();
     }),
@@ -148,7 +148,7 @@ test("worktrees on the page", { concurrency: true, skip }, async (t) => {
       await page.see("Merged next into main as");
       assert.equal(git(s.workspace, "show", "main:a.txt"), "from next");
       writeFileSync(path.join(dir, "loose.txt"), "x");
-      await s.label(page, "Remove worktree next");
+      await page.sure("Remove worktree next");
       await page.see("?? loose.txt");
       assert.ok(existsSync(dir));
       await page.click("Remove it and lose these files");
@@ -162,7 +162,7 @@ test("worktrees on the page", { concurrency: true, skip }, async (t) => {
       await page.type("#edit-dialog [name=name]", "mine");
       await page.click("Save");
       await page.see("adopted · ");
-      await s.label(page, "Remove worktree mine");
+      await page.sure("Remove worktree mine");
       await page.see("mine is no longer kept here.");
       assert.ok(existsSync(mine));
       page.close();
@@ -180,12 +180,21 @@ test("worktrees on the page", { concurrency: true, skip }, async (t) => {
       await page.until("the lock", `fetch("/api/locks").then((r) => r.json()).then((l) => l.length === 1)`);
       await page.visit("project/p/worktrees");
       await s.label(page, "Merge worktree side");
+      await page.type("#edit-dialog [name=message]", "The side work\nin two lines");
       await page.click("Save");
       await page.see("Not merged yet, because it needs a lock: deploy, held by \"HOLDER\"");
       await page.see("is merged once the lock is free: deploy");
       writeFileSync(path.join(s.workspace, "go"), "");
       await page.until("the merge", `fetch("/api/worktrees", { method: "POST", headers: { "x-pleico": "1" }, body: '{"project":"p"}' }).then((r) => r.json()).then((r) => r.worktrees[0].standing.startsWith("0 commits ahead") && !r.worktrees[0].merge)`);
       assert.equal(git(s.workspace, "show", "main:a.txt"), "from side");
+      assert.equal(git(s.workspace, "log", "-1", "--format=%B", "main").trim(), "The side work\nin two lines");
+      // The page hears of it by itself.
+      await page.see("side: 0 commits ahead of main");
+      await s.label(page, "Tasks at once… worktree side");
+      await page.js(`document.querySelector("#edit-dialog [name=exclusive]").value = "1"`);
+      await shot(page, "worktrees-dialog");
+      await page.click("Save");
+      await page.see("one task at a time");
       page.close();
     }),
   ]);

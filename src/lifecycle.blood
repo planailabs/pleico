@@ -62,6 +62,16 @@ pub fn unfinished() -> sql.Query { sql"phase IN ('queued', 'starting', 'running'
 /// A turn exists.
 pub fn in_turn() -> sql.Query { sql"phase IN ('running', 'waiting')" }
 
+/// Whether anything may still get it going. Without its project it has no rules, folder or secrets. Together
+/// with `remove_project`, which looks for unfinished tasks in its one statement, no task is ever at work without.
+fn can_go_on() -> sql.Query { sql"phase <> 'cancelled' AND (project = '' OR EXISTS (SELECT 1 FROM projects WHERE id = tasks.project))" }
+
+/// Why `can_go_on` said no.
+fn why_not(chat: str) -> Fault needs { sql.Db } fails { Fault, std.sys.IoError } {
+    let m = meta_of(chat)?
+    Fault { message: if m.phase == "cancelled" { "this task was cancelled; clone it to go on" } else { "this task can't go on, because its project ${m.project} was removed" } }
+}
+
 /// Nothing has happened in it since then.
 pub fn untouched(before: u64) -> sql.Query {
     sql"created < $before AND coalesce((SELECT at FROM events WHERE task = tasks.id ORDER BY id DESC LIMIT 1), 0) < $before AND NOT EXISTS (SELECT 1 FROM messages WHERE task = tasks.id AND at >= $before)"
@@ -72,9 +82,9 @@ pub fn untouched(before: u64) -> sql.Query {
 pub fn advance(chat: str, m: Move) -> bool needs { World } fails { std.sys.IoError } {
     let idle = sql"live = '', live_thinking = '', waiting = ''"
     let (from, columns) = match m {
-        .Message { by_user } => (sql"phase <> 'cancelled'", if by_user { sql"state = '', wake = max(wake, 1)" } else { sql"wake = max(wake, 1)" }),
+        .Message { by_user } => (can_go_on(), if by_user { sql"state = '', wake = max(wake, 1)" } else { sql"wake = max(wake, 1)" }),
         // One that is about to pause goes on, or starts anew if it is too late for that.
-        .Resume => (sql"phase <> 'cancelled'", sql"wake = CASE WHEN active = 1 AND state = '' THEN wake ELSE 2 END, start_now = 1, held_until = 0, pause_after = 0, state = ''"),
+        .Resume => (can_go_on(), sql"wake = CASE WHEN active = 1 AND state = '' THEN wake ELSE 2 END, start_now = 1, held_until = 0, pause_after = 0, state = ''"),
         .Queue { why } => (sql"phase IN ('queued', 'starting')", sql"queued = $why"),
         .Settle => (sql"phase IN ('queued', 'starting') AND wake = 1 AND NOT EXISTS (SELECT 1 FROM messages WHERE task = tasks.id)", sql"wake = 0, queued = ''"),
         .Begin => (sql"phase IN ('queued', 'starting')", sql"active = 1, wake = 0, queued = '', start_now = 0, outcome = '', started = CASE started WHEN 0 THEN ${now_ms()} ELSE started END, $idle"),
@@ -116,6 +126,8 @@ pub enum Step {
     Answered,
     /// The reply ended at the output limit, with no call in it.
     Cut,
+    /// The connection or the provider failed in the middle of the reply.
+    Broken { why: str },
     /// Nothing more fits into the context window.
     Full { why: str },
     /// The chat has another profile now.
@@ -128,6 +140,7 @@ pub struct Tries {
     stand_in: str = "",
     failed: Vec<str> = [],
     cuts: u64 = 0,
+    breaks: u64 = 0,
     /// It was compacted because it didn't fit, and no reply has come since.
     squeezed: bool = false,
 }
@@ -146,18 +159,26 @@ pub enum Next {
 }
 
 const MOST_CUTS: u64 = 3
+const MOST_BREAKS: u64 = 5
 
 pub fn after_step(mut t: Tries, s: Step) -> Next {
     match s {
         .Full { why } => return no_room(mut t, why),
         .Cut => {
             t.squeezed = false
+            t.breaks = 0
             t.cuts += 1
             return if t.cuts > MOST_CUTS { .Fail { why: "The reply hit the output limit ${t.cuts} times in a row. Raise the profile's output limit, or ask for less at once." } } else { .Continue }
+        }
+        // What there is of the reply is kept. Once it breaks too often, `work` takes it for a failure.
+        .Broken { .. } => {
+            t.breaks += 1
+            return .Continue
         }
         _ => {}
     }
     t.cuts = 0
+    t.breaks = 0
     t.squeezed = false
     match s {
         .Answered => .Finish,
@@ -288,6 +309,7 @@ test "what a turn does next" {
     for _ in 0..3 { assert after_step(mut t, .Cut) is .Continue }
     assert after_step(mut t, .Cut) is .Fail { .. }
     assert after_step(mut t, .More) is .Go && after_step(mut t, .Cut) is .Continue
+    assert after_step(mut t, .Broken { why: "" }) is .Continue && t.breaks == 1 && after_step(mut t, .More) is .Go && t.breaks == 0
     assert after_step(mut t, .Full { why: "" }) is .Squeeze && after_step(mut t, .Full { why: "" }) is .Fail { .. }
     assert after_step(mut t, .More) is .Go && after_fault(mut t, Fault { message: "", full: true }, p, 0, 0) is .Squeeze
     // Another profile first, then waiting; and only for a limit.

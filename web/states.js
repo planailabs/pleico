@@ -1,6 +1,6 @@
 // State machines: the functions that decide how the tasks of a kind of work go on. Listed, written, tried
 // on a conversation, and allowed.
-import { addPage, api, button, el, fill, go, link, pretty, section } from "./core.js";
+import { addPage, api, button, el, fill, go, link, pretty, section, sure } from "./core.js";
 import { diffView, unified } from "./diff.js";
 import { config, editForm } from "./settings.js";
 import { ago, loadTasks, nameOf, tasks } from "./tasks.js";
@@ -37,8 +37,8 @@ export function askMachine(m, change) {
   } else ask.append(el("pre", "", m.script));
   const row = el("div", "row-inline");
   row.append(button("Allow exactly this", () => change(() => api("/state-machines/action", { name: m.name, action: "allow", hash: m.hash })), "main"));
-  if (m.allowed) row.append(button("Keep the one before", () => change(() => api("/state-machines", { name: m.name, description: m.description, script: m.allowed }))));
-  else if (!m.kinds.length) row.append(button("Remove it", () => change(() => api("/state-machines/action", { name: m.name, action: "remove" }))));
+  if (m.allowed) row.append(sure(button("Keep the one before"), () => change(() => api("/state-machines", { name: m.name, description: m.description, script: m.allowed })), "Throw the new one away?"));
+  else if (!m.kinds.length) row.append(sure(button("Remove it"), () => change(() => api("/state-machines/action", { name: m.name, action: "remove" })), "Remove it for good?"));
   ask.append(row);
   return ask;
 }
@@ -52,7 +52,7 @@ async function drawList(box) {
     s.append(...machines.flatMap((m) => {
       const row = el("div", "item"), text = el("div");
       text.append(el("strong", "", m.name), el("div", "", m.description), el("div", "note", usedBy(m)));
-      row.append(text, named(button("Edit", () => go(`state-machines/edit/${m.name}`)), `Edit ${m.name}`), named(button("Remove", () => change(() => api("/state-machines/action", { name: m.name, action: "remove" }))), `Remove ${m.name}`));
+      row.append(text, named(button("Edit", () => go(`state-machines/edit/${m.name}`)), `Edit ${m.name}`), sure(named(button("Remove"), `Remove ${m.name}`), () => change(() => api("/state-machines/action", { name: m.name, action: "remove" }))));
       return m.waits ? [row, askMachine(m, change)] : [row];
     }));
     if (!machines.length) s.append(el("p", "note", "None yet. A new one begins with an example that fixes and reviews in turns."));

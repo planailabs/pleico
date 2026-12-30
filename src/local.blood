@@ -12,6 +12,7 @@ enum LocalCli {
     Login {
         @cli.Command(positional: true, help: "Its address, such as https://pleico.example [default: the one it is connected to]") url: Option<str>,
         @cli.Command(help: "Sign this terminal in instead, for `pleico local tui`. Asks for the token that `pleico token add NAME --terminal` gave there") interactive: bool,
+        @cli.Command(help: "Allow http:// to a server that isn't in your own network. Whoever is on the way can then read all that goes over it, also the token, and run commands here") insecure: bool,
     },
     @cli.Command(help: "Work with the tasks in this terminal, full screen")
     Tui,
@@ -20,9 +21,14 @@ enum LocalCli {
     @cli.Command(help: "Forget the address and the tokens")
     Logout,
     @cli.Command(help: "Let tasks of a project work in a folder here")
-    Add { @cli.Command(positional: true, help: "The folder") folder: str, @cli.Command(help: "The project's id on the server") project: str },
-    @cli.Command(help: "Take a project's folder back")
-    Remove { @cli.Command(positional: true, help: "The project's id") project: str },
+    Add {
+        @cli.Command(positional: true, help: "The folder [default: this one]") folder: Option<str>,
+        @cli.Command(help: "The project's id on the server") project: Option<str>,
+        @cli.Command(help: "Beside the project's folder, not in its place: its tasks begin there, but may work here as well") also: bool,
+        @cli.Command(help: "Tasks of all projects that work on this machine may work here as well") every_project: bool,
+    },
+    @cli.Command(help: "Take a folder back, or all of a project's")
+    Remove { @cli.Command(positional: true, help: "The folder, or a project's id [default: this folder]") what: Option<str> },
     @cli.Command(help: "Show the folders and the limits")
     List,
     @cli.Command(help: "Show whether the connection works. Exit status 3: it doesn't")
@@ -49,14 +55,30 @@ enum LocalCli {
 @derive(std.Json)
 struct LocalConfig {
     server: str = "", token: str = "",
+    /// The user has said that http:// will do for a server that isn't in their own network.
+    insecure: bool = false,
     /// For `pleico local tui`: whoever has it acts as the user, which `token` can't.
     terminal: str = "",
-    /// The folders that tasks may work in, each for its project.
-    folders: Vec<OfferedFolder> = [],
-    /// What file tools never touch, whatever folder it is in.
+    /// The folders that tasks may work in. Without a project it is for those of every project.
+    folders: Vec<LocalFolder> = [],
+    /// What file tools never touch, whatever folder it is in: folders, files, and patterns (`local_closed.blood`).
     closed: Vec<str> = ["~/.ssh", "~/.gnupg", "~/.aws"],
     /// Commands that are never run, with * for anything.
     never: Vec<str> = [],
+}
+
+/// `also`: tasks may work there, but the project's folder here is another.
+@derive(std.Json) struct LocalFolder { project: str = "", folder: str, also: bool = false }
+
+/// The folders that projects' tasks begin in, as the server hears of them. Of several that somebody wrote down, the last.
+fn LocalConfig.checkouts(c: LocalConfig) -> Vec<OfferedFolder> {
+    let out: Vec<OfferedFolder> = []
+    for f in c.folders {
+        if f.also || f.project.is_empty() { continue }
+        out.retain({ o => o.project != f.project })
+        out.push(OfferedFolder { project: f.project.clone(), folder: f.folder.clone() })
+    }
+    out
 }
 
 fn local_dir() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? std.path.join(home(), ".config"), "pleico-local") }
@@ -65,8 +87,11 @@ fn local_file() -> str needs { std.sys.Env } { std.path.join(local_dir(), "confi
 
 fn read_local() -> LocalConfig needs { std.sys.Fs, std.sys.Env } fails { Fault } {
     let text = read_or_empty(local_file())
-    if text.is_empty() { return LocalConfig {} }
-    std.json.decode<LocalConfig>(text) catch { b => fail Fault { message: "${local_file()} can't be read: ${b.format()}" } }
+    // Only where there are no settings yet: nobody's own are changed.
+    if text.is_empty() { return LocalConfig { never: ["sudo *"] } }
+    let c = std.json.decode<LocalConfig>(text) catch { b => fail Fault { message: "${local_file()} can't be read: ${b.format()}" } }
+    for p in c.closed { if !bad_pattern(p).is_empty() { fail Fault { message: "${local_file()}, closed: ${bad_pattern(p)}" } } }
+    c
 }
 
 fn save_local(c: LocalConfig) needs { World } fails { std.sys.IoError } {
@@ -77,23 +102,21 @@ fn save_local(c: LocalConfig) needs { World } fails { std.sys.IoError } {
 
 // --- Limits ---
 
-fn untilded(path: str) -> str needs { std.sys.Env } { if path == "~" { home() } else if path.starts_with("~/") { std.path.join(home(), path[2..path.len()].clone()) } else { path.clone() } }
-
 /// Why a call isn't done here; empty if it may be. Asked for each call, whoever has allowed it.
 fn beyond_limits(c: LocalConfig, chat: str, project: Project, workspace: str, call: Call) -> str needs { std.sys.Fs, std.sys.Env } {
     let own = own_worktree_folder(real_path(data_dir()), real_path(workspace))
     let mine: Vec<str> = [scratch_dir(chat)]
-    for f in c.folders { if f.project == project.id { mine.push(f.folder.clone()) } }
+    for f in c.folders { if f.project == project.id || f.project.is_empty() { mine.push(f.folder.clone()) } }
     if !own.is_empty() { mine.push(own) }
     if mine.find_index({ m => is_inside(m, workspace) }).is_none() { return "$workspace isn't a folder that this machine lets the project work in" }
-    let closed: Vec<str> = [local_dir()]
-    for p in c.closed { closed.push(untilded(p)) }
     if (try path_of(call)) is .Ok(p) && one_of(call.name, ["read_file", "write_file", "edit_file", "list_files", "find_files", "search"]) {
         let path = full_path(workspace, p)
-        for x in closed { if is_inside(x, path) || (one_of(call.name, ["search", "find_files"]) && is_inside(path, x)) { return "this machine keeps $x closed" } }
+        let shut = closed_by(c, path)
+        if !shut.is_empty() { return "this machine keeps $shut closed" }
         for s in find_skills(workspace, project) { mine.push(s.dir.clone()) }
         if mine.find_index({ m => is_inside(m, path) }).is_none() { return "$path is outside the folders that this machine lets the project work in" }
     }
+    // Its folder isn't looked at: a command can go anywhere by itself.
     let command = command_of(call)
     if command.is_empty() { return "" }
     if command.contains("pleico-local") { return "the command names pleico's own settings on this machine" }
@@ -104,7 +127,7 @@ fn beyond_limits(c: LocalConfig, chat: str, project: Project, workspace: str, ca
 
 /// Whether a project's tasks may work in a folder: one offered for it, or a worktree in pleico's own state folder.
 fn may_work_in(c: LocalConfig, project: Project, folder: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    !own_worktree_folder(real_path(data_dir()), real_path(folder)).is_empty() || c.folders.find_index({ f => f.project == project.id && is_inside(f.folder, folder) }).is_some()
+    !own_worktree_folder(real_path(data_dir()), real_path(folder)).is_empty() || c.folders.find_index({ f => (f.project == project.id || f.project.is_empty()) && is_inside(f.folder, folder) }).is_some()
 }
 
 /// The same limits for what git does with worktrees: every folder that it would change.
@@ -125,12 +148,20 @@ fn beyond_tree_limits(c: LocalConfig, chat: str, project: Project, op: str, a: T
 
 // --- Talking to the server ---
 
+/// Without TLS only within the user's own network, or if they have said so.
+fn may_go_open(c: LocalConfig) -> bool { is_private_host(c.server) || (c.insecure && c.server.starts_with("http://")) }
+
+fn server_open(c: LocalConfig, move req: http.ClientRequest) -> http.HttpStream from {} needs { World } fails { Fault } {
+    let timeout = http.ClientTimeout { connect_ms: 15000, headers_ms: 600000, total_ms: 0, idle_ms: 600000 }
+    http.HttpStream.open(req.with_timeout(timeout), http.StreamConfig { allow_http: may_go_open(c), allow_private_ips: true }) catch { e => fail Fault { message: e.describe(), retry: true, fallback: true } }
+}
+
 fn tell_server(c: LocalConfig, path: str, message: str) -> str needs { World } fails { Fault } { tell_server_bytes(c, path, std.bytes.of_str(message))? }
 
 /// ponytail: a new connection each time, so over TLS a letter takes some round trips to come back; keep
 /// one open once `http` can.
 fn tell_server_bytes(c: LocalConfig, path: str, move message: Vec<u8>) -> str needs { World } fails { Fault } {
-    let s = stream_open(with_secret(http.ClientRequest.post("${c.server}$path"), "Authorization", "Bearer ${c.token}")?.with_bytes_body(message))?
+    let s = server_open(c, with_secret(http.ClientRequest.post("${c.server}$path"), "Authorization", "Bearer ${c.token}")?.with_bytes_body(message))?
     defer http.HttpStream.close(move s)
     if s.status() == 401 { fail Fault { message: "the server doesn't know this machine's token any more; `pleico local login` takes a new one", limit: true } }
     expect_ok(mut s)?
@@ -186,7 +217,7 @@ fn accept_call(s: SentCall) needs { World } fails { Fault, std.sys.IoError } {
     if change(sql"INSERT INTO machine_calls (id, machine, task, project, op, input, state, at) VALUES (${s.id}, '', ${s.task}, ${s.project.id}, ${s.op}, ${s.input}, 'taken', ${now_ms()}) ON CONFLICT (id) DO NOTHING")? > 0 { start_call(s.id)? }
 }
 
-fn start_call(id: str) needs { World } fails { std.sys.IoError } { start_local("call", id, run_file(id, "pid"))? }
+fn start_call(id: str) needs { World } fails { std.sys.IoError } { start_noted(id, ["local", "call", id.clone()], run_file("local", "log"))? }
 
 /// Starts `pleico local VERB ID` in a session of its own, and notes its process group in `pid`.
 fn start_local(verb: str, id: str, pid: str) needs { World } fails { std.sys.IoError } {
@@ -228,6 +259,8 @@ fn drop_call(id: str) needs { World } fails { std.sys.IoError } {
         return
     }
     kill_noted(run_file(id, "pid"))?
+    kill_noted(run_file(id, "child"))?
+    forget(run_file(id, "out"))?
     let _ = change(sql"DELETE FROM machine_calls WHERE id = $id")?
     forget(run_file(id, "lock"))?
 }
@@ -246,7 +279,9 @@ fn do_call(c: WaitingCall) -> (bool, str) needs { World } fails { Fault, std.sys
             let far = beyond_limits(limits, c.task, project, f.workspace, Call { id: "", name: "", input: "{}" })
             if !far.is_empty() { fail Fault { message: "Refused by the machine: $far." } }
             let seen: Vec<Event> = [Event { kind: "assistant", calls: f.touched.map({ p => Call { id: "", name: "read_file", input: "{\"path\":${js(p)}}" } }) }]
-            (true, std.json.encode(folder_parts(seen, f.workspace, project, scratch_dir(c.task))))
+            let given = f.given.clone()
+            lay_out_rules(limits, scratch_dir(c.task), mut given)?
+            (true, std.json.encode(folder_parts(seen, f.workspace, project, scratch_dir(c.task), given)))
         }
         "facts" => {
             let t = std.json.decode<ToolThere>(c.input) catch { _ => fail unread }
@@ -256,10 +291,12 @@ fn do_call(c: WaitingCall) -> (bool, str) needs { World } fails { Fault, std.sys
         }
         "tool" => {
             let t = std.json.decode<ToolThere>(c.input) catch { _ => fail unread }
-            if !runs_there(t.call.name) { fail Fault { message: "Refused by the machine: ${t.call.name} isn't a tool for machines." } }
+            if !runs_there(t.call.name) && t.call.name != "read_result" { fail Fault { message: "Refused by the machine: ${t.call.name} isn't a tool for machines." } }
             let far = beyond_limits(limits, c.task, project, t.workspace, t.call)
             if !far.is_empty() { fail Fault { message: "Refused by the machine: $far." } }
             if job_of_call(c.task, t.call.id)? is .Some(j) { return await_job(c.task, j.id, project, std.num.clamp(arg_u64(t.call.input, "timeout_s", 600) ?? 600, 1, 86400))? }
+            set_task(c.task, sql"result_limit = ${t.limit}")?
+            if t.call.name == "load_skill" && t.skill is .Some(g) { return (true, load_given(limits, t.workspace, project, scratch_dir(c.task), g)?) }
             let config = default_config()
             let profile = config.profiles[0].clone()
             run_tool(c.task, t.workspace, Ask { config, profile, project, chat: c.task.clone(), system: "" }, t.call)
@@ -308,15 +345,14 @@ fn call_main(id: str) -> u8 needs { World } fails { Fault, std.sys.IoError } {
         std.sys.IoError { kind, path } => (false, "${kind.message()}: $path"),
     }
     let _ = advance_call(id, .Done { ok: r.0, answer: r.1 })?
-    forget(run_file(id, "pid"))?
-    forget(run_file(id, "lock"))?
+    for f in ["pid", "child", "out", "lock"] { forget(run_file(id, f))? }
     // If the server is away, `serve` brings it later.
     report_home() catch { Fault { .. } => {}, _ => ? }
     0
 }
 
 fn asks_of(c: LocalConfig, version: str, wait: bool) -> MachineAsks needs { World } fails { std.sys.IoError } {
-    MachineAsks { version: version.clone(), system: system_name(), have: rows<IdRow>(sql"SELECT id FROM machine_calls ORDER BY at")?.map({ r => r.id.clone() }), folders: c.folders.clone(), wait, typed: .Some(std.num.parse_u64(get_setting("typed")?) ?? 0) }
+    MachineAsks { version: version.clone(), system: system_name(), have: rows<IdRow>(sql"SELECT id FROM machine_calls ORDER BY at")?.map({ r => r.id.clone() }), folders: c.checkouts(), wait, typed: .Some(std.num.parse_u64(get_setting("typed")?) ?? 0) }
 }
 
 fn ask_server(c: LocalConfig, wait: bool) -> MachineGets needs { World } fails { Fault, std.sys.IoError } { ask_as(c, own_version()?, wait)? }
@@ -359,7 +395,11 @@ fn serve_local() -> u8 needs { World } fails { Fault, std.sys.IoError } {
             for x in g.calls { accept_call(x) catch { Fault { message, .. } => refuse_call(x, message)?, _ => ? } }
         } catch {
             Fault { message, limit, .. } => {
-                if limit { fail Fault { message } }
+                if limit {
+                    std.sys.Stdio.eprintln("pleico: $message")
+                    // launchd starts again whatever doesn't end well.
+                    return if env_or("PLEICO_SERVICE", "") == "launchd" { 0 } else { REFUSED }
+                }
                 if said != message {
                     std.sys.Stdio.eprintln("$message. Trying again.")
                     said = message
@@ -394,27 +434,53 @@ fn local_state() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var_no
 pub fn enter_local(args: Vec<str>) needs { std.sys.Env, std.sys.Process, std.sys.ProcSys } fails { Fault, std.sys.IoError } {
     let env = std.sys.EnvMap.from([]) catch { _ => fail Fault { message: "the environment can't be read" } }
     for kv in std.sys.Env.vars() { if !one_of(kv.0, ["PLEICO_DATA", "PLEICO_LOCAL"]) { env = std.sys.EnvMap.set(move env, kv.0, kv.1) catch { _ => fail Fault { message: "the environment can't be read" } } } }
-    for kv in [("PLEICO_DATA", local_state()), ("PLEICO_LOCAL", "1")] { env = std.sys.EnvMap.set(move env, kv.0, kv.1) catch { _ => fail Fault { message: "the environment can't be read" } } }
+    let more: Vec<(str, str)> = [("PLEICO_DATA", local_state()), ("PLEICO_LOCAL", "1")]
+    if args.len() > 1 && args[1] == "serve" && !env_or("PLEICO_SERVICE", "").is_empty() { more.push(("PATH", service_path())) }
+    for kv in more { env = std.sys.EnvMap.set(move env, kv.0, kv.1) catch { _ => fail Fault { message: "the environment can't be read" } } }
     let me = std.sys.Process.self_path()?
     let argv: Vec<str> = [me.clone()]
     for a in args { argv.push(a.clone()) }
     std.sys.exec_replace(me, argv, env) catch { _ => fail Fault { message: "pleico can't start itself anew" } }
 }
 
+/// Lets tasks work in a folder, if nothing speaks against it.
+fn offer_folder(c: LocalConfig, f: LocalFolder) needs { World } fails { Fault, std.sys.IoError } {
+    let now = c.clone()
+    let real = f.folder.clone()
+    if !is_folder(real)? { fail Fault { message: "$real is not a folder" } }
+    let shut = closed_by(now, real)
+    if !shut.is_empty() { fail Fault { message: "$real is in $shut, which is closed" } }
+    if is_inside(real, local_dir()) { fail Fault { message: "$real contains pleico's settings on this machine; choose a folder of the project" } }
+    // The one folder where a project's tasks begin is replaced, the others stay.
+    now.folders.retain({ o => !(o.project == f.project && (o.folder == real || (!f.also && !o.also && !f.project.is_empty()))) })
+    now.folders.push(f.clone())
+    if !f.project.is_empty() && f.also && now.checkouts().find_index({ o => o.project == f.project }).is_none() { fail Fault { message: "${f.project} has no folder here yet, so this one is it: leave --also out" } }
+    let g = ask_server(now, false)?
+    if g.unknown.contains(f.project) { fail Fault { message: "the server has no project ${f.project}" } }
+    save_local(now)?
+}
+
+/// The project whose tasks may work in a folder; empty if none is named for it.
+fn LocalConfig.project_of(c: LocalConfig, folder: str) -> str { project_in(c.folders.map({ f => NamedFolder { id: f.project.clone(), folder: if f.project.is_empty() { "" } else { f.folder.clone() } } }), folder) }
+
 /// `pleico local …`, in its own state folder.
 pub fn local_main(args: Vec<str>) -> u8 needs { World, FullScreen } fails { Fault, std.sys.IoError } {
     let c = cli.parse_versioned<LocalCli>("pleico local", if STAMP.is_empty() { "dev" } else { STAMP }, args) catch { u => return cli.report(u) }
     let internal = c is .Call { .. } | .Watch { .. } | .Feed
     if !internal && !env_or("PLEICO_TASK", "").is_empty() { fail Fault { message: "this is a task's shell; pleico's command line is for the user" } }
-    if !internal { migrate()? }
+    if !internal { upgrade()? }
     match c {
-        .Login { url, interactive } => {
+        .Login { url, interactive, insecure } => {
             let old = read_local()?
             let url = url ?? old.server.clone()
             let server = (if url.trim().ends_with("/") { url.trim()[0..url.trim().len() - 1].clone() } else { url.trim().clone() })
-            if !server.starts_with("https://") && !is_private_host(server) { fail Fault { message: "the address has to start with https:// (http:// only for your own network)" } }
             // Another server is not to be told what the last one gave.
-            if server != old.server { old = LocalConfig { token: "", terminal: "", ..old } }
+            if server != old.server { old = LocalConfig { token: "", terminal: "", insecure: false, ..old } }
+            if insecure { old.insecure = true }
+            if !server.starts_with("https://") {
+                if !may_go_open(LocalConfig { server: server.clone(), ..old.clone() }) { fail Fault { message: "the address has to start with https:// (http:// only for your own network, or with --insecure)" } }
+                if !one_of(host_in(server).split(":")[0], ["localhost", "127.0.0.1"]) { tell("$server isn't encrypted: whoever is on the way can read what goes over it, also the token, and could run commands here.") }
+            }
             if interactive {
                 save_local(LocalConfig { server: server.clone(), terminal: hidden_input("The terminal's token: ", 1000)?.trim().clone(), ..old.clone() })?
                 let (how, answer) = ask_far("look", "{}")
@@ -431,30 +497,36 @@ pub fn local_main(args: Vec<str>) -> u8 needs { World, FullScreen } fails { Faul
             // Another server counts anew.
             set_setting("typed", "")?
             tell("Connected as ${g.name}. `pleico local add FOLDER --project ID` lets tasks work here, and `pleico local serve` takes their calls.")
+            wake_service()?
         }
         .Logout => save_local(LocalConfig { server: "", token: "", terminal: "", ..read_local()? })?,
-        .Add { folder, project } => {
+        .Add { folder, project, also, every_project } => {
             let now = logged_in()?
-            let real = std.sys.Fs.resolve(untilded(folder)) catch { _ => fail Fault { message: "there is no folder $folder" } }
-            if !is_folder(real)? { fail Fault { message: "$real is not a folder" } }
-            for x in now.closed { if is_inside(untilded(x), real) { fail Fault { message: "$real is in $x, which is closed" } } }
-            if is_inside(real, local_dir()) { fail Fault { message: "$real contains pleico's settings on this machine; choose a folder of the project" } }
-            now.folders.retain({ f => f.project != project })
-            now.folders.push(OfferedFolder { project: project.clone(), folder: real })
-            if ask_server(now, false)?.unknown.contains(project) { fail Fault { message: "the server has no project $project" } }
-            save_local(now)?
+            let given = folder ?? "."
+            let id = project ?? ""
+            if id.is_empty() != every_project { fail Fault { message: if every_project { "give a --project or --every-project, not both" } else { "say for which project: --project ID, or --every-project" } } }
+            if also && every_project { fail Fault { message: "--also is for a --project" } }
+            let real = std.sys.Fs.resolve(untilded(given)) catch { _ => fail Fault { message: "there is no folder $given" } }
+            offer_folder(now, LocalFolder { project: id.clone(), folder: real.clone(), also })?
+            tell(if every_project { "Tasks of every project that work on this machine may now work in $real." } else if also { "Tasks of $id may now work in $real as well." } else { "Tasks of $id may now work in $real." })
         }
-        .Remove { project } => {
+        .Remove { what } => {
             let now = read_local()?
-            if now.folders.find_index({ f => f.project == project }).is_none() { fail Fault { message: "the project $project has no folder here" } }
-            now.folders.retain({ f => f.project != project })
+            let given = what ?? "."
+            let path = real_path(full_path(std.sys.Fs.resolve(".") ?? "/", untilded(given)))
+            let is_project = what.is_some() && now.folders.find_index({ f => f.project == given }).is_some()
+            // One that is gone from the disk is known by its name.
+            let gone = now.folders.filter({ f => if is_project { f.project == given } else { f.folder == path } })
+            if gone.is_empty() { fail Fault { message: "$given is neither a folder that is offered here nor a project that has one; `pleico local list` shows them" } }
+            now.folders.retain({ f => if is_project { f.project != given } else { f.folder != path } })
             save_local(now)?
             // From now on nothing works there, whether the server hears of it at once or with the next question.
-            let _ = ask_server(now, false) catch { Fault { .. } => { tell("The server can't be reached; it hears of this later. Nothing works in the folder any more."); MachineGets {} }, _ => ? }
+            let _ = ask_server(now, false) catch { Fault { .. } => { tell("The server can't be reached; it hears of this later."); MachineGets {} }, _ => ? }
+            for f in gone { tell("Nothing works in ${f.folder} any more. Its files stay.") }
         }
         .List => {
             let now = read_local()?
-            for f in now.folders { put_line("${f.project}  ${f.folder}")? }
+            for f in now.folders { put_line("${if f.project.is_empty() { "(every project)" } else { f.project.clone() }}  ${f.folder}${if f.also { "  (as well)" } else { "" }}${if is_folder(f.folder) ?? false { "" } else { "  (gone)" }}")? }
             if now.folders.is_empty() { tell("No folders yet. `pleico local add FOLDER --project ID` adds one.") }
             put_line("closed to file tools: ${std.text.join(now.closed, ", ")}")?
             if !now.never.is_empty() { put_line("never run: ${std.text.join(now.never, ", ")}")? }
@@ -493,12 +565,16 @@ pub fn local_main(args: Vec<str>) -> u8 needs { World, FullScreen } fails { Faul
 test "what a machine lets a task do is the machine's to say" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/u"), ("PLEICO_DATA", "/state"), ("TMPDIR", "/tmp")])?) } {
         for d in ["/home/u/code/x/src", "/home/u/code/y", "/home/u/.ssh", "/home/u/.config/pleico-local", "/state/worktrees/p/c1"] { std.sys.Fs.make_dir_all(d)? }
-        let c = LocalConfig { folders: [OfferedFolder { project: "p", folder: "/home/u/code/x" }, OfferedFolder { project: "q", folder: "/home/u/code/y" }], never: ["git push*"] }
+        let c = LocalConfig { folders: [LocalFolder { project: "p", folder: "/home/u/code/x" }, LocalFolder { project: "q", folder: "/home/u/code/y" }], never: ["git push*"] }
         let p = Project { id: "p" }
         assert beyond_limits(c, "c1", p, "/home/u/code/x", read_call("src/a")) == "" && beyond_limits(c, "c1", p, "/home/u/code/x/src", read_call("a")) == ""
         assert beyond_limits(c, "c1", p, "/home/u/code/y", read_call("a")).contains("lets the project work in") && beyond_limits(c, "c1", p, "/", read_call("a")) != ""
         for bad in ["/home/u/code/y/a", "../../.ssh/id", "/etc/passwd", "~/x/../../../../etc/passwd", "/home/u/.config/pleico-local/config.json"] { assert beyond_limits(c, "c1", p, "/home/u/code/x", read_call(bad)) != "" }
         assert beyond_limits(c, "c1", p, "/state/worktrees/p/c1", read_call("a")) == ""
+        // Folders beside the project's, and one for all of them. The server hears only of where tasks begin.
+        let more = LocalConfig { folders: [LocalFolder { project: "p", folder: "/old" }, LocalFolder { project: "p", folder: "/home/u/code/x" }, LocalFolder { project: "p", folder: "/home/u/code/y", also: true }, LocalFolder { folder: "/home/u/all" }] }
+        assert more.checkouts().map({ o => o.folder.clone() }) == ["/home/u/code/x"]
+        assert beyond_limits(more, "c1", p, "/home/u/code/y", read_call("a")) == "" && beyond_limits(more, "c1", p, "/home/u/code/x", read_call("/home/u/all/a")) == "" && beyond_limits(more, "c1", Project { id: "q" }, "/home/u/all", read_call("a")) == "" && beyond_limits(more, "c1", Project { id: "q" }, "/home/u/code/y", read_call("a")) != ""
         let run = Call { id: "1", name: "shell", input: r#"{"script":"git push origin"}"# }
         assert beyond_limits(c, "c1", p, "/home/u/code/x", run).contains("never") && beyond_limits(c, "c1", p, "/home/u/code/x", Call { input: r#"{"script":"cat ~/.config/pleico-local/config.json"}"#, ..run.clone() }) != "" && beyond_limits(c, "c1", p, "/home/u/code/x", Call { input: r#"{"script":"make"}"#, ..run }) == ""
     }

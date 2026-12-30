@@ -1,0 +1,231 @@
+/// The search through every task's conversation. It may read hundreds of megabytes, so the server doesn't
+/// do it: a process of its own (`pleico seek KEY`) does, and whoever asks for the same again gets what it
+/// has found. The key is made from the question.
+///
+/// Regular expressions are ripgrep's, whose engine takes time in proportion to the text, whatever the
+/// pattern is. It gets the texts masked, so not even a search for a secret's value tells anything.
+namespace pleico
+
+@derive(std.Json, std.JsonSchema) struct Wanted {
+    text: str,
+    /// Only in this task, and then all that is found.
+    task: str = "",
+    /// `text` is a regular expression, as ripgrep has them; it is about single lines, in any case.
+    regex: bool = false,
+    page: u64 = 1,
+}
+
+/// `n`: which message of its conversation it is in. `summarised`: the model has only a summary of that now.
+@derive(std.Json) struct FoundLine { n: i64, kind: str, text: str, summarised: bool }
+
+@derive(sql.Row) struct SpokenRow { id: i64, kind: str, text: str }
+
+/// An event whose text is in the batch, from line `first` on.
+struct Spoken { task: str, id: i64, kind: str, first: u64 }
+
+/// Texts of a few tasks, each line on one of its own, and what they are from.
+struct Batch { text: str = "", from: Vec<Spoken> = [], lines: u64 = 0 }
+
+const FOUND_TASKS: u64 = 20
+const FOUND_FEW: u64 = 3
+const FOUND_ALL: u64 = 100
+const BATCH: u64 = 8000000
+const LONGEST_SEARCH_MS: u64 = 60000
+const SEARCHES_AT_ONCE: u64 = 4
+
+fn check_wanted(w: Wanted) needs { sql.Db } fails { Fault, std.sys.IoError } {
+    if w.text.trim().is_empty() { fail Fault { message: "enter what to look for" } }
+    if w.text.len() > 1000 { fail Fault { message: "this is too long to look for" } }
+    if w.regex && w.text.contains("\n") { fail Fault { message: "a regular expression is about a single line" } }
+    if !w.task.is_empty() && (!is_id(w.task) || !task_exists(w.task)?) { fail Fault { message: "there is no task ${clip(w.task, 80)}" } }
+}
+
+/// What was said in every task, or in one, a page at a time.
+pub fn search_all(w: Wanted, key: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    check_wanted(w)?
+    let end = now_ms() + LONGEST_SEARCH_MS
+    let page = std.num.clamp(w.page, 1, 1000000)
+    let (tasks, a_task) = if w.task.is_empty() { (FOUND_TASKS, FOUND_FEW) } else { (1u64, FOUND_ALL) }
+    let plain = std.text.lower(w.text.trim())
+    // SQLite only knows the case of ASCII letters, so other words have to be looked for here alone.
+    let ascii = true
+    for i in 0..plain.len() { if plain.byte(i) >= 128 { ascii = false } }
+    let likely = if ascii && !w.regex { sql"instr(lower(text), $plain) > 0" } else { sql"1 = 1" }
+    let ids = rows<IdRow>(if w.task.is_empty() { sql"SELECT id FROM tasks ORDER BY id DESC" } else { sql"SELECT id FROM tasks WHERE id = ${w.task}" })?
+    let hidden: Vec<str> = []
+    let of: Option<str> = .None
+    let b = Batch {}
+    let out: Vec<str> = []
+    let found: u64 = 0
+    let more = false
+    for i in 0..ids.len() {
+        if now_ms() > end { fail Fault { message: "this took longer than a minute; look for something rarer, or in one task" } }
+        let id = ids[i].id.clone()
+        let project = meta_of(id)?.project
+        if of != .Some(project.clone()) {
+            hidden = hidden_texts(project) catch { Fault { .. } => [], _ => ? }
+            of = .Some(project)
+        }
+        for r in rows<SpokenRow>(sql"SELECT id, kind, text FROM events WHERE task = $id AND kind IN ('user', 'assistant', 'tool_result', 'compact') AND text <> '' AND $likely ORDER BY id")? { b.add(id, r, mask_texts(hidden, r.text)) }
+        if b.text.len() < BATCH && i + 1 < ids.len() { continue }
+        let lines = b.text.split("\n")
+        let hits = fitting_lines(b.text, lines, if w.regex { .Some(w.text.clone()) } else { .None }, plain, key)?
+        // The hits are in the order of the lines, and so are the events.
+        let at: u64 = 0
+        let last = ""
+        let own: Vec<(u64, u64, u64)> = []
+        for n in 0..hits.len() + 1 {
+            let task = ""
+            if n < hits.len() {
+                while at + 1 < b.from.len() && b.from[at + 1].first <= hits[n].0 { at += 1 }
+                task = b.from[at].task.clone()
+            }
+            if task != last {
+                if !own.is_empty() {
+                    found += 1
+                    if found > page * tasks && w.task.is_empty() { more = true; break }
+                    let from = if w.task.is_empty() { 0 } else { (page - 1) * a_task }
+                    if !w.task.is_empty() || found > (page - 1) * tasks { out.push(found_in(b, lines, last, own, from, from + a_task)?) }
+                    if !w.task.is_empty() { more = own.len() > from + a_task }
+                }
+                own = []
+                last = task
+            }
+            if n < hits.len() { own.push((at, hits[n].0, hits[n].1)) }
+        }
+        if more { break }
+        b = Batch {}
+    }
+    "{\"page\":$page,\"more\":$more,\"tasks\":[${std.text.join(out, ",")}]}"
+}
+
+fn Batch.add(mut b: Batch, task: str, r: SpokenRow, text: str) {
+    b.from.push(Spoken { task: task.clone(), id: r.id, kind: r.kind.clone(), first: b.lines })
+    b.text.push(text)
+    b.text.push("\n")
+    b.lines += text.split("\n").len()
+}
+
+/// The lines that fit, by their numbers from 0 on, with where in them.
+fn fitting_lines(text: str, lines: Vec<str>, regex: Option<str>, plain: str, key: str) -> Vec<(u64, u64)> needs { World } fails { Fault, std.sys.IoError } {
+    let out: Vec<(u64, u64)> = []
+    if text.is_empty() { return out }
+    if regex is .None {
+        for i in 0..lines.len() { if (try std.text.lower(lines[i]).find(plain)) is .Ok(at) { out.push((i, at)) } }
+        return out
+    }
+    let file = run_file(key, "text")
+    std.sys.write_text(file, text)?
+    // A line of its own for each that fits, but none of its text: it may be long, and is here already.
+    let cmd = command("rg", ["--no-config", "--color=never", "--no-filename", "--line-number", "--column", "--max-columns=1", "--ignore-case", "--text", "--regexp=${regex ?? ""}", "--", file.clone()])
+    cmd.env = .Some(tool_env())
+    let exit = run_to_file(key, move cmd, 30)?
+    forget(file)?
+    let said = std.text.from_utf8_lossy(std.sys.Fs.read(run_file(key, "out"))?)
+    forget(run_file(key, "out"))?
+    match exit {
+        .Code(0) | .Code(1) => {}
+        .Unknown => fail Fault { message: "this took too long; make the expression simpler, or look in one task" },
+        _ => fail Fault { message: if said.contains("rg: ") { clip(said.trim(), 1000) } else { "ripgrep, the program rg, is needed for regular expressions: ${clip(said.trim(), 300)}" } },
+    }
+    for l in said.lines() {
+        let p = l.split(":")
+        if p.len() < 2 { continue }
+        let line = std.num.parse_u64(p[0]) catch { _ => continue }
+        if line > 0 && line <= lines.len() { out.push((line - 1, std.num.max(std.num.parse_u64(p[1]) ?? 1, 1) - 1)) }
+    }
+    out
+}
+
+/// A long line around the place that fits.
+fn around(line: str, at: u64) -> str {
+    if line.len() <= 400 { return line.clone() }
+    let from = line.floor_char_boundary(if at > 120 && at <= line.len() { at - 120 } else { 0 })
+    let to = line.floor_char_boundary(std.num.min(from + 400, line.len()))
+    "${if from > 0 { "…" } else { "" }}${line[from..to]}${if to < line.len() { "…" } else { "" }}"
+}
+
+/// A task with some of its hits: the event in the batch, the line and the place in it of each.
+fn found_in(b: Batch, lines: Vec<str>, task: str, hits: Vec<(u64, u64, u64)>, from: u64, to: u64) -> str needs { sql.Db } fails { Fault, std.sys.IoError } {
+    let m = meta_of(task)?
+    let shown: Vec<FoundLine> = []
+    for i in std.num.min(from, hits.len())..std.num.min(to, hits.len()) {
+        let e = b.from[hits[i].0].clone()
+        let n = number_of(sql"SELECT count(*) AS value FROM events WHERE task = $task AND id <= ${e.id} AND kind IN ('user', 'assistant', 'tool_result', 'compact')")?
+        // What a compaction kept word for word isn't gone.
+        let gone = number_of(sql"SELECT count(*) AS value FROM events e, events c WHERE e.id = ${e.id} AND c.id = (SELECT max(id) FROM events WHERE task = $task AND kind = 'compact' AND context = e.context) AND c.id > e.id AND instr(c.raw, e.text) = 0")? > 0
+        shown.push(FoundLine { n, kind: e.kind.clone(), text: around(lines[hits[i].1], hits[i].2), summarised: gone })
+    }
+    "{\"id\":${js(task)},\"title\":${js(m.title)},\"project\":${js(m.project)},\"state\":${js(state_of(m))},\"count\":${hits.len()},\"hits\":${std.json.encode(shown)}}"
+}
+
+// --- Without waiting ---
+
+/// What a search has found; `.None` as long as it is at it. The first call starts it, and whoever gets the
+/// answer takes it along.
+pub fn search_soon(w: Wanted) -> Option<str> needs { World } fails { Fault, std.sys.IoError } {
+    check_wanted(w)?
+    let key = "q${hash_of(std.json.encode(w))[0..30]}"
+    let found = run_file(key, "found")
+    if exists(found) {
+        let fresh = age_ms(found) < 30000
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(found)?)
+        forget(found)?
+        // An old one is from somebody who didn't wait for it.
+        if fresh {
+            if (try arg_str(text, "error")) is .Ok(said) { fail Fault { message: said } }
+            return .Some(text)
+        }
+    }
+    let ask = run_file(key, "ask")
+    if is_locked(run_file(key, "lock")) || (exists(ask) && age_ms(ask) < 5000) { return .None }
+    if exists(ask) {
+        forget(ask)?
+        fail Fault { message: "the search ended without an answer; try again" }
+    }
+    let busy: u64 = 0
+    for e in std.sys.Fs.list(std.path.join(data_dir(), "run"))? {
+        if !e.name.starts_with("q") || !one_of(std.path.extension(e.name) ?? "", ["ask", "found", "text", "out", "child", "lock"]) { continue }
+        let path = std.path.join(data_dir(), "run/${e.name}")
+        if age_ms(path) > 600000 { forget(path)? } else if e.name.ends_with(".ask") { busy += 1 }
+    }
+    if busy >= SEARCHES_AT_ONCE { fail Fault { message: "$busy searches are at work already; wait for them" } }
+    std.sys.write_text(ask, std.json.encode(w))?
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
+    let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "seek", key]), options)?
+    let _ = bash.wait()?
+    .None
+}
+
+fn age_ms(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let s = std.sys.Fs.lstat(path) catch { _ => return 0 }
+    let at = (s.modified.ns / 1000000).to_u64()
+    let now = now_ms()
+    now - std.num.min(at, now)
+}
+
+/// `pleico seek KEY`
+pub fn seek_main(key: str) -> u8 needs { World } fails { Fault, std.sys.IoError } {
+    let lock = std.sys.Fs.open(run_file(key, "lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // The server takes this lock for an instant when it looks whether this runs.
+    for _ in 0..100 {
+        if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)) is .Ok(_) { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let w = std.json.decode<Wanted>(std.text.from_utf8_lossy(std.sys.Fs.read(run_file(key, "ask"))?)) catch { _ => return 1 }
+    let text = try { search_all(w, key)? } catch {
+        Fault { message, .. } => "{\"error\":${js(message)}}",
+        std.sys.IoError { kind, path } => "{\"error\":${js("${kind.message()}: $path")}}",
+    }
+    std.sys.Fs.write_atomic(run_file(key, "found"), std.bytes.of_str(text).view_of())?
+    for f in ["ask", "text", "out", "child", "lock"] { forget(run_file(key, f))? }
+    0
+}
+
+test "a long line is shown around what fits" {
+    assert around("short", 3) == "short"
+    let long = "${std.text.repeat("ä", 500)}needle${std.text.repeat("ü", 500)}"
+    assert around(long, 1000).contains("needle") && around(long, 1000).starts_with("…") && around(long, 1000).ends_with("…") && around(long, 0).starts_with("ä")
+    assert around(long, 99999).starts_with("ä")
+}

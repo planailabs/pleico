@@ -448,6 +448,28 @@ ALTER TABLE tasks ADD COLUMN machine TEXT NOT NULL DEFAULT '';
 ALTER TABLE worktrees ADD COLUMN machine TEXT NOT NULL DEFAULT '';
 "#
 
+const ASIDES: str = r#"
+-- Calls that run beside others of the same reply, each in a process of its own; see beside.blood.
+CREATE TABLE asides (
+    id TEXT PRIMARY KEY, task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, call TEXT NOT NULL,
+    name TEXT NOT NULL, input TEXT NOT NULL, workspace TEXT NOT NULL, at INTEGER NOT NULL,
+    ok INTEGER NOT NULL DEFAULT 0, answer TEXT, UNIQUE (task, call)
+) STRICT;
+-- The server says that the tool only reads.
+ALTER TABLE mcp_tools ADD COLUMN reads INTEGER NOT NULL DEFAULT 0;
+-- The longest result that the task's profile wants to see whole; 0: the usual.
+ALTER TABLE tasks ADD COLUMN result_limit INTEGER NOT NULL DEFAULT 0;
+-- Kinds of work with the shell can follow a command that became a background job.
+UPDATE settings SET value = json_set(value, '$.kinds', json((
+    SELECT json_group_array(json(CASE WHEN EXISTS (SELECT 1 FROM json_each(k.value, '$.tools') t WHERE t.value = 'shell')
+        THEN json_set(k.value, '$.tools', json((SELECT json_group_array(value) FROM (
+            SELECT value FROM json_each(k.value, '$.tools')
+            UNION ALL SELECT value FROM json_each('["job_list","job_output","job_wait","job_input","job_kill"]') WHERE value NOT IN (SELECT value FROM json_each(k.value, '$.tools'))))))
+        ELSE k.value END))
+    FROM json_each(settings.value, '$.kinds') k)))
+WHERE name = 'config' AND json_valid(value) AND json_type(value, '$.kinds') = 'array';
+"#
+
 const GRAPH: str = r#"
 -- The map of a project's system. Whatever changes it is one write, and every row knows its last one.
 -- made_by: empty for the user, else task:ID or api:TOKEN. about: what kind of write it was, if not an ordinary one.
@@ -603,8 +625,27 @@ const TERMINALS: str = r#"
 CREATE TABLE terminals (name TEXT PRIMARY KEY, hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0) STRICT;
 "#
 
-pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
-    let all: Vec<sql.Migration> = [
+const SHARING: str = r#"
+-- Whether only one task at a time works in a project's persistent worktrees, unless one says otherwise.
+ALTER TABLE projects ADD COLUMN exclusive_worktrees INTEGER NOT NULL DEFAULT 0;
+-- `exclusive` of this one is always what its project says.
+ALTER TABLE worktrees ADD COLUMN follows INTEGER NOT NULL DEFAULT 0;
+"#
+
+const JOB_TIMES: str = r#"
+-- When a job ended; 0 for one that an older release looked after.
+ALTER TABLE jobs ADD COLUMN ended_at INTEGER NOT NULL DEFAULT 0;
+"#
+
+const DENIED: str = r#"
+-- The version of a trigger's definition or a service's text that the user has said no to. It is switched off
+-- by that, and asks again once it is another one.
+ALTER TABLE triggers ADD COLUMN denied TEXT NOT NULL DEFAULT '';
+ALTER TABLE services ADD COLUMN denied TEXT NOT NULL DEFAULT '';
+"#
+
+fn migrations() -> Vec<sql.Migration> {
+    [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
         sql.Migration { version: 2, name: "worktrees", up: WORKTREES },
         sql.Migration { version: 3, name: "library", up: LIBRARY },
@@ -633,7 +674,25 @@ pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
         sql.Migration { version: 33, name: "far jobs", up: FAR_JOBS },
         sql.Migration { version: 34, name: "terminals", up: TERMINALS },
         sql.Migration { version: 35, name: "graph", up: GRAPH },
+        sql.Migration { version: 36, name: "denied", up: DENIED },
+        sql.Migration { version: 37, name: "asides", up: ASIDES },
+        sql.Migration { version: 38, name: "job times", up: JOB_TIMES },
+        sql.Migration { version: 39, name: "sharing", up: SHARING },
     ]
+}
+
+/// The first migration that a database with data in it still needs.
+pub fn first_pending() -> Option<i64> needs { sql.Db } fails { std.sys.IoError } {
+    if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'schema_migrations'")? == 0 { return .None }
+    let last = number_of(sql"SELECT coalesce(max(version), 0) AS value FROM schema_migrations")?
+    if last == 0 { return .None }
+    for m in migrations() { if m.version > last { return .Some(m.version) } }
+    .None
+}
+
+/// Applies the migrations that are missing. `upgrade` copies the database first.
+pub fn migrate() needs { sql.Db } fails { std.sys.IoError } {
+    let all = migrations()
     // One that comes before what was applied already could never run, and the driver doesn't say so.
     if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'schema_migrations'")? > 0 {
         let last = number_of(sql"SELECT coalesce(max(version), 0) AS value FROM schema_migrations")?
@@ -660,6 +719,24 @@ test "kinds that may search may find files after an update, and nothing else cha
         let now = read_config()?
         for k in now.kinds { assert k.tools.contains("find_files") == k.tools.contains("search") }
         for k in mut now.kinds { k.tools.retain({ t => t != "find_files" }) }
+        assert std.json.encode(now) == std.json.encode(c)
+    }
+}
+
+test "kinds with the shell may follow a background job after an update, and nothing else changes" {
+    provide { std.sys.Host, Lite, Store(":memory:") } {
+        migrate()?
+        let c = default_config()
+        for k in mut c.kinds { k.tools.retain({ t => !t.starts_with("job_") || t == "job_wait" }) }
+        for undo in [sql"DROP TABLE asides", sql"ALTER TABLE mcp_tools DROP COLUMN reads", sql"ALTER TABLE tasks DROP COLUMN result_limit"] { let _ = change(undo)? }
+        save_config(c)?
+        sql.exec_script(ASIDES)?
+        let now = read_config()?
+        for k in now.kinds {
+            for t in ["job_list", "job_output", "job_wait", "job_input", "job_kill"] { assert k.tools.contains(t) == k.tools.contains("shell") }
+            assert k.tools.is_empty() || k.tools[0] == "read_file"
+        }
+        for k in mut now.kinds { k.tools.retain({ t => !t.starts_with("job_") || t == "job_wait" }) }
         assert std.json.encode(now) == std.json.encode(c)
     }
 }

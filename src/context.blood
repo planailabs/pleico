@@ -22,6 +22,12 @@ pub fn clip(s: str, max: u64) -> str {
     "${s[0..head]}\n[... ${tail - head} bytes left out ...]\n${s[tail..s.len()]}"
 }
 
+/// Whether something was left out of a text by `clip`. Lines of a change begin with a sign, so they can't look like it.
+pub fn is_clipped(s: str) -> bool {
+    for l in s.split("\n") { if l.starts_with("[... ") && l.ends_with(" bytes left out ...]") { return true } }
+    false
+}
+
 pub fn render_event(e: Event) -> str {
     match e.kind {
         "user" => if e.by.is_empty() { "USER:\n${e.text}\n\n" } else { "${message_text(e.text, e.by)}\n\n" },

@@ -76,6 +76,8 @@ enum Want {
 /// A tool of `TERMINAL_TOOLS`. `typed` comes back into the draft of the task `of` if it can't be done.
 struct Asked { tool: str, input: str, typed: str = "", of: str = "" }
 
+@derive(std.Json) struct RequestPiece { from: u64, next: u64, size: u64, text: str, seen: str = "" }
+
 /// What became of something that was asked.
 @derive(Eq, Copy)
 enum How { Ok, No, Away, Out }
@@ -87,6 +89,10 @@ struct Ui {
     place: Origin = Origin {},
     list: Listed = Listed {},
     at: At = At.List,
+    /// Only tasks of this project are listed, if it isn't empty: at first those of the folder's.
+    only: str = "",
+    /// Whether the tasks stand beside the conversation, where there is room.
+    aside: bool = true,
     /// The task that is marked in the list.
     chosen: str = "",
     /// The task that is shown, what is known of it, and all of its events so far.
@@ -106,6 +112,8 @@ struct Ui {
     seen: Picture = Picture {},
     /// So many lines of the open request were on the screen, from its first on.
     read: u64 = 0,
+    /// The open request, if it was too long to come along: what was fetched of it, and what shows that this is all.
+    whole: OpenRequest = OpenRequest { id: "", kind: "", name: "", text: "", input: "" }, mark: str = "",
     /// Thinking, calls and results in full.
     unfold: bool = false,
     note: str = "",
@@ -139,9 +147,14 @@ fn Ui.request_id(u: Ui) -> str { if u.request() is .Some(r) { r.id.clone() } els
 /// The tasks as they are listed: those that wait for the user first.
 fn Ui.rows(u: Ui) -> Vec<ListLine> {
     let out: Vec<ListLine> = []
-    for first in [true, false] { for t in u.list.tasks { if (t.state == "waiting") == first { out.push(t.clone()) } } }
+    for first in [true, false] { for t in u.list.tasks { if (t.state == "waiting") == first && (u.only.is_empty() || t.project == u.only) { out.push(t.clone()) } } }
     out
 }
+
+/// The project of the folder that the interface was started in.
+fn Ui.own_project(u: Ui) -> str { if u.place.project.is_empty() && u.place.server.is_empty() { project_in(u.list.projects, u.place.folder) } else { u.place.project.clone() } }
+
+fn Ui.name_of(u: Ui, project: str) -> str { if u.list.projects.find({ p => p.id == project }) is .Some(p) && !p.name.is_empty() { p.name.clone() } else { project.clone() } }
 
 fn Ui.show(mut u: Ui, id: str) -> Want {
     u.at = .Task
@@ -223,8 +236,7 @@ fn Ui.choose(mut u: Ui, by: i64) {
 fn Ui.start_new(mut u: Ui) -> Want {
     // From a task, its project is what is meant.
     let near = if u.at is .Task { u.now.project.clone() } else { "" }
-    let own = if u.place.project.is_empty() { if u.place.server.is_empty() { project_in(u.list.projects, u.place.folder) } else { "" } } else { u.place.project.clone() }
-    u.project = if near.is_empty() { own } else { near }
+    u.project = if near.is_empty() { u.own_project() } else { near }
     u.kind = ""
     u.machine = u.usual_machine(u.project)
     u.field = 3
@@ -266,6 +278,13 @@ fn Ui.list_key(mut u: Ui, code: u32, ctrl: bool) -> Want {
     }
     if code == 'q' { return .Quit }
     if code == 'n' { return u.start_new() }
+    if code == 'a' {
+        let own = u.own_project()
+        if own.is_empty() { u.note = "The folder you are in belongs to no project, so these are all tasks." }
+        u.only = if u.only.is_empty() { own } else { "" }
+        u.chosen = u.next(u.chosen, 0)
+        return .None
+    }
     if code == terminal.KEY_ENTER || code == terminal.KEY_RIGHT {
         let id = u.next(u.chosen, 0)
         if !id.is_empty() { return u.show(id) }
@@ -300,7 +319,9 @@ fn Ui.new_key(mut u: Ui, code: u32, mods: u8) -> Want {
     }
     u.set_typed(Typed {})
     let workspace = if u.project.is_empty() { u.place.folder.clone() } else { "" }
-    .Do(Asked { tool: "task_start", input: "{\"prompt\":${js(t.text.trim())},\"project\":${js(u.project)},\"kind\":${js(u.kind)},\"machine\":${js(u.machine)},\"workspace\":${js(workspace)}}", typed: t.text.clone(), of: "" })
+    // It works in the folder that the user is in, and they see it change.
+    let here = u.project == u.own_project() && u.machine == u.place.machine
+    .Do(Asked { tool: "task_start", input: "{\"prompt\":${js(t.text.trim())},\"project\":${js(u.project)},\"kind\":${js(u.kind)},\"machine\":${js(u.machine)},\"workspace\":${js(workspace)}${if here { ",\"in_place\":true" } else { "" }}}", typed: t.text.clone(), of: "" })
 }
 
 fn Ui.may_send(mut u: Ui) -> bool {
@@ -325,6 +346,7 @@ fn Ui.task_key(mut u: Ui, code: u32, mods: u8, ending: bool) -> Want {
     if code == terminal.KEY_DOWN { u.up = if u.up > 0 { u.up - 1 } else { 0 }; return .None }
     if mods & terminal.MOD_CTRL != 0 {
         if code == 'o' { u.unfold = !u.unfold; return .None }
+        if code == 'b' { u.aside = !u.aside; return .None }
         if code == 'p' || code == 'x' {
             if !one_of(state, ["running", "waiting", "queued"]) { u.note = "It isn't at work."; return .None }
             return u.about(if code == 'p' { "task_pause" } else { "task_stop" })
@@ -350,6 +372,13 @@ fn Ui.task_key(mut u: Ui, code: u32, mods: u8, ending: bool) -> Want {
     .None
 }
 
+/// Whether all of the open request was on the screen.
+fn Ui.has_read(mut u: Ui) -> bool {
+    let ok = u.seen.asked == u.seen_name() && u.read >= u.seen.ask_lines
+    if !ok { u.note = "You haven't seen all of it yet. Read it from its beginning to its end first, with Up and Down." }
+    ok
+}
+
 /// What was typed for a task: an answer to what it waits for, else a message.
 fn Ui.send(mut u: Ui, typed: str) -> Want {
     let said = typed.trim().clone()
@@ -369,6 +398,8 @@ fn Ui.send(mut u: Ui, typed: str) -> Want {
         let options = std.json.decode<Vec<str>>(r.input) ?? []
         let n = std.num.parse_u64(said) ?? 0
         let answer = if n > 0 && n <= options.len() { options[n - 1].clone() } else { said }
+        // One of its answers agrees to what it says, such as a plan; words of one's own say what they are about.
+        if options.contains(answer) && !u.has_read() { return .None }
         u.set_typed(Typed {})
         u.up = 0
         return .Do(Asked { tool: "task_answer", input: "{$head,\"text\":${js(answer)}}", typed: typed.clone(), of })
@@ -377,25 +408,28 @@ fn Ui.send(mut u: Ui, typed: str) -> Want {
     while end < said.len() && said.byte(end) != ' ' && said.byte(end) != ',' && said.byte(end) != ':' && said.byte(end) != '.' && said.byte(end) != '\n' { end += 1 }
     let first = std.text.lower(said[0..end])
     let why = said[std.num.min(end + 1, said.len())..said.len()].trim().clone()
-    let yes = one_of(first, ["y", "yes"]) && why.is_empty()
-    let always = one_of(first, ["a", "always"]) && why.is_empty() && r.kind == "approval"
+    // Words after a yes could mean anything ("yes, but not that one"), so a comment needs its colon.
+    let comment = end < said.len() && said.byte(end) == ':' && one_of(first, ["y", "yes", "a", "always"]) && !why.is_empty()
+    let yes = (one_of(first, ["y", "yes"]) && why.is_empty()) || (comment && first.starts_with("y"))
+    let always = r.kind == "approval" && ((one_of(first, ["a", "always"]) && why.is_empty()) || (comment && first.starts_with("a")))
     if !yes && !always && !one_of(first, ["n", "no"]) {
-        u.note = if r.kind == "merge" { "It waits for your word on this merge: y, or n and what to change." } else { "It waits for your word on this call: y (this once), a (from now on), or n and why." }
+        u.note = if r.kind == "merge" { "It waits for your word on this merge: y, or n and what to change." } else { "It waits for your word on this call: y (this once), a (from now on), or n and why. y: and a comment tells the task something along with it." }
         return .None
     }
     if yes || always {
-        if r.kind == "approval" && !is_json_object(r.input) {
-            u.note = "This call can't be shown whole here. Look at it on the page."
+        if r.more > 0 {
+            u.note = "The rest of it is still on its way."
             return .None
         }
-        if u.seen.asked != u.seen_name() || u.read < u.seen.ask_lines {
-            u.note = "You haven't seen all of it yet. Read it from its beginning to its end first, with Up and Down."
+        if (r.kind == "approval" && !is_json_object(r.input)) || (r.kind == "merge" && is_clipped(r.input)) {
+            u.note = "This can't be shown whole here. Look at it on the page."
             return .None
         }
+        if !u.has_read() { return .None }
     }
     u.set_typed(Typed {})
     u.up = 0
-    .Do(Asked { tool: "task_decide", input: "{$head,\"decision\":\"${if yes { "allow" } else if always { "always" } else { "deny" }}\",\"reason\":${js(if yes || always { "" } else { why })}}", typed: typed.clone(), of })
+    .Do(Asked { tool: "task_decide", input: "{$head,\"decision\":\"${if yes { "allow" } else if always { "always" } else { "deny" }}\",\"reason\":${js(why)}${if (yes || always) && u.whole.id == r.id { ",\"seen\":${js(u.mark)}" } else { "" }}}", typed: typed.clone(), of })
 }
 
 // --- Pictures and answers ---
@@ -419,7 +453,7 @@ fn Ui.heard(mut u: Ui, tool: str, typed: str, of: str, how: How, answer: str) ->
     }
     if how is .Away {
         u.connected = false
-        if tool != "look" { u.give_back(typed, of); u.note = NO_ANSWER.clone() }
+        if !one_of(tool, ["look", "task_request"]) { u.give_back(typed, of); u.note = NO_ANSWER.clone() }
         return .None
     }
     u.connected = true
@@ -427,9 +461,16 @@ fn Ui.heard(mut u: Ui, tool: str, typed: str, of: str, how: How, answer: str) ->
     if how is .No {
         // A task that is gone takes the page with it, not the interface.
         if tool == "look" { u.loaded = true }
+        // Decided meanwhile, most likely. The next look says how things are.
+        if tool == "task_request" { u.now.requests = [] }
+        if tool == "task_decide" { u.whole.id = "" }
         u.give_back(typed, of)
         u.note = answer.clone()
         return .None
+    }
+    if tool == "task_request" {
+        u.piece(of, answer)
+        return .Look
     }
     if tool == "task_start" {
         let id = arg_str(answer, "task") ?? ""
@@ -447,8 +488,9 @@ fn Ui.heard(mut u: Ui, tool: str, typed: str, of: str, how: How, answer: str) ->
         u.list = list.clone()
         // A new task that was begun before anything was known has nothing in its fields yet.
         if !u.loaded && u.at is .New { let _ = u.start_new() }
+        if !u.loaded { u.only = u.own_project() }
         u.loaded = true
-        if u.list.tasks.find_index({ t => t.id == u.chosen }).is_none() { u.chosen = u.next("", 0) }
+        if u.rows().find_index({ t => t.id == u.chosen }).is_none() { u.chosen = u.next("", 0) }
     }
     if l.task is .Some(t) {
         // Asked for before another was opened, or before what is there already came.
@@ -456,6 +498,7 @@ fn Ui.heard(mut u: Ui, tool: str, typed: str, of: str, how: How, answer: str) ->
         for e in t.events { u.said.push(e.clone()) }
         u.cut = u.cut || t.cut
         u.now = TaskNow { events: [], ..t.clone() }
+        u.complete()
         if t.more { return .Look }
     }
     .None
@@ -465,6 +508,35 @@ fn Ui.give_back(mut u: Ui, typed: str, of: str) {
     if typed.is_empty() || u.drafts.contains(of) { return }
     u.drafts.insert(of.clone(), Typed { text: typed.clone(), at: typed.len() })
     u.begun = ""
+}
+
+/// Takes in a piece of a request that is too long to come along with its task.
+fn Ui.piece(mut u: Ui, of: str, answer: str) {
+    let p = std.json.decode<RequestPiece>(answer) catch { _ => return }
+    if of != u.whole.id || p.from != u.whole.input.len() { return }
+    u.whole.input.push(p.text)
+    u.whole.more = p.size - std.num.min(p.next, p.size)
+    u.mark = p.seen.clone()
+    u.complete()
+}
+
+/// Puts what was fetched of the open request in the place of its beginning.
+fn Ui.complete(mut u: Ui) {
+    if u.now.requests.is_empty() || u.now.requests[0].more == 0 { return }
+    let r = u.now.requests[0].clone()
+    if u.whole.id != r.id {
+        u.whole = OpenRequest { input: "", ..r }
+        u.mark = ""
+    }
+    if u.whole.more == 0 { u.now.requests[0] = u.whole.clone() }
+}
+
+/// The next question for the server: the rest of a long request, or how things are.
+fn Ui.asks(u: Ui, whole: bool) -> Asked {
+    if u.request() is .Some(r) && r.more > 0 && u.whole.id == r.id {
+        return Asked { tool: "task_request", input: "{\"task\":${js(u.shown)},\"request\":${js(r.id)},\"from\":${u.whole.input.len()}}", typed: "", of: r.id.clone() }
+    }
+    Asked { tool: "look", input: u.looks(whole), typed: "", of: "" }
 }
 
 /// What to ask for next. `whole`: the list as well.
@@ -522,6 +594,8 @@ test "a call is only allowed by a plain yes, after it was seen whole" {
     assert told(type_in(mut u, "yes please\n")) == "" && u.note.contains("your word") && u.typed().text == "yes please"
     let _ = u.key('u', terminal.MOD_CTRL)
     assert told(type_in(mut u, "y\n")) == r#"task_decide {"task":"a","request":"r1","decision":"allow","reason":""}"# && told(type_in(mut u, "a\n")).contains(r#""decision":"always""#)
+    assert told(type_in(mut u, "y: then stop\n")) == r#"task_decide {"task":"a","request":"r1","decision":"allow","reason":"then stop"}"# && told(type_in(mut u, "y, but not that\n")) == ""
+    let _ = u.key('u', terminal.MOD_CTRL)
     assert told(type_in(mut u, "No, use make: now\n")) == r#"task_decide {"task":"a","request":"r1","decision":"deny","reason":"use make: now"}"#
 
     // One that came up in the middle of a word doesn't take it for its answer.
@@ -549,6 +623,35 @@ test "a call is only allowed by a plain yes, after it was seen whole" {
     // What was cut is never whole.
     let cut = at_task(.Some(OpenRequest { input: "{\"script\":\"make", ..call }))
     assert told(type_in(mut cut, "y\n")) == "" && cut.note.contains("on the page") && told(type_in(mut cut, "")) == ""
+    for shown in [clip("+a\n".repeat(100), 100), clip("+a", 100)] {
+        let m = at_task(.Some(OpenRequest { id: "m", kind: "merge", name: "x into y", text: "All", input: shown.clone() }))
+        for _ in 0..60 { let _ = m.key(terminal.KEY_DOWN, 0); m.noticed(draw(m, Room { cols: 80, rows: 24 })) }
+        assert told(type_in(mut m, "y\n")).contains("allow") == (shown == "+a")
+    }
+}
+
+test "a request too long to come along is fetched, and allowed only once it was read" {
+    let r = OpenRequest { id: "m", kind: "merge", name: "x into y", text: "All", input: "+a\n", more: 5 }
+    let now = std.json.encode(Looked { task: .Some(TaskNow { id: "a", title: "A", state: "waiting", next: 1, requests: [r.clone()] }) })
+    let u = at_task(.None)
+    let _ = u.heard("look", "", "", .Ok, now)
+    u.noticed(draw(u, Room { cols: 80, rows: 24 }))
+    assert told(type_in(mut u, "y\n")) == "" && u.note.contains("on its way") && told(.Do(u.asks(false))) == r#"task_request {"task":"a","request":"m","from":0}"#
+    let _ = u.heard("task_request", "", "m", .Ok, r#"{"from":0,"next":6,"size":8,"text":"+a\n+b\n","seen":""}"#)
+    // One that comes twice counts once.
+    let _ = u.heard("task_request", "", "m", .Ok, r#"{"from":0,"next":6,"size":8,"text":"+a\n+b\n","seen":""}"#)
+    assert told(.Do(u.asks(false))).contains(r#""from":6"#)
+    let _ = u.heard("task_request", "", "m", .Ok, r#"{"from":6,"next":8,"size":8,"text":"+c","seen":"all"}"#)
+    // The next look brings only the beginning again.
+    let _ = u.heard("look", "", "", .Ok, now)
+    assert u.now.requests[0].input == "+a\n+b\n+c" && told(.Do(u.asks(false))).starts_with("look")
+    u.noticed(draw(u, Room { cols: 80, rows: 24 }))
+    assert told(type_in(mut u, "\n")).contains(r#""decision":"allow","reason":"","seen":"all""#)
+    // An answer that agrees to a long text needs it read as well; words don't.
+    let q = at_task(.Some(OpenRequest { id: "q", kind: "question", name: "", text: "goal\n".repeat(60), input: r#"["Start"]"# }))
+    assert told(type_in(mut q, "1\n")) == "" && q.note.contains("seen all")
+    let _ = q.key('u', terminal.MOD_CTRL)
+    assert told(type_in(mut q, "Not yet\n")).contains("Not yet")
 }
 
 test "going through the list, and what a task can be told" {
@@ -566,6 +669,17 @@ test "going through the list, and what a task can be told" {
     assert u.chosen == "b" && told(u.key(terminal.KEY_ENTER, 0)) == "look" && u.shown == "b" && u.now.title == "Task b"
     let _ = u.key(terminal.KEY_ESCAPE, 0)
     assert told(u.key('q', 0)) == "quit" && told(u.key('c', terminal.MOD_CTRL)) == "quit"
+    // In a project's folder its tasks are listed, and all once they are asked for.
+    let own = Ui { place: Origin { folder: "/w/q/src" } }
+    let two = Listed { tasks: [a_line("a", "running"), ListLine { project: "q", ..a_line("b", "done") }], projects: [NamedFolder { id: "q", folder: "/w/q" }] }
+    let _ = own.heard("look", "", "", .Ok, std.json.encode(Looked { list: .Some(two.clone()) }))
+    assert own.rows().map({ t => t.id.clone() }) == ["b"] && own.chosen == "b"
+    let _ = own.key('a', 0)
+    assert own.rows().len() == 2 && own.chosen == "b"
+    let _ = own.heard("look", "", "", .Ok, std.json.encode(Looked { list: .Some(two) }))
+    assert own.rows().len() == 2
+    let _ = own.key('a', 0)
+    assert own.rows().len() == 1
     let empty = Ui {}
     assert told(empty.key(terminal.KEY_ENTER, 0)) == "" && told(empty.key(terminal.KEY_DOWN, 0)) == ""
 }
@@ -578,7 +692,7 @@ test "a new task begins with what is meant" {
     assert u.at is .New && u.project == "q" && u.machine == "" && project_in(list.projects, "/w/pp") == ""
     let v = Ui { place: Origin { folder: "/tmp/x" }, list: list.clone() }
     let _ = v.key('n', 0)
-    assert told(type_in(mut v, "hi\n")).contains(r#""project":"","kind":"","machine":"","workspace":"/tmp/x""#)
+    assert told(type_in(mut v, "hi\n")).contains(r#""project":"","kind":"","machine":"","workspace":"/tmp/x","in_place":true"#)
     // On a machine: its own folder, for its project.
     let w = Ui { place: Origin { server: "https://x", machine: "laptop", project: "p", folder: "/l/src" }, list: list.clone() }
     let _ = w.key('n', 0)
@@ -598,7 +712,11 @@ test "a new task begins with what is meant" {
     assert w.project == "p" && w.machine == "laptop" && w.kind == NO_KIND
     let _ = w.key(terminal.KEY_TAB, 0)
     let _ = w.key(terminal.KEY_TAB, 0)
-    assert told(type_in(mut w, "go\n")).contains(r#""prompt":"go","project":"p","kind":"-","machine":"laptop","workspace":"""#)
+    assert told(type_in(mut w, "go\n")).contains(r#""prompt":"go","project":"p","kind":"-","machine":"laptop","workspace":"","in_place":true"#)
+    let y = Ui { place: w.place.clone(), list: list.clone() }
+    let _ = y.start_new()
+    y.machine = "desk"
+    assert !told(type_in(mut y, "go\n")).contains("in_place")
     // A folder of no project: one has to be chosen.
     let x = Ui { place: Origin { server: "https://x", machine: "laptop", folder: "/y" }, list }
     let _ = x.key('n', 0)

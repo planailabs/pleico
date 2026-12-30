@@ -18,7 +18,7 @@ export async function laptop(steps, { judge = () => "allow", project = {}, env: 
     const n = answers(b);
     asked.push(b); results[n] = lastResult(b);
     const step = typeof steps === "function" ? steps(b, n) : steps[n] ?? "The end.";
-    return typeof step === "string" ? anthropic({ text: step }) : Array.isArray(step) ? use(step[0], step[1] ?? {}) : step;
+    return typeof step === "string" ? anthropic({ text: step }) : typeof step[0] === "string" ? use(step[0], step[1] ?? {}) : step;
   });
   const s = await start({ ANTHROPIC_BASE_URL: p.url, ...more });
   assert.equal((await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", ...project })).status, 200);
@@ -49,7 +49,7 @@ export async function laptop(steps, { judge = () => "allow", project = {}, env: 
   };
   const task = async (prompt, more = {}) => { const r = await s.post("/api/chats", { project: "p", machine: "laptop", prompt, ...more }); assert.equal(r.status, 201, r.error); return r.id; };
   const look = (id) => s.get(`/api/chats/${id}/events/0`);
-  const until = async (id, what, ok) => { for (let i = 0; i < 400; i++) { const r = await look(id); if (ok(r)) return r; await sleep(50); } assert.fail(`timed out waiting for ${what}: ${JSON.stringify((await look(id)).events.map((e) => [e.kind, e.name, (e.text ?? "").slice(0, 300)]), null, 1)}`); };
+  const until = async (id, what, ok) => { for (let i = 0, n = 0; i < 400; i++) { const r = await look(id); if (ok(r)) return r; if (r.events?.length !== n) { n = r.events?.length; i = 0; } await sleep(50); } assert.fail(`timed out waiting for ${what}: ${JSON.stringify((await look(id)).events.map((e) => [e.kind, e.name, (e.text ?? "").slice(0, 300)]), null, 1)}`); };
   const ends = (id, state = "done") => until(id, state, (r) => r.task.state === state);
-  return { ...s, p, judged, results, asked, home, folder, local, token, config, far, serve, down, db, serverDb, login, task, look, until, ends };
+  return { ...s, env, p, judged, results, asked, home, folder, local, token, config, far, serve, down, db, serverDb, login, task, look, until, ends };
 }

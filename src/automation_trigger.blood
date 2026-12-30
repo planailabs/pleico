@@ -45,6 +45,8 @@ enum TriggerMove {
     Allow { hash: str, next: u64 },
     On { next: u64 },
     Off,
+    /// The user says no to the text with this hash. It is off until there is another one.
+    Deny { hash: str },
     /// A poll that isn't made, because a lock is busy.
     Skip { next: u64 },
     /// How a run went that ended at `at`.
@@ -59,9 +61,11 @@ enum TriggerMove {
 fn advance_trigger(t: TriggerRow, m: TriggerMove) needs { sql.Db } fails { std.sys.IoError } {
     let clean = sql"failures = 0, repair = '', problem = ''"
     let columns = match m {
-        .Allow { hash, next } => sql"approved = $hash, waits = 0, ends = 0, next_run = $next, $clean",
-        .On { next } => sql"enabled = 1, ends = 0, next_run = $next, $clean",
-        .Off => sql"enabled = 0",
+        .Allow { hash, next } => sql"enabled = CASE denied WHEN '' THEN enabled ELSE 1 END, denied = '', approved = $hash, waits = 0, ends = 0, next_run = $next, $clean",
+        .On { next } => sql"enabled = 1, denied = '', ends = 0, next_run = $next, $clean",
+        // By hand it stays off, whatever it becomes.
+        .Off => sql"enabled = 0, denied = ''",
+        .Deny { hash } => sql"enabled = 0, denied = $hash",
         .Skip { next } => sql"next_run = $next",
         .Succeed { at, next, ends } => sql"last_run = $at, next_run = $next, ends = $ends, $clean",
         .Fail { at, next, ends, problem } => sql"last_run = $at, next_run = $next, ends = $ends, failures = failures + 1, problem = ${clip(problem, 2000)}",
@@ -134,28 +138,54 @@ fn set_trigger(t: TriggerRow, columns: sql.Query) needs { sql.Db } fails { std.s
 fn usual_pause(mut d: TriggerDef) { if d.mode == "watch" && d.every.is_empty() { d.every = "5s" } }
 
 /// Adds or replaces a trigger. What the user saves is allowed by that; anybody else's has to wait for them.
+/// One from the repository is changed in its files, which a task can do by itself.
 fn save_trigger(project: Project, name: str, asked: TriggerDef, by: str) needs { World } fails { Fault, std.sys.IoError } {
     let d = asked.clone()
     usual_pause(mut d)
     d.state_json = first_json(d.state_json)?
     check_trigger(project, name, d)?
     let old = find_trigger(project.id, name)?
+    if old is .Some(o) && o.source == "repo" && by.is_empty() {
+        rewrite_trigger(project, name, d)?
+        put_trigger(project.id, name, "repo", "repo", d, hash_of(std.json.encode(d)))?
+        return
+    }
     if old is .Some(o) && o.source == "repo" { fail Fault { message: "$name comes from the repository; change its files in .agents/triggers/$name, or move it to pleico" } }
     put_trigger(project.id, name, "db", by, d, if by.is_empty() { hash_of(std.json.encode(d)) } else if old is .Some(o) { o.approved.clone() } else { "" })?
+}
+
+/// Tells the user that something wants to run by itself, and how it begins. All of it is in the inbox, and
+/// only there it can be allowed. `more` is for what else belongs to it.
+fn tell_of_script(project: str, kind: str, name: str, by: str, script: str, is_script: bool, more: str) needs { World } fails { std.sys.IoError } {
+    let lines = visible(script).lines()
+    let part = clip(std.text.join(lines[0..std.num.min(lines.len(), 15)].to_vec(), "\n"), 1500)
+    let who = if by == "repo" { "It comes from the repository" } else if by.is_empty() { "It is new or has changed" } else { "A task made or changed it" }
+    let rest = if part.len() < visible(script).trim_end().len() { "\n\nThat is only its beginning." } else { "" }
+    write_news(project, kind, "The $kind $name waits for you", "$who, and runs once you allow it in the inbox. ${if is_script { "Its script:\n\n${indented(part)}$rest" } else { part }}$more", "", "", [])?
 }
 
 fn put_trigger(project: str, name: str, source: str, by: str, d: TriggerDef, approved: str) needs { World } fails { Fault, std.sys.IoError } {
     let def = std.json.encode(d)
     let waits = approved != hash_of(def)
     let secret = if d.mode == "webhook" { random_token()? } else { "" }
-    let _ = change(sql"INSERT INTO triggers (project, name, source, made_by, def, approved, waits, secret, next_run) VALUES ($project, $name, $source, $by, $def, $approved, $waits, $secret, ${first_poll(d)?}) ON CONFLICT (project, name) DO UPDATE SET source = excluded.source, made_by = excluded.made_by, def = excluded.def, approved = excluded.approved, waits = excluded.waits, secret = CASE secret WHEN '' THEN excluded.secret ELSE secret END, next_run = excluded.next_run, failures = 0, ends = 0, repair = '', problem = ''")?
-    if waits { notify("trigger", "The trigger $name waits for you", "It is new or has changed. It is in the inbox; it runs once you allow it.", "")? }
+    let _ = change(sql"INSERT INTO triggers (project, name, source, made_by, def, approved, waits, secret, next_run) VALUES ($project, $name, $source, $by, $def, $approved, $waits, $secret, ${first_poll(d)?}) ON CONFLICT (project, name) DO UPDATE SET source = excluded.source, made_by = excluded.made_by, def = excluded.def, approved = excluded.approved, waits = excluded.waits, enabled = CASE WHEN triggers.denied NOT IN ('', ${hash_of(def)}) THEN 1 ELSE triggers.enabled END, denied = CASE triggers.denied WHEN ${hash_of(def)} THEN triggers.denied ELSE '' END, secret = CASE secret WHEN '' THEN excluded.secret ELSE secret END, next_run = excluded.next_run, failures = 0, ends = 0, repair = '', problem = ''")?
+    // Not for one that is switched off, which nobody is asked about.
+    if waits && find_trigger(project, name)? is .Some(t) && t.phase == "approval" { tell_of_script(project, "trigger", name, by, if d.script.is_empty() { "It has no script: each call of the webhook starts a task." } else { d.script.clone() }, !d.script.is_empty(), "")? }
 }
 
 /// Allows the definition with this hash, which is the one the user was shown.
 fn approve_trigger(t: TriggerRow, hash: str) needs { World } fails { Fault, std.sys.IoError } {
     if hash_of(t.def) != hash { fail Fault { message: "${t.name} changed since you looked at it; look again" } }
     advance_trigger(t, .Allow { hash: hash.clone(), next: first_poll(trigger_def(t)?)? })?
+}
+
+/// Says no to the definition with this hash. A changed one asks again.
+fn deny_trigger(t: TriggerRow, hash: str) needs { World } fails { Fault, std.sys.IoError } {
+    if hash_of(t.def) != hash { fail Fault { message: "${t.name} changed since you looked at it; look again" } }
+    // Switched off by hand it stays off, also when it changes.
+    if t.waits && !t.enabled { return }
+    if !t.waits { fail Fault { message: "${t.name} doesn't wait for your yes; switch it off if it isn't to run" } }
+    advance_trigger(t, .Deny { hash: hash.clone() })?
 }
 
 fn state_folder(project: str, name: str) -> str needs { std.sys.Env } { std.path.join(data_dir(), "triggers/$project/$name") }
@@ -596,11 +626,11 @@ fn hook(req: http.Request) -> http.Response needs { World } {
         json_response(202, "{}")
     } catch {
         Fault { message, .. } => {
-            std.sys.Stdio.eprintln("pleico: a webhook: $message")
+            log(.Error, "a webhook: $message")
             error_response(500, "it could not be taken")
         }
         std.sys.IoError { path, .. } => {
-            std.sys.Stdio.eprintln("pleico: a webhook: $path")
+            log(.Error, "a webhook: $path")
             error_response(500, "it could not be taken")
         }
     }

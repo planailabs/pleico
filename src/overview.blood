@@ -1,4 +1,4 @@
-/// What the page shows across all tasks: the list with what each has used, the inbox, and search.
+/// What the page shows across all tasks: the list with what each has used, and the inbox.
 namespace pleico
 
 @derive(sql.Row) struct UsedRow { task: str, tokens: u64, cost: f64, last: u64 }
@@ -8,12 +8,23 @@ pub fn list_chats() -> str needs { World } fails { std.sys.IoError } {
     // An index has all of it, so the texts aren't read.
     for u in rows<UsedRow>(sql"SELECT task, sum(CASE kind WHEN 'assistant' THEN tokens ELSE 0 END) AS tokens, total(cost) AS cost, max(at) AS last FROM events GROUP BY task")? { used.insert(u.task.clone(), u.clone()) }
     let held = held_up()?
+    let now = now_ms()
     let all = tasks_where(sql"1 = 1")?.map({ t =>
         let m = t.1
         let u = used.get(t.0) ?? UsedRow { task: "", tokens: 0, cost: 0.0, last: m.created }
-        "{\"id\":${js(t.0)},\"title\":${js(m.title)},\"workspace\":${js(m.workspace)},\"profile\":${js(m.profile)},\"kind\":${js(m.kind)},\"project\":${js(m.project)},\"machine\":${js(m.machine)},\"away\":${held.contains(t.0)},\"parent\":${js(m.parent)},\"origin\":${js(m.origin)},\"state\":${js(state_of(m))},\"waiting\":${js(m.waiting)},\"why\":${js(m.queued)},\"created\":${m.created},\"last\":${u.last},\"tokens\":${u.tokens},\"cost\":${u.cost}}"
+        "{\"id\":${js(t.0)},\"title\":${js(m.title)},\"workspace\":${js(m.workspace)},\"profile\":${js(m.profile)},\"kind\":${js(m.kind)},\"project\":${js(m.project)},\"machine\":${js(m.machine)},\"away\":${held.contains(t.0)},\"parent\":${js(m.parent)},\"origin\":${js(m.origin)},\"state\":${js(state_of(m))},\"waiting\":${js(m.waiting)},\"why\":${js(m.queued)},\"over\":${js(if m.phase == "paused" { over_budget(Budget { tokens: u.tokens, cost: u.cost, minutes: minutes_since(m.started, now) }, m.budget) } else { "" })},\"created\":${m.created},\"last\":${u.last},\"tokens\":${u.tokens},\"cost\":${u.cost}}"
     })
     "[${std.text.join(all, ",")}]"
+}
+
+/// How many tasks are paused because a budget is used up. They wait for the user to raise it.
+fn count_over() -> i64 needs { World } fails { std.sys.IoError } {
+    let n: i64 = 0
+    for t in tasks_where(sql"phase = 'paused' AND (budget_tokens > 0 OR budget_cost > 0 OR budget_minutes > 0)")? {
+        let u = row<UsedRow>(sql"SELECT ${t.0} AS task, coalesce(sum(CASE kind WHEN 'assistant' THEN tokens ELSE 0 END), 0) AS tokens, total(cost) AS cost, 0 AS last FROM events WHERE task = ${t.0}")? ?? continue
+        if !over_budget(Budget { tokens: u.tokens, cost: u.cost, minutes: minutes_since(t.1.started, now_ms()) }, t.1.budget).is_empty() { n += 1 }
+    }
+    n
 }
 
 @derive(sql.Row, std.Json) struct News { id: i64, kind: str, title: str, body: str, task: str, at: u64 }
@@ -22,12 +33,12 @@ pub fn list_chats() -> str needs { World } fails { std.sys.IoError } {
 /// time, so it has to be quick.
 pub fn inbox_json() -> str needs { World } fails { Fault, std.sys.IoError } {
     let triggers = rows<TriggerRow>(sql"SELECT * FROM triggers WHERE phase = 'approval' ORDER BY project, name")?.map({ t => "{\"project\":${js(t.project)},\"trigger\":${trigger_json(t)}}" })
-    let services = rows<Daemon>(sql"SELECT * FROM services WHERE enabled = 1 AND (status = 'approval' OR failures >= $REPAIR_AFTER) ORDER BY project, name")?.map({ d => "{\"digest\":${js(daemon_digest(d))},\"service\":${std.json.encode(d)}}" })
+    let services = rows<Daemon>(sql"SELECT * FROM services WHERE enabled = 1 AND (status = 'approval' OR failures > 0) ORDER BY project, name")?.map({ d => "{\"digest\":${js(daemon_digest(d))},\"service\":${std.json.encode(d)}}" })
     let machines = number_of(sql"SELECT count(*) AS value FROM state_machines WHERE script <> allowed")?
     let news = rows<News>(sql"SELECT id, kind, title, body, task, at FROM notifications WHERE seen = 0 ORDER BY id DESC LIMIT 100")?
     let sweep = number_of(sql"SELECT count(*) AS value FROM sweep_items WHERE decided = ''")?
     let tasks = number_of(sql"SELECT count(*) AS value FROM tasks WHERE phase = 'waiting' OR (phase = 'failed' AND parent IS NULL)")?
-    let count = tasks + sweep + triggers.len().to_i64() + services.len().to_i64() + machines
+    let count = tasks + count_over()? + sweep + triggers.len().to_i64() + services.len().to_i64() + machines
     "{\"count\":$count,\"sweep\":$sweep,\"triggers\":[${std.text.join(triggers, ",")}],\"services\":[${std.text.join(services, ",")}],\"state_machines\":${machines_json(true)?},\"news\":${std.json.encode(news)}}"
 }
 
@@ -37,45 +48,4 @@ pub fn inbox_json() -> str needs { World } fails { Fault, std.sys.IoError } {
 pub fn mark_seen(req: http.Request) needs { sql.Db } fails { Fault, std.sys.IoError } {
     let s = body<Seen>(req)?
     let _ = change(if s.all { sql"UPDATE notifications SET seen = 1 WHERE id <= ${s.id}" } else { sql"UPDATE notifications SET seen = 1 WHERE id = ${s.id}" })?
-}
-
-@derive(std.Json, std.JsonSchema) struct Wanted { text: str, task: str = "" }
-@derive(std.Json) struct FoundLine { kind: str, text: str }
-
-/// Searches what was said in every task, or in one; plain text in any case.
-/// ponytail: reads all texts each time; use SQLite's FTS5 when that takes too long.
-pub fn search_all(w: Wanted) -> str needs { World } fails { Fault, std.sys.IoError } {
-    let wanted = std.text.lower(w.text.trim())
-    if wanted.is_empty() { fail Fault { message: "enter what to look for" } }
-    let most: u64 = if w.task.is_empty() { 3 } else { 200 }
-    let where_ = if w.task.is_empty() { sql"1 = 1" } else { sql"task = ${w.task}" }
-    let out: Vec<str> = []
-    let task = ""
-    let hidden: Vec<str> = []
-    let hits: Vec<FoundLine> = []
-    let count: u64 = 0
-    // SQLite only knows the case of ASCII letters, so it gets the word both ways.
-    let found = rows<Hit>(sql"SELECT task, kind, text FROM events WHERE $where_ AND kind IN ('user', 'assistant', 'tool_result', 'compact') AND (instr(lower(text), $wanted) > 0 OR instr(text, ${w.text.trim()}) > 0) ORDER BY task DESC, id LIMIT 5000")?
-    for r in found {
-        if r.task != task {
-            if count > 0 { out.push(found_in(task, count, hits)?) }
-            if out.len() >= 50 { break }
-            task = r.task.clone()
-            hidden = hidden_texts(meta_of(task)?.project) catch { Fault { .. } => [], _ => ? }
-            hits = []
-            count = 0
-        }
-        for line in mask_texts(hidden, r.text).lines() {
-            if !std.text.lower(line).contains(wanted) { continue }
-            count += 1
-            if hits.len() < most { hits.push(FoundLine { kind: r.kind.clone(), text: clip(line, 400) }) }
-        }
-    }
-    if count > 0 && out.len() < 50 { out.push(found_in(task, count, hits)?) }
-    "[${std.text.join(out, ",")}]"
-}
-
-fn found_in(task: str, count: u64, hits: Vec<FoundLine>) -> str needs { sql.Db } fails { Fault, std.sys.IoError } {
-    let m = meta_of(task)?
-    "{\"id\":${js(task)},\"title\":${js(m.title)},\"project\":${js(m.project)},\"state\":${js(state_of(m))},\"count\":$count,\"hits\":${std.json.encode(hits)}}"
 }

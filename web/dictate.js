@@ -1,5 +1,5 @@
 // Dictating into a text box, and the settings for speech to text. What records is in speech.js.
-import { api, button, el, go, keep, link, panel, section } from "./core.js";
+import { api, button, el, go, keep, link, panel, section, sure } from "./core.js";
 import { editForm } from "./settings.js";
 import { microphone, speechSetup } from "./speech.js";
 
@@ -29,7 +29,7 @@ export function dictation(textarea) {
     onState: () => draw(),
   });
 
-  const again = button("Try again", () => mic.retry()), drop = button("Drop the recording", () => { mic.clear(); b.focus(); });
+  const again = button("Try again", () => mic.retry()), drop = sure(button("Drop the recording"), () => { mic.clear(); b.focus(); });
   function draw(problem = mic.problem, more = []) {
     const { state, waiting } = mic, listens = state === "listening";
     b.textContent = listens ? "Stop dictating" : "Dictate";
@@ -91,7 +91,7 @@ export const speech = panel(async (body) => {
       if (m.state === "interrupted") text.append(el("div", "note", "The download was interrupted."));
       if (m.problem) text.append(el("div", "bad", m.problem));
       row.append(text);
-      if (m.state === "ready") row.append(...(used ? [] : [named(button("Use", () => save({ engine: "whisper", model: m.name })), m.name)]), named(button("Remove", () => act(m.name, "remove")), m.name));
+      if (m.state === "ready") row.append(...(used ? [] : [named(button("Use", () => save({ engine: "whisper", model: m.name })), m.name)]), sure(named(button("Remove"), m.name), () => act(m.name, "remove")));
       else row.append(m.state === "loading" ? named(button("Cancel", () => act(m.name, "cancel")), m.name) : named(button("Download", () => act(m.name, "download")), m.name));
       return row;
     })];

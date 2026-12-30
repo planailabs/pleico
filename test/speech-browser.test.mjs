@@ -78,7 +78,7 @@ test("dictating", { concurrency: true, skip }, async (t) => {
       await s.says("Nothing was heard");
       await page.click("Dictate");
       await s.says("words are kept");
-      await page.click("Drop the recording");
+      await page.sure("Drop the recording");
       await page.until("nothing left", `!document.querySelector(".dictation [role=status]").textContent && !document.querySelector(".dictation button")`);
       await page.js(`{ const real = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices); navigator.mediaDevices.getUserMedia = async (o) => (window.stream = await real(o)); }`);
       await page.click("Dictate");

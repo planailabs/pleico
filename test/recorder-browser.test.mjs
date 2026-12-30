@@ -1,4 +1,4 @@
-// The recorder in a real browser that hears a WAV file: speak, it is sent, and nothing else on the page.
+// The recorder in a real browser that hears a WAV file: speak, and it is sent; or type, and send it.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
@@ -24,7 +24,7 @@ test("an idea is spoken and sent", { skip }, async () => {
     await page.send("Emulation.clearDeviceMetricsOverride");
   };
   await page.until("the microphone", `document.activeElement.getAttribute("aria-label") === "Speak"`);
-  assert.deepEqual(await page.js(SHOWN), ["Back to pleico", "Speak"]);
+  assert.deepEqual(await page.js(SHOWN), ["Back to pleico", "Speak", "Type instead"]);
   // Without an engine it says so, and where to set one up.
   await press("Speak");
   await page.until("the way to the settings", `${SHOWN}.includes("Set it up")`);
@@ -43,7 +43,7 @@ test("an idea is spoken and sent", { skip }, async () => {
   await page.see("Sent.");
   assert.equal(await page.js(WORDS), "piece 1 piece 2");
   assert.match(await page.js(TIME), /^audio 00:00:\d\d$/);
-  assert.deepEqual(await page.js(SHOWN), ["Back to pleico", "Speak"]);
+  assert.deepEqual(await page.js(SHOWN), ["Back to pleico", "Speak", "Type instead"]);
   await shot("recorder-done", 1200);
   const chats = await s.get("/api/chats");
   assert.equal(chats.length, before + 1);
@@ -110,9 +110,14 @@ test("the microphone is asked for on arrival, and every click and answer shows",
   await page.js(`{ const real = fetch; window.fetch = async (url, o) => { if (!String(url).includes("/ideas/collect")) return real(url, o); window.fetch = real; return new Response('{"error":"no room"}', { status: 500 }); }; }`);
   await page.click("Try again");
   await says("no room");
+  // By hand it goes on with the same words.
+  await page.js(`window.said = ${WORDS}`);
+  await page.click("Type instead");
+  assert.equal(await page.js(`!!said && document.querySelector(".recorder textarea").value === said`), true);
   const ideas = async () => (await s.get("/api/chats")).filter((c) => c.origin === "ideas").length, had = await ideas();
-  await page.click("Try again");
+  await page.click("Send");
   await says("Sent.");
+  await page.click("Speak instead");
   assert.equal(await ideas(), had + 1);
 
   // A click while the browser still asks takes it back, also if the user allows it afterwards.
@@ -122,5 +127,36 @@ test("the microphone is asked for on arrival, and every click and answer shows",
   await page.js(`late()`);
   await page.until("the late microphone to be let go", `streams.at(-1).getTracks().every((t) => t.readyState === "ended")`);
   assert.equal(await page.js(RING), false);
+  page.close();
+});
+
+test("an idea is typed instead, without any speech to text", { skip }, async () => {
+  const p = await fakeProvider(() => anthropic({ text: "ok" })), s = await start({ ANTHROPIC_BASE_URL: p.url });
+  const page = await open(`${s.base}/#/recorder`), picture = () => page.js(`document.querySelector(".mic svg").innerHTML`);
+  const focused = (label) => page.until(`the focus on ${label}`, `document.activeElement.getAttribute("aria-label") === "${label}"`);
+  await focused("Speak");
+  const microphone = await picture();
+  await page.click("Type instead");
+  await focused("What you have in mind");
+  assert.notEqual(await picture(), microphone);
+  assert.deepEqual(await page.js(SHOWN), ["Back to pleico", "Type", "What you have in mind", "Speak instead"]);
+  await page.type(".recorder textarea", "A light mode");
+  await page.until("something to send", `${SHOWN}.includes("Send")`);
+  if (process.env.SHOTS) for (const width of [1200, 390]) {
+    await page.send("Emulation.setDeviceMetricsOverride", { width, height: 800, deviceScaleFactor: 1, mobile: false });
+    writeFileSync(`${process.env.SHOTS}/typing-${width}.png`, Buffer.from((await page.send("Page.captureScreenshot")).data, "base64"));
+  }
+  // The big button leads to the text, and what is there stays when one changes over and back.
+  await page.js(`document.querySelector(".mic").focus(); document.querySelector(".mic").click()`);
+  await focused("What you have in mind");
+  await page.click("Speak instead");
+  await focused("Speak");
+  assert.equal(await picture(), microphone);
+  assert.equal(await page.js(`document.querySelector(".recorder textarea").value`), "A light mode");
+  await page.click("Type instead");
+  await page.click("Send");
+  await page.see("Sent. Type the next one");
+  await focused("What you have in mind");
+  assert.equal((await s.get("/api/chats")).find((c) => c.origin === "ideas").title, "Idea: A light mode");
   page.close();
 });

@@ -400,7 +400,7 @@ fn goal_work(chat: str, ask: Ask, i: WorkInput) -> str needs { World } fails { s
     if !i.profile.is_empty() { let _ = config.profile(i.profile)? }
     let by = meta_of(chat)?.running_call
     // A branch of its own keeps what isn't proven yet out of the user's.
-    if meta_of(chat)?.branch.is_empty() && has_commits(meta_of(chat)?)? { let _ = worktree_start(chat, ask.project, "", by)? }
+    if meta_of(chat)?.branch.is_empty() && has_commits(meta_of(chat)?)? { let _ = worktree_start(chat, ask.project, "", "", by)? }
     let commit = plan_commit(chat)?
     for c in criteria_of(chat, g.id)? {
         if !c.fails_first || c.failed_first { continue }
@@ -417,7 +417,7 @@ fn goal_work(chat: str, ask: Ask, i: WorkInput) -> str needs { World } fails { s
         let order = work_order(chat, g, approach)?
         if !advance_goal(chat, g.id, .Work)? { fail Fault { message: "${i.goal} isn't open any more" } }
         let _ = change(sql"UPDATE goal_work SET approach = approach || char(10) || $approach, at = ${now_ms()} WHERE worker = $w")?
-        if !me.branch.is_empty() && meta_of(w)?.branch.is_empty() { let _ = worktree_start(w, ask.project, "", by)? }
+        if !me.branch.is_empty() && meta_of(w)?.branch.is_empty() { let _ = worktree_start(w, ask.project, "", "", by)? }
         post_message(w, "The checks say that the goal isn't reached yet.\n\n$order", "task:$chat")?
         return "$w goes on with ${i.goal}. Its report comes to you as a message."
     }
@@ -427,7 +427,7 @@ fn goal_work(chat: str, ask: Ask, i: WorkInput) -> str needs { World } fails { s
     let order = work_order(chat, g, approach)?
     let kind = if !i.kind.is_empty() { i.kind.clone() } else { config.kind("code").name }
     let w = create_task(NewTask { title: "g${g.id}: ${g.title}", project: me.project.clone(), workspace: me.workspace.clone(), kind, profile: i.profile.clone() }, "goal", chat)?
-    if !me.branch.is_empty() { let _ = worktree_start(w, ask.project, "", by)? }
+    if !me.branch.is_empty() { let _ = worktree_start(w, ask.project, "", "", by)? }
     let _ = change(sql"INSERT INTO goal_work (worker, task, goal, approach, at) VALUES ($w, $chat, ${g.id}, $approach, ${now_ms()})")?
     if !advance_goal(chat, g.id, .Work)? { fail Fault { message: "${i.goal} isn't open any more" } }
     post_message(w, order, "task:$chat")?

@@ -3,13 +3,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { DatabaseSync } from "node:sqlite";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
-import { anthropic, cleanups, fakeProvider, isReview, pleico, sleep, start, startService, verdict } from "./helpers.mjs";
+import { anthropic, bin, cleanups, fakeProvider, freePort, isReview, pleico, sleep, start, startService, verdict } from "./helpers.mjs";
 import { fakeMcp } from "../claude-service/fakes.mjs";
 
 const service = createRequire(new URL("../claude-service/server.mjs", import.meta.url));
@@ -137,7 +137,7 @@ test("five wrong passwords a minute, counted by address", async () => {
 
 test("pleico is only reachable for others with a password, and works behind a proxy with TLS", async () => {
   const root = folder(), state = path.join(root, "state");
-  for (const [name, value] of [["PLEICO_LISTEN_ALL", "1"], ["PLEICO_HOST", "pleico.example"]]) {
+  for (const [name, value] of [["PLEICO_LISTEN_ALL", "1"], ["PLEICO_LISTEN", "0.0.0.0"], ["PLEICO_LISTEN", "[::]"], ["PLEICO_LISTEN", "192.0.2.1"], ["PLEICO_HOST", "pleico.example"]]) {
     for (const verb of ["serve", "up"]) {
       const r = await pleico(state, [verb], { env: { [name]: value, PLEICO_PORT: "1" } });
       assert.equal(r.code, 1);
@@ -145,7 +145,7 @@ test("pleico is only reachable for others with a password, and works behind a pr
     }
   }
   // The smoke test of a deploy has an empty state, so it must not mind.
-  const smoke = await pleico(state, ["smoke"], { env: { PLEICO_LISTEN_ALL: "1", PLEICO_HOST: "pleico.example", PLEICO_SHARE: path.resolve(import.meta.dirname, "..") } });
+  const smoke = await pleico(state, ["smoke"], { env: { PLEICO_LISTEN_ALL: "1", PLEICO_LISTEN: "::", PLEICO_HOST: "pleico.example", PLEICO_SHARE: path.resolve(import.meta.dirname, "..") } });
   assert.equal(smoke.code, 0, smoke.err);
 
   const env = await startService();
@@ -259,6 +259,10 @@ test("an outside agent starts a task, decides what it asks, and reads how it wen
   const three = await call("task_wait", { task, timeout_s: 20 });
   assert.deepEqual([three.state, three.report, three.requests.length, three.used.tokens > 0], ["done", "The report.", 0, true]);
 
+  // A search is done by another process, and its response waits for that.
+  const found = await call("search", { text: "^paint", regex: true });
+  assert.deepEqual(found.tasks.map((t) => [t.id, t.hits[0].text]), [[task, "Paint it"]]);
+  await assert.rejects(call("search", { text: "a(b", regex: true }), /unclosed group/);
   await call("task_message", { task, text: "Second" });
   const four = await call("task_wait", { task, timeout_s: 20 });
   await call("task_decide", { task, request: four.requests[0].id, decision: "deny", reason: "not today" });
@@ -278,7 +282,49 @@ test("an outside agent starts a task, decides what it asks, and reads how it wen
   for (let i = 0; i < 100 && !screen.includes("42x"); i++) { await sleep(50); screen = (await call("job_output", { job: terminal })).output; }
   assert.match(screen, /42x/);
   await assert.rejects(call("job_output", { job: "../x" }), /no job/);
+
+  // Lines of a job, by number and by what is in them, also when nobody could count that many.
+  const db = new DatabaseSync(path.join(s.root, "state/pleico.db")), log = path.join(s.root, "state/jobs/j9.log");
+  db.exec("PRAGMA busy_timeout = 10000"); db.prepare("INSERT INTO jobs (id, task, name, script, cwd, created, ended) VALUES ('j9', ?, 'n', 's', '/', 1, 'exit status 0')").run(task); db.close();
+  writeFileSync(log, Array.from({ length: 1000 }, (_, i) => `line ${i + 1}\n`).join(""));
+  const lines = async (more) => (await call("job_output", { job: "j9", ...more })).output;
+  assert.equal(await lines({ from: 7, to: 8 }), "7\tline 7\n8\tline 8\n(lines 7 to 8 of 1000; from 9 reads on)\n[exit status 0]");
+  assert.equal(await lines({ pattern: "^LINE \\d99$", tail: 2 }), "line 899\nline 999\n[exit status 0]");
+  assert.equal(await lines({ tail: 2 }), "line 1000\n\n[exit status 0]");
+  await assert.rejects(lines({ pattern: "(" }), /the pattern can't be used/);
+  assert.match(await lines({}), /line 1000\n$/);
+  writeFileSync(log, `${"x".repeat(99)}\n`.repeat(110000));
+  await assert.rejects(lines({ from: 1 }), /too long to count its lines/);
+  assert.match(await lines({ pattern: "(x+x+)+y" }), /^\n\[exit status 0\]$/);
+
+  // pleico's own source, as the tasks see it.
+  assert.match((await call("source_list", { path: "src" })), /(^|\n)turn\.blood {2}\d+ bytes/);
+  assert.match((await call("source_read", { path: "README.md", limit: 1 })), /^1\t# pleico\n/);
+  await assert.rejects(call("source_read", { path: "../secret" }), /pleico's source has no/);
   await call("task_cancel", { task });
+});
+
+test("a request too long for task_get is allowed only by who has read it to its end", async () => {
+  const script = `echo yes > allowed\n${"# filler\n".repeat(7000)}touch MIDDLE\n${"# filler\n".repeat(3000)}`;
+  const p = await fakeProvider((body) => (isReview(body) ? verdict("ask") : body.messages.at(-1).content.at(-1).type === "tool_result" ? anthropic({ text: "ok" }) : anthropic({ tool: { name: "shell", input: { script } } })));
+  const s = await start({ ANTHROPIC_BASE_URL: p.url });
+  const { call, state } = await connect(s, "laptop");
+  const { task } = await call("task_start", { prompt: "go", workspace: s.workspace });
+  const { requests: [r] } = await call("task_wait", { task, timeout_s: 20 });
+  assert.ok(r.input.length <= 60000 && r.more > 0 && !r.input.includes("MIDDLE"));
+  for (const seen of [undefined, "x"]) await assert.rejects(call("task_decide", { task, request: r.id, decision: "allow", seen }), /longer than what task_get shows/);
+  let from = 0, all = "", last;
+  do {
+    last = await call("task_request", { task, request: r.id, from });
+    assert.equal(last.seen !== "", last.next === last.size);
+    all += last.text; from = last.next;
+  } while (last.next < last.size);
+  assert.equal(JSON.parse(all).script, script);
+  // The command line prints it whole.
+  assert.match((await pleico(state, ["task", "show", task])).out, /touch MIDDLE/);
+  await call("task_decide", { task, request: r.id, decision: "allow", seen: last.seen });
+  assert.equal((await call("task_wait", { task, timeout_s: 20 })).state, "done");
+  assert.ok(existsSync(path.join(s.workspace, "MIDDLE")));
 });
 
 test("waiting doesn't hold up the server, ends in time, and before a restart", async () => {
@@ -494,4 +540,103 @@ test("with a token an agent can do what the page can", async () => {
   const other = (await call("token_add", { name: "second" })).token;
   await call("token_revoke", { name: "second" });
   assert.equal((await fetch(`${s.base}/mcp`, { method: "POST", headers: { authorization: `Bearer ${other}` }, body: "{}" })).status, 401);
+});
+
+test("a client that sends every argument as text is understood", async () => {
+  const s = await start({});
+  const { call } = await connect(s, "texts");
+  await s.post("/api/chats", { workspace: s.workspace });
+  assert.equal((await call("task_list", { limit: "1" })).length, 1);
+  await call("project_save", { id: "p", folder: s.workspace, daily_cost: "2.5", budget: { cost: "1" }, env: '[{"name":"A","value":"5"}]' });
+  const [p] = await s.get("/api/projects");
+  assert.deepEqual([p.daily_cost, p.budget.cost, p.env], [2.5, 1, [{ name: "A", value: "5" }]]);
+  await assert.rejects(call("task_list", { limit: "many" }), /limit|bad arguments/);
+});
+
+test("a project with tasks that go on stays, whoever wants to remove it", async () => {
+  // It answers once it is told to.
+  let go;
+  const told = new Promise((r) => (go = r));
+  const slow = http.createServer(async (req, res) => {
+    for await (const _ of req);
+    await told;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    for (const e of anthropic({ text: "done" })) res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+    res.end();
+  });
+  await new Promise((r) => slow.listen(0, "127.0.0.1", r));
+  cleanups.push(() => { slow.closeAllConnections(); slow.close(); });
+  const s = await start({ ANTHROPIC_BASE_URL: `http://127.0.0.1:${slow.address().port}` });
+  assert.equal((await s.post("/api/projects", { id: "web", name: "The site", folder: s.workspace })).status, 200);
+  const { id } = await s.post("/api/chats", { project: "web", title: "Long work", prompt: "work" });
+  const { call, state } = await connect(s, "outside");
+  const state_of = async (task) => (await call("task_list", {})).find?.((t) => t.id === task)?.state ?? (await s.get(`/api/chats/${task}/events/0`)).task.state;
+  const becomes = async (task, want) => { for (let i = 0; i < 300; i++) { if ((await state_of(task)) === want) return; await sleep(30); } assert.fail(`${task} never was ${want}`); };
+  const refused = async (what) => {
+    const want = new RegExp(`The site can't be removed while tasks of it go on: "Long work" \\(${id}, ${what}\\)`);
+    assert.match((await s.post("/api/projects/remove", { id: "web" })).error, want);
+    await assert.rejects(call("project_remove", { id: "web" }), want);
+    const cli = await pleico(state, ["project", "remove", "web"]);
+    assert.equal(cli.code, 1);
+    assert.match(cli.err, want);
+    assert.deepEqual((await s.get("/api/projects")).map((p) => p.id), ["web"]);
+  };
+  await becomes(id, "running");
+  await refused("running");
+  assert.equal((await s.post(`/api/chats/${id}/pause`)).status, 200);
+  go();
+  await becomes(id, "paused");
+  await refused("paused");
+  await s.post(`/api/chats/${id}/retry`);
+  await becomes(id, "done");
+
+  assert.equal((await s.post("/api/projects/remove", { id: "web" })).status, 200);
+
+  // One starts in the moment the project is removed: it works in it to its end, or isn't there at all.
+  const db = new DatabaseSync(path.join(state, "pleico.db"), { timeout: 5000 });
+  for (let round = 0; round < 8; round++) {
+    assert.equal((await s.post("/api/projects", { id: "web", name: "The site", folder: s.workspace })).status, 200);
+    const removing = sleep(round * 4).then(() => pleico(state, ["project", "remove", "web"]));
+    const [started, removed] = await Promise.all([pleico(state, ["task", "start", "work", "--project", "web"]), removing]);
+    if (started.code === 0) await becomes(started.out.trim(), "done");
+    else assert.match(started.err, /no project called web|project web was just removed/);
+    if (removed.code !== 0) {
+      assert.match(removed.err, /can't be removed while tasks of it go on: "work"/);
+      assert.equal((await s.post("/api/projects/remove", { id: "web" })).error, undefined);
+    }
+    assert.deepEqual(db.prepare("SELECT phase, report FROM tasks WHERE project = 'web' AND phase <> 'done'").all(), []);
+  }
+  // What had ended can be read, and says why it doesn't go on.
+  assert.match((await s.post(`/api/chats/${id}/messages`, { text: "more" })).error, /its project web was removed/);
+  assert.match((await s.post(`/api/chats/${id}/retry`)).error, /its project web was removed/);
+  assert.equal(db.prepare("SELECT count(*) AS n FROM messages").get().n, 0);
+  db.close();
+  assert.match((await s.post("/api/projects/remove", { id: "web" })).error, /there is no project called web/);
+});
+
+test("it listens where it is told to, also with IPv6, and answers to the names in the list and no other", async (t) => {
+  if (!Object.values(networkInterfaces()).flat().some((i) => i.address === "::1")) return t.skip("this machine has no IPv6");
+  const state = path.join(folder(), "state");
+  assert.equal((await pleico(state, ["passwd"], { input: PASSWORD })).code, 0);
+  const s = await start({ PLEICO_DATA: state, PLEICO_LISTEN: "::", PLEICO_HOST: "box.lan, Pleico.example" }, undefined, true);
+  const port = new URL(s.base).port, six = `http://[::1]:${port}`;
+  // Both kinds of address reach the same socket.
+  for (const base of [s.base, six]) assert.equal((await ask(base, "/healthz")).status, 200);
+  for (const [host, status] of [["box.lan", 200], [`pleico.example:${port}`, 200], ["evil.example", 403], ["box.lan.evil.example", 403], ["*", 403], ["[fd00::1]", 403]]) assert.equal((await ask(six, "/healthz", { headers: { host } })).status, status, host);
+  // Who comes over IPv6 is counted as such, and IPv4 visitors by their own address.
+  for (let i = 0; i < 5; i++) assert.equal((await logIn(six, "wrong password")).status, 403);
+  assert.equal((await logIn(six, PASSWORD)).status, 429);
+  const cookie = cookieOf(await logIn(s.base, PASSWORD));
+  const { sessions } = JSON.parse((await ask(s.base, "/api/access", { headers: { cookie } })).text);
+  assert.equal(sessions[0].address, "127.0.0.1");
+  const env = { PLEICO_PORT: port, PLEICO_LISTEN: "::" };
+  assert.match((await pleico(state, ["status"], { env })).out, new RegExp(`The server runs at http://\\[::1\\]:${port}`));
+
+  // One address alone, which needs no password while it is this machine's own.
+  const alone = path.join(folder(), "state"), only = await freePort();
+  const child = spawn(bin, ["serve"], { env: { PATH: process.env.PATH, HOME: path.dirname(alone), PLEICO_DATA: alone, PLEICO_SHARE: path.resolve(import.meta.dirname, ".."), PLEICO_PORT: String(only), PLEICO_LISTEN: "::1" }, stdio: "ignore" });
+  cleanups.push(() => child.kill("SIGKILL"));
+  for (let i = 0; ; i++) { try { assert.equal((await ask(`http://[::1]:${only}`, "/healthz")).status, 200); break; } catch (e) { if (i > 100) throw e; await sleep(50); } }
+  await assert.rejects(ask(`http://127.0.0.1:${only}`, "/healthz"), /ECONNREFUSED/);
+  assert.match((await pleico(alone, ["serve"], { env: { PLEICO_LISTEN: "box.lan" } })).err, /has to be an IP address/);
 });

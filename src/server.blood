@@ -12,7 +12,13 @@ namespace pleico
 @derive(std.Json, std.JsonSchema) struct JobInput { text: str = "", close: bool = false }
 @derive(std.Json, std.JsonSchema) struct PauseAfterTurn { off: bool = false }
 @derive(std.Json, std.JsonSchema) struct EditedMessage { id: str, text: str }
-@derive(std.Json, std.JsonSchema) struct WorktreeAction { project: str, name: str = "", path: str = "", branch: str = "", base: str = "", exclusive: bool = false, strategy: str = "merge", force: bool = false, machine: str = "" }
+@derive(std.Json, std.JsonSchema) struct WorktreeAction {
+    project: str, name: str = "", path: str = "", branch: str = "", base: str = "", strategy: str = "merge", force: bool = false, machine: str = "",
+    /// Only one task at a time in it, or any number; left out: as the project says.
+    exclusive: Option<bool> = .None,
+    /// For the commit of a merge; empty: the usual words.
+    message: str = "",
+}
 @derive(std.Json, std.JsonSchema) struct Size { rows: u64, cols: u64 }
 
 fn json_response(status: u16, move body: str) -> http.Response {
@@ -39,8 +45,18 @@ fn events_since(chat: str, after: i64) -> str needs { World } fails { std.sys.Io
     }
     let live = if running { mask_texts(hidden, text_of(sql"SELECT live AS value FROM tasks WHERE id = $chat")? ?? "") } else { "" }
     let thinking = if running { mask_texts(hidden, text_of(sql"SELECT live_thinking AS value FROM tasks WHERE id = $chat")? ?? "") } else { "" }
-    let task = "{\"state\":${js(state_of(m))},\"pause_after\":${m.pause_after},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"branch\":${js(m.branch)},\"base\":${js(m.base)},\"workspace\":${js(m.workspace)},\"machine\":${js(m.machine)},\"away\":${!m.machine.is_empty() && held_up()?.contains(chat)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
+    // The command that the task waits for. Its output comes by the way of every job's (live.blood).
+    let command = if running { waited_for(chat, hidden)? } else { "null" }
+    let task = "{\"command\":$command,\"state\":${js(state_of(m))},\"pause_after\":${m.pause_after},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"branch\":${js(m.branch)},\"base\":${js(m.base)},\"workspace\":${js(m.workspace)},\"machine\":${js(m.machine)},\"away\":${!m.machine.is_empty() && held_up()?.contains(chat)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
     "{\"running\":$running,\"task\":$task,\"next\":$next,\"live\":${js(live)},\"thinking\":${js(thinking)},\"events\":[${std.text.join(events, ",")}]}"
+}
+
+@derive(sql.Row) struct RunningCommand { id: str, name: str, script: str, created: u64 }
+
+fn waited_for(chat: str, hidden: Vec<str>) -> str needs { sql.Db } fails { std.sys.IoError } {
+    let of = sql"task = $chat AND ended = '' AND background = 0 AND terminal = 0"
+    let j = row<RunningCommand>(sql"SELECT id, name, script, created FROM jobs WHERE $of UNION ALL SELECT id, name, script, created FROM machine_jobs WHERE $of ORDER BY created DESC LIMIT 1")? ?? return "null"
+    "{\"id\":${js(j.id)},\"name\":${js(mask_texts(hidden, j.name))},\"script\":${js(clip(mask_texts(hidden, j.script), 20000))},\"created\":${j.created}}"
 }
 
 fn body<T: std.Json>(req: http.Request) -> T fails { Fault } {
@@ -52,6 +68,9 @@ fn body<T: std.Json>(req: http.Request) -> T fails { Fault } {
     project: str = "", description: str = "", scopes: str = "", header: str = "", header_value: str = "", command: str = "", args: Vec<str> = [], env: Vec<Variable> = [],
     /// auto, always or needed
     offer: str = "auto",
+    /// It is there already and gets these settings. A token, client_secret or value of `env` that is left out
+    /// stays, unless the address or the program is another one; keep_env names such variables.
+    change: bool = false, keep_env: Vec<str> = [],
 }
 @derive(std.Json, std.JsonSchema) struct ServerAction { name: str, action: str, origin: str, offer: str = "" }
 
@@ -61,10 +80,10 @@ pub fn redirect_for(origin: str, host: str) -> str fails { Fault } {
     "$origin/oauth/callback"
 }
 
-/// Adds an MCP server. `redirect` is where a sign-in sends the browser.
+/// Adds an MCP server, or changes one. `redirect` is where a sign-in sends the browser.
 pub fn add_server(s: NewServer, redirect: str) needs { World } fails { Fault, std.sys.IoError } {
     check_offer(s.offer)?
-    let _ = service_ask("/mcp/add", "{\"name\":${js(s.name)},\"url\":${js(s.url)},\"auth\":${js(s.auth)},\"token\":${js(s.token)},\"clientId\":${js(s.client_id)},\"clientSecret\":${js(s.client_secret)},\"project\":${js(s.project)},\"description\":${js(s.description)},\"scopes\":${js(s.scopes)},\"header\":${js(s.header)},\"headerValue\":${js(s.header_value)},\"command\":${js(s.command)},\"args\":${std.json.encode(s.args)},\"env\":${std.json.encode(s.env)},\"offer\":${js(s.offer)},\"redirect\":${js(redirect)}}")?
+    let _ = service_ask(if s.change { "/mcp/change" } else { "/mcp/add" }, "{\"name\":${js(s.name)},\"url\":${js(s.url)},\"auth\":${js(s.auth)},\"token\":${js(s.token)},\"clientId\":${js(s.client_id)},\"clientSecret\":${js(s.client_secret)},\"project\":${js(s.project)},\"description\":${js(s.description)},\"scopes\":${js(s.scopes)},\"header\":${js(s.header)},\"headerValue\":${js(s.header_value)},\"command\":${js(s.command)},\"args\":${std.json.encode(s.args)},\"env\":${std.json.encode(s.env)},\"keepEnv\":${std.json.encode(s.keep_env)},\"offer\":${js(s.offer)},\"redirect\":${js(redirect)}}")?
 }
 
 fn check_offer(offer: str) fails { Fault } { if !one_of(offer, ["auto", "always", "needed"]) { fail Fault { message: "tools are offered auto, always or needed" } } }
@@ -101,9 +120,9 @@ fn tend_now() needs { World } {
         outreach_tick()?
         access_tick()?
     } catch {
-        Fault { message, .. } => std.sys.Stdio.eprintln("pleico: $message"),
-        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("pleico: ${kind.message()}: $path"),
-        std.Malformed { .. } => std.sys.Stdio.eprintln("pleico: a state file is not valid UTF-8"),
+        Fault { message, .. } => log(.Error, message),
+        std.sys.IoError { kind, path } => log(.Error, "${kind.message()}: $path"),
+        std.Malformed { .. } => log(.Error, "a state file is not valid UTF-8"),
     }
 }
 
@@ -141,7 +160,7 @@ fn always_allow(chat: str, request: str) needs { World } fails { Fault, std.sys.
     // The server must not wait for a machine to say where a path leads.
     if !meta.machine.is_empty() && script.is_empty() { fail Fault { message: "on another machine only commands can be allowed for good; allow this once instead" } }
     let rules = rules_for_always(if script.is_empty() { call.name.clone() } else { "shell" }, script, target_of(chat, meta.workspace, all_tools(project.id)?, call))
-    if rules.is_empty() || call.name == "worktree_drop" || (try arg_str(call.input, "stdin")) is .Ok(_) || !only_a_person(meta.workspace, call).is_empty() || !other_project(project, call)?.is_empty() { fail Fault { message: "no rule can say exactly this; allow it once instead" } }
+    if rules.is_empty() || call.name == "worktree_drop" || (try arg_str(call.input, "stdin")) is .Ok(_) || !only_a_person(meta.workspace, call).is_empty() || !other_project(chat, project, call)?.is_empty() { fail Fault { message: "no rule can say exactly this; allow it once instead" } }
     for r in project.rules { rules.push(r.clone()) }
     project.rules = rules
     save_project(move project)?
@@ -151,10 +170,12 @@ fn always_allow(chat: str, request: str) needs { World } fails { Fault, std.sys.
 fn knowledge(project: Project) -> str needs { World } {
     let found = find_skills(project.folder, project)
     found.retain({ s => !s.own })
-    let skills = found.map({ s => "{\"name\":${js(s.name)},\"description\":${js(s.description)},\"dir\":${js(s.dir)}}" })
-    let rules = find_agent_rules(project.folder, project).map({ r => "{\"name\":${js(r.name)},\"path\":${js(r.path)},\"when\":${js(if r.always { "always" } else if r.globs.is_empty() { r.description.clone() } else { std.text.join(r.globs, ", ") })}}" })
+    let skills = found.map({ s => "{\"name\":${js(s.name)},\"description\":${js(s.description)},\"dir\":${js(s.dir)},\"files\":${std.json.encode(skill_files(s.dir))}}" })
+    let rules = find_agent_rules(project.folder, project).map({ r => "{\"name\":${js(r.name)},\"path\":${js(r.path)},\"when\":${js(if r.always { "always" } else if r.globs.is_empty() { r.description.clone() } else { std.text.join(r.globs, ", ") })},\"body\":${js(clip(r.body, 100000))}}" })
     let files = memory_files(project)
-    "{\"skills\":[${std.text.join(skills, ",")}],\"rules\":[${std.text.join(rules, ",")}],\"memory\":${std.json.encode(files)}}"
+    // One that leads out of the repository isn't read.
+    let index = memory_read(project, if project.id.is_empty() { "global" } else { "project" }, "") ?? ""
+    "{\"skills\":[${std.text.join(skills, ",")}],\"rules\":[${std.text.join(rules, ",")}],\"memory\":${std.json.encode(files)},\"folder\":${js(memory_dir(project))},\"index\":${js(index)}}"
 }
 
 /// Fails if the turn that asked is gone: its question went with it, and nobody would read an answer.
@@ -168,14 +189,10 @@ fn post_decision(chat: str, req: http.Request) needs { World } fails { Fault, st
     decide_for_user(chat, a.id, "${if a.decision == "deny" { "deny" } else { "allow" }}\n${a.reason.trim()}")?
 }
 
-/// Only this machine's own pages may talk to the server. The Host check stops DNS rebinding.
+/// Only this machine's own pages, and those under the names that the user allows, may talk to the server. The
+/// Host check stops DNS rebinding, so there is no way to allow any name.
 /// The custom header stops other sites from posting: browsers won't send it across origins unasked.
-pub fn is_trusted(host: str, extra_host: str, is_get: bool, marker: str) -> bool {
-    let end = host.find(":") ?? host.len()
-    let name = host[0..end]
-    let known = name == "localhost" || name == "127.0.0.1" || (!extra_host.is_empty() && name == extra_host)
-    known && (is_get || marker == "1")
-}
+pub fn is_trusted(host: str, names: Vec<str>, is_get: bool, marker: str) -> bool { is_known_host(host, names) && (is_get || marker == "1") }
 
 pub fn all_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/", 0)?
@@ -255,33 +272,50 @@ pub layer Web: http.App needs { World, Caller } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { all_routes(mut b)? }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if http.unmatched_response(req) is .Some(answer) { return answer }
-        // The one route for other machines: any host name, no header, no session. The trigger's secret lets a call in.
-        if req.route_id() == HOOK_ROUTE { return hook(req) }
-        let trusted = is_trusted(req.header("host") ?? "", env_or("PLEICO_HOST", ""), (req.method() is .Get && req.route_id() != LIVE) || is_for_programs(req.route_id()), req.header("x-pleico") ?? "")
-        if !trusted { return error_response(403, "This server only answers its own page. Set PLEICO_HOST to allow another host name.") }
-        try {
-            if refuse(req)? is .Some(answer) { answer } else { route(req)? }
-        } catch {
-            Fault { message, .. } => error_response(400, message),
-            std.sys.IoError { kind, path } => error_response(500, "${kind.message()}: $path"),
-            std.Malformed { .. } => error_response(500, "a file is not valid UTF-8"),
-            std.json.Bad { .. } => error_response(500, "a state file is damaged"),
-        }
+        if !is_logged(.Debug) { return answer_to(mut req) }
+        // Without the query, which may have the code of a sign-in.
+        let what = "${method_name(req.method())} ${std.text.from_utf8_lossy(req.path())}"
+        let from = now_ms()
+        let answer = answer_to(mut req)
+        log(.Debug, "$what: ${answer.status} after ${now_ms() - from} ms")
+        answer
     }
 }
 
-/// A file of the page. `no-cache` makes browsers ask each time, so a deploy shows at once.
-fn asset(file: str) -> http.Response needs { World } fails { std.sys.IoError, std.Malformed } {
+fn method_name(m: http.Method) -> str { match m { .Get => "GET", .Post => "POST", _ => "OTHER" } }
+
+fn answer_to(mut req: http.Request) -> http.Response needs { World, Caller } {
+    if http.unmatched_response(req) is .Some(answer) { return answer }
+    // The one route for other machines: any host name, no header, no session. The trigger's secret lets a call in.
+    if req.route_id() == HOOK_ROUTE { return hook(req) }
+    let trusted = is_trusted(req.header("host") ?? "", host_names(), (req.method() is .Get && req.route_id() != LIVE) || is_for_programs(req.route_id()), req.header("x-pleico") ?? "")
+    if !trusted { return error_response(403, "This server only answers its own page. Set PLEICO_HOST to allow other host names.") }
+    try {
+        if refuse(req)? is .Some(answer) { answer } else { route(req)? }
+    } catch {
+        Fault { message, .. } => error_response(400, message),
+        std.sys.IoError { kind, path } => error_response(500, "${kind.message()}: $path"),
+        std.Malformed { .. } => error_response(500, "a file is not valid UTF-8"),
+        std.json.Bad { .. } => error_response(500, "a state file is damaged"),
+    }
+}
+
+/// A file of the page. `no-cache` makes browsers ask each time, so a deploy shows at once; what they have
+/// already isn't sent again. The folder is part of the tag because all files in the Nix store have the same date.
+fn asset(file: str, has: str) -> http.Response needs { World } fails { std.sys.IoError, std.Malformed } {
     let kind = if file.ends_with(".js") { "text/javascript" } else if file.ends_with(".css") { "text/css" } else if file.ends_with(".html") { "text/html" } else { "" }
     let path = std.path.join(env_or("PLEICO_SHARE", "."), "web/$file")
     if kind.is_empty() || file.contains("/") || file.contains("..") || !std.sys.Fs.exists(path)? { return error_response(404, "not found") }
-    http.Response.text(200, std.sys.Fs.read_text(path)?).with_content_type("$kind; charset=utf-8").with_header("Cache-Control", "no-cache").with_header("X-Content-Type-Options", "nosniff")
+    let s = std.sys.Fs.stat(path)?
+    let tag = "\"${hash_of("${std.sys.Fs.resolve(path)?} ${s.len} ${s.modified.ns}")[0..32]}\""
+    let known = has.split(",").find_index({ t => t.trim() == tag || t.trim() == "W/$tag" }).is_some()
+    let r = if known { http.Response.empty(304) } else { http.Response.text(200, std.sys.Fs.read_text(path)?).with_content_type("$kind; charset=utf-8") }
+    r.with_header("Cache-Control", "no-cache").with_header("ETag", tag).with_header("X-Content-Type-Options", "nosniff")
 }
 
 /// A page as a whole, which may load nothing from elsewhere.
-fn page(file: str) -> http.Response needs { World } fails { std.sys.IoError, std.Malformed } {
-    asset(file)?.with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+fn page(file: str, req: http.Request) -> http.Response needs { World } fails { std.sys.IoError, std.Malformed } {
+    asset(file, req.header("if-none-match") ?? "")?.with_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 }
 
 fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
@@ -303,7 +337,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
     if id >= 190 && id < 220 { return outreach_route(req)? }
     if id >= 220 && id < 250 { return access_route(req)? }
     match id {
-        0 => page("index.html")?,
+        0 => page("index.html", req)?,
         1 => http.Response.text(200, if has_password()? { "ok\n" } else { "ok ${std.sys.Process.self_path()?}\n" }),
         2 => json_response(200, list_chats()?),
         3 => {
@@ -392,7 +426,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
             mark_seen(req)?
             json_response(200, "{}")
         }
-        29 => json_response(200, search_all(body<Wanted>(req)?)?),
+        29 => if search_soon(body<Wanted>(req)?)? is .Some(text) { json_response(200, text) } else { json_response(202, "{\"again\":true}") },
         40 => {
             // Running calls finish; the turn looks before its next step.
             pause_task(chat)?
@@ -427,7 +461,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         }
         53 => {
             // While a turn is at work, resuming only takes that back.
-            if !advance(chat, if body<PauseAfterTurn>(req)?.off { .Resume } else { .PauseAfter })? { fail Fault { message: "this task was cancelled" } }
+            if !advance(chat, if body<PauseAfterTurn>(req)?.off { .Resume } else { .PauseAfter })? { fail why_not(chat)? }
             json_response(200, "{}")
         }
         45 => {
@@ -455,7 +489,8 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         }
         48 => {
             ask_jobs(chat)?
-            let all = list_jobs(chat)?.map({ j => "{\"id\":${js(j.id)},\"name\":${js(j.name)},\"terminal\":${j.terminal},\"background\":${j.background},\"state\":${js(job_state(j))},\"created\":${j.created}}" })
+            let hidden = hidden_texts(meta_of(chat)?.project) catch { Fault { .. } => [], _ => ? }
+            let all = list_jobs(chat)?.map({ j => "{\"id\":${js(j.id)},\"name\":${js(j.name)},\"script\":${js(clip(mask_texts(hidden, j.script), 20000))},\"terminal\":${j.terminal},\"background\":${j.background},\"state\":${js(job_state(j))},\"created\":${j.created}}" })
             json_response(200, "[${std.text.join(all, ",")}]")
         }
         49 => {
@@ -488,11 +523,11 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         }
         71 => {
             let a = body<WorktreeAction>(req)?
-            soon_response("tree_add", add_worktree(read_project(a.project)?, Worktree { project: a.project.clone(), name: a.name.clone(), path: a.path.clone(), branch: a.branch.clone(), base: a.base.clone(), exclusive: a.exclusive, machine: a.machine.clone() })?)?
+            soon_response("tree_add", add_worktree(read_project(a.project)?, Worktree { project: a.project.clone(), name: a.name.clone(), path: a.path.clone(), branch: a.branch.clone(), base: a.base.clone(), exclusive: a.exclusive ?? false, follows: a.exclusive.is_none(), machine: a.machine.clone() })?)?
         }
         72 => {
             let a = body<WorktreeAction>(req)?
-            let (commit, waits) = ask_merge(read_project(a.project)?, a.name, a.strategy)?
+            let (commit, waits) = ask_merge(read_project(a.project)?, a.name, a.strategy, a.message)?
             json_response(200, "{\"commit\":${js(commit)},\"waits\":${js(waits)}}")
         }
         73 => {
@@ -542,7 +577,7 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
             json_response(200, "{}")
         }
         65 | 66 => live_route(req)?,
-        18 => asset(req.param(0) ?? "")?,
+        18 => asset(req.param(0) ?? "", req.header("if-none-match") ?? "")?,
         _ => error_response(404, "not found"),
     }
 }
@@ -551,12 +586,12 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
 fn is_chat_route(id: u32) -> bool { (id >= 4 && id <= 8) || id == 11 || id == 17 || (id >= 40 && id < 60) }
 
 test "only the page itself may use the API" {
-    assert is_trusted("localhost:7717", "", true, "")
-    assert is_trusted("127.0.0.1:7717", "", false, "1")
-    assert !is_trusted("127.0.0.1:7717", "", false, "")
-    assert !is_trusted("evil.example:7717", "", true, "")
-    assert !is_trusted("", "", true, "")
-    assert is_trusted("box.lan", "box.lan", true, "")
+    assert is_trusted("localhost:7717", [], true, "")
+    assert is_trusted("127.0.0.1:7717", [], false, "1")
+    assert !is_trusted("127.0.0.1:7717", [], false, "")
+    assert !is_trusted("evil.example:7717", [], true, "")
+    assert !is_trusted("", [], true, "")
+    assert is_trusted("box.lan", ["box.lan"], true, "")
 }
 
 test "a sign-in can only come back to the page it started from" {

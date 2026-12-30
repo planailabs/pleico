@@ -5,7 +5,7 @@ description: Skills, rules, prompt templates and plugins in pleico - where they 
 
 # Skills
 
-A skill is a folder with a `SKILL.md`: front matter with `name` and `description`, then instructions, and any files they refer to. Chats see names and descriptions, and load one with `load_skill` when it fits.
+A skill is a folder with a `SKILL.md`: front matter with `name` and `description`, then instructions, and any files they refer to. Chats see names and descriptions, and load one with `load_skill` when it fits; that names the other files in its folder, scripts included. Without a description, its first line that isn't a heading stands in.
 
 Found in this order, the first winning on a name:
 
@@ -13,6 +13,8 @@ Found in this order, the first winning on a name:
 2. `.agents/skills`, `.agent/skills`, `.claude/skills` and `.codex/skills`, in the workspace and then in the project's folder.
 3. `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills` (or `$CODEX_HOME/skills`), and `skills` in the state folder.
 4. Plugins.
+
+A task on another machine finds 2 and 3 on that machine, and after them those of 3 and 4 on the server. Rules and `AGENTS.md` go the same way.
 
 A good one has a description that says when to use it, steps that can be followed, and a way to check the result.
 
@@ -24,7 +26,7 @@ Standing instructions, in `.agents/rules/*.md` (or `.mdc`, and in subfolders) of
 - `globs` (or `paths`): once a file tool touched a file that fits;
 - only a `description`: it is listed, to be read when it fits.
 
-`AGENTS.md` files work the same way: the home folder's, the workspace's, and those of subfolders once something in them was touched. The nearer one wins.
+`AGENTS.md` files work the same way: the home folder's, the workspace's, and those of subfolders once something in them was touched. The nearer one wins. A worktree without one, as when git doesn't track it, gets that of the project's folder.
 
 A rule says how things are done here; a skill says how to do one job.
 

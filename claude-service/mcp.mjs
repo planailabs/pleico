@@ -101,32 +101,34 @@ export function createMcp(dir) {
     db().exec("BEGIN IMMEDIATE");
     try {
       db().prepare("DELETE FROM mcp_tools WHERE server = ?").run(name);
-      const add = db().prepare("INSERT INTO mcp_tools (name, server, tool, description, schema) VALUES (?, ?, ?, ?, ?)");
-      for (const t of tools) add.run(t.name, name, t.tool, t.description, t.schema);
+      const add = db().prepare("INSERT INTO mcp_tools (name, server, tool, description, schema, reads) VALUES (?, ?, ?, ?, ?, ?)");
+      for (const t of tools) add.run(t.name, name, t.tool, t.description, t.schema, t.reads ? 1 : 0);
       db().exec("COMMIT");
     } catch (e) { db().exec("ROLLBACK"); throw e; }
   };
 
   /** The SDK's view of one server's OAuth state. `redirect` is set only while the user signs in. */
   function provider(name, redirect) {
-    const state = randomUUID();
+    const state = randomUUID(), { url } = server(name);
+    // Tokens and clients are only for the address they came from, which may have changed since.
+    const here = () => { const s = server(name); if (s.url !== url) throw new McpError(`${name} was changed meanwhile.`); return s; };
     const p = {
       authorizationUrl: null,
       stateValue: state,
-      get redirectUrl() { return redirect ?? server(name).redirect; },
+      get redirectUrl() { return redirect ?? here().redirect; },
       get clientMetadata() {
-        return { client_name: "pleico", redirect_uris: [this.redirectUrl], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: server(name).clientSecret ? "client_secret_post" : "none", scope: server(name).scopes };
+        return { client_name: "pleico", redirect_uris: [this.redirectUrl], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: here().clientSecret ? "client_secret_post" : "none", scope: here().scopes };
       },
       state: () => state,
       clientInformation: () => {
-        const s = server(name);
+        const s = here();
         if (s.clientId) return { client_id: s.clientId, ...(s.clientSecret ? { client_secret: s.clientSecret } : {}) };
         // A registration is only good for the redirect address it was made with.
         return s.registration && s.redirect === p.redirectUrl ? s.registration : undefined;
       },
-      saveClientInformation: (registration) => update(name, { registration, redirect: p.redirectUrl }),
-      tokens: () => server(name).tokens,
-      saveTokens: (tokens) => update(name, { tokens }),
+      saveClientInformation: (registration) => { here(); update(name, { registration, redirect: p.redirectUrl }); },
+      tokens: () => here().tokens,
+      saveTokens: (tokens) => { here(); update(name, { tokens }); },
       redirectToAuthorization: (url) => {
         // In the middle of a turn there is nobody to redirect.
         if (!redirect) throw new McpError(`${name} needs you to sign in again, on the MCP page.`);
@@ -137,6 +139,7 @@ export function createMcp(dir) {
       discoveryState: () => p.discovery,
       saveDiscoveryState: (d) => { p.discovery = d; },
       invalidateCredentials: (scope) => {
+        here();
         if (scope === "all" || scope === "tokens") update(name, { tokens: undefined });
         if (scope === "all" || scope === "client") update(name, { registration: undefined });
         if (scope === "all" || scope === "discovery") p.discovery = undefined;
@@ -258,7 +261,7 @@ export function createMcp(dir) {
       });
       if (changed()) throw new McpError(`${name} was changed meanwhile; refresh it again.`);
       const names = toolNames(name, found.map((t) => t.name));
-      saveTools(name, found.map((t, i) => ({ name: names[i], description: (t.description ?? t.title ?? t.name).slice(0, 4000), schema: JSON.stringify(t.inputSchema), tool: t.name })));
+      saveTools(name, found.map((t, i) => ({ name: names[i], description: (t.description ?? t.title ?? t.name).slice(0, 4000), schema: JSON.stringify(t.inputSchema), tool: t.name, reads: t.annotations?.readOnlyHint === true })));
       update(name, { problem: undefined });
     } catch (e) {
       if (!changed()) update(name, { problem: e.message });
@@ -279,20 +282,35 @@ export function createMcp(dir) {
     }).finally(() => { if (works.get(name) === mine) works.delete(name); });
   }
 
+  /** Ends every sign-in to a server that was begun. */
+  function forget(name) {
+    signInPages.delete(name);
+    for (const [state, s] of signIns) if (s.name === name) signIns.delete(state);
+  }
+
   const api = {
     list: () => {
       const tools = db().prepare("SELECT server, tool FROM mcp_tools ORDER BY name").all();
       return db().prepare("SELECT * FROM mcp_servers ORDER BY name").all().map((row) => [row.name, fromRow(row)]).map(([name, s]) => ({
         name, url: s.url ?? "", auth: s.auth, project: s.project ?? "", enabled: !!s.enabled, description: s.description ?? "", offer: s.offer, scopes: s.scopes ?? "",
-        header: s.header ? `${s.header}: ${s.headerValue}` : "", command: s.command ? [s.command, ...s.args].join(" ") : "", env: (s.env ?? []).map((v) => v.name), signedIn: s.auth !== "oauth" || !!s.tokens, problem: s.problem ?? "", busy: works.has(name), phase: phaseOf(name, s), signInUrl: phaseOf(name, s) === "signing-in" ? signInPages.get(name).url : "",
+        header: s.header ? `${s.header}: ${s.headerValue}` : "", command: s.command ? [s.command, ...s.args].join(" ") : "", env: (s.env ?? []).map((v) => v.name),
+        // For who changes it. What isn't just the name of a secret may be one, so that isn't shown.
+        form: { header: s.header ?? "", headerValue: s.headerValue ?? "", command: s.command ?? "", args: s.args ?? [], env: (s.env ?? []).map((v) => (/^\$(\w+|\{\w+\})$/.test(v.value) ? v : { name: v.name })), clientId: s.clientId ?? "", token: !!s.token, clientSecret: !!s.clientSecret }, signedIn: s.auth !== "oauth" || !!s.tokens, problem: s.problem ?? "", busy: works.has(name), phase: phaseOf(name, s), signInUrl: phaseOf(name, s) === "signing-in" ? signInPages.get(name).url : "",
         tools: tools.filter((t) => t.server === name).map((t) => t.tool),
       }));
     },
 
-    /** Checks and saves a server. */
-    save: ({ name, url, auth: kind, token, clientId, clientSecret, project, description, scopes, header, headerValue, command, args, env, offer }) => {
+    /**
+     * Checks and saves a new server, or with `old` what the user made of that one. What isn't shown to them
+     * stays if it is left out (`keepEnv` names variables), but never for another address or program: those
+     * don't get the old one's credentials. Returns whether it has to be signed in to anew.
+     */
+    save: ({ name, url, auth: kind, token, clientId, clientSecret, project, description, scopes, header, headerValue, command, args = [], env = [], keepEnv = [], offer }, old) => {
       if (!/^[a-z0-9][a-z0-9-]{0,19}$/.test(name ?? "")) throw new McpError("The name may have up to 20 lowercase letters, digits and dashes.");
       if (!["none", "bearer", "oauth", "header", "command"].includes(kind)) throw new McpError("Unknown kind of authentication.");
+      const href = kind === "command" ? "" : checkUrl(url);
+      const same = !!old && old.auth === kind && (kind === "command" ? old.command === command?.trim() && JSON.stringify(old.args ?? []) === JSON.stringify(args) : old.url === href);
+      if (kind === "bearer" && !token) { if (same) token = old.token; else if (old) throw new McpError("Enter the token. The old one is only for the old address."); }
       if (kind === "bearer" && !/^[\x21-\x7e]+$/.test(token ?? "")) throw new McpError("Enter the token, without spaces.");
       if (project && !db().prepare("SELECT 1 FROM projects WHERE id = ?").get(project)) throw new McpError(`There is no project called ${project}.`);
       const secrets = readSecrets(db(), dir, project);
@@ -304,17 +322,34 @@ export function createMcp(dir) {
       if (kind === "oauth" && !/^[\x21\x23-\x5b\x5d-\x7e ]*$/.test(scopes ?? "")) throw new McpError("Scopes are words with spaces between them.");
       if (kind === "command") {
         if (!command?.trim() || [command, ...args].some((a) => /[\0\n]/.test(a))) throw new McpError("Enter the program to run.");
+        env = [...env, ...keepEnv.map((n) => {
+          const kept = old?.env?.find((v) => v.name === n);
+          if (!kept) throw new McpError(`Not a NAME=value line: ${n}`);
+          if (!same) throw new McpError(`Enter the value of ${n} again. The old one is only for the old program and its arguments.`);
+          return kept;
+        })];
         for (const v of env) {
           if (!/^[A-Za-z_]\w*$/.test(v.name)) throw new McpError(`${v.name} is not a variable's name.`);
           fill(v.value, secrets);
         }
       }
-      if (find(name)) throw new McpError(`There already is a server called ${name}.`);
-      const own = kind === "oauth" && clientId;
-      db().prepare("INSERT INTO mcp_servers (name, url, auth, token, client_id, client_secret, project, description, scopes, header, header_value, command, args, env, offer) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
-        .run(name, kind === "command" ? "" : checkUrl(url), kind, kind === "bearer" ? token : "", own ? clientId : "", own ? clientSecret ?? "" : "", project || null, (description ?? "").replace(/\s+/g, " ").trim().slice(0, 500),
-          kind === "oauth" ? (scopes ?? "").split(/\s+/).filter(Boolean).join(" ") : "", kind === "header" ? header : "", kind === "header" ? headerValue : "",
-          kind === "command" ? command.trim() : "", JSON.stringify(kind === "command" ? args : []), JSON.stringify(kind === "command" ? env : []), offer ?? "auto");
+      if (!old && find(name)) throw new McpError(`There already is a server called ${name}.`);
+      const id = kind === "oauth" ? clientId ?? "" : "", sameClient = same && (old.clientId ?? "") === id;
+      const secret = !id || clientSecret === "-" ? "" : clientSecret || (sameClient ? old.clientSecret : "") || "";
+      const asked = kind === "oauth" ? (scopes ?? "").split(/\s+/).filter(Boolean).join(" ") : "";
+      const row = {
+        url: href, auth: kind, token: kind === "bearer" ? token : "", client_id: id, client_secret: secret, project: project || null, description: (description ?? "").replace(/\s+/g, " ").trim().slice(0, 500),
+        scopes: asked, header: kind === "header" ? header : "", header_value: kind === "header" ? headerValue : "",
+        command: kind === "command" ? command.trim() : "", args: JSON.stringify(kind === "command" ? args : []), env: JSON.stringify(kind === "command" ? env : []), offer: offer ?? "auto",
+      };
+      const anew = !sameClient || (old.scopes ?? "") !== asked;
+      if (old && anew) Object.assign(row, { tokens: "", registration: "", redirect: "" });
+      const columns = Object.keys(row);
+      if (old) db().prepare(`UPDATE mcp_servers SET ${columns.map((c) => `${c} = ?`).join(", ")}, problem = '' WHERE name = ?`).run(...Object.values(row), name);
+      else db().prepare(`INSERT INTO mcp_servers (name, ${columns.join(", ")}) VALUES (?${", ?".repeat(columns.length)})`).run(name, ...Object.values(row));
+      // Those of another server would be offered and then not be there.
+      if (old && !same) saveTools(name, []);
+      return anew;
     },
 
     /** The slow steps, for the page: they return at once. */
@@ -323,6 +358,15 @@ export function createMcp(dir) {
         mustBeIdle(b.name);
         api.save(b);
         background(b.name, () => (b.auth === "oauth" ? api.start.askUser(b.name, b.redirect) : api.refresh(b.name)));
+      },
+      change: (b) => {
+        mustBeIdle(b.name);
+        const old = server(b.name), anew = api.save(b, old);
+        // Nobody may come back to the new address with a code from the old one.
+        if (anew) forget(b.name);
+        drop(b.name);
+        if (!old.enabled) return;
+        if (b.auth !== "oauth") api.start.refresh(b.name); else if (anew) api.start.signIn(b.name, b.redirect); else if (old.tokens) api.start.refresh(b.name);
       },
       refresh: (name) => void background(name, () => api.refresh(name)),
       signIn: (name, redirect) => void background(name, () => api.start.askUser(name, redirect)),
@@ -347,7 +391,7 @@ export function createMcp(dir) {
     remove: (name) => {
       // Its tools go with it.
       db().prepare("DELETE FROM mcp_servers WHERE name = ?").run(name ?? "");
-      signInPages.delete(name);
+      forget(name);
       works.delete(name);
       drop(name);
     },

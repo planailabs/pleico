@@ -127,7 +127,7 @@ test("the page of the outreach part", { concurrency: true, skip }, async (t) => 
       await page.click("Inbox");
       await page.until("the value to go", `!document.documentElement.outerHTML.includes("second-value")`);
       await page.visit("settings/secrets");
-      await press("Remove MY_KEY of Every project");
+      await page.sure("Remove MY_KEY of Every project");
       await page.until("it to go", `!document.body.innerText.includes("MY_KEY")`);
       assert.deepEqual(await s.get("/api/secrets"), []);
       page.close();

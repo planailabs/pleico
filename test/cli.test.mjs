@@ -62,7 +62,7 @@ test("without a server", { concurrency: true }, async (t) => {
       const root = mkdtempSync(path.join(tmpdir(), "pleico-cli-"));
       cleanups.push(() => rmSync(root, { recursive: true, force: true }));
       const c = shell(path.join(root, "state"), { PLEICO_TASK: "c1" });
-      const all = ["passwd", "config", "status", "search x", "secret get X", "secret list", "mcp list", "cron list", "trigger allow x --project p --yes", "service allow x --project p --yes", "worktree list", "sync list", "lock list", "template list", "plugin add /x", "memory list", "notify list", "task allow c1 --yes", "task transcript c1", "project set p default_action=allow", "token add x"];
+      const all = ["passwd", "config", "status", "search x", "secret get X", "secret list", "mcp list", "cron list", "trigger allow x --project p --yes", "service allow x --project p --yes", "kill --all", "worktree list", "sync list", "lock list", "template list", "plugin add /x", "memory list", "notify list", "task allow c1 --yes", "task transcript c1", "project set p default_action=allow", "token add x"];
       await Promise.all(all.map((v) => c.no(v.split(" "), /command line is for the user/)));
     }),
 
@@ -195,8 +195,8 @@ test("without a server", { concurrency: true }, async (t) => {
       assert.notEqual((await service()).approved, (await service()).digest);
       assert.match((await c.run(["trigger", "on", "ci", ...at])).err, /pleico trigger allow ci/);
       assert.match((await c.run(["service", "start", "web", ...at])).err, /pleico service allow web/);
-      await c.no(["trigger", "remove", "ci", ...at], /comes from the repository/);
-      await c.no(["service", "remove", "web", ...at], /defined in the repository/);
+      await c.ok(["trigger", "add", "ci", "--replace", ...at], { every: "2h", title: "CI", prompt: "Fix it.", script: "echo three" });
+      assert.deepEqual([(await trigger()).waits, (await trigger()).source, readFileSync(path.join(c.work, ".agents/triggers/ci/run"), "utf8")], [false, "repo", "echo three"]);
 
       const hook = { mode: "webhook", title: "Hook", prompt: "Look" };
       await c.ok(["trigger", "add", "hook", ...at], hook);
@@ -207,11 +207,29 @@ test("without a server", { concurrency: true }, async (t) => {
       const next = await c.ok(["trigger", "secret", "hook", "--new", ...at]);
       assert.ok(secret.length > 20 && next.length > 20 && next !== secret);
       assert.equal(await c.ok(["trigger", "secret", "hook", ...at]), next);
+      assert.equal(await c.ok(["trigger", "secret", "hook", "--own", ...at], "sender-has-it\n"), "sender-has-it");
       assert.equal((await c.json("trigger", "show", "hook", ...at)).secret, undefined);
       await c.ok(["trigger", "off", "hook", ...at]);
       assert.match(await c.ok(["trigger", "list"]), /hook {2}webhook {2}Other {2}switched off {2}\[p\]/);
       await c.ok(["trigger", "remove", "hook", ...at]);
 
+      // The same by options, with texts from files, and with a file beside them.
+      put(c.root, "look.sh", "#!/usr/bin/env python3\nprint('hi')\n");
+      put(c.root, "prompt.md", "Fix {{key}}\n");
+      await c.ok(["trigger", "add", "look", "--every", "5m", "--script-file", "../look.sh", "--title", "CI {{key}}", "--prompt-file", "../prompt.md", "--timeout", "90", "--lock", "deploy", "--no-devshell", ...at]);
+      const ci = async () => (await c.json("trigger", "list", ...at)).find((t) => t.name === "look");
+      const made = await ci();
+      assert.deepEqual([made.def.mode, made.def.every, made.def.script, made.def.prompt, made.def.timeout, made.def.locks, made.def.devshell, made.waits], ["poll", "5m", "#!/usr/bin/env python3\nprint('hi')\n", "Fix {{key}}\n", 90, ["deploy"], false, false]);
+      put(c.root, "ci.json", JSON.stringify(made.def));
+      await c.ok(["trigger", "add", "look", "../ci.json", "--replace", "--cron", "0 7 * * *", "--tz", "UTC", ...at]);
+      const { def } = await ci();
+      assert.deepEqual([def.every, def.cron, def.timeout], ["", "0 7 * * *", 90]);
+      await c.no(["trigger", "add", "ci2", "--script", "x", "--script-file", "../look.sh", "--title", "T", "--prompt", "P", "--every", "5m", ...at], /not both/);
+      await c.ok(["service", "add", "--name", "side", "--script", "exec sleep 100", "--health", "true", "--interval", "5", ...at]);
+      const side = (await c.json("service", "list", ...at)).find((d) => d.name === "side");
+      assert.deepEqual([side.script, side.health, side.interval, side.ready_timeout], ["exec sleep 100", "true", 5, 60]);
+      await c.ok(["service", "remove", "side", ...at]);
+      await c.ok(["trigger", "remove", "look", ...at]);
       await c.ok(["service", "add", ...at], { name: "db", script: "exec sleep 100", notes: "The database" });
       await c.no(["service", "add", ...at], /--replace/, 1, { name: "db", script: "x" });
       assert.match(await c.ok(["service", "show", "db", ...at]), /Script:\nexec sleep 100\n\nNotes:\nThe database/);
@@ -225,6 +243,9 @@ test("without a server", { concurrency: true }, async (t) => {
         c.no(["service", "add", ...at], /no definition/, 1, { name: "y" }),
         c.no(["service", "list", "--project", "q"], /no project called q/),
       ]);
+      await c.ok(["trigger", "remove", "ci", ...at]);
+      await c.ok(["service", "remove", "web", ...at]);
+      assert.deepEqual([await trigger(), await service(), existsSync(path.join(c.work, ".agents/triggers/ci")), existsSync(path.join(c.work, ".agents/services/web"))], [undefined, undefined, false, false]);
     }),
 
     t.test("worktrees", async () => {
@@ -238,8 +259,17 @@ test("without a server", { concurrency: true }, async (t) => {
       git(w.path, "commit", "-qm", "second");
       assert.match(await c.ok(["worktree", "diff", "long", ...at]), /\+two/);
       assert.match(await c.ok(["worktree", "list"]), /long {2}long-work {2}1 commits ahead of main, 0 behind, one task at a time .*\[p\]/);
+      const { task: worker } = await c.json("task", "start", "x", "--project", "p", "--worktree", "long", "--title", "In the tree");
+      assert.match(await c.ok(["worktree", "status", "long", ...at]), new RegExp(`^long {2}long-work {2}1 commits ahead of main[^\\n]*\\nIt goes back to main\\.[^\\n]*\\n {2}${worker} {2}\\w+ {2}In the tree$`));
+      assert.equal((await c.json("worktree", "status", "long", ...at)).tasks[0].id, worker);
+      await c.ok(["task", "cancel", worker]);
       await c.no(["worktree", "merge", "long", "--strategy", "magic", ...at], /merge, squash or rebase/);
-      assert.equal(await c.ok(["worktree", "merge", "long", ...at]), git(c.work, "rev-parse", "--short", "HEAD"));
+      assert.equal(await c.ok(["worktree", "merge", "long", "--message", "Take the second\n\nWith its reasons", ...at]), git(c.work, "rev-parse", "--short", "HEAD"));
+      assert.equal(git(c.work, "log", "-1", "--format=%B").trim(), "Take the second\n\nWith its reasons");
+      await c.no(["worktree", "share", "long", "--exclusive", "--usual", ...at], /only one of the two/);
+      await c.ok(["worktree", "share", "long", "--usual", ...at]);
+      await c.ok(["project", "set", "p", "exclusive_worktrees=true"]);
+      assert.deepEqual((await c.json("worktree", "list", ...at)).map((x) => [x.exclusive, x.follows]), [[true, true]]);
       assert.ok(existsSync(path.join(c.work, "b.txt")));
       put(w.path, "c.txt", "three\n");
       await c.no(["worktree", "remove", "long", ...at], /c\.txt[^]*--force/);
@@ -326,7 +356,8 @@ test("with a server", { concurrency: true }, async (t) => {
       const shown = await s.no(["task", "allow", id], /repeat the command with --yes/, 3);
       assert.match(shown.out, /touch allowed/);
       assert.ok(!existsSync(path.join(s.workspace, "allowed")));
-      await s.ok(["task", "allow", id, "--yes"]);
+      await s.ok(["task", "allow", id, "well then", "--yes"]);
+      await wait("the comment", async () => /The user allowed this and says: well then/.test(await s.ok(["task", "transcript", id])));
       await wait("the second call", async () => (await s.json("task", "show", id)).requests[0]?.input.includes("touch denied"));
       const { requests: [r] } = await s.json("task", "show", id);
       await s.ok(["task", "deny", id, "not today", "--request", r.id]);
@@ -337,7 +368,7 @@ test("with a server", { concurrency: true }, async (t) => {
       assert.ok(all.some((e) => e.text.includes("Hold it well.")) && all.some((e) => e.kind === "user" && e.text === "Paint the shed = big."));
       assert.match(await s.ok(["task", "transcript", id]), /\[answer\] blue[^]*You: deny\. not today[^]*\[assistant\] The end\./);
       assert.match(await s.ok(["search", "THE END"]), new RegExp(`^${id} {2}done {2}Paint shed = big {2}\\[p\\]\\n {4}assistant: The end\\.`));
-      assert.equal((await s.json("search", "user answered: BLUE", "--task", id))[0].id, id);
+      assert.equal((await s.json("search", "user answered: BLUE", "--task", id)).tasks[0].id, id);
       await Promise.all([
         s.no(["task", "transcript", "c1"], /no task c1/),
         s.no(["task", "deny", id], /doesn't wait/),
@@ -437,6 +468,22 @@ test("with a server", { concurrency: true }, async (t) => {
       assert.deepEqual(await s.json("service", "list"), []);
     }),
 
+    t.test("commands and terminals of tasks can be ended, some or all", async () => {
+      const s = await served();
+      const jobs = [];
+      for (let i = 0; i < 3; i++) jobs.push((await s.post(`/api/chats/${s.id}/terminal`)).id);
+      const over = async (id) => !["running"].includes((await s.get(`/api/jobs/${id}`)).state);
+      await wait("the terminals", async () => (await Promise.all(jobs.map(over))).every((x) => !x));
+      await s.no(["kill"], /name the jobs, or give --all/, 2);
+      await s.no(["kill", "j1"], /j1/);
+      await s.ok(["kill", jobs[0]]);
+      await wait("the first to end", () => over(jobs[0]));
+      assert.equal(await over(jobs[1]), false);
+      const all = await s.run(["kill", "--all"]);
+      assert.match(all.err, /Ended 2 commands\./);
+      for (const id of jobs) await wait(`${id} to end`, () => over(id));
+    }),
+
     t.test("a test notification goes through, or says why not", async () => {
       const dir = mkdtempSync(path.join(tmpdir(), "pleico-cli-"));
       cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -472,6 +519,12 @@ test("MCP servers, through the Node service", async () => {
   assert.deepEqual((await s.json("mcp", "list")).map((x) => [x.name, x.auth, x.project, x.tools.length]), [["head", "header", "", 2], ["local", "command", "", 1], ["open", "none", "", 2], ["token", "bearer", "p", 2]]);
   assert.match((await server("local")).command, /--project of its own$/);
   assert.match(await s.ok(["mcp", "list", "--project", "p"]), /token {2}http.* {2}2 tools {2}\[p\]/);
+
+  // Changed, it keeps the token that nobody types, but only for its address.
+  await s.ok(["mcp", "add", "token", "--replace", "--url", remote.bearer.url, "--bearer", "--description", "Mine", "--project", "p"], "\n");
+  assert.deepEqual([(await server("token")).description, (await server("token")).phase], ["Mine", "ready"]);
+  await s.no(["mcp", "add", "token", "--replace", "--url", remote.none.url, "--bearer"], /only for the old address/, 1, "\n");
+  await s.no(["mcp", "add", "nobody", "--replace", "--url", remote.none.url], /no MCP server called nobody/);
 
   // The page to open comes at once; the command ends when the user is back.
   const signIn = async (...args) => {

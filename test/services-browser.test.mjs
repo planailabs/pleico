@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { anthropic } from "./helpers.mjs";
-import { skip, open } from "./cdp.mjs";
+import { open, shot, skip } from "./cdp.mjs";
 import { age, answers, setup, told, use, wait } from "./services-setup.mjs";
 
 test("the page for services, locks and the sweeper", { skip }, async () => {
@@ -49,12 +49,27 @@ test("the page for services, locks and the sweeper", { skip }, async () => {
   await press("Output mine in p");
   await page.see("hello-out");
   await press("Move to the repository mine in p");
+  // Changed there, its files are; and each start keeps its own output.
+  await page.until("it to be there", `!!document.querySelector('[aria-label="Move to pleico mine in p"]')`);
+  await press("Edit mine in p");
+  await page.see("saving writes .agents/services/mine");
+  await page.type("#edit-fields [name=script]", "echo second-out; sleep 60");
+  await page.click("Save");
+  await page.see("second-out");
+  assert.equal(s.read(".agents/services/mine/run"), "echo second-out; sleep 60");
+  await page.until("the first start", `[...document.querySelectorAll("#page details summary")].filter((x) => /^Started .*: it was stopped/.test(x.textContent)).length > 0`);
+  await page.js(`[...document.querySelectorAll("#page details summary")].findLast((x) => /^Started /.test(x.textContent)).click()`);
+  await page.until("its output", `[...document.querySelectorAll("#page details[open] pre")].some((x) => x.textContent.includes("hello-out"))`);
+  await shot(page, "services");
   await press("Move to pleico mine in p");
   await wait("it to come back", () => !existsSync(s.file(".agents/services/mine")));
+  await page.sure("Remove mine in p");
+  await wait("it to go", async () => !(await s.service("mine")));
 
   await page.visit("project/p/locks");
   await page.see("deploy in p");
-  await press("Release the lock deploy in p");
+  await page.until("a way to who holds it", `/^#\\/task\\/c/.test(new URL([...document.querySelectorAll("#page .item a")].find((a) => a.textContent === "HOLDER")?.href ?? "x:").hash)`);
+  await page.sure("Release the lock deploy in p");
   await page.see("Nobody holds one.");
   await page.click("Settings of the locks");
   await page.type("#edit-fields [name=known]", "deploy: the site: live\nglobal:staging");

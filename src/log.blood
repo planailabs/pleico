@@ -1,0 +1,87 @@
+/// What pleico's own processes say about themselves, on standard error, for the journal; and the settings
+/// that a process finds in the state folder's `.env`.
+namespace pleico
+
+@derive(Copy)
+pub enum Level { Error, Warn, Info, Debug }
+
+const LEVELS: [str; 4] = ["error", "warn", "info", "debug"]
+
+fn Level.rank(l: Level) -> u64 { match l { .Error => 0, .Warn => 1, .Info => 2, .Debug => 3 } }
+
+/// PLEICO_LOG says from which level on, usually info. With PLEICO_LOG_JSON=1 each line is a JSON object.
+pub fn log(level: Level, what: str) needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    if !is_logged(level) { return }
+    let line = if env_or("PLEICO_LOG_JSON", "") == "1" { "{\"at\":${now_ms()},\"level\":${js(LEVELS[level.rank()])},\"message\":${js(what)}}" } else { "pleico: $what" }
+    std.sys.Stdio.eprintln(line)
+}
+
+pub fn is_logged(level: Level) -> bool needs { std.sys.Env } {
+    let wanted = std.text.lower(env_or("PLEICO_LOG", "info").trim())
+    level.rank() <= (LEVELS.to_vec().find_index({ l => l == wanted }) ?? 2)
+}
+
+/// Starts this program anew with what the state folder's `.env` says, if there is one. What the environment
+/// has already goes first, and whoever is started by this process gets it from there.
+pub fn enter_env(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys } fails { Fault, std.sys.IoError } {
+    let file = std.path.join(data_dir(), ".env")
+    if env_or("PLEICO_ENV_READ", "") == file || !std.sys.Fs.exists(file)? { return }
+    let text = std.sys.Fs.read_text(file) catch { std.Malformed { .. } => fail Fault { message: "$file is not valid UTF-8" }, _ => ? }
+    let env = std.sys.EnvMap.from([]) catch { _ => fail Fault { message: "the environment can't be read" } }
+    let all = std.sys.Env.vars()
+    let given = read_env(text) catch { Fault { message, .. } => fail Fault { message: "$file, $message" } }
+    if given.find_index({ g => g.0 == "PLEICO_DATA" }).is_some() { fail Fault { message: "$file can't say where the state folder is, because it is in there; set PLEICO_DATA outside" } }
+    for g in given { if all.find_index({ kv => kv.0 == g.0 }).is_none() { env = std.sys.EnvMap.set(move env, g.0, g.1) catch { _ => fail Fault { message: "$file: ${g.0} can't be set" } } } }
+    for kv in all { if kv.0 != "PLEICO_ENV_READ" { env = std.sys.EnvMap.set(move env, kv.0, kv.1) catch { _ => fail Fault { message: "the environment can't be read" } } } }
+    env = std.sys.EnvMap.set(move env, "PLEICO_ENV_READ", file) catch { _ => fail Fault { message: "the environment can't be read" } }
+    let me = std.sys.Process.self_path()?
+    let argv: Vec<str> = [me.clone()]
+    for a in args { argv.push(a.clone()) }
+    std.sys.exec_replace(me, argv, env) catch { _ => fail Fault { message: "pleico can't start itself anew" } }
+}
+
+/// Lines of NAME=VALUE, with quotes if one likes, `export` in front, and comments. A mistake is told by its
+/// line, without what stands there, which may be a key.
+fn read_env(text: str) -> Vec<(str, str)> fails { Fault } {
+    let out: Vec<(str, str)> = []
+    let n: u64 = 0
+    for l in text.lines() {
+        n += 1
+        let line = l.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("export ") { line = line[7..line.len()].trim() }
+        let at = line.find("=") catch { _ => fail Fault { message: "line $n: this is not NAME=VALUE" } }
+        let name = line[0..at].trim().clone()
+        let ok = !name.is_empty()
+        for i in 0..name.len() {
+            let b = name.byte(i)
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (i > 0 && b >= '0' && b <= '9')) { ok = false }
+        }
+        if !ok { fail Fault { message: "line $n: a variable's name has letters, digits and _" } }
+        let value = line[at + 1..line.len()].trim().clone()
+        if value.starts_with("\"") || value.starts_with("'") {
+            let quote = value[0..1].clone()
+            if value.len() < 2 || !value.ends_with(quote) { fail Fault { message: "line $n: the quote isn't closed" } }
+            value = value[1..value.len() - 1].clone()
+        } else { value = value[0..value.find(" #") ?? value.len()].trim().clone() }
+        out.push((name, value))
+    }
+    out
+}
+
+test "the lines of a .env file" {
+    let found = read_env("# keys\nA=1\n\nexport B = \"x # y\"\nC='a=b' \nD=v # why\nE=\r\n")?
+    assert found == [("A", "1"), ("B", "x # y"), ("C", "a=b"), ("D", "v"), ("E", "")].to_vec()
+    for bad in ["nonsense hush", "1A=hush", "=hush", "A='hush", "A B=hush"] {
+        let said = try {
+            let _ = read_env("X=1\n$bad")?
+            ""
+        } catch { Fault { message, .. } => message }
+        assert said.starts_with("line 2:") && !said.contains("hush")
+    }
+}
+
+test "what is logged" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("PLEICO_LOG", "Warn")])?) } { assert is_logged(.Error) && is_logged(.Warn) && !is_logged(.Info) }
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([])?) } { assert is_logged(.Info) && !is_logged(.Debug) }
+}

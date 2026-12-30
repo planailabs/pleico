@@ -200,6 +200,66 @@ test("push: keys are made once, the browser can read the message, and a gone one
   await assert.rejects(push.send({ subscription: { endpoint: "http://127.0.0.1/" } }), /https/);
 });
 
+test("a changed server keeps what isn't shown, but never for another address", async (t) => {
+  const { mcp, remote, db } = await setup(t, "bearer"), other = await fakeMcp("bearer"), row = () => db.prepare("SELECT * FROM mcp_servers").get();
+  t.after(() => other.close());
+  await add(mcp, { name: "s", url: remote.url, auth: "bearer", token: "sesame", description: "one" });
+  const change = (b) => mcp.start.change({ name: "s", url: remote.url, auth: "bearer", ...b }), idle = async () => { while (mcp.list()[0].phase === "busy") await new Promise((r) => setTimeout(r, 10)); return mcp.list()[0]; };
+  assert.deepEqual([mcp.list()[0].form.token, JSON.stringify(mcp.list()).includes("sesame")], [true, false]);
+  change({ description: "two" });
+  assert.deepEqual([(await idle()).phase, (await idle()).description, row().token], ["ready", "two", "sesame"]);
+  assert.throws(() => change({ url: other.url }), /only for the old address/);
+  assert.throws(() => change({ url: "ftp://x" }), /https/);
+  assert.deepEqual([row().url, row().token, (await idle()).tools.length], [remote.url, "sesame", 2]);
+  change({ url: other.url, token: "wrong" });
+  assert.deepEqual([(await idle()).phase, (await idle()).tools], ["problem", []]);
+  assert.throws(() => mcp.start.change({ name: "gone", url: other.url, auth: "none" }), /no MCP server called gone/);
+  // Nor does another way to sign in bring the token back.
+  change({ auth: "none" });
+  await idle();
+  assert.equal(row().token, "");
+  assert.throws(() => change({}), /only for the old address/);
+  // A program: what isn't the name of a secret is named, but not shown.
+  mcp.remove("s");
+  const program = { name: "s", auth: "command", command: process.execPath, args: [path.join(import.meta.dirname, "fakes.mjs")] };
+  mcp.save({ ...program, env: [{ name: "KEY", value: "typed-in" }, { name: "MODE", value: "x" }] });
+  assert.deepEqual(mcp.list()[0].form.env, [{ name: "KEY" }, { name: "MODE" }]);
+  mcp.start.change({ ...program, env: [{ name: "MODE", value: "y" }], keepEnv: ["KEY"] });
+  await idle();
+  assert.deepEqual(JSON.parse(row().env), [{ name: "MODE", value: "y" }, { name: "KEY", value: "typed-in" }]);
+  assert.throws(() => mcp.start.change({ ...program, args: ["other.mjs"], env: [], keepEnv: ["KEY"] }), /Enter the value of KEY again/);
+  assert.throws(() => mcp.start.change({ ...program, env: [], keepEnv: ["NOPE"] }), /Not a NAME=value line: NOPE/);
+});
+
+test("OAuth: another address gets neither the sign-in, nor one that was begun before", async (t) => {
+  const { mcp, remote, db } = await setup(t, "oauth"), other = await fakeMcp("oauth"), row = () => db.prepare("SELECT * FROM mcp_servers").get();
+  t.after(() => other.close());
+  const idle = async () => { while (mcp.list()[0].phase === "busy") await new Promise((r) => setTimeout(r, 10)); return mcp.list()[0].phase; };
+  await add(mcp, { name: "auth", url: remote.url, auth: "oauth" });
+  await finish(mcp, await approve(await mcp.signIn("auth", REDIRECT)));
+  const tokens = row().tokens, change = (b) => mcp.start.change({ name: "auth", url: remote.url, auth: "oauth", redirect: REDIRECT, ...b });
+  change({ description: "words" });
+  assert.deepEqual([await idle(), row().tokens, row().description], ["ready", tokens, "words"]);
+  const begun = await approve(await mcp.signIn("auth", REDIRECT));
+  change({ url: other.url });
+  assert.deepEqual([row().tokens, row().registration, row().client_secret], ["", "", ""]);
+  assert.equal(await idle(), "signing-in");
+  assert.throws(() => mcp.take(begun.state), /unknown or too old/);
+  await finish(mcp, await approve(mcp.list()[0].signInUrl));
+  assert.equal(await idle(), "ready");
+  // A client of one's own, whose secret goes with the address, too.
+  change({ url: other.url, clientId: "mine", clientSecret: "hush" });
+  assert.deepEqual([row().tokens, row().client_id, row().client_secret], ["", "mine", "hush"]);
+  await idle();
+  change({ url: other.url, clientId: "mine", description: "more" });
+  assert.equal(row().client_secret, "hush");
+  await idle();
+  change({ url: remote.url, clientId: "mine" });
+  assert.equal(row().client_secret, "");
+  assert.ok(!JSON.stringify(mcp.list()).includes("hush"));
+  await idle();
+});
+
 test("each state of a server, and work that is overtaken", async (t) => {
   const { mcp, remote } = await setup(t, "oauth");
   mcp.save({ name: "auth", url: remote.url, auth: "oauth" });

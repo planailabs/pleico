@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { sleep, fakeProvider, anthropic, verdict, isReview, start, startService } from "./helpers.mjs";
-import { endpoint, open, skip } from "./cdp.mjs";
+import { endpoint, open, shot, skip } from "./cdp.mjs";
 import { fakeMcp } from "../claude-service/fakes.mjs";
 
 test("the page", { concurrency: true, skip }, async (t) => {
@@ -29,10 +29,12 @@ test("the page", { concurrency: true, skip }, async (t) => {
         if (exists) { await page.type("#text", `Please ${choice}`); await page.enter(); }
         // Asked on top; what was decided is in the conversation.
         await page.until("the question", `document.querySelector("#pinned .ask")?.checkVisibility() && document.getElementById("pinned").innerText.includes("Allow shell?")`);
+        await page.type("[aria-label='Comment for the task']", `about ${choice}`);
         await page.click(choice);
-        await page.see(`You: ${choice.toLowerCase()}`);
+        await page.see(`You: ${choice.toLowerCase()}. about ${choice}`);
         await page.until("the end of the turn", `document.getElementById("facts").textContent.startsWith("done")`);
         assert.equal(existsSync(file), exists);
+        assert.match(JSON.stringify(p.requests.at(-1).body.messages.at(-1)), exists ? /The user allowed this and says: about Allow/ : /declined this call: about Deny/);
         assert.equal(await page.js(`document.querySelectorAll(".ask button").length`), 0);
         assert.equal(await page.js(`document.querySelectorAll("#log .ask").length`), exists ? 2 : 1);
       }
@@ -52,6 +54,54 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.see("Nothing waits for you.");
       await page.click("✓Please Deny" + (await page.js(`document.querySelector(".task-row").textContent.slice(12)`)));
       await page.until("the draft", `document.getElementById("text")?.value === "half a thought" && document.getElementById("log").innerText.includes("<img src=x")`);
+      page.close();
+    }),
+
+    t.test("a profile brings its own OpenAI-compatible endpoint", async () => {
+      const p = await fakeProvider((body) => [{ choices: [{ delta: { content: `I am ${body.model}${body.reasoning_effort ?? ""}` }, finish_reason: "stop" }] }]);
+      const s = await start({});
+      // Left by a provider that is gone.
+      await s.configure((c) => { c.providers.push({ name: "127-0-0-1", kind: "chat", base_url: "https://example.com/v1", key_env: "" }); });
+      assert.equal((await s.post("/api/keys", { provider: "127-0-0-1", key: "sk-old" })).status, 200);
+      await s.configure((c) => { c.providers.pop(); });
+      const page = await open(s.base);
+      const provider = (value) => page.js(`{ const e = document.querySelector("#edit-dialog [name=provider]"); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event("change")); }`);
+      const fill = async (name, model, url, key) => {
+        await page.click("New profile");
+        assert.equal(await page.js(`document.querySelector('#edit-dialog [name="$url"]').checkVisibility()`), false);
+        await page.type("#edit-dialog [name=name]", name);
+        await page.type("#edit-dialog [name=model]", model);
+        await provider("$new");
+        await page.type('#edit-dialog [name="$url"]', url);
+        if (key) await page.type('#edit-dialog [name="$key"]', key);
+        await page.click("Save");
+      };
+      const config = async () => (await s.get("/api/config")).config;
+      const ask = async (profile) => {
+        const { id } = await s.post("/api/chats", { workspace: s.workspace, prompt: "who?", profile });
+        for (let i = 0; i < 200 && !(await s.get(`/api/chats/${id}/events/0`)).events.some((e) => e.text === `I am ${profile}-model`); i++) await sleep(30);
+        return p.requests.at(-1);
+      };
+      await page.click("Settings");
+      await fill("free", "free-model", "http://example.com/v1");
+      await page.see("must start with https://");
+      assert.ok(!(await config()).providers.some((x) => x.kind === "chat"));
+      await page.type('#edit-dialog [name="$url"]', `${p.url}/chat/completions/`);
+      await page.click("Save");
+      await page.see("127-0-0-1 / free-model");
+      await page.until("the dialog to close", `!document.querySelector("dialog[open]")`);
+      const first = await ask("free");
+      assert.equal(first.body.model, "free-model");
+      assert.equal(first.headers.authorization, undefined);
+      // The same address again is the same provider, unless it comes with a key.
+      await fill("second", "second-model", p.url);
+      await page.see("127-0-0-1 / second-model");
+      await page.until("the dialog to close", `!document.querySelector("dialog[open]")`);
+      await fill("keyed", "keyed-model", p.url, "sk-new");
+      await page.see("127-0-0-1-2 / keyed-model");
+      await page.see("key stored here");
+      assert.deepEqual((await config()).providers.filter((x) => x.kind === "chat").map((x) => [x.name, x.base_url]), [["127-0-0-1", p.url], ["127-0-0-1-2", p.url]]);
+      assert.equal((await ask("keyed")).headers.authorization, "Bearer sk-new");
       page.close();
     }),
 
@@ -86,7 +136,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.click("Save");
       await page.until("the new name", `!!document.querySelector('[aria-label="Edit profile renamed"]')`);
       assert.equal((await s.get("/api/config")).config.default_profile, "renamed");
-      await page.js(`document.querySelector('[aria-label="Remove profile renamed"]').click()`);
+      await page.sure("Remove profile renamed");
       await page.see("there is no profile called renamed");
       await page.visit(`task/${s.id}`);
       await page.type("#text", "who are you?");
@@ -128,10 +178,10 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.click("Add");
       await page.click("Policy");
       await page.click("Add a rule");
-      await page.js(`{ const r = [...document.querySelectorAll(".rule")].at(-1); r.querySelector("[name=action]").value = "ask"; r.querySelector("[name=command]").value = "touch *"; }`);
+      await page.js(`{ const r = document.querySelector(".rule"); r.querySelector("[name=action]").value = "ask"; r.querySelector("[name=command]").value = "touch *"; }`);
       await page.click("Save");
       await page.see("Saved.");
-      assert.deepEqual((await s.get("/api/projects"))[0].rules.at(-1), { action: "ask", tool: "shell", command: "touch *", target: "" });
+      assert.deepEqual((await s.get("/api/projects"))[0].rules[0], { action: "ask", tool: "shell", command: "touch *", target: "" });
       await page.click("Memory");
       await page.click("New memory file");
       await page.type("#edit-dialog [name=file]", "topics/tone.md");
@@ -176,7 +226,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.js(`[...document.querySelectorAll('[aria-label="Limit: Cost in $"] button')].find((b) => b.textContent === "No limit").click()`);
       await page.type("#page [name=prompt]", "do it");
       await page.click("Start");
-      await page.see("ok");
+      await page.until("its page", `location.hash.startsWith("#/task/")`);
       const [c] = await s.get("/api/chats");
       assert.deepEqual([c.kind, (await s.get(`/api/chats/${c.id}/events/0`)).task.budget], ["", { tokens: 5000000, cost: 0, minutes: 0 }]);
       page.close();
@@ -210,7 +260,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.see("and pauses after this turn");
       await page.click("Don't pause after this turn");
       await page.until("it to go on", `!document.querySelector("#facts").textContent.includes("pauses after")`);
-      await page.click("Take back");
+      await page.sure("Take back");
       await page.until("it to go", `!document.getElementById("unread").innerText.includes("never mind")`);
       await page.click("Blue");
       await page.see("You answered: Blue");
@@ -239,7 +289,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       for (const c of "echo $((6*7))x") await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: c, text: c });
       await page.enter();
       await page.until("the result", `[...document.querySelectorAll("#job-screen .xterm-rows > div")].some((l) => l.textContent.trim() === "42x")`);
-      await page.js(`document.querySelector('[aria-label="End bash"]').click()`);
+      await page.sure("End bash");
       await page.until("the end", `/bash: (killed|exit)/.test(document.getElementById("job-title").textContent)`);
       page.close();
     }),
@@ -290,7 +340,22 @@ test("the page", { concurrency: true, skip }, async (t) => {
       assert.ok(webSocketDebuggerUrl);
       await page.see("2 tools: echo.item, fail");
       assert.equal(new URL(oauth.log.registrations[0].redirect_uris[0]).origin, s.base);
-      await page.js(`document.querySelector('[aria-label="Remove tokens"]').click()`);
+      // Changed: what is kept stays, but not for another address.
+      await page.js(`document.querySelector('[aria-label="Edit tokens"]').click()`);
+      await page.see("Edit tokens");
+      assert.deepEqual(await page.js(`((f) => [f.name.value, f.name.readOnly, f.url.value, f.token.value, f.token.placeholder])(document.querySelector("#mcp-form").elements)`), ["tokens", true, bearer.url, "", "Stored. Empty: as it is"]);
+      await shot(page, "mcp");
+      await page.type("#mcp-form [name=url]", oauth.url);
+      await page.click("Save");
+      await page.see("Enter the token. The old one is only for the old address.");
+      await page.type("#mcp-form [name=url]", bearer.url);
+      await page.type("#mcp-form [name=token]", "sesame");
+      await page.type("#mcp-form [name=description]", "Echoes");
+      await page.click("Save");
+      await page.see("For every project · Echoes");
+      await page.see("Add a server");
+      await page.until("its tools", `[...document.querySelectorAll("#servers .server")].find((x) => x.innerText.includes("tokens")).innerText.includes("2 tools")`);
+      await page.sure("Remove tokens");
       await page.until("the server to go", `!document.getElementById("servers").innerText.includes("tokens")`);
       page.close();
     }),

@@ -2,10 +2,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { anthropic } from "./helpers.mjs";
-import { answers, setup, use, wait } from "./services-setup.mjs";
+import { anthropic, isReview } from "./helpers.mjs";
+import { answers, setup, told, use, wait } from "./services-setup.mjs";
 
 const plan = (...steps) => (body) => (typeof steps[answers(body)] === "function" ? steps[answers(body)](body) : steps[answers(body)]) ?? anthropic({ text: "END" });
 const put = (s, files) => { for (const [name, text] of Object.entries(files)) { mkdirSync(path.dirname(s.file(name)), { recursive: true }); writeFileSync(s.file(name), text); } };
@@ -59,6 +59,7 @@ test("the tools of a task", { concurrency: true }, async (t) => {
         edit({ old_text: "b", new_text: "B" }), edit({ old_text: "a", new_text: "A" }), edit({ old_text: "a", new_text: "A", all: true }), edit({ op: "insert", line: 1, text: "top" }), edit({ op: "insert", after: "B", text: "!" }),
         edit({ op: "append", text: "end" }), edit({ op: "delete", line: 2 }), edit({ op: "insert", text: "nowhere" }),
         use("memory_write", { scope: "project", file: "topics/a.md", text: "one\ntwo\n", about: "numbers" }), memory({ op: "append", text: "three" }), memory({ op: "delete", old_text: "one\n" }), memory({ old_text: "four", new_text: "4" }), use("memory_read", { scope: "project", file: "topics/a.md" }),
+        memory({ op: "append", text: "five", about: "more numbers" }), use("memory_read", { scope: "project" }), memory({ about: "all numbers" }), use("memory_read", { scope: "project" }), use("memory_read", { scope: "project", file: "topics/a.md" }),
       ));
       put(s, { f: "a\nb\na\n" });
       const r = await run(s);
@@ -67,6 +68,9 @@ test("the tools of a task", { concurrency: true }, async (t) => {
       assert.match(r[7], /one place: line, before or after/);
       assert.match(r[11], /does not occur in topics\/a\.md/);
       assert.equal(r[12], "two\nthree\n");
+      assert.match(r[14], /\[a\]\(topics\/a\.md\) — more numbers\n/);
+      assert.match(r[16], /\[a\]\(topics\/a\.md\) — all numbers\n/);
+      assert.equal(r[17], "two\nthree\nfive\n");
     }),
 
     t.test("commands run in a folder, and read what they are given to its end", async () => {
@@ -81,7 +85,7 @@ test("the tools of a task", { concurrency: true }, async (t) => {
       const id = await s.task("go");
       await s.ends(id);
       const r = await s.results(id);
-      assert.match(r[0], /\/work\/web\na \$HOME\nb\n\[exit status 0\]$/);
+      assert.match(r[0], /\/work\/web\na \$HOME\nb\n\[exit status 0, \d+\.\d s\]$/);
       assert.match(r[1], /^\s*0\n/);
       assert.match(r[2], /there is no .*nowhere/);
       assert.match(r[3], /f is not a folder/);
@@ -112,10 +116,93 @@ test("the tools of a task", { concurrency: true }, async (t) => {
       // On a busy machine it may take longer than the tool looks.
       assert.match(r[8], /^Sent INT(, and it ended: exit status 7|\. It is still running\.)$/);
       assert.match(r[10], /It has ended already: exit status 7/);
-      assert.match(r[11], /again\nbye\n\n?\[exit status 7\]/);
+      assert.match(r[11], /again\nbye\n\n?\[exit status 7, \d+\.\d s\]/);
       assert.equal(s.read("pwned"), "");
       // It ended it itself, so it isn't told.
       if (r[8].includes("ended")) assert.equal((await events(s, id)).filter((e) => e.by?.startsWith("job:")).length, 0);
+    }),
+
+    t.test("patterns in results, jobs and conversations are regular expressions, and none can hang", async () => {
+      const kept = (body) => /read_result with id (\S+) has/.exec(JSON.stringify(body.messages))[1];
+      const s = await setup(plan(
+        use("shell", { script: `for i in $(seq 6000); do echo "row $i of x"; done; printf "%0100000d" 0 | tr 0 a` }),
+        (b) => use("read_result", { id: kept(b), pattern: "^ROW (17|18|5999) " }), (b) => use("read_result", { id: kept(b), pattern: "row 40 ", context: 1 }), (b) => use("read_result", { id: kept(b), pattern: "(a+)+$x" }), (b) => use("read_result", { id: kept(b), pattern: "row (" }), (b) => use("read_result", { id: kept(b), from: 5999 }),
+        use("job_start", { script: "printf 'warn: a\\r\\nerror[E12]: b\\r\\nerror: c\\n'" }), (b) => use("job_wait", { job: job(b) }), (b) => use("job_output", { job: job(b), pattern: "error(\\[E\\d+\\])?: .$" }), (b) => use("job_output", { job: job(b), pattern: "A$" }), (b) => use("job_output", { job: job(b), pattern: "[" }),
+        use("search_history", { pattern: "^error\\[e\\d+" }), use("search_history", { pattern: "(x" }),
+      ));
+      const r = await run(s);
+      assert.equal(r[1], "17\trow 17 of x\n18\trow 18 of x\n5999\trow 5999 of x\n");
+      assert.equal(r[2], "39\trow 39 of x\n40\trow 40 of x\n41\trow 41 of x\n");
+      assert.equal(r[3], "Nothing there.");
+      assert.match(r[4], /the pattern can't be used: .*regular expression/);
+      assert.match(r[5], /^5999\trow 5999 of x\n6000\trow 6000 of x\n6001\ta{800}/);
+      assert.match(r[8], /^error\[E12\]: b\r?\nerror: c\n\[exit status 0, \d+\.\d s\]$/);
+      assert.match(r[9], /^warn: a\r?\n\[exit/);
+      assert.match(r[10], /the pattern can't be used/);
+      assert.match(r[11], /^ {2}tool_result: error\[E12\]: b/);
+      assert.match(r[12], /the pattern can't be used/);
+    }),
+
+    t.test("a folder with sizes, what isn't text, and where a command runs", async () => {
+      const s = await setup(plan(use("list_files", { path: "." }), use("read_file", { path: "pic" }), use("read_file", { path: "sub/t" }), use("shell", { script: "echo [$PLEICO_PROJECT]" })));
+      put(s, { "a.txt": "12345", "sub/t": "ü\n", pic: "\x89PNG\0\x01" });
+      symlinkSync("a.txt", s.file("link"));
+      const r = await run(s);
+      assert.equal(r[0], "a.txt  5 bytes\nlink\npic  7 bytes\nsub/");
+      assert.match(r[1], /pic is not a text file \(7 bytes\), so it isn't shown/);
+      assert.match(r[2], /^1\tü\n/);
+      assert.match(r[3], /^\[p\]\n/);
+    }),
+
+    t.test("a terminal in a folder, with what has gone off its screen", async () => {
+      const terminal = (b) => /Opened terminal (\S+) in /.exec(JSON.stringify(b.messages))[1];
+      const s = await setup(plan(
+        use("terminal_open", { script: "pwd; for i in $(seq 40); do echo line $i; done; cat", cwd: "web", rows: 10 }), (b) => use("terminal_screen", { job: terminal(b) }), (b) => use("terminal_screen", { job: terminal(b), scrollback: 3 }), (b) => use("terminal_screen", { job: terminal(b), scrollback: 5000 }), use("terminal_open", { cwd: "nowhere" }),
+      ));
+      put(s, { "web/x": "" });
+      const r = await run(s);
+      assert.match(r[0], /^Opened terminal \S+ in \S+\/work\/web\.\n/);
+      assert.match(r[1], /^line 32\n[^]*line 40\n\[cursor at row 10/);
+      assert.match(r[2], /^line 29\nline 30\nline 31\n--- now on the screen ---\nline 32\n/);
+      assert.match(r[3], /^\S+\/work\/web\nline 1\n/);
+      assert.match(r[4], /there is no .*nowhere/);
+      // Whoever approves it sees the folder, for a rule as for a person.
+      assert.ok(s.requests.some((x) => isReview(x.body) && told(x.body).includes('"cwd":"web"')));
+    }),
+
+    t.test("a task names itself along with a call, unless it has a name", async () => {
+      const named = (name, input) => use(name, { ...input, _title: "Count the rows\nand more" });
+      const s = await setup(plan(named("shell", { script: "echo hi" }), named("read_file", { path: "f", _title: "Another" }), use("task_spawn", { prompt: "KID" })));
+      put(s, { f: "x" });
+      const id = await s.task("please have a look at how many rows there are");
+      await s.ends(id);
+      assert.equal((await s.state(id)).title, "Count the rows");
+      const main = s.requests.filter((r) => !isReview(r.body) && !told(r.body).includes("KID"));
+      // No request more than its calls need, and nobody who judges a call sees the title.
+      assert.equal(main.length, 4);
+      assert.ok(s.requests.filter((r) => isReview(r.body)).every((r) => !told(r.body).includes("_title")));
+      const tools = main[0].body.tools;
+      assert.ok(tools.find((t) => t.name === "read_file").input_schema.properties._title && !tools.find((t) => t.name === "read_file").input_schema.properties._reason);
+      const mine = await s.task("another one", { title: "My name for it" });
+      await s.ends(mine);
+      assert.equal((await s.state(mine)).title, "My name for it");
+    }),
+
+    t.test("skills bring all their files, and a worktree gets what only the project's folder has", async () => {
+      const s = await setup(plan(use("load_skill", { name: "x" }), use("worktree_start", {}), use("read_file", { path: "sub/f" })), { devshell: "auto" });
+      put(s, { ".gitignore": "AGENTS.md\n.agent/\n.agents/\n", "sub/f": "f", "own/AGENTS.md": "x" });
+      const git = (...a) => execFileSync("git", ["-c", "user.name=a", "-c", "user.email=a@b", ...a], { cwd: s.workspace });
+      git("init", "-q", "-b", "main"); git("add", "-A"); git("commit", "-qm", "a");
+      put(s, { "AGENTS.md": "UNTRACKED TOP", "sub/AGENTS.md": "UNTRACKED SUB", ".agent/rules/r.md": "THE RULE", ".agents/skills/x/SKILL.md": "# X\n\nSays what it is for.\nMore.", ".agents/skills/x/scripts/go.sh": "", ".agents/skills/x/ref.md": "", ".agents/skills/x/.hidden": "" });
+      const id = await s.task("go");
+      await s.ends(id);
+      const r = await s.results(id);
+      assert.match(r[0], /\nOther files in its folder: ref\.md, scripts\/go\.sh\n$/);
+      const last = told(s.requests.at(-1).body), fresh = (await events(s, id)).filter((e) => e.kind === "context");
+      assert.match(last, /- x — Says what it is for\.\n/);
+      assert.deepEqual(fresh.filter((e) => /UNTRACKED/.test(e.text)).map((e) => e.text), ["UNTRACKED TOP", "UNTRACKED SUB"]);
+      // Both are there before and after the move, so nothing was taken back.
+      assert.ok(fresh.some((e) => e.name === "Rule r") && !fresh.some((e) => e.text === "" ));
     }),
 
     t.test("sleeping until a time ends then, also when another turn takes over after it", async () => {

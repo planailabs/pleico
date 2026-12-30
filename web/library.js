@@ -1,7 +1,7 @@
 // Prompt templates, plugins, the designer, and pleico's own documentation.
-import { addPage, api, button, el, fill, go, link, panel, section, tabs } from "./core.js";
+import { addPage, api, button, el, fill, go, keep, link, panel, section, sure, tabs } from "./core.js";
 import { markdown } from "./markdown.js";
-import { config, editItem } from "./settings.js";
+import { config, editItem, profileOptions } from "./settings.js";
 import { projects } from "./projects.js";
 import { editCron, editTrigger } from "./automation.js";
 
@@ -23,7 +23,7 @@ export const templatePanel = panel(async (body, project = "") => {
   s.append(...templates.map((t) => {
     const r = row(t.name, t.description, [t.source, t.project && `only for ${t.project}`, t.fields.length && `fields: ${t.fields.map((f) => f.name).join(", ")}`].filter(Boolean).join(" · "), t.problem && el("div", "bad", `Can't be used: ${t.problem}`));
     if (!t.problem) r.append(named(button("Start", () => go(`quick/${t.project || project || "-"}/${encodeURIComponent(t.name)}`)), `Start template ${t.name}`));
-    if (t.id) r.append(named(button("Edit", () => editTemplate(t)), `Edit template ${t.name}`), named(button("Remove", () => templatePanel.attempt(async () => { await api("/templates/remove", { id: t.id }); await templatePanel.refresh(); })), `Remove template ${t.name}`));
+    if (t.id) r.append(named(button("Edit", () => editTemplate(t)), `Edit template ${t.name}`), sure(named(button("Remove"), `Remove template ${t.name}`), () => templatePanel.attempt(async () => { await api("/templates/remove", { id: t.id }); await templatePanel.refresh(); })));
     return r;
   }));
   if (!templates.length) s.append(el("p", "note", "None yet. Keep one here, or put markdown files into .agents/templates of a project or your home folder."));
@@ -49,14 +49,21 @@ function editTemplate(t) {
   ], { id: t.id, name: t.name, project: t.project, text: t.text }, async (out) => { await api("/templates/save", out); await templatePanel.refresh(); });
 }
 
-/** Shows the form of a template; the returned function reads what was filled in. */
-export function templateForm(box, t) {
+/** A text with the values of its fields, as the server fills it in. */
+const filledIn = (text, values) => text.replace(/\{\{([^{}]*)\}\}/g, (all, name) => (Object.hasOwn(values, name.trim()) ? values[name.trim()] : all));
+
+/**
+ * Shows the form of a template, with the prompt as it will be; the returned function reads what was
+ * filled in. `titled` hears of the title that comes out.
+ */
+export function templateForm(box, t, titled = () => {}) {
   box.replaceChildren();
   if (!t) return () => ({});
   if (t.problem) { box.append(el("p", "bad", `This template can't be used: ${t.problem}`)); return () => { throw new Error(`The template ${t.name} is broken: ${t.problem}`); }; }
   if (!t.fields.length) {
     const label = el("label", "", "Prompt"), text = el("textarea");
     text.dataset.field = "prompt"; text.rows = 8; text.value = t.prompt; text.required = true;
+    titled(t.title);
     label.append(text); box.append(label);
     return () => ({ template: t.name, prompt: text.value });
   }
@@ -70,7 +77,20 @@ export function templateForm(box, t) {
     label.append(" ", input); box.append(label);
     return [f.name, input];
   });
-  return () => ({ template: t.name, values: Object.fromEntries(inputs.map(([name, i]) => [name, i.type === "checkbox" ? i.checked : i.value])) });
+  const values = () => Object.fromEntries(inputs.map(([name, i]) => [name, i.type === "checkbox" ? i.checked : i.value]));
+  const shown = el("details"), text = el("pre");
+  shown.open = true;
+  shown.append(el("summary", "", "The prompt, as it will be"), text);
+  // An empty field gets its default; a box is yes or no.
+  const draw = () => {
+    const now = Object.fromEntries(Object.entries(values()).map(([name, v]) => [name, typeof v === "boolean" ? (v ? "yes" : "no") : v.trim() ? v : t.fields.find((f) => f.name === name).preset]));
+    text.textContent = filledIn(t.prompt, now);
+    titled(filledIn(t.title, now));
+  };
+  for (const [, i] of inputs) i.addEventListener("input", draw);
+  draw();
+  box.append(shown);
+  return () => ({ template: t.name, values: values() });
 }
 
 // --- The designer ---
@@ -80,7 +100,7 @@ export function designForm({ project = "", workspace = "" }) {
     { key: "goal", label: "What do you want done, roughly?", type: "textarea", rows: 6, hint: "A task reads the project, asks you what isn't clear, and proposes a prompt, or what starts tasks by itself" },
     { key: "project", label: "Project", type: "select", options: [["", "None, just a folder"], ...projects.map((p) => [p.id, p.name])] },
     { key: "workspace", label: "Folder, without a project", hint: "Empty: pleico's own source" },
-    { key: "profile", label: "Model profile", type: "select", options: [["", "The default"], ...config.profiles.map((p) => p.name)] },
+    { key: "profile", label: "Model profile", type: "select", options: profileOptions("The default") },
   ], { goal: "", project, workspace, profile: "" }, async (out) => {
     const { id } = await api("/design", out);
     go(`task/${id}`);
@@ -189,7 +209,7 @@ function editTask(task, keep) {
   editItem("The proposed task", [
     { key: "title", label: "Title" },
     { key: "kind", label: "Kind of work", type: "select", options: [["", "Any work"], ...config.kinds.map((k) => k.name)] },
-    { key: "profile", label: "Model profile", type: "select", options: [["", "The default"], ...config.profiles.map((x) => x.name)] },
+    { key: "profile", label: "Model profile", type: "select", options: profileOptions("The default") },
     { key: "skills", label: "Skills, one per line", type: "lines" },
     { key: "budget.tokens", label: "Tokens", type: "number", hint: "0: no limit of its own" },
     { key: "budget.cost", label: "Cost in $", type: "price", hint: "0: no limit of its own" },
@@ -215,7 +235,7 @@ function editTask(task, keep) {
 
 export const pluginPanel = panel(async (body) => {
   const plugins = await api("/plugins");
-  if (plugins.some((p) => p.busy)) setTimeout(() => { if (body.isConnected) pluginPanel.refresh(); }, 700);
+  
   const s = section("Plugins", ...(plugins.length ? [button("Update all", () => change("/plugins/update", { id: "" }))] : []), button("Add a plugin", () => editItem("Add a plugin", [
     { key: "url", label: "URL of the git repository", required: true, hint: "Every task gets its skills, rules and templates, so add only what you trust" },
     { key: "ref", label: "Branch or tag", hint: "Empty: the default branch" },
@@ -240,11 +260,12 @@ export const pluginPanel = panel(async (body) => {
     const at = p.commit && `${p.commit} ${p.subject} · ${new Date(p.date * 1000).toLocaleDateString()}`;
     const r = row(p.id, [p.url, p.ref].filter(Boolean).join(" · "), p.busy ? "Fetching…" : at, p.problem && el("div", "bad", p.problem), ...parts);
     const act = (label, path) => { const b = named(button(label, () => change(path, { id: p.id })), `${label} plugin ${p.id}`); b.disabled = p.busy; return b; };
-    r.append(act("Update", "/plugins/update"), act("Remove", "/plugins/remove"));
+    r.append(act("Update", "/plugins/update"), sure(act("Remove", ""), () => change("/plugins/remove", { id: p.id })));
     return r;
   }));
   if (!plugins.length) s.append(el("p", "note", "None yet. A plugin is a git repository whose skills, rules and templates every task gets."));
   body.replaceChildren(s);
+  if (plugins.some((p) => p.busy)) keep(s, 700, () => pluginPanel.refresh());
 });
 
 // --- Docs ---

@@ -24,7 +24,9 @@ enum Cli {
     @cli.Command(help: "Look through every task's conversation")
     Search {
         @cli.Command(positional: true, help: "Plain text, in any case") text: str,
+        @cli.Command(help: "It is a regular expression, as ripgrep has them") regex: bool,
         @cli.Command(help: "Only in this task, and all that is found") task: Option<str>,
+        @cli.Command(help: "More of what was found", default: "1") page: u64,
         @cli.Command(help: "Print JSON") json: bool,
     },
     @cli.Command(help: "Projects")
@@ -39,6 +41,11 @@ enum Cli {
     Trigger(TriggerCli),
     @cli.Command(help: "Commands that should always run")
     Service(ServiceCli),
+    @cli.Command(help: "End commands, background jobs and terminals at once. Tasks go on and are told. Services have `service stop`")
+    Kill {
+        @cli.Command(positional: true, help: "Their ids, as `pleico api job_list` has them") jobs: Vec<str>,
+        @cli.Command(help: "All there are, of every task") all: bool,
+    },
     @cli.Command(help: "Named locks")
     Lock(LockCli),
     @cli.Command(help: "What tasks remember")
@@ -174,6 +181,7 @@ enum TaskCli {
     @cli.Command(help: "Allow the call or merge a task asks for. Shows it and asks first, unless --request or --yes is there")
     Allow {
         @cli.Command(positional: true, help: "Its id") task: str,
+        @cli.Command(positional: true, help: "A comment for the task to read") comment: Option<str>,
         @cli.Command(help: "Which one, by the id that `task show` prints") request: Option<str>,
         @cli.Command(help: "Don't ask") yes: bool,
     },
@@ -222,7 +230,7 @@ enum ProjectCli {
 }
 
 /// `runs_pleico` knows a task's attempt to use the command line by these.
-pub const CLI_VERBS: [str; 27] = ["graph", "api", "tui", "passwd", "token", "task", "project", "config", "status", "search", "worktree", "sync", "cron", "trigger", "service", "lock", "memory", "template", "machine", "idea", "component", "state-machine", "speech", "plugin", "secret", "mcp", "notify"]
+pub const CLI_VERBS: [str; 28] = ["graph", "api", "tui", "passwd", "token", "task", "project", "config", "status", "search", "worktree", "sync", "cron", "trigger", "service", "kill", "lock", "memory", "template", "machine", "idea", "component", "state-machine", "speech", "plugin", "secret", "mcp", "notify"]
 
 /// Text that others wrote, with everything visible that a terminal would act on, or that would hide
 /// or reorder what stands there. What the user allows must be what they saw.
@@ -254,18 +262,18 @@ fn confirmed(yes: bool, question: str) -> bool needs { std.sys.Stdio } fails { s
     ok
 }
 
-fn server_answers() -> bool needs { World } fails { Fault } { probe(port()?, "/healthz").is_some() }
+fn server_answers() -> bool needs { World } fails { Fault } { probe(own_socket(port()?)?, "/healthz").is_some() }
 
 /// For what is written down now and done by the server's tick.
-fn mention_server() needs { World } fails { Fault } { if !server_answers()? { tell("No server answers at http://127.0.0.1:${port()?}, so this waits until `pleico up` runs.") } }
+fn mention_server() needs { World } fails { Fault } { if !server_answers()? { tell("No server answers at ${own_address(port()?)?}, so this waits until `pleico up` runs.") } }
 
 /// For what makes no sense to wait for without a server.
-fn need_server() needs { World } fails { Fault } { if !server_answers()? { fail Fault { message: "no server answers at http://127.0.0.1:${port()?}, and it is what does this. Start it with `pleico up`, or name its port in PLEICO_PORT" } } }
+fn need_server() needs { World } fails { Fault } { if !server_answers()? { fail Fault { message: "no server answers at ${own_address(port()?)?}, and it is what does this. Start it with `pleico up`, or name its address in PLEICO_LISTEN and PLEICO_PORT" } } }
 
 /// The first `pleico passwd` may come before the first start of the server. An older database is left
 /// to `up`, which knows how to go back.
-fn ready_database() needs { sql.Db } fails { std.sys.IoError, Fault } {
-    if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'settings'")? == 0 { migrate()? }
+fn ready_database() needs { World } fails { std.sys.IoError, Fault } {
+    if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'settings'")? == 0 { upgrade()? }
     if number_of(sql"SELECT count(*) AS value FROM sqlite_master WHERE name = 'api_tokens'")? == 0 { fail Fault { message: "the database belongs to an older pleico; start this one's server first" } }
 }
 
@@ -388,14 +396,17 @@ fn task_command(c: TaskCli) -> u8 needs { World } fails { std.sys.IoError, std.M
             let text = plan_text(id, true)?
             put_line(if json { plan_json(id)? } else if text.is_empty() { "It has no plan." } else { text.trim().clone() })?
         }
-        .Allow { task, request, yes } => {
+        .Allow { task, comment, request, yes } => {
             let r = pick_request(known_task(task)?, request, false)?
             if request.is_none() {
                 show_request(r)?
                 if !confirmed(yes, "Allow this?")? { return NEEDS_YOU }
             }
-            check_request(task, r.id, false)?
-            decide_for_user(task, r.id, "allow\n")?
+            // What was printed is whole, but a long merge may have been cut before it was asked for.
+            let why = unseen(OpenRequest { input: if is_clipped(r.input) { r.input.clone() } else { "" }, ..r.clone() }, "")
+            if !why.is_empty() { fail Fault { message: why } }
+            let _ = check_request(task, r.id, false)?
+            decide_for_user(task, r.id, "allow\n${(comment ?? "").trim()}")?
         }
         .Deny { task, reason, request } => decide_for_user(task, pick_request(known_task(task)?, request, false)?.id, "deny\n${(reason ?? "").trim()}")?,
         .Message { task, text } => {
@@ -559,18 +570,22 @@ fn change_project(id: str, given: Vec<str>) needs { World } fails { std.sys.IoEr
 
 fn show_status(json: bool) -> u8 needs { World } fails { std.sys.IoError, Fault } {
     let p = port()?
-    let up = probe(p, "/healthz").is_some()
+    let address = own_address(p)?
+    let up = probe(own_socket(p)?, "/healthz").is_some()
     let counts: Map<str, u64> = Map.new()
     for t in tasks_where(sql"1 = 1")? {
         let state = state_of(t.1)
         counts.insert(state.clone(), (counts.get(state) ?? 0) + 1)
     }
+    let copies = database_copies()?
     if json {
-        put_line("{\"running\":$up,\"port\":$p,\"data\":${js(data_dir())},\"password\":${has_password()?},\"tasks\":${std.json.encode(counts)}}")?
+        put_line("{\"running\":$up,\"port\":$p,\"data\":${js(data_dir())},\"password\":${has_password()?},\"tasks\":${std.json.encode(counts)},\"copies\":[${std.text.join(copies.map({ c => "{\"path\":${js(c.path)},\"bytes\":${c.bytes},\"at\":${c.at.ns / 1000000}}" }), ",")}]}")?
     } else {
-        put_line(if up { "The server runs at http://127.0.0.1:$p" } else { "No server answers at http://127.0.0.1:$p" })?
+        put_line(if up { "The server runs at $address" } else { "No server answers at $address" })?
         put_line("State in ${data_dir()}; ${if has_password()? { "a password is set" } else { "no password, so only this machine may connect" }}")?
         for state in ["running", "waiting", "queued", "paused", "new", "done", "failed", "stopped", "cancelled"] { let n = counts.get(state) ?? 0; if n > 0 { put_line("$n $state")? } }
+        if !copies.is_empty() { put_line("The database as it was before this version changed its structure, newest first (the README, \"Going back\", says how to use one):")? }
+        for c in copies { put_line("  ${c.path}, ${c.bytes / 1000000} MB, ${(now_ms() - (c.at.ns / 1000000).to_u64()) / 3600000} hours ago")? }
     }
     if up { FINE } else { NEEDS_YOU }
 }
@@ -616,12 +631,18 @@ pub fn cli_main(args: Vec<str>) -> u8 needs { World, FullScreen } fails { std.sy
                 mention_server()?
             } else { for t in mcp_tools() { put_line("${t.name}  ${t.description}\n    ${t.schema}")? } }
         }
-        .Search { text, task, json } => show_found(text, task ?? "", json)?,
+        .Search { text, regex, task, page, json } => show_found(Wanted { text: text.clone(), regex, task: task.clone() ?? "", page }, json)?,
         .Worktree(w) => worktree_command(w)?,
         .Sync(s) => return sync_command(s)?,
         .Cron(c) => cron_command(c)?,
         .Trigger(t) => return trigger_command(t)?,
         .Service(s) => return service_command(s)?,
+        .Kill { jobs, all } => {
+            if jobs.is_empty() != all { return cli.report(cli.refuse("name the jobs, or give --all")) }
+            let ids = if all { rows<IdRow>(sql"SELECT id FROM jobs WHERE ended = '' UNION ALL SELECT id FROM machine_jobs WHERE ended = ''")?.map({ r => r.id.clone() }) } else { jobs.clone() }
+            for id in ids { kill_job(id)? }
+            tell("Ended ${ids.len()} command${if ids.len() == 1 { "" } else { "s" }}.")
+        }
         .Lock(l) => lock_command(l)?,
         .Memory(m) => memory_command(m)?,
         .Template(t) => template_command(t)?,

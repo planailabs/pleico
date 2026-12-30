@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { anthropic, isReview, sleep } from "./helpers.mjs";
 import { answers, setup, told, use, wait } from "./services-setup.mjs";
@@ -28,6 +28,17 @@ test("what a task must not do", { concurrency: true }, async (t) => {
       assert.equal((await s.get("/api/chats")).filter((c) => c.project === "q").length, 0);
     }),
 
+    t.test("work on another machine without asking, by a worktree that is there", async () => {
+      const s = await setup((b) => (told(b).includes("PARENT") ? plan(use("task_spawn", { title: "x", prompt: "y", worktree: "far" }))(b) : anthropic({ text: "END" })), { default_action: "allow" });
+      s.db("INSERT INTO machines (name, token, added) VALUES ('laptop', 'x', 1)");
+      s.db("INSERT INTO worktrees (project, name, path, branch, base, created, machine) VALUES ('p', 'far', '/far', 'f', 'main', 1, 'laptop')");
+      const id = await s.task("PARENT"), e = await asked(s, id);
+      assert.match(e.text, /another machine of yours, laptop/);
+      await deny(s, id, e);
+      await s.ends(id);
+      assert.equal((await s.get("/api/chats")).filter((c) => c.parent === id).length, 0);
+    }),
+
     t.test("reach the state folder, however it is spelled", async () => {
       const calls = [
         use("read_file", { path: "../state/run/../secret.key" }), use("write_file", { path: "../state/skills/z/SKILL.md", content: "x" }), use("shell", { script: 'cp -r "$HOME/state" "$HOME/copy"' }),
@@ -42,6 +53,55 @@ test("what a task must not do", { concurrency: true }, async (t) => {
       assert.deepEqual((await s.get("/api/access")).tokens, []);
     }),
 
+    t.test("write without asking what runs by itself or tells agents what to do", async () => {
+      const w = (p) => use("write_file", { path: p, content: "x" });
+      const guarded = ["AGENTS.md", "in/ci.yml", "sub/.Envrc", "bare/hooks/post-checkout", "to-agents", "deep/new", "out/new", "../beside"];
+      const s = await setup(plan(w("src/new/a.txt"), use("edit_file", { path: "src/new/a.txt", old_text: "x", new_text: "PLEICO_DATA" }), ...guarded.map(w), w("hook"), w("chain")));
+      for (const d of [".github", "bare/hooks", ".git/hooks"]) mkdirSync(s.file(d), { recursive: true });
+      writeFileSync(s.file("bare/HEAD"), "ref: refs/heads/main");
+      // Links to what is there, to what isn't yet, and to a folder that isn't.
+      for (const [to, at] of [[".github", "in"], ["sub/../CLAUDE.md", "to-agents"], [".claude", "deep"], ["../elsewhere", "out"], [".git/hooks/post-commit", "hook"], ["hook", "chain"]]) symlinkSync(to, s.file(at));
+      const id = await s.task("go");
+      for (const n of [1, 2]) { const e = await asked(s, id, n); assert.match(e.text, /how git works/); await deny(s, id, e); }
+      await s.ends(id);
+      assert.equal(s.read("src/new/a.txt"), "PLEICO_DATA");
+      assert.deepEqual(reviews(s).map((r) => /"path":"([^"]+)"/.exec(r)[1]), guarded);
+      assert.ok(!existsSync(s.file(".git/hooks/post-commit")));
+      // Where a link leads is said, also if nothing is there yet.
+      assert.match(reviews(s).at(-2), /<outside_the_workspace>"[^"]*\/elsewhere\/new"/);
+    }),
+
+    t.test("write freely where a project's rules or the user's choice say otherwise, or without a project's folder", async () => {
+      const w = use("write_file", { path: "src/a", content: "x" });
+      const s = await setup(plan(w), { rules: [{ action: "deny", tool: "write_file", target: "src/*" }] });
+      let id = await s.task("go");
+      await s.ends(id);
+      assert.match((await s.results(id))[0], /A rule of this project denies it/);
+      for (const more of [{ rules: [{ action: "ask", tool: "*_file" }] }, { default_action: "ask" }]) {
+        await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", rules: [], ...more });
+        id = await s.task("go");
+        await deny(s, id, await asked(s, id));
+        await s.ends(id);
+      }
+      await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", default_action: "deny" });
+      id = await s.task("go");
+      await s.ends(id);
+      assert.match((await s.results(id))[0], /denies what no rule allows/);
+      assert.equal(reviews(s).length, 0);
+      // The home folder is nobody's project.
+      id = (await s.post("/api/chats", { workspace: s.root, prompt: "go" })).id;
+      await s.ends(id);
+      assert.equal(reviews(s).length, 1);
+      assert.ok(!existsSync(s.file("src")));
+      // Who only reads or plans has no tool for it.
+      for (const kind of ["explore", "review", "planner", "map"]) {
+        id = await s.task("go", { kind });
+        const r = await wait("its result", async () => (await s.results(id))[0]);
+        assert.match(r, /There is no tool called write_file/);
+      }
+      assert.ok(!existsSync(s.file("src")));
+    }),
+
     t.test("read pleico's keys from a workspace around them", async () => {
       const s = await setup(plan(use("read_file", { path: "state/pleico.db" }), use("search", { path: ".", pattern: "." }), use("read_file", { path: "work/plain" })));
       writeFileSync(s.file("plain"), "nothing special");
@@ -51,6 +111,36 @@ test("what a task must not do", { concurrency: true }, async (t) => {
       await s.ends(id);
       assert.equal(reviews(s).length, 1);
       assert.match((await s.results(id))[2], /nothing special/);
+    }),
+
+    t.test("read the memory of another project", async () => {
+      const search = (more) => use("memory_search", { pattern: "needle", ...more }), odd = "./projects/q/topics/theirs.md";
+      const s = await setup(plan(
+        search(), search({ scope: "global" }), search({ scope: "project" }), use("memory_search", { pattern: "nothing like it" }), search({ scope: "q" }),
+        use("memory_read", { scope: "global", file: odd }), use("memory_edit", { scope: "global", file: odd, op: "append", text: "x" }), use("memory_write", { scope: "global", file: odd, text: "x", about: "x" }), use("memory_remove", { scope: "global", file: odd }),
+        use("memory_read", { scope: "project", file: "../q/topics/theirs.md" }), use("read_file", { path: "../state/memory/projects/q/topics/theirs.md" }), use("search", { path: "../state/memory", pattern: "needle" }),
+      ));
+      const memory = (name, text) => { const f = path.join(s.root, "state/memory", name); mkdirSync(path.dirname(f), { recursive: true }); writeFileSync(f, text); };
+      memory("topics/all.md", "a\nOne NEEDLE for all\n"); memory("projects/p/topics/ours.md", "our Needle\n"); memory("projects/q/topics/theirs.md", "their needle SECRET\n");
+      const id = await s.task("go");
+      for (const n of [1, 2]) await deny(s, id, await asked(s, id, n));
+      await s.ends(id);
+      const r = await s.results(id), ours = "project: topics/ours.md:1:our Needle", all = "global: topics/all.md:2:One NEEDLE for all";
+      assert.deepEqual(r.slice(0, 4), [`${all}\n${ours}\n[2 lines]`, `${all}\n[1 lines]`, `${ours}\n[1 lines]`, "Nothing found."]);
+      assert.match(r[4], /the scope is global or project/);
+      for (const i of [5, 6, 7, 9]) assert.match(r[i], /a memory file is a relative path/);
+      assert.ok(!r.join("").includes("SECRET"));
+      assert.equal(readFileSync(path.join(s.root, "state/memory/projects/q/topics/theirs.md"), "utf8"), "their needle SECRET\n");
+      // A repository whose memory is a link to it.
+      await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", memory: "repo" });
+      mkdirSync(s.file(".pleico"));
+      symlinkSync(path.join(s.root, "state/memory/projects/q"), s.file(".pleico/memory"));
+      const again = await s.task("go");
+      for (const n of [1, 2]) await deny(s, again, await asked(s, again, n));
+      await s.ends(again);
+      const b = await s.results(again);
+      for (const i of [0, 2]) assert.match(b[i], /a link that leads out of it/);
+      assert.ok(!b.join("").includes("SECRET"));
     }),
 
     t.test("have pleico's own git run a program", async () => {
@@ -275,8 +365,48 @@ test("what a task must not do", { concurrency: true }, async (t) => {
       assert.ok(!JSON.stringify(s.db("SELECT text FROM events WHERE task = ?", id)).includes("4711-hush"));
     }),
 
+    t.test("look at, wait for or write to another project's tasks unasked", async () => {
+      const at = {};
+      const s = await setup((b) => (told(b).includes("LOOK") ? plan(
+        use("task_list", { project: "q" }), use("task_wait", { task: at.busy, timeout_s: 1 }), use("task_message", { task: at.busy, text: "hello there" }), use("task_wait", { task: at.over }), use("task_message", { task: at.over, text: "begin again" }),
+        use("task_list", { all: true }), use("task_wait", { task: at.ours }), use("task_list", { unfinished: true, all: true }), use("task_message", { task: at.ours, text: "ours" }), use("task_list", { project: "nobody" }), use("task_wait", { task: "c1-ab" }),
+      )(b) : told(b).includes("BUSY") ? use("ask", { question: "?" }) : anthropic({ text: `END ${told(b).includes("SECRET") ? "hush-4711-hush" : ""}` })));
+      mkdirSync(path.join(s.root, "q"));
+      await s.post("/api/projects", { id: "q", folder: path.join(s.root, "q") });
+      await s.post("/api/secrets", { project: "q", name: "TOKEN", value: "hush-4711-hush" });
+      const theirs = async (prompt) => (await s.post("/api/chats", { project: "q", prompt })).id;
+      at.busy = await theirs("BUSY one"); at.over = await theirs("SECRET hush-4711-hush"); at.ours = await s.task("OURS");
+      await s.ends(at.over); await s.ends(at.ours); await s.ends(at.busy, "waiting");
+      const id = await s.task("LOOK");
+      // What is over would begin to work again, with the rights of its project, so that takes the user.
+      const e = await asked(s, id);
+      assert.deepEqual([e.name, /starts work in another project, q/.test(e.text)], ["task_message", true]);
+      assert.equal(reviews(s).length, 4);
+      for (const [i, name] of ["task_list", "task_wait", "task_message", "task_wait"].entries()) assert.ok(reviews(s)[i].includes(`<tool_call name="${name}">`));
+      await deny(s, id, e);
+      await s.ends(id);
+      assert.equal(reviews(s).length, 4);
+      const r = await s.results(id);
+      assert.ok(r[0].includes(at.busy) && r[0].includes("SECRET ***") && !r[0].includes(at.ours));
+      assert.match(r[1], /Still at work after 1 seconds: .*waiting {2}BUSY one/);
+      assert.match(r[3], /END \*\*\*/);
+      assert.ok((await s.state(at.busy)).messages.some((m) => m.text === "hello there" && m.from === `task:${id}`));
+      assert.ok(r[5].includes(at.ours) && !r[5].includes(at.busy));
+      assert.match(r[6], /done {2}OURS[^]*END/);
+      assert.ok(!r[7].includes(at.ours) && r[7].includes(id));
+      assert.equal(r[8], "sent");
+      assert.match(r[9], /no project called nobody/);
+      assert.match(r[10], /no other task called c1-ab/);
+      // The rules decide first, by the project, and all of them leaves out what they keep.
+      await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", default_action: "allow", rules: [{ action: "deny", target: "project:q" }] });
+      const ruled = await s.task("LOOK again");
+      await s.ends(ruled);
+      const x = await s.results(ruled);
+      for (const i of [0, 1, 2, 3, 4]) assert.match(x[i], /A rule of this project denies it/);
+    }),
+
     t.test("search all projects for what a rule keeps from it in one", async () => {
-      const s = await setup((b) => (told(b).includes("LOOK") ? plan(use("search_history", { pattern: "zebra", project: "q" }), use("search_history", { pattern: "zebra", project: "all" }))(b) : anthropic({ text: "ok" })), { default_action: "allow", rules: [{ action: "deny", target: "project:q" }] });
+      const s = await setup((b) => (told(b).includes("LOOK") ? plan(use("search_history", { pattern: "zebra", project: "q" }), use("search_history", { pattern: "zebra", project: "all" }), use("task_list", { project: "all" }))(b) : anthropic({ text: "ok" })), { default_action: "allow", rules: [{ action: "deny", target: "project:q" }] });
       mkdirSync(path.join(s.root, "q"));
       await s.post("/api/projects", { id: "q", folder: path.join(s.root, "q") });
       await s.ends((await s.post("/api/chats", { project: "q", prompt: "a zebra" })).id);
@@ -285,6 +415,7 @@ test("what a task must not do", { concurrency: true }, async (t) => {
       const r = await s.results(id);
       assert.match(r[0], /A rule of this project denies it/);
       assert.match(r[1], /^Nothing found\.\n\[left out by a rule: q\]$/);
+      assert.ok(r[2].includes(id) && !r[2].includes("zebra"));
     }),
   ]);
 });

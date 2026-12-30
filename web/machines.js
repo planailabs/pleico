@@ -1,6 +1,6 @@
 // The user's other machines that tasks can work on: the list in the settings, with how to connect one,
 // and a project's folders on them.
-import { api, button, el, link, panel, section } from "./core.js";
+import { api, button, el, keep, link, panel, section } from "./core.js";
 import { editItem } from "./settings.js";
 import { ago, nameOf } from "./tasks.js";
 
@@ -100,7 +100,7 @@ function drawFiles(f) {
   if (f.problem) box.append(el("pre", "bad", f.problem));
   if (f.building) {
     box.append(el("p", "", "They are being built…"));
-    setTimeout(() => { if (box.isConnected) computers.refresh(); }, 3000);
+    keep(box, 3000, () => computers.refresh());
   } else if (!f.files.length || old) box.append(button(f.files.length ? "Build them again" : "Build them", () => computers.attempt(async () => { await api("/machines/build", {}); await computers.refresh(); })));
   return box;
 }
@@ -124,6 +124,6 @@ export const computers = panel(async (body) => {
 export const folders = panel(async (body, project) => {
   await loadMachines();
   const s = section("Folders on other machines"), all = machines.flatMap((m) => m.checkouts.filter((c) => c.project === project.id).map((c) => folderRow(el("strong", "", `${m.name}, ${standing(m)}`), m, c, folders)));
-  s.append(...all, el("p", "note", machines.length ? `To add one, run this there: pleico local add FOLDER --project ${project.id}` : "Tasks of this project can work on another machine of yours, once it is connected."), link(machines.length ? "All machines" : "Connect a machine", "settings/machines"));
+  s.append(...all, el("p", "note", machines.length ? `To add one, run this there: pleico local add FOLDER --project ${project.id}. To take it back: pleico local remove FOLDER` : "Tasks of this project can work on another machine of yours, once it is connected."), link(machines.length ? "All machines" : "Connect a machine", "settings/machines"));
   body.replaceChildren(s);
 });

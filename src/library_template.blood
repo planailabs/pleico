@@ -227,6 +227,7 @@ pub fn from_template(asked: NewTask) -> NewTask needs { World } fails { Fault, s
     if n.prompt.trim().is_empty() { n.prompt = fill_in(t.prompt, values) }
     if n.title.trim().is_empty() { n.title = fill_in(t.title, values) }
     if n.project.is_empty() { n.project = t.project.clone() }
+    if n.settled { return n }
     if n.skills.is_empty() { n.skills = t.skills.clone() }
     if n.locks.is_empty() { n.locks = t.locks.clone() }
     if n.on_busy.is_empty() { n.on_busy = t.on_busy.clone() }

@@ -100,13 +100,21 @@ fn tree_of(m: Meta) -> Tree { Tree { path: m.workspace.clone(), home: m.home.clo
 fn was_asked(chat: str, m: Meta, key: str) -> bool needs { sql.Db } fails { std.sys.IoError } { !m.machine.is_empty() && is_asked(chat, key)? }
 
 /// `by`: the call that wants it.
-pub fn worktree_start(chat: str, project: Project, branch: str, by: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+pub fn worktree_start(chat: str, project: Project, branch: str, base: str, by: str) -> str needs { World } fails { std.sys.IoError, Fault } {
     let m = meta_of(chat)?
     let key = "start $by"
     if !m.branch.is_empty() && !was_asked(chat, m, key)? { fail Fault { message: "you are in your own worktree already, on ${m.branch}" } }
-    let r = tree_do(chat, m.machine, project, "tree_start", TreeAsk { tree: Tree { path: m.workspace.clone() }, title: m.title.clone(), name: branch.clone() }, key)?
+    let only = only_base(m)?
+    if m.branch.is_empty() && !base.is_empty() && !only.is_empty() && base != only { fail Fault { message: "you work in a worktree on $only, so a branch of yours can only start from that and go back into it" } }
+    let r = tree_do(chat, m.machine, project, "tree_start", TreeAsk { tree: Tree { path: m.workspace.clone(), base: base.clone() }, title: m.title.clone(), name: branch.clone() }, key)?
     let left = if r.dirty.is_empty() { "" } else { " Uncommitted changes in ${r.tree.home} stayed there." }
-    "You work in ${r.tree.path} now, on the new branch ${r.tree.branch} from ${r.tree.base}.$left Commit there, and worktree_merge brings it back."
+    "You work in ${r.tree.path} now, on the new branch ${r.tree.branch} from ${r.tree.base}.$left Commit there, and worktree_merge brings it back.${if base.is_empty() || base == r.tree.base { "" } else { " The pleico on ${m.machine} is too old to start from $base; worktree_drop gives this one up." }}"
+}
+
+/// The branch of the worktree that a task works in without being its owner: one that is kept, or its
+/// parent's. Work from there goes back there, and is looked at with the rest of it. Empty in a project's folder.
+fn only_base(m: Meta) -> str needs { sql.Db } fails { std.sys.IoError } {
+    text_of(sql"SELECT branch AS value FROM worktrees WHERE path = ${m.workspace} AND machine = ${m.machine} UNION ALL SELECT branch FROM tasks WHERE workspace = ${m.workspace} AND machine = ${m.machine} AND branch <> '' LIMIT 1")? ?? ""
 }
 
 /// Fails if another task needs this one's worktree: a subtask at work in it, or one whose own
@@ -271,7 +279,7 @@ pub fn worktree_merge(chat: str, ask: Ask, strategy: str, message: str) -> (bool
     if !one_of(strategy, ["merge", "squash", "rebase"]) { fail Fault { message: "the strategy is merge, squash or rebase" } }
     nobody_inside(chat, m)?
     // Into a planner's own branch: the checks of the goal follow, and the user's branch gets it only after a review of the whole.
-    let mode = if m.origin == "goal" && !meta_of(m.parent)?.branch.is_empty() && meta_of(m.parent)?.workspace == m.home { "goal" } else if ask.project.id.is_empty() { "approve" } else { ask.project.merge.clone() }
+    let mode = if m.origin == "goal" && !meta_of(m.parent)?.branch.is_empty() && meta_of(m.parent)?.workspace == m.home && meta_of(m.parent)?.branch == m.base { "goal" } else if ask.project.id.is_empty() { "approve" } else { ask.project.merge.clone() }
     let s = look_at(m, "", mode == "review")?
     if !s.dirty.is_empty() { fail Fault { message: "commit or remove these first:\n${s.dirty}" } }
     if s.ahead == 0 { fail Fault { message: "there is nothing to merge: ${m.branch} has no commits that ${m.base} doesn't have" } }
@@ -279,6 +287,7 @@ pub fn worktree_merge(chat: str, ask: Ask, strategy: str, message: str) -> (bool
     if !way.is_empty() { fail Fault { message: way } }
     let text = if message.trim().is_empty() { "Merge ${m.branch}: ${m.title}" } else { message.clone() }
     let asks_person = mode == "approve"
+    let said = ""
     if mode == "review" {
         let v = review_merge(chat, m, text, s)?
         if v.verdict == .Deny { return (false, "The reviewer sent it back: ${v.reason}\n\nChange it, commit, and ask again. If the reviewer is wrong, say why in the merge message.") }
@@ -290,14 +299,15 @@ pub fn worktree_merge(chat: str, ask: Ask, strategy: str, message: str) -> (bool
         let answer = wait_for_user(chat, id, "a merge")?
         let ok = one_line(answer, 20) == "allow"
         let why = answer[one_line(answer, 20).len()..answer.len()].trim().clone()
-        append_event(chat, Event { kind: "approval", id, text: if ok { "You: merge" } else { if why.is_empty() { "You sent it back." } else { "You sent it back: $why" } }, error: !ok })?
+        append_event(chat, Event { kind: "approval", id, text: if ok { if why.is_empty() { "You: merge" } else { "You: merge. $why" } } else { if why.is_empty() { "You sent it back." } else { "You sent it back: $why" } }, error: !ok })?
         if !ok { return (false, "The user sent it back: ${if why.is_empty() { "(no reason given)" } else { why }}") }
+        said = why
     }
     let project = read_project(m.project)?
     let before = take_merge_locks(chat, project)?
     defer drop_merge_locks(chat, project, before) ?? ()
     let r = tree_do(chat, m.machine, project, "tree_merge", TreeAsk { tree: tree_of(m), head: s.head.clone(), strategy: strategy.clone(), message: text, planner: is_planner(chat)? }, key)?
-    (true, "Merged into ${m.base} as ${r.commit}. ${r.text}")
+    (true, with_comment("Merged into ${m.base} as ${r.commit}. ${r.text}", said))
 }
 
 @derive(sql.Row) struct ReviewRow { head: str, decision: str, reason: str }
@@ -377,6 +387,7 @@ pub fn worktree_drop(chat: str, discard: bool) -> (bool, str) needs { World } fa
     let s = tree_do("", m.machine, project, "tree_look", TreeAsk { change: "stat", ..a.clone() }, "")?
     let has_work = !s.gone && (s.ahead > 0 || !s.dirty.is_empty())
     if has_work && !discard { fail Fault { message: "it has work that isn't in ${m.base}: ${s.ahead} commits${if s.dirty.is_empty() { "" } else { ", uncommitted:\n${s.dirty}" }}\nMerge it, or drop it with discard, which the user has to agree to." } }
+    let said = ""
     if has_work {
         let id = new_id("g")?
         append_event(chat, Event { kind: "approval_request", id: id.clone(), name: "worktree_drop", text: "This throws away ${s.ahead} commits and everything uncommitted on ${m.branch}.", input: "{\"change\":${js(s.text)}}" })?
@@ -385,8 +396,9 @@ pub fn worktree_drop(chat: str, discard: bool) -> (bool, str) needs { World } fa
         let why = answer[one_line(answer, 20).len()..answer.len()].trim().clone()
         append_event(chat, Event { kind: "approval", id, text: "You: ${if ok { "allow" } else { "deny" }}${if why.is_empty() { "" } else { ". $why" }}" })?
         if !ok { return (false, "The user wants to keep it.${if why.is_empty() { "" } else { " $why" }}") }
+        said = why
     }
-    (true, tree_do(chat, m.machine, project, "tree_leave", a, key)?.text)
+    (true, with_comment(tree_do(chat, m.machine, project, "tree_leave", a, key)?.text, said))
 }
 
 /// The user throws a resting task's worktree away, with what is in it. On a machine that happens once it
@@ -446,7 +458,7 @@ pub fn unfinished_work(chat: str) -> str needs { World } fails { std.sys.IoError
 // --- Persistent ones ---
 
 @derive(sql.Row, std.Json)
-pub struct Worktree { project: str, name: str, path: str, branch: str, base: str, exclusive: bool = false, adopted: bool = false, created: u64 = 0, machine: str = "" }
+pub struct Worktree { project: str, name: str, path: str, branch: str, base: str, exclusive: bool = false, adopted: bool = false, created: u64 = 0, machine: str = "", follows: bool = false }
 
 pub fn list_worktrees(project: str) -> Vec<Worktree> needs { sql.Db } fails { std.sys.IoError } { rows<Worktree>(sql"SELECT * FROM worktrees WHERE project = $project ORDER BY name")? }
 
@@ -458,9 +470,10 @@ fn worked_in(w: Worktree) -> Vec<(str, Meta)> needs { sql.Db } fails { std.sys.I
     out
 }
 
-/// Says whether only one task at a time may work in it. Whoever works there already stays.
-pub fn share_worktree(project: Project, name: str, exclusive: bool) needs { sql.Db } fails { std.sys.IoError, Fault } {
-    if change(sql"UPDATE worktrees SET exclusive = $exclusive WHERE project = ${project.id} AND name = $name")? == 0 { fail Fault { message: "this project has no worktree called $name" } }
+/// Says whether only one task at a time may work in it; `.None`: as the project says, also from now on.
+/// Whoever works there already stays.
+pub fn share_worktree(project: Project, name: str, exclusive: Option<bool>) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    if change(sql"UPDATE worktrees SET exclusive = ${exclusive ?? project.exclusive_worktrees}, follows = ${exclusive.is_none()} WHERE project = ${project.id} AND name = $name")? == 0 { fail Fault { message: "this project has no worktree called $name" } }
 }
 
 /// One with how it stands, in words.
@@ -470,10 +483,13 @@ pub fn worktree_json(w: Worktree) -> str needs { World } fails { std.sys.IoError
         Fault { message, .. } => message,
         std.sys.IoError { path, .. } => "not readable: $path",
     } }
-    "{\"machine\":${js(w.machine)},\"name\":${js(w.name)},\"path\":${js(w.path)},\"branch\":${js(w.branch)},\"base\":${js(w.base)},\"exclusive\":${w.exclusive},\"adopted\":${w.adopted},\"standing\":${js(how)},\"merge\":${js(merge_note(w)?)},\"tasks\":[${std.text.join(worked_in(w)?.map({ t => "{\"id\":${js(t.0)},\"title\":${js(t.1.title)},\"state\":${js(state_of(t.1))}}" }), ",")}]}"
+    "{\"machine\":${js(w.machine)},\"name\":${js(w.name)},\"path\":${js(w.path)},\"branch\":${js(w.branch)},\"base\":${js(w.base)},\"exclusive\":${w.exclusive},\"follows\":${w.follows},\"adopted\":${w.adopted},\"standing\":${js(how)},\"merge\":${js(merge_note(w)?)},\"tasks\":[${std.text.join(worked_in(w)?.map({ t => "{\"id\":${js(t.0)},\"title\":${js(t.1.title)},\"state\":${js(state_of(t.1))}}" }), ",")}]}"
 }
 
-pub fn find_worktree(project: str, name: str) -> Worktree needs { sql.Db } fails { std.sys.IoError, Fault } { row<Worktree>(sql"SELECT * FROM worktrees WHERE project = $project AND name = $name")? ?? fail Fault { message: "this project has no worktree called $name" } }
+pub fn find_worktree(project: str, name: str) -> Worktree needs { sql.Db } fails { std.sys.IoError, Fault } { row<Worktree>(sql"SELECT * FROM worktrees WHERE project = $project AND name = $name")? ?? {
+    let all = list_worktrees(project)?.map({ w => w.name.clone() })
+    fail Fault { message: "this project has no worktree called $name${if all.is_empty() { "" } else { "; there are ${std.text.join(all, ", ")}" }}" }
+} }
 
 /// One on this machine, for what only works here.
 pub fn worktree_here(project: str, name: str) -> Worktree needs { sql.Db } fails { std.sys.IoError, Fault } {
@@ -521,7 +537,7 @@ pub fn add_worktree(project: Project, w: Worktree) -> Soon needs { World } fails
     let there = number_of(sql"SELECT count(*) AS value FROM worktrees WHERE project = ${project.id} AND name = ${w.name}")? > 0
     if there || number_of(sql"SELECT count(*) AS value FROM machine_calls WHERE project = ${project.id} AND op = 'tree_add' AND state IN ('waiting', 'taken') AND input ->> '$$.name' = ${w.name}")? > 0 { fail Fault { message: "there already is a worktree called ${w.name}" } }
     if !w.machine.is_empty() { let _ = find_checkout(project.id, w.machine)? }
-    tree_soon("", w.machine, project, "tree_add", TreeAsk { tree: Tree { path: w.path.clone(), branch: w.branch.clone(), base: w.base.clone() }, name: w.name.clone(), adopted: !w.path.is_empty(), exclusive: w.exclusive, taken: taken_on(w.machine)? })?
+    tree_soon("", w.machine, project, "tree_add", TreeAsk { tree: Tree { path: w.path.clone(), branch: w.branch.clone(), base: w.base.clone() }, name: w.name.clone(), adopted: !w.path.is_empty(), exclusive: w.exclusive, follows: w.follows, taken: taken_on(w.machine)? })?
 }
 
 /// The title of a task that is at work in a persistent worktree, or paused in it; empty if none is.
@@ -542,22 +558,25 @@ fn check_merge(project: Project, name: str, strategy: str) -> Worktree needs { W
 /// Merges a persistent worktree for the user, who doesn't have to wait here: this runs in the server.
 /// Returns the commit; or, if a merge lock is busy and the project wants to wait, nothing and why. It
 /// is merged then as soon as the lock is free, by `pleico automation`. So is one on a machine, because
-/// the server doesn't wait for that either.
-pub fn ask_merge(project: Project, name: str, strategy: str) -> (str, str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+/// the server doesn't wait for that either. A message of its own is for the merge's commit.
+pub fn ask_merge(project: Project, name: str, strategy: str, message: str = "") -> (str, str) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     let w = check_merge(project, name, strategy)?
+    if message.len() > 20000 { fail Fault { message: "the message is too long" } }
+    // A run has one line of input, and below it the message.
+    let order = if message.trim().is_empty() { strategy.clone() } else { "$strategy\n${message.trim()}" }
     let locks = parse_locks(project.id, project.locking.merge_locks)?
     if w.machine.is_empty() {
         let _ = mergeable(kept(w))?
-        if locks.is_empty() { return (merge_worktree(project, name, strategy, "")?, "") }
+        if locks.is_empty() { return (merge_worktree(project, name, order, "")?, "") }
     }
     if open_runs("merge", project.id, name)? > 0 { fail Fault { message: "it is being merged already, or waits for a lock to be" } }
     if !w.machine.is_empty() {
         let busy = if project.locking.merge_on_busy == "fail" { who_holds("", locks)? } else { "" }
         if !busy.is_empty() { fail Fault { message: "not merged, because merging here needs a lock that is busy: $busy" } }
-        let _ = advance_run(add_run("merge", project.id, name, strategy, false)?, .Wait { locks: [] })?
+        let _ = advance_run(add_run("merge", project.id, name, order, false)?, .Wait { locks: [] })?
         return ("", "${w.machine} has to do it")
     }
-    let id = add_run("merge", project.id, name, strategy, false)?
+    let id = add_run("merge", project.id, name, order, false)?
     // Marked as started, so that the server's tick leaves it alone.
     if !advance_run(id, .Start)? { return ("", "it was started elsewhere") }
     if !take_run_locks(id, title_of(id)?, locks)? {
@@ -588,11 +607,13 @@ pub fn merge_note(w: Worktree) -> str needs { sql.Db, std.sys.Clock } fails { st
     if r.error.is_empty() { "" } else { "the last merge failed: ${r.error}" }
 }
 
-/// `key`: for one on a machine, so that it is the same merge if another process takes over.
-pub fn merge_worktree(project: Project, name: str, strategy: str, key: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+/// `order`: the strategy, and in the lines below it a message. `key`: for one on a machine, so that it is the same merge if another process takes over.
+pub fn merge_worktree(project: Project, name: str, order: str, key: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    let end = order.find("\n") ?? order.len()
+    let strategy = order[0..end].clone()
     let w = if key.is_empty() || !is_asked("", key)? { check_merge(project, name, strategy)? } else { find_worktree(project.id, name)? }
     // The commit is that of the worktree when the merge begins, on whatever machine.
-    tree_do("", w.machine, project, "tree_keep", TreeAsk { tree: kept(w), strategy: strategy.clone() }, key)?.commit
+    tree_do("", w.machine, project, "tree_keep", TreeAsk { tree: kept(w), strategy, message: order[end..order.len()].trim().clone() }, key)?.commit
 }
 
 /// Forgets a worktree and deletes its folder; an adopted one's stays. The branch always stays.
@@ -611,10 +632,11 @@ pub fn remove_worktree(project: Project, name: str, force: bool) -> Soon needs {
 
 /// Whether a task may not start, because another works alone in its persistent worktree.
 pub fn worktree_taken(m: Meta, chat: str) -> bool needs { sql.Db } fails { std.sys.IoError } {
-    if m.worktree.is_empty() || !m.parent.is_empty() { return false }
+    if m.worktree.is_empty() { return false }
     let w = row<Worktree>(sql"SELECT * FROM worktrees WHERE project = ${m.project} AND name = ${m.worktree}")? ?? return false
-    // A paused task's changes are still lying there, and a subtask may outlast its parent's turn.
-    w.exclusive && number_of(sql"SELECT count(*) AS value FROM tasks WHERE id <> $chat AND ((project = ${m.project} AND worktree = ${m.worktree} AND parent IS NULL AND phase IN ('running', 'waiting', 'paused')) OR (workspace = ${w.path} AND machine = ${w.machine} AND parent <> $chat AND ${in_turn()}))")? > 0
+    // A paused task's changes are still lying there, and a subtask may outlast its parent's turn. Those above
+    // and below it don't count: they work there with it, and may be waiting for it.
+    w.exclusive && number_of(sql"WITH RECURSIVE up (id) AS (SELECT $chat UNION SELECT t.parent FROM tasks t JOIN up u ON t.id = u.id WHERE t.parent IS NOT NULL), down (id) AS (SELECT $chat UNION SELECT t.id FROM tasks t JOIN down d ON t.parent = d.id) SELECT count(*) AS value FROM tasks WHERE id NOT IN (SELECT id FROM up UNION SELECT id FROM down) AND ((project = ${m.project} AND worktree = ${m.worktree} AND phase IN ('running', 'waiting', 'paused')) OR (workspace = ${w.path} AND machine = ${w.machine} AND ${in_turn()}))")? > 0
 }
 
 test "a review's decision is its last line" {

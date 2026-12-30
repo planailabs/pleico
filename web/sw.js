@@ -7,7 +7,8 @@ self.addEventListener("push", (e) => {
   const n = e.data.json(), buttons = (n.buttons ?? []).slice(0, 2);
   // A browser that knows no actions ignores them.
   e.waitUntil(self.registration.showNotification(n.title, {
-    body: n.body, tag: `pleico-${n.id}`,
+    // What comes later about a task takes the place of what was said before, and makes itself heard again.
+    body: n.body, tag: n.task ? `pleico-task-${n.task}` : `pleico-${n.id}`, renotify: true,
     actions: buttons.map((b, i) => ({ action: `button-${i}`, title: b.title })),
     data: { task: n.task, tokens: buttons.map((b) => b.token) },
   }));

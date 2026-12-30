@@ -1,0 +1,180 @@
+/// What the server gives a task on another machine of its own: the user's instructions, rules and skills for
+/// every project, those of plugins, and pleico's documentation. The machine's own are nearer, so on a name
+/// that both have the machine's counts, but for pleico's documentation.
+///
+/// It is data for one task: it goes along with the call and lies in the task's scratch folder there, and the
+/// machine installs nothing. Nothing of a project's folder here is in it, no link out of a skill's folder is
+/// followed, and nothing that has the value of a secret goes along.
+namespace pleico
+
+/// A skill by what the list says of it. `own`: documentation of pleico.
+@derive(std.Json) struct NamedSkill { name: str, description: str = "", own: bool = false }
+@derive(std.Json) struct Given { agents: Vec<Part> = [], rules: Vec<AgentRule> = [], skills: Vec<NamedSkill> = [] }
+@derive(std.Json) struct GivenFile { path: str, data: str, program: bool = false }
+/// `left`: files that didn't come along.
+@derive(std.Json) struct GivenSkill { name: str, own: bool = false, files: Vec<GivenFile> = [], left: Vec<str> = [] }
+
+/// So much of a skill's files goes along, and so many of them.
+const SKILL_BYTES: u64 = 4000000
+const GIVEN_FILES: u64 = 300
+
+// --- On the server ---
+
+/// The folders with the user's things for every project.
+fn global_skill_places() -> Vec<str> needs { std.sys.Env } { [std.path.join(home(), ".agents/skills"), std.path.join(home(), ".claude/skills"), std.path.join(env_or("CODEX_HOME", std.path.join(home(), ".codex")), "skills"), std.path.join(data_dir(), "skills")] }
+
+fn global_rule_places() -> Vec<str> needs { std.sys.Env } { [std.path.join(home(), ".agents/rules"), std.path.join(data_dir(), "rules")] }
+
+fn global_agent_files() -> Vec<str> needs { std.sys.Env } { [std.path.join(home(), ".agents/AGENTS.md"), std.path.join(data_dir(), "AGENTS.md")] }
+
+fn global_skills() -> Vec<Skill> needs { std.sys.Fs, std.sys.Env } {
+    let all = own_docs()
+    for place in global_skill_places() { for s in skills_in(place) { all.push(s.clone()) } }
+    for s in plugin_skills() { all.push(s.clone()) }
+    let out: Vec<Skill> = []
+    for s in all { if out.find_index({ o => o.name == s.name }).is_none() { out.push(s.clone()) } }
+    out
+}
+
+/// What of it applies to a task that has touched these paths. `hidden`: values of secrets.
+fn given_now(touched: Vec<str>, hidden: Vec<str>) -> Given needs { std.sys.Fs, std.sys.Env } {
+    let g = Given {}
+    for f in global_agent_files() {
+        let text = mask_texts(hidden, read_or_empty(f))
+        if !text.trim().is_empty() { g.agents.push(Part { name: "Instructions from the server's $f", text: clip(text, PART_LIMIT) }) }
+    }
+    let rules: Vec<AgentRule> = []
+    for place in global_rule_places() { for r in rules_in(place) { rules.push(r.clone()) } }
+    for r in plugin_rules() { rules.push(r.clone()) }
+    let names: Vec<str> = []
+    for r in rules {
+        if names.contains(r.name) { continue }
+        names.push(r.name.clone())
+        let fits = r.always || r.globs.is_empty()
+        for x in r.globs { for p in touched { if path_fits(x, p) { fits = true } } }
+        if fits { g.rules.push(AgentRule { body: clip(mask_texts(hidden, r.body), PART_LIMIT), ..r.clone() }) }
+    }
+    for s in global_skills() { g.skills.push(NamedSkill { name: s.name.clone(), description: clip(mask_texts(hidden, s.description), 1000), own: s.own }) }
+    g
+}
+
+/// The files below a folder, by path relative to it, without hidden ones.
+fn files_in(dir: str, inside: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    if depth > 8 { return }
+    let all = std.sys.Fs.list(std.path.join(dir, inside)) catch { _ => return }
+    all.sort_by({ a, b => a.name.cmp(b.name) })
+    for e in all {
+        if e.name.starts_with(".") || out.len() > GIVEN_FILES { continue }
+        let path = if inside.is_empty() { e.name.clone() } else { "$inside/${e.name}" }
+        if e.kind is .Dir { files_in(dir, path, depth + 1, mut out) } else { out.push(path) }
+    }
+}
+
+/// A skill with its files, for a machine. `None`: the server has none of this name to give.
+fn given_skill(name: str, hidden: Vec<str>) -> Option<GivenSkill> needs { std.sys.Fs, std.sys.Env } {
+    let s = global_skills().find({ s => s.name == name }) ?? return .None
+    let out = GivenSkill { name: s.name.clone(), own: s.own }
+    let paths: Vec<str> = []
+    files_in(s.dir, "", 0, mut paths)
+    let room = SKILL_BYTES
+    // First what it is about, so that nothing else takes its room.
+    paths.sort_by({ a, b => (a != "SKILL.md").cmp(b != "SKILL.md") })
+    for p in paths {
+        let full = std.path.join(s.dir, p)
+        let bytes = if !is_inside(s.dir, full) || out.files.len() >= GIVEN_FILES { std.bytes.Bytes.new() } else { std.sys.Fs.read_regular_bounded(full, room) ?? std.bytes.Bytes.new() }
+        let text = std.text.from_utf8_lossy(bytes.view_of())
+        if bytes.len() == 0 || hidden.find_index({ h => text.contains(h) }).is_some() {
+            out.left.push(p.clone())
+            continue
+        }
+        room -= std.num.min(bytes.len(), room)
+        out.files.push(GivenFile { path: p.clone(), data: std.enc.base64_str(bytes.view_of(), .Standard), program: (std.sys.Fs.stat(full) catch { _ => continue }).mode & 0o111 != 0 })
+    }
+    if out.files.find_index({ f => f.path == "SKILL.md" }).is_none() { return .None }
+    .Some(out)
+}
+
+// --- On the machine ---
+
+/// Whether a path that came from elsewhere names something below a folder, and nothing hidden.
+fn is_plain_path(path: str) -> bool {
+    if path.contains("\0") || path.contains("\\") { return false }
+    for part in path.split("/") { if part.is_empty() || part.starts_with(".") { return false } }
+    true
+}
+
+/// A folder in a task's scratch folder for what the server gives it.
+fn given_dir(scratch: str, name: str) -> str needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let safe = ""
+    for i in 0..std.num.min(name.len(), 80) { let b = name.byte(i); safe.push_byte(if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' { b } else { '-' }) }
+    let dir = std.path.join(scratch, safe)
+    std.sys.Fs.make_dir_all(dir)?
+    if real_path(dir) != std.path.join(real_path(scratch), std.path.file_name(dir) ?? "") { fail Fault { message: "$dir is a link; remove it first" } }
+    dir
+}
+
+/// Writes one of the given files, but not where the machine keeps something closed or a link leads away.
+fn put_given(c: LocalConfig, dir: str, path: str, bytes: [u8]) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let full = std.path.join(dir, path)
+    if !is_plain_path(path) || !closed_by(c, full).is_empty() || !is_inside(dir, full) { return "" }
+    if (try std.sys.Fs.read(full)) is .Ok(old) && std.bytes.eq(old, bytes) { return full }
+    std.sys.Fs.make_dir_all(std.path.parent(full) ?? dir)?
+    let fd = std.sys.Fs.open(full, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+    full
+}
+
+/// The rules that only say when to read them have to be somewhere to be read.
+fn lay_out_rules(c: LocalConfig, scratch: str, mut g: Given) needs { std.sys.Fs, std.sys.Env } fails { Fault, std.sys.IoError } {
+    for r in mut g.rules {
+        if r.always || !r.globs.is_empty() { continue }
+        r.path = put_given(c, given_dir(scratch, "rules")?, "${r.name}.md", std.bytes.of_str(r.body).view_of())?
+    }
+    g.rules.retain({ r => !r.path.is_empty() })
+}
+
+/// A skill for a task here: the machine's own if it has one of this name, else the server's.
+fn load_given(c: LocalConfig, workspace: str, project: Project, scratch: str, g: GivenSkill) -> str needs { World } fails { Fault, std.sys.IoError } {
+    if !g.own && find_skills(workspace, project).find_index({ s => s.name == g.name }).is_some() { return load_skill(workspace, project, g.name)? }
+    let dir = given_dir(scratch, "skill-${g.name}")?
+    let left = g.left.clone()
+    for f in g.files {
+        let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(f.data).view_of(), .Standard, .Strict) catch { _ => fail Fault { message: "what the server sent of the skill ${g.name} is damaged" } }
+        let full = put_given(c, dir, f.path, bytes.view_of())?
+        if full.is_empty() { left.push(f.path.clone()) } else if f.program { let _ = std.sys.Process.run_status(command("chmod", ["755", full]))? }
+    }
+    let s = skill_at(dir) ?? fail Fault { message: "this machine doesn't let the skill ${g.name} be written into $dir" }
+    "${skill_text(Skill { name: g.name.clone(), ..s })}${if left.is_empty() { "" } else { "\nOn the server only, because they are links, too large, or hold a secret: ${clip(std.text.join(left, ", "), 2000)}\n" }}"
+}
+
+test "what a server gives has nothing of a project, no secret, and nothing from outside a skill" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(std.sys.EnvMap.from([("PLEICO_DATA", "/d"), ("HOME", "/h"), ("PLEICO_SHARE", "/s")])?) } {
+        put("/h/.agents/AGENTS.md", "for all, hunter2hunter2")?
+        put("/h/.agents/skills/a/SKILL.md", "---\nname: a\ndescription: does a\n---\nbody")?
+        put("/h/.agents/skills/a/bin/run", "echo a")?
+        put("/h/.agents/skills/a/key", "k=hunter2hunter2")?
+        put("/h/.agents/skills/a/.env", "x")?
+        put("/s/skills/pleico-x/SKILL.md", "---\nname: pleico-x\n---\ndoc")?
+        put("/d/rules/ts.md", "---\nglobs: \"*.ts\"\n---\nfor ts")?
+        put("/d/rules/style.md", "always")?
+        put("/w/.agents/skills/b/SKILL.md", "---\nname: b\n---\nbody")?
+        let hidden: Vec<str> = ["hunter2hunter2"]
+        let g = given_now([], hidden)
+        assert g.agents.len() == 1 && g.agents[0].text == "for all, ***" && g.rules.map({ r => r.name.clone() }) == ["style"] && g.skills.map({ s => s.name.clone() }) == ["pleico-x", "a"] && g.skills[0].own
+        assert given_now(["x.ts"], hidden).rules.len() == 2
+        let a = given_skill("a", hidden) ?? GivenSkill { name: "" }
+        assert a.files.map({ f => f.path.clone() }) == ["SKILL.md", "bin/run"] && a.left == ["key"] && given_skill("b", hidden).is_none()
+        for bad in ["../x", "/etc/x", "a/../../x", ".ssh/x", "a//b", ""] { assert !is_plain_path(bad) }
+        assert is_plain_path("a/b.md")
+        // On the machine: its own are nearer, and what is to be read is somewhere.
+        put("/w/.agents/rules/style.md", "the machine's")?
+        let far = Given { agents: g.agents, rules: [AgentRule { name: "style", path: "", description: "", globs: [], always: true, body: "server" }, AgentRule { name: "rare", path: "/nowhere", description: "about releases", globs: [], always: false, body: "R" }], skills: [NamedSkill { name: "b", description: "server's" }, NamedSkill { name: "a", description: "does a" }, NamedSkill { name: "pleico-x", own: true }] }
+        std.sys.Fs.make_dir_all("/tmp/c1")?
+        lay_out_rules(LocalConfig {}, "/tmp/c1", mut far)?
+        let parts = folder_parts([], "/w", Project { id: "p", folder: "/w" }, "", far)
+        let text = std.text.join(parts.map({ p => "[${p.name}] ${p.text}" }), "\n")
+        assert parts[0].name.starts_with("Instructions from the server's") && text.contains("[Rule style] the machine's") && !text.contains("server's description") && text.contains("- /tmp/c1/rules/rare.md — about releases") && std.sys.Fs.read_text("/tmp/c1/rules/rare.md")? == "R"
+        assert text.contains("- a — does a") && !text.contains("- b — server's") && !text.contains("pleico-x")
+    }
+}

@@ -14,6 +14,8 @@ pub struct Reply {
     /// Set when the reply ended early, in words for the user.
     /// Why the reply is not whole, if it isn't; `full` if that is because the context window is.
     cut_short: str = "", full: bool = false,
+    /// The connection or the provider failed in the middle of it. What there is counts; the model goes on from there.
+    broken: bool = false,
 }
 
 /// What to ask for besides the conversation.
@@ -227,6 +229,18 @@ pub fn AnthropicStream.finish(a: AnthropicStream) -> Reply fails { std.json.Bad,
     Reply { text, thinking: a.thought.trim().clone(), raw: "[${std.text.join(raw, ",")}]", calls, usage: a.usage, cut_short, full: a.stop == "model_context_window_exceeded" }
 }
 
+/// The text so far.
+fn AnthropicStream.said(a: AnthropicStream) -> str { std.text.join(a.blocks.map({ b => if b.kind == "text" { b.text.clone() } else { "" } }), "") }
+
+/// What there is of a reply that broke off: its text, and no call, because one may lack a part.
+fn AnthropicStream.broken(a: AnthropicStream, why: str) -> Reply fails { std.json.Bad, Fault } {
+    let whole = AnthropicStream { blocks: a.blocks.clone(), thought: a.thought.clone(), usage: a.usage, stop: "max_tokens" }
+    whole.blocks.retain({ b => one_of(b.kind, ["text", "thinking"]) })
+    Reply { cut_short: broke_off(why), broken: true, ..whole.finish()? }
+}
+
+fn broke_off(why: str) -> str { "The reply broke off: ${clip(why, 300)}. The model goes on from there." }
+
 /// The `messages` array. Tool results in a row share one user message.
 pub fn anthropic_messages(ctx: Context, extra: str) -> str {
     let out: Vec<str> = []
@@ -297,12 +311,22 @@ fn anthropic_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs
     expect_ok(mut s)?
     let p = http.SseParser.new()
     let a = AnthropicStream {}
-    while next_event(mut s, mut p)? is .Some(ev) {
-        let before = a.thought.len()
-        say(ask, a.feed(ev.data)?)?
-        think(ask, a.thought[before..a.thought.len()])?
+    let why = try {
+        while next_event(mut s, mut p)? is .Some(ev) {
+            let before = a.thought.len()
+            say(ask, a.feed(ev.data)?)?
+            think(ask, a.thought[before..a.thought.len()])?
+        }
+        return a.finish()?
+    } catch {
+        Fault { message, retry, fallback, limit, until, full } => {
+            if !retry || !ask.live || a.said().trim().is_empty() { fail Fault { message, retry, fallback, limit, until, full } }
+            message
+        }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        _ => ?,
     }
-    a.finish()?
+    a.broken(why)?
 }
 
 // --- OpenAI ---
@@ -369,6 +393,12 @@ pub fn OpenAIStream.finish(o: OpenAIStream) -> Reply fails { Fault } {
     Reply { text: o.text.clone(), thinking: o.thought.trim().clone(), raw: "[${std.text.join(o.items, ",")}]", calls: o.calls.clone(), usage: o.usage, cut_short: o.cut_short.clone() }
 }
 
+fn OpenAIStream.broken(o: OpenAIStream, why: str) -> Reply fails { Fault } {
+    // Without its thoughts: those are only taken back in front of the very item they came with.
+    let raw = "[{\"role\":\"assistant\",\"content\":${js(o.text)}}]"
+    Reply { text: o.text.clone(), thinking: o.thought.trim().clone(), raw, calls: [], usage: o.usage, cut_short: broke_off(why), broken: true }
+}
+
 pub fn openai_input(ctx: Context, extra: str) -> str {
     let out: Vec<str> = []
     let prefix = ctx.prefix.clone()
@@ -429,13 +459,23 @@ fn openai_try(ctx: Context, ask: Ask, at: Provider, key: str, summary: bool) -> 
     expect_ok(mut s)?
     let p = http.SseParser.new()
     let o = OpenAIStream {}
-    while next_event(mut s, mut p)? is .Some(ev) {
-        if ev.data == "[DONE]" { break }
-        let before = o.thought.len()
-        say(ask, o.feed(ev.data)?)?
-        think(ask, o.thought[before..o.thought.len()])?
+    let why = try {
+        while next_event(mut s, mut p)? is .Some(ev) {
+            if ev.data == "[DONE]" { break }
+            let before = o.thought.len()
+            say(ask, o.feed(ev.data)?)?
+            think(ask, o.thought[before..o.thought.len()])?
+        }
+        return o.finish()?
+    } catch {
+        Fault { message, retry, fallback, limit, until, full } => {
+            if !retry || !ask.live || o.text.trim().is_empty() { fail Fault { message, retry, fallback, limit, until, full } }
+            message
+        }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        _ => ?,
     }
-    o.finish()?
+    o.broken(why)?
 }
 
 // --- Chat Completions ---
@@ -555,6 +595,11 @@ pub fn ChatStream.finish_reply(s: ChatStream) -> Reply fails { std.json.Bad, Fau
     Reply { text: s.text.clone(), thinking: s.thinking.trim().clone(), raw, calls, usage: s.usage, cut_short }
 }
 
+fn ChatStream.broken(s: ChatStream, why: str) -> Reply fails { std.json.Bad, Fault } {
+    let whole = ChatStream { calls: [], finish: "length", ..s.clone() }
+    Reply { cut_short: broke_off(why), broken: true, ..whole.finish_reply()? }
+}
+
 /// User texts in a row become one message: some chat templates insist on taking turns.
 pub fn chat_messages(ctx: Context, ask: Ask) -> str {
     let out: Vec<str> = ["{\"role\":\"system\",\"content\":${js(ask.system)}}"]
@@ -607,18 +652,29 @@ fn chat_step(ctx: Context, ask: Ask, at: Provider, key: str) -> Reply needs { Wo
     expect_ok(mut s)?
     let p = http.SseParser.new()
     let c = ChatStream {}
-    while next_event(mut s, mut p)? is .Some(ev) {
-        if ev.data == "[DONE]" { break }
-        let before = c.thinking.len()
-        say(ask, c.feed(ev.data)?)?
-        think(ask, c.thinking[before..c.thinking.len()])?
+    let why = try {
+        while next_event(mut s, mut p)? is .Some(ev) {
+            if ev.data == "[DONE]" { break }
+            let before = c.thinking.len()
+            say(ask, c.feed(ev.data)?)?
+            think(ask, c.thinking[before..c.thinking.len()])?
+        }
+        return c.finish_reply()?
+    } catch {
+        Fault { message, retry, fallback, limit, until, full } => {
+            if !retry || !ask.live || c.text.trim().is_empty() { fail Fault { message, retry, fallback, limit, until, full } }
+            message
+        }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        _ => ?,
     }
-    c.finish_reply()?
+    c.broken(why)?
 }
 
 // --- All of them ---
 
-/// One request, tried up to five times. Nothing is logged until a reply is complete, so a retry is safe.
+/// One request, tried up to five times. A reply that broke off after some text is not asked for anew:
+/// it comes back as it is (`broken`), and the model is asked to go on.
 pub fn step(raw: Context, ask: Ask) -> Reply needs { World } fails { Fault, std.sys.IoError } {
     let ctx = as_messages(raw)
     let at = ask.config.provider(ask.profile.provider)?

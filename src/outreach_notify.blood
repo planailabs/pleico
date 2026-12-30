@@ -235,12 +235,60 @@ fn send_out(d: Delivery) needs { World } fails { Fault, std.sys.IoError } {
     std.sys.write_text(file, "$url\n")?
     defer std.sys.Fs.remove(file) ?? ()
     let text = if n.body.trim().is_empty() && link.is_empty() { n.title.clone() } else { "${n.body}$link".trim() }
-    let cmd = command("apprise", ["-v", "-i", "text", "-c", file.clone(), "-t", n.title.clone(), "-b", text])
+    // A report is markdown. All else is plain text, where a script or an error message must look as it is.
+    let title = n.title.clone()
+    let format = "text"
+    if n.kind == "done" {
+        format = "markdown"
+        if becomes_html(url) { text = for_html(text) }
+        // The only one where the title becomes a part of the text.
+        if url.starts_with("tgram://") && becomes_html(url) { title = for_html(title) }
+    }
+    let cmd = command("apprise", ["-v", "-i", format, "-c", file.clone(), "-t", title, "-b", text])
     cmd.env = .Some(tool_env())
     std.sys.timeout(mut cmd, 60000000000)
     let r = std.sys.Process.run_status(cmd) catch { _ => fail Fault { message: "apprise can't be run; is it installed, and on the PATH of `pleico up`?" } }
     if r.timed_out { fail Fault { message: "apprise took longer than a minute" } }
     if !(r.status is .Code(code) && code == 0) { fail Fault { message: "apprise: ${clip("${r.stderr}\n${r.stdout}".trim(), 800).replace(url, "***")}" } }
+}
+
+/// Services that apprise makes HTML for out of markdown, unless the URL asks for something else.
+const HTML_SERVICES: [str; 17] = ["tgram", "mailto", "mailtos", "mailgun", "mailersend", "sendgrid", "sendpulse", "ses", "smtp2go", "sparkpost", "brevo", "postmark", "resend", "pushplus", "azure", "o365", "outlook"]
+
+fn becomes_html(url: str) -> bool {
+    let u = std.text.lower(url)
+    if u.contains("format=") { return u.contains("format=html") }
+    HTML_SERVICES.to_vec().contains(u[0..u.find("://") ?? 0])
+}
+
+/// Markdown in which `<host>` stays what it is, instead of becoming a tag, which Telegram refuses. Between
+/// backticks the conversion does that itself, and a > at the start of a line is a quote.
+fn for_html(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let start = true
+    while from < text.len() {
+        let b = text.byte(from)
+        let next = from + 1
+        if b == '`' {
+            while next < text.len() && text.byte(next) == '`' { next += 1 }
+            let ticks = text[from..next]
+            let end = text[next..text.len()].find(ticks) ?? text.len()
+            if end < text.len() { next = next + end + ticks.len() }
+            out.push(text[from..next])
+        } else if b == '&' { out.push("&amp;") } else if b == '<' { out.push("&lt;") } else if b == '>' && !start { out.push("&gt;") } else {
+            while next < text.len() && !one_of_bytes(text.byte(next), "`&<>\n") && b != '\n' { next += 1 }
+            out.push(text[from..next])
+        }
+        start = b == '\n' || (start && one_of(text[from..next].trim(), ["", ">"]))
+        from = next
+    }
+    out
+}
+
+fn one_of_bytes(b: u8, set: str) -> bool {
+    for i in 0..set.len() { if set.byte(i) == b { return true } }
+    false
 }
 
 // --- The page ---
@@ -338,6 +386,11 @@ pub fn notify_route(req: http.Request) -> http.Response needs { World } fails { 
         }
     }
     json_response(200, "{}")
+}
+
+test "a report for a service that wants HTML" {
+    assert for_html("Fixed **it** on <host> & co\n> quoted > x\n`a < b` and ``c`<``\n```\nif (a<b) {}\n```\nü ` <") == "Fixed **it** on &lt;host&gt; &amp; co\n> quoted &gt; x\n`a < b` and ``c`<``\n```\nif (a<b) {}\n```\nü ` &lt;"
+    assert becomes_html("tgram://a/b") && becomes_html("mailtos://u:p@x.example") && !becomes_html("ntfy://topic") && !becomes_html("tgram://a/b?format=text") && becomes_html("ntfy://t?format=html")
 }
 
 test "tries get rarer, up to an hour" {

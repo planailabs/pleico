@@ -1,0 +1,58 @@
+/// A copy of the database before a new version changes its structure, to go back to if the new
+/// version, or the change itself, turns out to be bad.
+namespace pleico
+
+const COPIES_KEPT: u64 = 3
+
+struct DatabaseCopy { path: str, bytes: u64, at: std.time.Timestamp }
+
+fn copies_dir() -> str needs { std.sys.Env } { std.path.join(data_dir(), "backups") }
+
+/// Held while the database is copied and changed. `up` is patient with a server that is at this.
+pub fn upgrade_lock() -> str needs { std.sys.Env } { std.path.join(data_dir(), "upgrade.lock") }
+
+/// Brings the database to this version's structure. If it has data of an older version, it is copied first,
+/// and stays as it is if that fails. Several processes may start at once: one does it, the others wait.
+pub fn upgrade() needs { World } fails { std.sys.IoError, Fault } {
+    std.sys.Fs.with_lock(upgrade_lock(), .Exclusive) {
+        if first_pending()? is .Some(version) { copy_database(version)? }
+        migrate()?
+    }?
+}
+
+fn copy_database(version: i64) needs { World } fails { std.sys.IoError, Fault } {
+    let dir = copies_dir()
+    let copy = std.path.join(dir, "before-$version.db")
+    // What is still being written has another name, so that no half copy is ever taken for a whole one.
+    let part = "$copy.part"
+    let size = (std.sys.Fs.stat(database_file()) catch { _ => std.sys.Fs.stat(data_dir())? }).len / 1000000 + 1
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        if std.sys.Fs.exists(part)? { std.sys.Fs.remove(part)? }
+        // SQLite writes into a file that is there and empty, and leaves its mode alone.
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = change(sql"VACUUM INTO $part")?
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.rename(part, copy)?
+    } catch { std.sys.IoError { kind, path } => {
+        std.sys.Fs.remove(part) ?? ()
+        fail Fault { message: "this version changes the structure of the database, and the copy to go back to could not be made in $dir (${kind.message()}: $path). Nothing was changed, and pleico doesn't start without that copy. It needs about $size MB there; if the disk is full, make room, and start pleico again" }
+    } }
+    log(.Info, "the database is copied to $copy before its structure changes")
+    let all = database_copies()?
+    for i in COPIES_KEPT..all.len() { std.sys.Fs.remove(all[i].path)? }
+}
+
+/// The copies there are, the newest first.
+pub fn database_copies() -> Vec<DatabaseCopy> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let out: Vec<DatabaseCopy> = []
+    for e in std.sys.Fs.list(copies_dir()) catch { _ => return out } {
+        if !e.name.starts_with("before-") || !e.name.ends_with(".db") { continue }
+        let path = std.path.join(copies_dir(), e.name)
+        let s = std.sys.Fs.stat(path)?
+        out.push(DatabaseCopy { path, bytes: s.len, at: s.modified })
+    }
+    out.sort_by({ a, b => b.at.ns.cmp(a.at.ns) })
+    out
+}

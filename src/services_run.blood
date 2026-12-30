@@ -85,6 +85,8 @@ enum ServiceMove {
     /// Switched on by somebody, with a clean slate. One that runs goes on, unless it is to start `again`.
     TurnOn { again: bool },
     TurnOff,
+    /// The user says no to the text with this digest. It is off until there is another one.
+    Deny { digest: str },
     /// What the server sees while it doesn't run.
     AwaitApproval, Rest,
     Launch { run: str },
@@ -103,9 +105,10 @@ fn advance_service(d: Daemon, m: ServiceMove) -> bool needs { sql.Db, std.sys.Cl
     let mine = sql"run = ${d.run} AND run <> ''"
     let now = now_ms()
     let (from, columns) = match m {
-        .TurnOn { again } => (sql"1", sql"enabled = 1, failures = 0, next_start = 0, last_error = '', restart = CASE WHEN run <> '' AND $again THEN 1 ELSE restart END"),
+        .TurnOn { again } => (sql"1", sql"enabled = 1, denied = '', failures = 0, next_start = 0, last_error = '', restart = CASE WHEN run <> '' AND $again THEN 1 ELSE restart END"),
         // The process that looks after it sees this within a moment.
-        .TurnOff => (sql"1", sql"enabled = 0, next_start = 0"),
+        .TurnOff => (sql"1", sql"enabled = 0, denied = '', next_start = 0"),
+        .Deny { digest } => (sql"run = '' AND status = 'approval'", sql"enabled = 0, denied = $digest, next_start = 0"),
         .AwaitApproval => (sql"run = '' AND enabled = 1 AND status <> 'approval'", sql"status = 'approval', since = $now"),
         .Rest => (sql"run = '' AND enabled = 0 AND status <> 'stopped'", sql"status = 'stopped', since = $now"),
         .Launch { run } => (sql"run = '' AND enabled = 1", sql"run = $run, status = 'starting', since = $now, restart = 0"),
@@ -121,11 +124,12 @@ fn advance_service(d: Daemon, m: ServiceMove) -> bool needs { sql.Db, std.sys.Cl
 
 /// Writes what a service is, and leaves how it stands. Its failures don't count for other text.
 fn put_daemon(d: Daemon) needs { sql.Db } fails { std.sys.IoError } {
-    let _ = change(sql"INSERT INTO services (project, name, source, made_by, description, notes, script, health, worktree, devshell, interval, ready_timeout, stop_timeout) VALUES (${d.project}, ${d.name}, ${d.source}, ${d.made_by}, ${d.description}, ${d.notes}, ${d.script}, ${d.health}, ${d.worktree}, ${d.devshell}, ${d.interval}, ${d.ready_timeout}, ${d.stop_timeout}) ON CONFLICT (project, name) DO UPDATE SET source = excluded.source, made_by = excluded.made_by, description = excluded.description, notes = excluded.notes, script = excluded.script, health = excluded.health, worktree = excluded.worktree, devshell = excluded.devshell, interval = excluded.interval, ready_timeout = excluded.ready_timeout, stop_timeout = excluded.stop_timeout, failures = 0, next_start = 0, last_error = ''")?
+    let _ = change(sql"INSERT INTO services (project, name, source, made_by, description, notes, script, health, worktree, devshell, interval, ready_timeout, stop_timeout) VALUES (${d.project}, ${d.name}, ${d.source}, ${d.made_by}, ${d.description}, ${d.notes}, ${d.script}, ${d.health}, ${d.worktree}, ${d.devshell}, ${d.interval}, ${d.ready_timeout}, ${d.stop_timeout}) ON CONFLICT (project, name) DO UPDATE SET source = excluded.source, made_by = excluded.made_by, description = excluded.description, notes = excluded.notes, script = excluded.script, health = excluded.health, worktree = excluded.worktree, devshell = excluded.devshell, interval = excluded.interval, ready_timeout = excluded.ready_timeout, stop_timeout = excluded.stop_timeout, failures = 0, next_start = 0, last_error = '', enabled = CASE WHEN services.denied NOT IN ('', ${daemon_digest(d)}) THEN 1 ELSE services.enabled END, denied = CASE services.denied WHEN ${daemon_digest(d)} THEN services.denied ELSE '' END")?
 }
 
-/// Adds or replaces a service. `by` is empty for the user, whose own text needs no more approval.
-pub fn save_daemon(project: Project, ask: NewDaemon, by: str) needs { sql.Db } fails { std.sys.IoError, Fault } {
+/// Adds or replaces a service. `by` is empty for the user, whose own text needs no more approval. One
+/// from the repository is changed in its files, which a task can do by itself.
+pub fn save_daemon(project: Project, ask: NewDaemon, by: str) needs { World } fails { std.sys.IoError, Fault } {
     if project.id.is_empty() { fail Fault { message: "only a project can have services" } }
     let d = Daemon {
         project: project.id.clone(), name: ask.name.clone(), made_by: by.clone(), description: ask.description.clone(), notes: ask.notes.clone(), script: ask.script.clone(),
@@ -133,7 +137,13 @@ pub fn save_daemon(project: Project, ask: NewDaemon, by: str) needs { sql.Db } f
     }
     d.validate()?
     if !d.worktree.is_empty() { let _ = worktree_here(project.id, d.worktree)? }
-    for old in daemons_of(project.id)? { if old.name == d.name && old.source == "repo" { fail Fault { message: "${d.name} is defined in the repository; change .agents/services/${d.name} there, or move it to pleico" } } }
+    for old in daemons_of(project.id)? {
+        if old.name != d.name || old.source != "repo" { continue }
+        if !by.is_empty() { fail Fault { message: "${d.name} is defined in the repository; change .agents/services/${d.name} there, or move it to pleico" } }
+        rewrite_daemon(project, d)?
+        d.source = "repo"
+        d.made_by = "repo"
+    }
     put_daemon(d)?
     if by.is_empty() { set_daemon(d, sql"approved = ${daemon_digest(d)}")? }
 }
@@ -158,16 +168,22 @@ pub fn approve_daemon(d: Daemon, digest: str) needs { sql.Db, std.sys.Clock } fa
     start_daemon(d, false)?
 }
 
-/// The end of its output: of the newest run that printed anything.
-pub fn daemon_logs(d: Daemon, lines: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
+/// The user says no to the text they were shown. A changed one asks again.
+pub fn deny_daemon(d: Daemon, digest: str) needs { sql.Db, std.sys.Clock } fails { std.sys.IoError, Fault } {
+    if digest != daemon_digest(d) { fail Fault { message: "the script has changed since you saw it; read it again" } }
+    if !advance_service(d, .Deny { digest: digest.clone() })? { fail Fault { message: "${d.name} doesn't wait for your yes; stop it if it isn't to run" } }
+}
+
+/// The end of its output: of one start, or of the newest that printed anything.
+pub fn daemon_logs(d: Daemon, lines: u64, run: str = "") -> str needs { World } fails { Fault, std.sys.IoError } {
     for r in rows<IdRow>(sql"SELECT id FROM service_runs WHERE project = ${d.project} AND name = ${d.name} ORDER BY id DESC")? {
-        if !exists(job_log(r.id)) { continue }
+        if !run.is_empty() && r.id != run || !exists(job_log(r.id)) { continue }
         let text = job_output(r.id, d.project, 400000)?.trim_end().clone()
         if text.is_empty() { continue }
         let all = text.split("\n")
         return std.text.join(all.slice(if all.len() > lines { all.len() - lines } else { 0 }, all.len()), "\n")
     }
-    "(no output yet)"
+    if run.is_empty() { "(no output yet)" } else { "(it printed nothing)" }
 }
 
 // --- In the repository ---
@@ -262,7 +278,7 @@ pub fn tend_daemons() needs { World } fails { Fault, std.sys.IoError } {
         } else if !d.enabled {
             let _ = advance_service(d, .Rest)?
         } else if d.approved != daemon_digest(d) {
-            if advance_service(d, .AwaitApproval)? { notify("service", "The service ${d.name} waits for you", "Its script is new or has changed. It is in the inbox; it runs once you allow it.", "")? }
+            if advance_service(d, .AwaitApproval)? { tell_of_script(d.project, "service", d.name, d.made_by, d.script, true, if d.health.is_empty() { "" } else { "\n\nIts health check:\n\n${indented(clip(visible(d.health), 300))}" })? }
         } else if d.next_start <= now_ms() {
             launch(d)?
         }
@@ -524,6 +540,7 @@ test "every move of a service from every state" {
         // The state after the move, in the order above. "-": not allowed, "0": empty.
         let table: Vec<(ServiceMove, str)> = [
             (.TurnOn { again: true }, "0 approval starting up stopping backoff stopped"),
+            (.Deny { digest: "x" }, "- approval - - - - -"),
             (.TurnOff, "0 approval starting up stopping backoff stopped"),
             (.AwaitApproval, "approval - - - - approval -"),
             (.Rest, "- - - - - - -"),

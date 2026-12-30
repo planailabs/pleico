@@ -44,7 +44,7 @@ export async function freePort() {
   }
 }
 
-/** A provider that answers each request with what `script(body, n)` returns. */
+/** A provider that answers each request with what `script(body, n)` returns. With `breaks` on that, the connection is cut at its end. */
 export async function fakeProvider(script) {
   const requests = [];
   const server = http.createServer(async (req, res) => {
@@ -58,6 +58,7 @@ export async function fakeProvider(script) {
     if (answer.status) return res.writeHead(answer.status, answer.headers).end(JSON.stringify(answer.error ?? {}));
     res.writeHead(200, { "content-type": "text/event-stream" });
     for (const e of answer) res.write(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`);
+    if (answer.breaks) return res.write(": the end\n\n", () => res.destroy());
     res.end();
   });
   const port = await listen(server);
@@ -66,7 +67,7 @@ export async function fakeProvider(script) {
 }
 
 /** `unsigned`: the reply was cut off in the middle of its thought. */
-export function anthropic({ thinking, unsigned, text, tool, tokens = 100, stop }) {
+export function anthropic({ thinking, unsigned, text, tool, tools = tool ? [tool] : [], tokens = 100, stop }) {
   const out = [{ type: "message_start", message: { usage: { input_tokens: tokens, cache_read_input_tokens: 0 } } }];
   let index = 0;
   const block = (start, ...deltas) => {
@@ -76,15 +77,15 @@ export function anthropic({ thinking, unsigned, text, tool, tokens = 100, stop }
   };
   if (thinking) block({ type: "thinking", thinking: "", signature: "" }, { type: "thinking_delta", thinking }, ...(unsigned ? [] : [{ type: "signature_delta", signature: "SIG" }]));
   if (text) block({ type: "text", text: "" }, ...[...text].map((t) => ({ type: "text_delta", text: t })));
-  if (tool) {
+  for (const tool of tools) {
     const json = typeof tool.input === "string" ? tool.input : JSON.stringify(tool.input);
     block({ type: "tool_use", id: tool.id ?? "toolu_1", name: tool.name, input: {} }, { type: "input_json_delta", partial_json: json.slice(0, 5) }, { type: "input_json_delta", partial_json: json.slice(5) });
   }
-  out.push({ type: "message_delta", delta: { stop_reason: stop ?? (tool ? "tool_use" : "end_turn") }, usage: { output_tokens: 5 } }, { type: "message_stop" });
+  out.push({ type: "message_delta", delta: { stop_reason: stop ?? (tools.length ? "tool_use" : "end_turn") }, usage: { output_tokens: 5 } }, { type: "message_stop" });
   return out;
 }
 
-export const verdict = (decision) => anthropic({ text: JSON.stringify({ decision, reason: "because" }) });
+export const verdict = (decision, reason = "because") => anthropic({ text: JSON.stringify({ decision, reason }) });
 export const isReview = (body) => (body.system?.[0]?.text ?? body.instructions ?? "").startsWith(REVIEWER);
 
 /** The Node service, in this process, with a state folder that `start` can use as well. */
@@ -101,7 +102,15 @@ export async function startService(query, speechOptions) {
 export function endAll(state) {
   let names = [];
   try { names = readdirSync(path.join(state, "run")); } catch {}
-  for (const n of names) if (n.endsWith(".pid")) try { process.kill(-Number(readFileSync(path.join(state, "run", n), "utf8")), "SIGKILL"); } catch {}
+  for (const n of names) if (n.endsWith(".pid")) try { process.kill((n === "serve.pid" ? 1 : -1) * Number(readFileSync(path.join(state, "run", n), "utf8")), "SIGKILL"); } catch {}
+}
+
+/** Removes a test's folder. What was just starting has no .pid yet and still writes, so it is looked for again. */
+function clear(root, state) {
+  for (let i = 0; ; i++) {
+    endAll(state);
+    try { return rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 50 }); } catch (e) { if (i > 50) throw e; }
+  }
 }
 
 /** Starts `pleico serve` with its own state and workspace. `change` edits its configuration first. */
@@ -116,7 +125,7 @@ export async function start(env, change, behindLogin = false) {
   });
   let said = "";
   child.stderr.on("data", (d) => { said = (said + d).slice(-4000); if (process.env.DEBUG) process.stderr.write(d); });
-  cleanups.push(() => { child.kill("SIGKILL"); endAll(state); rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); });
+  cleanups.push(() => { child.kill("SIGKILL"); clear(root, state); });
   const base = `http://127.0.0.1:${port}`;
   // A bare "fetch failed" says nothing: name the reason, and how the server is.
   const request = async (p, options) => {
@@ -154,9 +163,11 @@ export async function start(env, change, behindLogin = false) {
   const { id } = await post("/api/chats", { workspace });
   const events = async () => (await get(`/api/chats/${id}/events/0`)).events;
   const until = async (what, ok) => {
-    for (let i = 0; i < 250; i++) {
+    // On a busy machine all takes longer, so this gives up only once nothing new has happened for a while.
+    for (let i = 0, n = 0; i < 250; i++) {
       const r = await get(`/api/chats/${id}/events/0`);
       if (r.events.length && ok(r)) return r.events;
+      if (r.events.length !== n) { n = r.events.length; i = 0; }
       await sleep(60);
     }
     assert.fail(`timed out waiting for ${what}: ${JSON.stringify(await events(), null, 1)}`);

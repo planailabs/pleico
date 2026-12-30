@@ -69,7 +69,7 @@ After section 6. A **component** is a piece of work that came out of ideas; a ta
 - [x] A microphone in the text box for prompts
 - [x] Ideas (title, markdown, the task that collected them) and components (title, description, dependencies, done, priority, other fields, repositories as projects or git URLs, ideas)
 - [x] The collector: finds similar ideas, clears up what contradicts, asks little and only in the inbox, makes components and splits them
-- [x] The recorder, a page of its own: a large round microphone, the text as it is spoken, and a button to send it
+- [x] The recorder, a page of its own: a large round microphone, the text as it is spoken, sent by itself; or typed, with a button to send it
 - [x] Starting a task or a planner on a component; the user does
 - [x] Last of all: a page for ideas and components, with what there is and what is being worked on right now
 
@@ -88,8 +88,21 @@ After section 6. A **component** is a piece of work that came out of ideas; a ta
 - [x] Critics as a step of a state machine, and asked for on a task's page
 - [x] A skill that says when one is worth it, when several, and on which models
 
+## 11. What a comparison with reagent's code still found
+
+- [x] Server: a copy of the database before an upgrade, no removing a project under its tasks, any address and several host names, a NixOS module, logs, `.env`
+- [x] Agents: files in the workspace changed without approval, calls that only look side by side, comments with a yes, whole results of MCP servers, broken replies continued
+- [x] Tools: a memory search that stays in its project, patterns, worktrees from another branch and for subtasks, a worktree's own dev shell
+- [x] Page: a second press before what is final, pages that refresh themselves, editing MCP servers and repository definitions, the order of rules, templates as they come out
+- [x] Other machines and the terminal: the server's rules and skills there, whole requests before a yes, patterns for closed paths, unknown folders
+
 ## Different on purpose
 
+- A project has a folder on the server; its rules, memory and git start from there. An empty one will do.
+- `.agents/sync.md` can't switch sync on or say where it goes: a repository doesn't decide that for itself.
+- MCP tools aren't marked as safe to repeat. The model hears that a call was interrupted and decides.
+- Which folders a machine offers is said on the machine, not on the page.
+- The terminal interface signs in with a token that the user makes, not with the web password.
 - The approver decides by itself or asks; there is no mode in which it only advises. A project that wants to be asked has "Ask me" as its default.
 - No risk rules: the policy's rules say what may run, and the approver judges the rest.
 - Only the user allows a script; no rule can. It runs later and unwatched, and a pattern can't judge what is in it.

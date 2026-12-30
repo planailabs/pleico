@@ -18,8 +18,10 @@ const MAX_CLOSED: i64 = 10
 @derive(std.Json, std.JsonSchema)
 pub struct Sweeper {
     enabled: bool = false,
-    /// When, as five cron fields in this machine's time zone.
+    /// When, as five cron fields.
     expr: str = "0 9 * * 1",
+    /// The time zone of that, such as Europe/Vienna. Empty: this machine's.
+    @std.Json(omit_empty) tz: str = "",
     older_than_days: u64 = 3,
     /// Whether it closes by itself what is superseded or no longer useful; if not, it only proposes.
     close: bool = true,
@@ -51,8 +53,10 @@ fn next_local_time(expr: str, after_ms: u64) -> u64 needs { std.sys.Clock } fail
     (at / 1000000).to_u64()
 }
 
+fn next_sweep(s: Sweeper) -> u64 needs { World } fails { Fault } { if s.tz.is_empty() { next_local_time(s.expr, now_ms())? } else { next_time(s.expr, s.tz, now_ms())? } }
+
 pub fn save_sweeper(s: Sweeper) needs { World } fails { std.sys.IoError, Fault } {
-    let next = next_local_time(s.expr, now_ms())?
+    let next = next_sweep(s)?
     if s.older_than_days < 1 || s.older_than_days > 3650 { fail Fault { message: "a task is old after at least a day" } }
     if !s.profile.is_empty() { let _ = read_config()?.profile(s.profile)? }
     set_setting("sweeper", std.json.encode(s))?
@@ -63,7 +67,7 @@ pub fn save_sweeper(s: Sweeper) needs { World } fails { std.sys.IoError, Fault }
 pub fn tend_sweeper() needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
     let next = get_setting("sweeper_next")?
     if next.is_empty() || (std.num.parse_u64(next) ?? 0) > now_ms() { return }
-    set_setting("sweeper_next", "${next_local_time(read_sweeper()?.expr, now_ms())?}")?
+    set_setting("sweeper_next", "${next_sweep(read_sweeper()?)?}")?
     let _ = sweep_now() catch { Fault { .. } => "", _ => ? }
 }
 

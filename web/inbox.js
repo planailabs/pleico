@@ -1,6 +1,6 @@
 // The inbox: what waits for the user, what goes on, and what is new.
-import { $, addPage, api, button, el, go, keep, link, section } from "./core.js";
-import { ago, isActive, loadTasks, nameOf, taskRow } from "./tasks.js";
+import { $, addPage, api, button, el, go, isAsking, isBusy, keep, link, redraw, section } from "./core.js";
+import { ago, glyph, isActive, loadTasks, nameOf, taskRow } from "./tasks.js";
 import { markdown } from "./markdown.js";
 import { askTrigger } from "./automation.js";
 import { askService } from "./services.js";
@@ -25,20 +25,21 @@ addPage("inbox", async (box) => {
     // It may be something else by now than what was shown.
     try { await draw(); } catch { /* the next time, then */ }
   } };
-  async function draw() {
+  /** `quiet`: nobody asked for it, so it waits for who is reading or writing. */
+  async function draw(quiet) {
     const [tasks] = await Promise.all([loadTasks(), lookAtInbox()]);
     const now = JSON.stringify([tasks, inbox, Math.floor(Date.now() / 60000)]);
-    if (now === drawn) return;
+    if (now === drawn || isAsking(body) || (quiet && isBusy(body))) return;
     drawn = now;
     // What was unfolded stays so.
     const unfolded = new Set([...body.querySelectorAll("details[open]")].map((d) => d.dataset.id));
 
     const waits = section("Waiting for you");
-    waits.append(...tasks.filter((t) => t.state === "waiting" || (t.state === "failed" && !t.parent)).map((t) => taskRow(t, { project: true })));
+    waits.append(...tasks.filter((t) => t.state === "waiting" || t.over || (t.state === "failed" && !t.parent)).map((t) => taskRow(t, { project: true })));
     for (const { project, trigger } of inbox.triggers) waits.append(about("Trigger", trigger.name, project, "triggers"), askTrigger(project, trigger, change));
     for (const s of inbox.services) {
       waits.append(about("Service", s.service.name, s.service.project, "services"));
-      waits.append(s.service.status === "approval" ? askService(s, change) : el("p", "bad", `It failed ${s.service.failures} times in a row: ${s.service.last_error}`));
+      waits.append(s.service.status === "approval" ? askService(s, change) : el("p", "bad", `${s.service.failures > 1 ? `It failed ${s.service.failures} times in a row` : "It failed"}, and is started again by itself: ${s.service.last_error}`));
     }
     for (const m of inbox.state_machines) {
       const p = el("p");
@@ -48,7 +49,7 @@ addPage("inbox", async (box) => {
     if (inbox.sweep) { const p = el("p"); p.append(link(`The sweeper proposes what to do with ${inbox.sweep} old task${inbox.sweep === 1 ? "" : "s"}`, "settings/sweeper")); waits.append(p); }
     if (!inbox.count) waits.append(el("p", "note", "Nothing waits for you."));
 
-    const goes = section("Going on", button("New task", () => go("quick"), "main")), active = tasks.filter((t) => isActive(t) && t.state !== "waiting");
+    const goes = section("Going on", button("New task", () => go("quick"), "main")), active = tasks.filter((t) => isActive(t) && t.state !== "waiting" && !t.over);
     goes.append(...(active.length ? active.map((t) => taskRow(t, { project: true })) : [el("p", "note", "No task is running.")]));
 
     const seen = (n, all) => change(() => api("/notifications/seen", { id: n.id, all }));
@@ -67,10 +68,10 @@ addPage("inbox", async (box) => {
     const before = section("Recent"), over = tasks.filter((t) => !isActive(t) && t.state !== "failed" && !t.parent).sort((a, b) => b.last - a.last).slice(0, 10);
     before.append(...over.map((t) => taskRow(t, { project: true })));
     before.hidden = !over.length;
-    body.replaceChildren(waits, goes, news, before);
+    redraw(body, waits, goes, news, before);
   }
   await draw();
-  keep(box, 2000, draw);
+  keep(box, 2000, () => draw(true));
 });
 
 function about(what, name, project, tab) {
@@ -81,28 +82,42 @@ function about(what, name, project, tab) {
 
 // --- Search ---
 
+const SAID = { user: "You", assistant: "Agent", tool_result: "Result", compact: "Summary" };
+
 addPage("search", (box) => {
-  const form = el("form", "row-inline"), text = el("input"), alert = el("p", "bad"), body = el("div");
+  const form = el("form"), row = el("div", "row-inline"), text = el("input"), label = el("label", "check"), regex = Object.assign(el("input"), { type: "checkbox", name: "regex" }), alert = el("p", "bad"), said = el("p", "note"), body = el("div");
   Object.assign(text, { name: "text", type: "search", required: true, placeholder: "A word or a phrase" });
   text.setAttribute("aria-label", "What to look for");
-  alert.setAttribute("role", "alert");
-  body.setAttribute("aria-live", "polite");
-  form.append(text, el("button", "main", "Search"));
-  const look = async (task = "") => {
-    alert.textContent = "";
-    try {
-      const found = await api("/search", { text: text.value, task });
-      body.replaceChildren(...found.map((t) => {
-        const card = el("div", "card"), row = el("div", "row-inline");
-        row.append(link(t.title, `task/${t.id}`), el("span", "note", [t.project && nameOf(t.project), `${t.count} line${t.count === 1 ? "" : "s"}`].filter(Boolean).join(" · ")));
-        if (t.count > t.hits.length && !task) row.append(button("All of them", () => look(t.id)));
-        card.append(row, ...t.hits.map((h) => el("pre", "", `${{ user: "You", assistant: "Agent", tool_result: "Result", compact: "Summary" }[h.kind] ?? h.kind}: ${h.text}`)));
-        return card;
-      }));
-      if (!found.length) body.append(el("p", "note", "No conversation has that."));
-    } catch (e) { alert.textContent = e.message; }
+  alert.setAttribute("role", "alert"); said.setAttribute("role", "status");
+  label.append(regex, " It is a regular expression, about single lines, such as error \\d+");
+  row.append(text, el("button", "main", "Search"));
+  form.append(row, label);
+  let latest = 0;
+
+  const card = (t, wanted) => {
+    const c = el("div", "card"), head = el("div", "row-inline");
+    head.append(glyph(t.state), link(t.title, `task/${t.id}`), el("span", "note", [t.project && nameOf(t.project), `${t.count} line${t.count === 1 ? "" : "s"}`].filter(Boolean).join(" · ")));
+    if (t.count > t.hits.length && !wanted.task) head.append(button("All of them", () => look({ ...wanted, task: t.id, page: 1 })));
+    if (wanted.task) head.append(button("Back to every task", () => look({ ...wanted, task: "", page: 1 })));
+    c.append(head, ...t.hits.map((h) => el("pre", "", `${h.n}. ${SAID[h.kind] ?? h.kind}${h.summarised ? " (summarised)" : ""}: ${h.text}`)));
+    return c;
   };
-  form.onsubmit = (ev) => { ev.preventDefault(); look(); };
-  box.append(el("h1", "", "Search every task's conversation"), form, alert, body);
+  /** Shows a page of what was found; those after the first go below what is there. */
+  const look = async (wanted) => {
+    const mine = ++latest;
+    alert.textContent = ""; said.textContent = "Searching…";
+    try {
+      const { more, tasks } = await api("/search", wanted);
+      // Another search was begun since.
+      if (mine !== latest || !box.isConnected) return;
+      const cards = tasks.map((t) => card(t, wanted));
+      if (more) { const next = button(wanted.task ? "More lines" : "More tasks", () => { next.disabled = true; look({ ...wanted, page: wanted.page + 1 }); }); cards.push(next); }
+      body.querySelector(":scope > button")?.remove();
+      if (wanted.page === 1) body.replaceChildren(...cards); else { body.append(...cards); cards[0]?.querySelector("a")?.focus(); }
+      said.textContent = tasks.length ? "" : wanted.page > 1 ? "That was all." : "No conversation has that.";
+    } catch (e) { if (mine === latest) { said.textContent = ""; alert.textContent = e.message; for (const b of body.querySelectorAll(":scope > button")) b.disabled = false; } }
+  };
+  form.onsubmit = (ev) => { ev.preventDefault(); look({ text: text.value, regex: regex.checked, task: "", page: 1 }); };
+  box.append(el("h1", "", "Search every task's conversation"), form, el("p", "note", "The number says which message of the conversation it is. Of what is summarised, the task's model only has the summary now."), alert, said, body);
   text.focus();
 });
