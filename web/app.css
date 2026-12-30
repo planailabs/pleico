@@ -235,12 +235,20 @@ dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
 body.alone #nav, body.alone .jump { display: none; }
 .leave { position: fixed; top: 14px; left: 18px; font-size: 13.5px; color: var(--dim); }
 .recorder { min-height: 82vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 26px; }
-.recorder .mic { --level: 0; width: min(46vw, 220px); height: min(46vw, 220px); border-radius: 50%; padding: 0; display: grid; place-items: center; color: var(--accent); border: 3px solid var(--accent); background: var(--panel); box-shadow: 0 0 0 calc(var(--level) * 34px) color-mix(in srgb, var(--accent) 22%, transparent); transition: box-shadow .1s linear; }
+.recorder .mic { --level: 0; position: relative; width: min(46vw, 220px); height: min(46vw, 220px); border-radius: 50%; padding: 0; display: grid; place-items: center; color: var(--accent); border: 3px solid var(--accent); background: var(--panel); box-shadow: 0 0 26px color-mix(in srgb, var(--accent) 45%, transparent), 0 0 0 calc(var(--level) * 34px) color-mix(in srgb, var(--accent) 22%, transparent); transition: box-shadow .1s linear; }
 .recorder .mic.on { color: var(--bg); background: var(--accent); }
+.recorder .mic.off { color: var(--dim); border-color: var(--line); box-shadow: none; opacity: .55; }
+/* Only while it records. */
+.recorder .mic.on::after { content: ""; position: absolute; inset: -3px; border: 4px solid var(--accent); border-radius: 50%; pointer-events: none; animation: recording 1.4s ease-out infinite; }
+@keyframes recording { from { transform: scale(1); opacity: 1; } to { transform: scale(1.3); opacity: 0; } }
+/* It keeps its place, or the microphone would move under the finger. */
+.recorder .loader { width: 28px; height: 28px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; visibility: hidden; }
+.recorder .loader.on { visibility: visible; animation: loading .9s linear infinite; }
+@keyframes loading { to { transform: rotate(1turn); } }
 .recorder .mic svg { width: 46%; height: 46%; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
-.recorder textarea { width: min(100%, 680px); max-height: 38vh; border: 0; background: none; resize: none; font-size: 20px; line-height: 1.5; text-align: center; }
-.recorder textarea:read-only { outline: 0; }
 .recorder p { margin: 0; text-align: center; }
-@media (prefers-reduced-motion: reduce) { .recorder .mic { transition: none; } }
+.recorder .time { font-variant-numeric: tabular-nums; color: var(--dim); }
+.recorder .words { width: min(100%, 680px); max-height: 38vh; overflow: auto; font-size: 20px; line-height: 1.5; overflow-wrap: anywhere; }
+@media (prefers-reduced-motion: reduce) { .recorder .mic { transition: none; } .recorder .mic.on::after { animation: none; transform: scale(1.12); } .recorder .loader.on { animation: none; } }
 .say { display: flex; gap: 10px; align-items: flex-end; flex-wrap: wrap; }
 .say textarea { flex: 1 1 260px; }

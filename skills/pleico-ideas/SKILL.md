@@ -12,7 +12,7 @@ You say what you have in mind; an agent, the **collector**, does the rest in the
 
 A component isn't a task. A task is an agent's run, which you start on a component, and there may be several.
 
-**The recorder** (in the navigation, or `#/recorder` as a bookmark on a phone) has only a large microphone: press it, speak, press it again, read or correct the text, and send it. It needs speech to text (`pleico-speech`), and the browser gives the microphone only on https or localhost.
+**The recorder** (in the navigation, or `#/recorder` as a bookmark on a phone) has only a large microphone. The browser asks for the microphone when the page opens; it is grey until that is allowed, and pressing it asks again. Press it, speak, and press it again: once the text is there, it is sent to the collector by itself, without a chance to correct it. The text and the length of the audio stay until the next recording. If something fails, "Try again" goes on with the same words. Leaving the page while it records forgets the recording. A ring moves around it only while it records, and a spinner shows while text is on its way. It needs speech to text (`pleico-speech`), and the browser gives the microphone only on https or localhost.
 
 **The page Ideas** shows what is being worked on right now, the components with what they need, and the ideas. There you start work on a component, split, edit and finish it.
 

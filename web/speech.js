@@ -11,22 +11,28 @@
 //     onState(mic)         something below has changed, except `level`
 //     onLevel(level, mic)  about ten times a second while it listens
 //
-//   await mic.start()   Asks for the microphone and listens. True once it does. False if it can't: then the
-//                       state is "failed" and `problem` says why. Goes on after an earlier stop.
-//   await mic.stop()    Lets go of the microphone and sends the last piece at once. Resolves when all that was
+//   const why = await askMicrophone();   Has the browser ask the user now, and records nothing. "" if it may be used.
+//
+//   await mic.start()   Asks for the microphone and listens. True once sound comes in. False if it can't: then the
+//                       state is "failed" and `problem` says why; or if it was stopped meanwhile. Goes on after
+//                       an earlier stop.
+//   await mic.stop()    Works at any time, also while it starts. Lets go of the microphone and sends the last piece at once. Resolves when all that was
 //                       said is transcribed, or when that failed.
 //   mic.retry()         Tries again after a failure: first the piece that failed, then those after it.
 //   mic.clear()         Stops, and forgets the text and the audio that waits. Back to "idle".
 //
 //   mic.state     "idle"          not listening, and nothing waits
-//                 "listening"     hears the user; earlier pieces may be on their way
+//                 "starting"      waits for the microphone, or for the user to allow it
+//                 "listening"     hears the user, from the first sound to stop(); earlier pieces may be on their way
 //                 "transcribing"  no longer listening, but text is still to come
 //                 "failed"        no longer listening, and `problem` says what went wrong
 //                                 (with `waiting` at 0 there is nothing to try again: no microphone, or nothing heard)
 //   mic.level     0 to 1, how loud it is right now; 0 when it doesn't listen
 //   mic.text      all text since the start or the last clear(), pieces joined by a space
+//   mic.seconds   how much was recorded since the last clear()
 //   mic.problem   what went wrong, for the user to read, or "". It may be set while "listening": the user can
 //                 go on, nothing is lost, and the next piece tries again by itself, or retry() at once
+//   mic.pending   whether text is on its way, also while it listens
 //   mic.waiting   seconds of audio that have no text yet; what clear() would lose
 //
 // A button for a text box, with all that belongs to it, is `dictation(textarea)` in dictate.js.
@@ -131,23 +137,43 @@ function whyNot(e) {
   return e ? `The microphone can't be used: ${e.message}` : "";
 }
 
+const AUDIO = { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } };
+
+/** Lets the browser ask for the microphone. Returns why it can't be used, or "". */
+export async function askMicrophone() {
+  const why = whyNot();
+  if (why) return why;
+  try {
+    // Not every browser knows this permission. Where it is given, the microphone needn't be opened to find out.
+    if ((await navigator.permissions?.query({ name: "microphone" }).catch(() => null))?.state === "granted") return "";
+    (await navigator.mediaDevices.getUserMedia(AUDIO)).getTracks().forEach((t) => t.stop());
+    return "";
+  } catch (e) { return whyNot(e); }
+}
+
 export function microphone({ onText, onState, onLevel } = {}) {
-  let cutter = new Cutter(), queue = [], pumping = null, opening = null, closing = null, open = null, level = 0, text = "", problem = "", heard = false;
+  let cutter = new Cutter(), queue = [], pumping = null, opening = null, closing = null, open = null, level = 0, text = "", problem = "", heard = false, turn = 0, seconds = 0;
 
   const mic = {
-    get state() { return open ? "listening" : problem ? "failed" : queue.length ? "transcribing" : "idle"; },
+    get state() { return open && !closing ? "listening" : opening ? "starting" : problem ? "failed" : closing || queue.length ? "transcribing" : "idle"; },
     get level() { return level; },
     get text() { return text; },
+    get seconds() { return seconds; },
     get problem() { return problem; },
+    get pending() { return !!pumping || !!closing; },
     get waiting() { return [...queue.map((p) => p.seconds), cutter.voiced ? cutter.chunks.length / 10 : 0].reduce((a, b) => a + b, 0); },
 
     start() {
       if (open && !closing) return Promise.resolve(true);
-      return (opening ??= Promise.resolve(closing).then(begin).finally(() => { opening = null; }));
+      if (opening) return opening;
+      const mine = ++turn, run = Promise.resolve(closing).then(() => begin(mine)).finally(() => { if (opening === run) { opening = null; changed(); } });
+      opening = run;
+      changed();
+      return run;
     },
 
     async stop() {
-      if (opening) await opening;
+      giveUp();
       if (open) { await close(); add(cutter.end()); if (!heard) problem ||= "Nothing was heard. Is the right microphone chosen, and is it switched on?"; }
       changed();
       // A failure that stood already isn't tried again by itself.
@@ -158,10 +184,10 @@ export function microphone({ onText, onState, onLevel } = {}) {
 
     clear() {
       // Whatever is still on its way belongs to the old queue.
-      queue = []; pumping = null; cutter = new Cutter(); text = problem = "";
-      if (opening) opening.then(() => mic.clear());
+      queue = []; pumping = null; cutter = new Cutter(); text = problem = ""; seconds = 0;
+      giveUp();
       // The last moment that still comes in is forgotten, too.
-      else if (open) close().then(() => { cutter = new Cutter(); changed(); });
+      if (open) close().then(() => { cutter = new Cutter(); seconds = 0; changed(); });
       changed();
     },
   };
@@ -197,14 +223,20 @@ export function microphone({ onText, onState, onLevel } = {}) {
     return (pumping = run);
   }
 
-  async function begin() {
+  /** A start that isn't through is not waited for: the user may never answer the browser. */
+  function giveUp() { if (opening) { turn++; opening = null; } }
+
+  async function begin(mine) {
+    const wanted = () => { if (mine !== turn) throw new Error("stopped"); };
+    if (mine !== turn) return false;
     problem = "";
     heard = false;
     let stream, context;
     try {
       problem = whyNot();
       if (problem) return false;
-      stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      stream = await navigator.mediaDevices.getUserMedia(AUDIO);
+      wanted();
       context = new AudioContext();
       await context.audioWorklet.addModule("/web/speech-worklet.js");
       // Nothing above half the lower rate may be left when the worklet takes fewer samples, or it would come back as noise.
@@ -212,22 +244,29 @@ export function microphone({ onText, onState, onLevel } = {}) {
       for (const Q of [0.51, 0.6, 0.9, 2.56]) { const f = new BiquadFilterNode(context, { type: "lowpass", frequency: 7000, Q: 20 * Math.log10(Q) }); last.connect(f); last = f; }
       const node = new AudioWorkletNode(context, "pleico-samples", { numberOfOutputs: 0, channelCount: 1, channelCountMode: "explicit", processorOptions: { rate: RATE, chunk: CHUNK } });
       last.connect(node);
+      // Some browsers let it wait for a click, and this may come a moment after one.
+      context.resume().catch(() => {});
+      // It listens once sound comes in, not before.
+      const first = await new Promise((ok, no) => {
+        node.port.onmessage = ({ data }) => ok(data);
+        setTimeout(() => no(new Error("no sound comes from it.")), 5000);
+      });
+      wanted();
       open = { stream, context, node };
       node.port.onmessage = ({ data }) => take(data);
       for (const t of stream.getTracks()) t.onended = async () => { await mic.stop(); problem ||= "The microphone is gone. What was said before is kept."; changed(); };
-      // Some browsers let it wait for a click, and this may come a moment after one.
-      context.resume().catch(() => {});
-      changed();
+      take(first);
       return true;
     } catch (e) {
       stream?.getTracks().forEach((t) => t.stop());
       context?.close();
-      problem = whyNot(e);
+      if (mine === turn) problem = whyNot(e);
       return false;
-    } finally { if (!open) changed(); }
+    }
   }
 
   function take(chunk) {
+    seconds += chunk.length / RATE;
     const rms = rmsOf(chunk);
     // From -60 to -10 decibels, which is about how loud it seems to people.
     level = open && rms > 0 ? Math.max(0, Math.min(1, (20 * Math.log10(rms) + 60) / 50)) : 0;
@@ -238,7 +277,10 @@ export function microphone({ onText, onState, onLevel } = {}) {
   }
 
   /** Lets go of the microphone, once the worklet has handed over the last moment. */
-  const close = () => (closing ??= letGo().finally(() => { closing = null; }));
+  function close() {
+    if (!closing) { closing = letGo().finally(() => { closing = null; }); changed(); }
+    return closing;
+  }
   async function letGo() {
     const { stream, context, node } = open;
     for (const t of stream.getTracks()) t.onended = null;

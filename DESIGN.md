@@ -275,7 +275,9 @@ The page records (`web/speech.js`), pleico passes the audio on (`speech.blood`),
 - **`whisper-server`** listens on 127.0.0.1, starts with the first piece and ends after ten idle minutes, because a model takes much memory. It is tied to the Node service by a pipe (`KEEPER`), so it ends with it, even if that is killed. What it prints is only looked at until it listens.
 - **Models** are only downloaded when the user says so, from whisper.cpp's repository at a fixed commit, and compared with the size and SHA-256 in `MODELS`. What there is of one is read from the disk (`stateOf`), not kept. `whisper-server` isn't part of pleico's package: with ffmpeg and llama.cpp it would add 1 GB.
 - **Keys** are with those of the providers, as `speech:ENGINE`. One for a server elsewhere is forgotten when the address changes.
-- What is dictated goes into the text box and is never sent by itself. The text boxes use `dictation` in `web/dictate.js`.
+- What is dictated goes into the text box and is never sent by itself. The text boxes use `dictation` in `web/dictate.js`. Only the recorder sends by itself: once the text of the whole recording is there, and not if the page was left while it recorded. Until then it takes no new recording, which would push the words out.
+- **It listens exactly while its state is `listening`:** from the first sound that comes in until `stop()`. A stop also takes back a start that still waits for the browser or the user; a microphone that is given later is let go at once. The recorder's ring shows this state and nothing else.
+- The recorder asks for the microphone when it is opened, and lets go of it until the first click. A browser that doesn't remember the answer asks again then.
 - The microphone needs https or localhost. pleico sends no `Permissions-Policy`, whose default allows the microphone to the page itself; a proxy that sends one has to leave `microphone=(self)`. The recording worklet comes from `web/`, so the page's policy stays as it was.
 
 ## Access
