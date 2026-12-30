@@ -289,6 +289,12 @@ fn do_call(c: WaitingCall) -> (bool, str) needs { World } fails { Fault, std.sys
             if !far.is_empty() { return (true, std.json.encode(Facts { refused: "Refused by the machine: $far." })) }
             (true, std.json.encode(Facts { free: needs_nobody(c.task, t.workspace, project, t.call)?, person: only_a_person(t.workspace, t.call), outside: leads_outside(c.task, t.workspace, t.call), target: target_of(c.task, t.workspace, [], t.call) }))
         }
+        "file" => {
+            let f = std.json.decode<FileThere>(c.input) catch { _ => fail unread }
+            let far = beyond_limits(limits, c.task, project, f.workspace, reading(f.path))
+            if !far.is_empty() { fail Fault { message: "Refused by the machine: $far." } }
+            (true, std.json.encode(file_part(f)?))
+        }
         "tool" => {
             let t = std.json.decode<ToolThere>(c.input) catch { _ => fail unread }
             if !runs_there(t.call.name) && t.call.name != "read_result" { fail Fault { message: "Refused by the machine: ${t.call.name} isn't a tool for machines." } }

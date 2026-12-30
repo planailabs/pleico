@@ -55,7 +55,11 @@ pub fn outreach_tick() needs { World } fails { Fault, std.sys.IoError, std.Malfo
 pub fn outreach_context(chat: str, workspace: str, project: Project) -> Vec<Part> needs { World } fails { Fault, std.sys.IoError } {
     let _ = (chat.len(), workspace.len())
     let out = secret_context(project.id)?
-    let servers = rows<ServerAbout>(sql"SELECT name, description FROM mcp_servers WHERE enabled = 1 AND description <> '' AND (project IS NULL OR project = ${project.id}) ORDER BY name")?
-    if !servers.is_empty() { out.push(Part { name: "MCP servers", text: "What the user says about the servers behind some of your tools:\n${std.text.join(servers.map({ s => "- ${s.name}: ${s.description}" }), "\n")}" }) }
+    let servers = rows<ServerAbout>(sql"SELECT name, description FROM mcp_servers WHERE enabled = 1 AND (project IS NULL OR project = ${project.id}) ORDER BY name")?
+    if servers.is_empty() { return out }
+    let text = SENDING_FILES
+    servers.retain({ s => !s.description.is_empty() })
+    if !servers.is_empty() { text = "What the user says about the servers behind some of your tools:\n${std.text.join(servers.map({ s => "- ${s.name}: ${s.description}" }), "\n")}\n\n$text" }
+    out.push(Part { name: "MCP servers", text })
     out
 }

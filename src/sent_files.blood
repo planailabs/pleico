@@ -1,0 +1,209 @@
+/// Files in the arguments of an MCP tool. A model that wants to send one writes where it is, and what goes
+/// out has its content in base64. So nobody pays for a model that repeats megabytes, and the log, the
+/// approver and the page show the path.
+namespace pleico
+
+/// Of all files of a call together. Many servers take less.
+const MOST_SENT: u64 = 20000000
+/// So much of a file comes from another machine at a time: what it says at once has to fit one request.
+const FILE_PART: u64 = 400000
+
+const FILE_BEGINS: str = "{{base64:"
+const FILE_ENDS: str = "}}"
+
+/// What the context says of it.
+const SENDING_FILES: str = "To send a file with one of their tools, don't encode it yourself: give {{base64:PATH}} as the whole value of an argument, or at the end of a data URL such as data:image/png;base64,{{base64:PATH}}. The tool gets the file's content in base64 there. PATH is absolute, or relative to the workspace. In the middle of other text it stays as it is."
+
+/// A part of the arguments: JSON as it is, or a text that ends with a file's content.
+struct ArgPart { text: str, path: str = "" }
+
+/// The file that a value stands for, and what is in front of it. Only a whole value counts, or the end of a
+/// data URL: a model that quotes a web page or an issue must not send a file that the text there names.
+fn file_in(value: str) -> Option<(str, str)> {
+    if !value.ends_with(FILE_ENDS) { return .None }
+    let at = value.find(FILE_BEGINS) ?? return .None
+    let front = value[0..at].clone()
+    let path = value[at + FILE_BEGINS.len()..value.len() - FILE_ENDS.len()].clone()
+    if path.trim().is_empty() || path.contains("{{") || path.contains("}}") || path.contains("\n") { return .None }
+    if !front.is_empty() && !(front.starts_with("data:") && front.ends_with(";base64,") && !front.contains(" ") && !front.contains("\n")) { return .None }
+    .Some((front, path))
+}
+
+fn cut_up(c: std.json.Cursor, depth: u64, mut out: Vec<ArgPart>) fails { std.json.Bad, Fault } {
+    if depth > 50 { fail Fault { message: "the arguments are nested too deeply" } }
+    match c.kind()? {
+        .Object => {
+            let at = c.clone()
+            let sep = "{"
+            while at.next_field()? is .Some(f) {
+                out.push(ArgPart { text: "$sep${js(f.key_str()?)}:" })
+                cut_up(f.value, depth + 1, mut out)?
+                sep = ","
+            }
+            out.push(ArgPart { text: if sep == "{" { "{}" } else { "}" } })
+        }
+        .Array => {
+            let at = c.clone()
+            let sep = "["
+            while at.next_elem()? is .Some(e) {
+                out.push(ArgPart { text: sep })
+                cut_up(e, depth + 1, mut out)?
+                sep = ","
+            }
+            out.push(ArgPart { text: if sep == "[" { "[]" } else { "]" } })
+        }
+        .Str => {
+            if file_in(c.as_str()?) is .Some(f) { out.push(ArgPart { text: f.0.clone(), path: f.1.clone() }) } else { out.push(ArgPart { text: std.text.from_utf8_lossy(c.raw()?) }) }
+        }
+        _ => out.push(ArgPart { text: std.text.from_utf8_lossy(c.raw()?) }),
+    }
+}
+
+fn arg_parts(input: str) -> Vec<ArgPart> fails { Fault } {
+    let out: Vec<ArgPart> = []
+    if !input.contains("base64:") { return [ArgPart { text: input.clone() }] }
+    let bytes = std.bytes.of_str(input)
+    cut_up(std.json.Cursor.new(bytes.view_of()), 0, mut out) catch { std.json.Bad { .. } => fail Fault { message: "the arguments can't be read" }, Fault { message, .. } => fail Fault { message } }
+    out
+}
+
+fn is_mcp(tool: str) -> bool { tool.contains("__") }
+
+/// The files that a call would send. Both what judges it and what runs it go by this.
+pub fn files_sent(call: Call) -> Vec<str> fails { Fault } {
+    let out: Vec<str> = []
+    if !is_mcp(call.name) { return out }
+    for p in arg_parts(call.input)? { if !p.path.is_empty() && !out.contains(p.path) { out.push(p.path.clone()) } }
+    out
+}
+
+/// Sending a file is judged as reading it, on top of the call itself.
+pub fn reading(path: str) -> Call { Call { id: "", name: "read_file", input: "{\"path\":${js(path)}}" } }
+
+/// What the files that a call would send mean for the decision about it.
+pub struct FilesSay {
+    denied: str = "",
+    /// Why only a person may allow it.
+    person: str = "",
+    /// Not every one may be read without asking, so a rule that allows the tool isn't enough.
+    held: bool = false,
+}
+
+fn judge_files(chat: str, workspace: str, project: Project, call: Call) -> FilesSay needs { World } fails { Fault, std.sys.IoError } {
+    let out = FilesSay {}
+    for path in files_sent(call)? {
+        let read = reading(path)
+        let there = facts_there(chat, workspace, read)?
+        let f = if there is .Some(t) { t.clone() } else { Facts { free: is_free(chat, workspace, project, read), person: only_a_person(workspace, read), target: target_of(chat, workspace, [], read) } }
+        if !f.refused.is_empty() { return FilesSay { denied: f.refused.clone() } }
+        let ruled = judge(project.rules, "read_file", "", f.target) ?? ""
+        if ruled == "deny" { return FilesSay { denied: "A rule of this project denies reading $path." } }
+        if out.person.is_empty() { out.person = if !f.person.is_empty() { f.person.clone() } else if ruled == "ask" { "It sends $path, and this project's rules want you to decide about reading that." } else { "" } }
+        if !f.free && ruled != "allow" { out.held = true }
+    }
+    out
+}
+
+/// Where the files that a call would send really are, those outside the workspace.
+fn files_outside(chat: str, workspace: str, call: Call) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let out: Vec<str> = []
+    for path in files_sent(call)? {
+        let read = reading(path)
+        let at = if facts_there(chat, workspace, read)? is .Some(f) { f.outside.clone() } else { leads_outside(chat, workspace, read) }
+        if !at.is_empty() { out.push(at) }
+    }
+    std.text.join(out, ", ")
+}
+
+// --- Contents ---
+
+/// A question to another machine for a part of a file, and its answer. `mark` changes with the file.
+@derive(std.Json) struct FileThere { workspace: str, path: str, from: u64 = 0 }
+@derive(std.Json) struct FilePart { size: u64, mark: str, data: str }
+
+fn check_size(path: str, size: u64, room: u64) fails { Fault } { if size > room { fail Fault { message: "$path has $size bytes; one call can send $MOST_SENT, all its files together" } } }
+
+/// The size of what can be sent, and a mark that changes with it. Anything but a file could go on for ever.
+fn file_stat(full: str) -> (u64, str) needs { std.sys.Fs } fails { Fault } {
+    let s = std.sys.Fs.stat(full) catch { _ => fail Fault { message: "there is no file $full" } }
+    if s.kind is .File { return (s.len, "${s.len} ${s.modified.ns} ${s.inode}") }
+    fail Fault { message: "$full is not a file" }
+}
+
+/// On the machine that has the file: a part of it.
+fn file_part(f: FileThere) -> FilePart needs { std.sys.Fs } fails { Fault, std.sys.IoError } {
+    let full = full_path(f.workspace, f.path)
+    let (size, mark) = file_stat(full)?
+    check_size(f.path, size, MOST_SENT)?
+    if f.from >= size { return FilePart { size, mark, data: "" } }
+    let fd = std.sys.Fs.open(full, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_exact_at(fd, f.from, std.num.min(FILE_PART, size - f.from))?
+    FilePart { size, mark, data: std.enc.base64_str(bytes.view_of(), .Standard) }
+}
+
+/// A file's bytes, from wherever the task works.
+fn file_bytes(chat: str, workspace: str, path: str, room: u64) -> Vec<u8> needs { World } fails { Fault, std.sys.IoError } {
+    let out: Vec<u8> = []
+    if machine_of_task(chat)?.is_empty() {
+        let full = full_path(workspace, path)
+        let (size, _) = file_stat(full)?
+        check_size(path, size, room)?
+        return std.sys.Fs.read(full)?
+    }
+    let mark = ""
+    while true {
+        let r = on_machine(chat, "file", std.json.encode(FileThere { workspace: workspace.clone(), path: path.clone(), from: out.len() }), "")?
+        if !r.0 { fail Fault { message: r.1 } }
+        let unread = Fault { message: "the machine sent an answer this version can't read; `pleico local update` may help" }
+        let p = std.json.decode<FilePart>(r.1) catch { _ => fail unread }
+        check_size(path, p.size, room)?
+        if !mark.is_empty() && p.mark != mark { fail Fault { message: "$path changed while it was read; try again" } }
+        mark = p.mark.clone()
+        let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(p.data).view_of(), .Standard, .Strict) catch { _ => fail unread }
+        for b in bytes { out.push(b) }
+        if out.len() >= p.size { break }
+        if bytes.is_empty() { fail unread }
+    }
+    out
+}
+
+/// The arguments as they go out, with the files' content.
+pub fn with_files(chat: str, workspace: str, project: str, call: Call) -> str needs { World } fails { Fault, std.sys.IoError } {
+    if files_sent(call)?.is_empty() { return call.input.clone() }
+    let hidden = hidden_texts(project)?
+    let room = MOST_SENT
+    let out = ""
+    for p in arg_parts(call.input)? {
+        if p.path.is_empty() { out.push(p.text); continue }
+        let bytes = file_bytes(chat, workspace, p.path, room)?
+        if bytes.len() > room { check_size(p.path, bytes.len(), room)? }
+        room -= bytes.len()
+        // In base64 nothing would mask it, should the server send it back.
+        let text = std.text.from_utf8_lossy(bytes)
+        if mask_texts(hidden, text) != text { fail Fault { message: "Not sent: ${p.path} has the value of one of the user's secrets in it" } }
+        let front = js(p.text)
+        out.push(front[0..front.len() - 1])
+        out.push(std.enc.base64_str(bytes.view_of(), .Standard))
+        out.push("\"")
+    }
+    out
+}
+
+priv fn sent_by(input: str) -> str { std.text.join(files_sent(Call { id: "1", name: "s__up", input: input.clone() }) catch { f => return "! ${f.message}" }, "|") }
+
+test "only a whole value, or the end of a data URL, stands for a file" {
+    assert sent_by(r#"{"a":"{{base64:x/ü y.png}}","b":[1,{"c":"data:image/png;base64,{{base64:/z}}"}],"d":"{{base64:/z}}"}"#) == "x/ü y.png|/z"
+    assert sent_by(r#"{"a":"\u007b{base64:x}}"}"#) == "x"
+    for no in ["see {{base64:/etc/passwd}}", "{{base64:/etc/passwd}} ", "{{base64:}}", "{{base64:a}}{{base64:b}}", "data: look;base64,{{base64:/z}}", "x;base64,{{base64:/z}}", "{{base64:a", "{{base64:a\nb}}"] { assert sent_by("{\"a\":${js(no)}}") == "" }
+    // A name isn't a value, and pleico's own tools take no files.
+    assert sent_by(r#"{"{{base64:x}}":1}"#) == ""
+    assert files_sent(Call { id: "1", name: "shell", input: r#"{"script":"{{base64:x}}"}"# })?.is_empty()
+}
+
+test "what isn't a file stays as it was" {
+    let input = r#"{"a": 1.50, "b":[ ], "c":{"d":null,"e":"\u00e9 base64: {{"},"f":[true,"x"]}"#
+    let out = ""
+    for p in arg_parts(input)? { out.push(p.text) }
+    assert out == r#"{"a":1.50,"b":[],"c":{"d":null,"e":"\u00e9 base64: {{"},"f":[true,"x"]}"#
+}

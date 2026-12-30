@@ -724,7 +724,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 if access_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
                 if call.name == "mcp_find" { return (true, mcp_find(ask.tools, arg_str(call.input, "words") ?? "", arg_str(call.input, "server") ?? "")?) }
                 match find_tool(ask.tools, call.name) {
-                .Some(t) => mcp_call(chat, t, call.input)?,
+                .Some(t) => mcp_call(chat, t, with_files(chat, workspace, ask.project.id, call)?)?,
                 .None => (false, "there is no tool called ${call.name}"),
                 }
             }
