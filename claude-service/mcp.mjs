@@ -63,6 +63,14 @@ export function resultText(result) {
   return parts.join("\n");
 }
 
+/** What a script gets: the data itself, if the server sends any, also as text. */
+export function resultValue(result) {
+  if (result.structuredContent !== undefined) return result.structuredContent;
+  const text = resultText(result);
+  if (/^\s*[[{]/.test(text)) try { return JSON.parse(text); } catch { /* then it is only a text */ }
+  return text;
+}
+
 export function createMcp(dir) {
   const clients = new Map(); // name -> {key, client: Promise<Client>}
   const signIns = new Map(); // state -> {name, provider, expires}
@@ -101,8 +109,8 @@ export function createMcp(dir) {
     db().exec("BEGIN IMMEDIATE");
     try {
       db().prepare("DELETE FROM mcp_tools WHERE server = ?").run(name);
-      const add = db().prepare("INSERT INTO mcp_tools (name, server, tool, description, schema, reads) VALUES (?, ?, ?, ?, ?, ?)");
-      for (const t of tools) add.run(t.name, name, t.tool, t.description, t.schema, t.reads ? 1 : 0);
+      const add = db().prepare("INSERT INTO mcp_tools (name, server, tool, description, schema, reads, output) VALUES (?, ?, ?, ?, ?, ?, ?)");
+      for (const t of tools) add.run(t.name, name, t.tool, t.description, t.schema, t.reads ? 1 : 0, t.output);
       db().exec("COMMIT");
     } catch (e) { db().exec("ROLLBACK"); throw e; }
   };
@@ -261,7 +269,7 @@ export function createMcp(dir) {
       });
       if (changed()) throw new McpError(`${name} was changed meanwhile; refresh it again.`);
       const names = toolNames(name, found.map((t) => t.name));
-      saveTools(name, found.map((t, i) => ({ name: names[i], description: (t.description ?? t.title ?? t.name).slice(0, 4000), schema: JSON.stringify(t.inputSchema), tool: t.name, reads: t.annotations?.readOnlyHint === true })));
+      saveTools(name, found.map((t, i) => ({ name: names[i], description: (t.description ?? t.title ?? t.name).slice(0, 4000), schema: JSON.stringify(t.inputSchema), tool: t.name, output: t.outputSchema ? JSON.stringify(t.outputSchema) : "", reads: t.annotations?.readOnlyHint === true })));
       update(name, { problem: undefined });
     } catch (e) {
       if (!changed()) update(name, { problem: e.message });
@@ -440,8 +448,10 @@ export function createMcp(dir) {
       return name;
     },
 
-    call: async ({ server: name, tool, input }) => {
+    /** `whole`: a script asks, which gets the data and not only a text. */
+    call: async ({ server: name, tool, input, whole }) => {
       const result = await withClient(name, (c) => c.callTool({ name: tool, arguments: input }, undefined, { timeout: CALL_TIMEOUT_MS, resetTimeoutOnProgress: true }));
+      if (whole && !result.isError) return { value: resultValue(result), error: false };
       return { text: resultText(result), error: !!result.isError };
     },
   };

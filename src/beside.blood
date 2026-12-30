@@ -20,7 +20,8 @@ enum Side {
     Wait,
 }
 
-const QUICK: [str; 20] = [
+const QUICK: [str; 21] = [
+    "code_search",
     "read_file", "list_files", "load_skill", "memory_read", "note_get", "read_result", "mcp_find", "job_list", "job_output", "task_list",
     "graph_read", "graph_types", "plan_show", "lock_list", "cron_list", "trigger_list", "service_list", "template_list", "docs_list", "docs_read",
 ]
@@ -90,7 +91,7 @@ pub fn handle_calls(chat: str, ask: Ask, calls: Vec<Call>) -> Vec<Outcome> needs
             let j = if aside_of(chat, calls[i].id)?.is_some() { Judged { call: meant(calls[i]), run: true } } else { judge_call(chat, workspace, ask, calls[i])? }
             if j.run {
                 if sides[i] == .Quick {
-                    j.ran(ask.project.id, run_tool(chat, workspace, ask, j.call))?
+                    j.ran(ask.project.id, run_call(chat, workspace, ask, j.call))?
                     j.run = false
                 } else { start_aside(chat, workspace, j.call)? }
             }
@@ -170,7 +171,7 @@ fn aside_main(id: str) -> u8 needs { World } fails { std.sys.IoError } {
         let ask = ask_for(a.task, "", true)?
         let call = Call { id: a.call.clone(), name: a.name.clone(), input: a.input.clone() }
         if side_of(ask.tools, !machine_of_task(a.task)?.is_empty(), false, call) == .Apart { fail Fault { message: "${a.name} can't run beside others" } }
-        let r = run_tool(a.task, a.workspace, ask, call)
+        let r = run_call(a.task, a.workspace, ask, call)
         (r.0, mask(ask.project.id, r.1)?)
     } catch {
         Fault { message, .. } => (false, message),

@@ -95,6 +95,7 @@ pleico graph mermaid web --depth 2 > system.mmd
 Every chat is a task. You can write to it while it works, and it reads your message before its next step.
 
 - **Side by side:** calls that only look or wait (searches, waiting for subtasks, MCP tools marked read-only) run at the same time.
+- **Scripts:** for many calls, or a result of which it needs little, the agent writes a script that calls its tools and returns only what matters. Each call is approved as usual.
 - **Subtasks:** the agent can hand work to subtasks, which report back to it. The approver judges their calls by what *you* asked for.
 - **Planner:** for larger work. It splits what you want into goals with checks, you agree, and workers reach them in branches of their own. pleico runs the checks itself, before the work and after it, and only they make a goal proven. The report begins with what was not reached.
 - **Ideas:** say what you have in mind, typed, into the **recorder**, which has nothing but a microphone (or, with "Type instead", a text field), or with the pen at the bottom right of every page, which adds where you are. An agent writes it down and links it to what is like it; it may stay an idea for ever. **Reflect on it** has an agent find out whether there is something to do by now, as often as you like. It asks little, and makes components: pieces of work with priorities and dependencies, on which you start a task or a planner.

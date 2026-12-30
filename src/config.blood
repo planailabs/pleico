@@ -253,7 +253,8 @@ pub fn glob(pattern: str, name: str) -> bool {
 }
 
 pub fn Kind.allows(k: Kind, tool: str) -> bool {
-    if k.tools.is_empty() || tool == "escalate" { return true }
+    // A script only has the tools that the kind has.
+    if k.tools.is_empty() || one_of(tool, ["escalate", "code_run", "code_search"]) { return true }
     for p in k.tools { if glob(p, tool) { return true } }
     false
 }

@@ -12,6 +12,7 @@ The user connects servers on the MCP page, for every project or for one: remote 
 - A server with many tools, or one the user chose, isn't in the list of tools. The context names it; `mcp_find` looks for its tools by words, and `mcp_use` calls one. Approval is the same.
 - The user can change a server (Edit, or `pleico mcp add --replace`). What pleico only keeps, such as a token, isn't shown and stays; another address or program doesn't get it, nor the sign-in, and it has to be entered again.
 - They act on outside services in the user's name.
+- A script can call them as `server.tool({…})`, many at once (`pleico-scripts`).
 - A tool that wants a file in base64 gets `{{base64:PATH}}` as the value, and pleico puts the content in (`pleico-sending-files`).
 - Adding, refreshing or removing a server changes the tools of all chats. Their next request then sends the history as text once.
 

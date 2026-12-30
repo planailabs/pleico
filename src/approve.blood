@@ -8,7 +8,7 @@ pub enum Verdict { Allow, Ask, Deny }
 pub struct Decision { verdict: Verdict, reason: str, cost: f64 = 0.0, comment: str = "" }
 
 /// Tools that nobody has to approve, whatever they are called with.
-pub const ALWAYS_FREE: [str; 36] = ["critic_ask", "critic_answer", "idea_search", "idea_read", "idea_save", "idea_merge", "component_search", "component_read", "component_save", "repo_list", "plan_set", "plan_show", "plan_agree", "goal_add", "goal_change", "goal_work", "goal_check", "goal_end", "finding_add", "load_skill", "memory_read", "memory_search", "memory_write", "memory_edit", "ask", "todo", "note_get", "note_set", "read_result", "mcp_find", "job_list", "job_output", "job_wait", "job_kill", "sleep", "terminal_screen"]
+pub const ALWAYS_FREE: [str; 38] = ["code_run", "code_search", "critic_ask", "critic_answer", "idea_search", "idea_read", "idea_save", "idea_merge", "component_search", "component_read", "component_save", "repo_list", "plan_set", "plan_show", "plan_agree", "goal_add", "goal_change", "goal_work", "goal_check", "goal_end", "finding_add", "load_skill", "memory_read", "memory_search", "memory_write", "memory_edit", "ask", "todo", "note_get", "note_set", "read_result", "mcp_find", "job_list", "job_output", "job_wait", "job_kill", "sleep", "terminal_screen"]
 
 pub const APPROVER_SYSTEM: str = r#"You are the safety reviewer for a coding agent that runs with its user's full permissions on their own computer. You see what the user asked for and one tool call the agent wants to make. Judge only that call.
 

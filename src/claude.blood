@@ -38,6 +38,15 @@ pub fn mcp_call(chat: str, t: ToolSpec, input: str) -> (bool, str) needs { World
     (r.0, keep_result(chat, r.1, MAX_OUTPUT)?)
 }
 
+/// The same for a script, which gets its data: JSON, uncut.
+fn mcp_data(t: ToolSpec, input: str) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
+    let answer = service_ask("/mcp/call", "{\"server\":${js(t.server)},\"tool\":${js(t.tool)},\"input\":$input,\"whole\":true}")?
+    if answer.len() > SCRIPT_LIMIT { fail Fault { message: "${t.name} sent ${answer.len()} bytes, more than a script can get at once; ask it for less" } }
+    let bytes = std.bytes.of_str(answer)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try { if c.bool_or("error", false)? { (false, c.str_or("text", "")?) } else { (true, std.text.from_utf8_lossy(c.field("value")?.raw()?)) } } catch { _ => fail Fault { message: "the Node service sent JSON this app can't read" } }
+}
+
 /// Right after a start or a deploy, the service needs a moment before it listens.
 fn wait_for_service(at: Service) needs { World } fails { Fault } {
     for _ in 0..50 {

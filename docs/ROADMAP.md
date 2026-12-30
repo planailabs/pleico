@@ -98,6 +98,10 @@ After section 6. A **component** is a piece of work that came out of ideas; a ta
 - [x] Page: a second press before what is final, pages that refresh themselves, editing MCP servers and repository definitions, the order of rules, templates as they come out
 - [x] Other machines and the terminal: the server's rules and skills there, whole requests before a yes, patterns for closed paths, unknown folders
 
+## 12. Code mode
+
+- [x] Scripts of a task that call all its tools, in a sandbox, with each call judged; looking tools up with code
+
 ## Different on purpose
 
 - A project has a folder on the server; its rules, memory and git start from there. An empty one will do.

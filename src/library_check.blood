@@ -4,10 +4,10 @@ namespace pleico
 
 /// Tools that only look. Those of MCP servers are judged by their names, which is good enough here:
 /// a wrong guess only skips these checks, never the approval.
-const LOOKS: [str; 34] = [
+const LOOKS: [str; 35] = [
     // What these say depends on what others have done meanwhile.
     "goal_check", "plan_show", "plan_agree", "graph_types",
-    "read_*", "list_files", "find_files", "search", "search_history", "load_skill", "mcp_find",
+    "read_*", "list_files", "find_files", "search", "search_history", "load_skill", "mcp_find", "code_search",
     "*_list", "*_read", "*_search", "*_status", "*_logs", "*_get", "*_wait", "*_output", "*_diff", "*_screen",
     "*__get*", "*__list*", "*__read*", "*__search*", "*__find*", "*__fetch*", "*__query*", "*__view*", "*__show*",
     "*_get_*", "*_list_*", "*_search_*", "*_read_*",
@@ -17,7 +17,7 @@ const LOOKS: [str; 34] = [
 const ASIDE: [str; 7] = ["ask", "todo", "note_*", "sleep", "task_title", "job_input", "terminal_send"]
 
 /// Tools that do something else each time, because what they work on changes in between.
-const ANEW: [str; 9] = ["shell", "job_start", "job_kill", "terminal_open", "worktree_*", "deploy", "*_restart", "*_start", "*_run"]
+const ANEW: [str; 10] = ["code_run", "shell", "job_start", "job_kill", "terminal_open", "worktree_*", "deploy", "*_restart", "*_start", "*_run"]
 
 const DISCARDS: [str; 15] = [
     "rm *", "rmdir *", "git reset --hard*", "git clean*", "git checkout -- *", "git checkout .*", "git restore *", "git branch -D*",
@@ -63,6 +63,7 @@ fn mistake(events: Vec<Event>, call: Call) -> str {
         // The user may want it again.
         if e.kind == "user" && e.by.is_empty() { recent.clear() }
         if e.kind == "assistant" { for c in e.calls { open.push(c.clone()) } }
+        if e.kind == "code_call" && only_looks(Call { id: "", name: e.name.clone(), input: e.input.clone() }) { looked = true }
         if e.kind != "tool_result" { continue }
         // Some providers number their calls anew in each reply, so the last one counts.
         let at = loop (i: u64 = open.len()) {

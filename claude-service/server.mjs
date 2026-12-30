@@ -8,6 +8,7 @@
 //
 // It also looks after the MCP servers, for every provider; see mcp.mjs. Those are POST /mcp/*.
 // It sends Web Push messages, POST /push/*; see push.mjs. It runs state machines, POST /states/*; see states.mjs.
+// It runs the scripts of code mode, POST /code/*; see code.mjs.
 // And it turns speech into text, POST /speech/*; see speech.mjs.
 import http from "node:http";
 import { randomUUID, timingSafeEqual } from "node:crypto";
@@ -18,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { query as sdkQuery } from "@anthropic-ai/claude-agent-sdk";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { codeRoutes, runCode } from "./code.mjs";
 import { createMcp, McpError } from "./mcp.mjs";
 import { createPush } from "./push.mjs";
 import { createSpeech } from "./speech.mjs";
@@ -183,6 +185,28 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
     }
   }
 
+  /** A script. Whoever started it answers its calls like those of a turn. */
+  async function code(req, res) {
+    const ask = await readJson(req);
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
+    const send = (event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    const beat = setInterval(() => res.write(": waiting\n\n"), 15000);
+    const mine = new Set();
+    open++;
+    const run = runCode(ask, (calls) => send("calls", { calls: calls.map((c) => {
+      const id = randomUUID();
+      mine.add(id);
+      pending.set(id, ({ text, error, value }) => { pending.delete(id); mine.delete(id); run.answer(c.id, error ? { error, text } : { value }); });
+      return { id, name: c.name, input: JSON.parse(c.input) };
+    }) }));
+    res.on("close", run.stop);
+    send("done", await run.ended);
+    for (const id of mine) pending.delete(id);
+    clearInterval(beat);
+    res.end();
+    if (--open === 0) onIdle?.();
+  }
+
   const mcpRoutes = {
     "/mcp/list": () => mcp.list(),
     "/mcp/add": (b) => mcp.start.add(b),
@@ -208,15 +232,17 @@ export function createService({ token, query = sdkQuery, claudePath = findClaude
     if (got.length !== want.length || !timingSafeEqual(got, want)) return reply(401, { error: "wrong token" });
     try {
       if (req.method === "POST" && req.url === "/turn") return await turn(req, res);
+      if (req.method === "POST" && req.url === "/code/run") return await code(req, res);
       if (req.method === "POST" && req.url === "/tool-result") {
-        const { id, text, error } = await readJson(req);
+        const { id, ...answer } = await readJson(req);
         const resolve = pending.get(id);
         if (!resolve) return reply(404, { error: "no such call" });
-        resolve({ text, error });
+        resolve(answer);
         return reply(200, {});
       }
       if (req.method === "POST" && mcp && Object.hasOwn(mcpRoutes, req.url)) return reply(200, (await mcpRoutes[req.url](await readJson(req))) ?? {});
       if (req.method === "POST" && Object.hasOwn(stateRoutes, req.url)) return reply(200, await stateRoutes[req.url](await readJson(req)));
+      if (req.method === "POST" && Object.hasOwn(codeRoutes, req.url)) return reply(200, await codeRoutes[req.url](await readJson(req)));
       reply(404, { error: "not found" });
     } catch (e) {
       if (!(e instanceof McpError) && !(e instanceof SyntaxError)) console.error(e);

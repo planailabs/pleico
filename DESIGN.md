@@ -15,7 +15,7 @@ pleico runs coding agents for one user on their own machine, and is developed by
 | `job ID` | One shell command, background job or terminal | its command |
 | `attend RUN` | Looks after one run of a service | its command |
 | `automation ID`, `fetch ID`, `send`, `seek KEY` | One run of a trigger, sync or merge that had to wait or happens on another machine, one fetch, one round of sending, one search | itself; for a trigger that watches, its script |
-| `claude-service` | Node: Claude subscriptions, MCP servers, Web Push, state machines, speech to text | a deploy, after its open turns |
+| `claude-service` | Node: Claude subscriptions, MCP servers, Web Push, state machines, scripts of code mode, speech to text | a deploy, after its open turns |
 
 Everything but `up`, `serve` and the Node service is detached. systemd ends a unit with all its processes, detached or not, so the unit needs `KillMode=process`; `up` warns if it has another. A Blood trap (an index out of bounds) ends the whole process, so it must not be the server's, and a turn has to survive the restart that its own deploy causes.
 
@@ -192,6 +192,18 @@ A graph for each project (`catalog*.blood`): entries in a hierarchy, edges, and 
 - **What it starts on a machine:** before the picture it asks in plain text which project an unknown folder is of (`offer_this`), and starts `serve` if none runs (`begin_serving`), by the service if there is one. The lock of `serve` sees to it that there is one at most. It has a session of its own, so it outlives the terminal, and the user is told before and after.
 - **Beside the conversation** the list only takes columns away: what was asked, laid out and seen is the conversation's own (`beside`).
 - **What may have arrived isn't sent twice:** without an answer from the server, the text comes back with a warning.
+
+## Scripts
+
+`code_run` (`code.blood`, `claude-service/code.mjs`) runs a script that a model wrote. It calls tools, and only what it returns goes into the conversation. `code_search` runs one that looks up what there is to call.
+
+- **The script needs no yes, because it can do nothing itself.** It runs in QuickJS, compiled to WebAssembly, in a process of its own that may read nothing but its own code. The state machines' `node:vm` wouldn't do: that is no boundary, and nobody looks at these scripts before they run. All that QuickJS knows of the world is a function that asks for a call, and `fetch` isn't there, because what it sent nobody would judge.
+- **Its calls are calls like any others.** They come back to the turn over the open response, those made together as one batch, and go through `handle_calls`: rules, approver, user, checks, masking, side by side. A script has the tools that its task has at that moment, but for those in `NOT_IN_SCRIPTS`. So every kind of work may have it.
+- **They are events of their own,** `code_call` and `code_result`, with `code:SCRIPT/N` as id: a provider wants exactly one result for the one call it knows. `running_call` stays the script's.
+- **What a call brings is for the script** (`run_coded`): MCP tools' structured data, `shell` as `{code, output}`, a file without line numbers, masked but not cut. While a script runs, its task has `SCRIPT_LIMIT` as its `result_limit`, by which all that cut go. The log keeps the beginning.
+- **`{{base64:` in a text is refused** for MCP tools; only `file()` makes one. A script passes on what other tools brought, which may have such a text in it to get a file sent.
+- **A script doesn't outlive its turn.** Running it again would make its calls again, and what it had in mind is gone. The model gets the list of calls that were made (`end_script`), and a command that still runs is waited for.
+- **Time** counts only while the script computes, in the child, which is the only one to know. The parent has a limit of its own for a child that doesn't get to it. A script that waits while no call is open would wait forever, and ends.
 
 ## State machines of the user's
 

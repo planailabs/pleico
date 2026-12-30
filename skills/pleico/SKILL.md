@@ -18,6 +18,7 @@ pleico runs coding agents for one user, on their own machine, through a web page
 | Map | A graph of what a project's system is made of, for people and agents | `pleico-graph` |
 | Skills, rules, templates, plugins | Instructions that are loaded, applied, or started from | `pleico-skills` |
 | MCP servers | Tools of outside services | `pleico-mcp` |
+| Scripts | Many calls in one, and working with long results: `code_run`, `code_search` | `pleico-scripts` |
 | Sending files | Giving a file to such a tool without writing out its base64 | `pleico-sending-files` |
 | Models | Providers, profiles, kinds of work, costs | `pleico-models` |
 | Ideas and components | What you have in mind, and the pieces of work that come out of it | `pleico-ideas` |

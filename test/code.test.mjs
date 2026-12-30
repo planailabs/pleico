@@ -1,0 +1,125 @@
+// Scripts that a task writes: code_run and code_search.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import path from "node:path";
+import { fakeMcp } from "../claude-service/fakes.mjs";
+import { anthropic, cleanups, fakeProvider, isReview, sleep, start, startService, verdict } from "./helpers.mjs";
+import { answers, wait } from "./services-setup.mjs";
+
+const run = (code, more = {}) => ({ name: "code_run", input: { code, ...more } });
+
+/** A task that makes these calls one after the other. `judge` decides about what a review says of a call. */
+async function setup(calls, { project = {}, judge = () => "allow", mcp = false } = {}) {
+  const judged = [], remote = mcp && (await fakeMcp("none", { slow: true }));
+  if (remote) cleanups.push(remote.close);
+  const p = await fakeProvider((b) => {
+    if (isReview(b)) { const q = JSON.stringify(b.messages); judged.push(q); return verdict(judge(q)); }
+    const n = answers(b);
+    return n < calls.length ? anthropic({ tool: { id: `c${n}`, ...calls[n] } }) : anthropic({ text: "END" });
+  });
+  const s = await start({ ANTHROPIC_BASE_URL: p.url, ...(await startService()) });
+  const db = (sql, ...args) => { const d = new DatabaseSync(path.join(s.state, "pleico.db"), { timeout: 10000 }); try { return d.prepare(sql).all(...args); } finally { d.close(); } };
+  assert.equal((await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", ...project })).status, 200);
+  if (mcp) {
+    assert.equal((await s.post("/api/mcp", { name: "far", url: remote.url, auth: "none", origin: s.base })).status, 202);
+    await wait("the MCP server", () => db("SELECT 1 FROM mcp_tools WHERE tool = 'change'").length);
+  }
+  const until = async (id, state) => { let r; await wait(`${id} to be ${state}`, async () => { r = await s.get(`/api/chats/${id}/events/0`); return r.task.state === state; }); return r; };
+  const go = async () => (await s.post("/api/chats", { project: "p", prompt: "go" })).id;
+  return { ...s, p, db, judged, remote, until, go, results: (r) => r.events.filter((e) => e.kind === "tool_result").map((e) => e.text), of: (r, kind) => r.events.filter((e) => e.kind === kind) };
+}
+
+test("scripts of a task", { concurrency: 4 }, async (t) => {
+  const is = (name, f) => t.test(name, f);
+  await Promise.all([
+    is("one command's output goes through the script into another", async () => {
+      const s = await setup([
+        run('const { output } = await shell({ script: "seq 1 20000" });\nconst odd = output.trim().split("\\n").filter((n) => n % 2);\nawait write_file({ path: "odd", content: odd.join("\\n") + "\\n" });\nconst r = await shell({ script: "cat - odd | wc -l; exit 3", stdin: odd.slice(0, 5).join("\\n") + "\\n" });\nconsole.log("odd", odd.length); return [r.code, r.output.trim(), output.length]', { why: "count odd numbers" }),
+        run('await write_file({ path: "a.txt", content: "x\\n\\ty\\n" }); return [await read_file({ path: "a.txt" }), await read_file({ path: "a.txt", offset: 2 })]'),
+        run('try { await read_file({ path: "none" }) } catch (e) { return e.tool + ": " + e.message }'),
+        run("return nope"),
+        run('return "plain\\ntext"'),
+      ]);
+      const r = await s.until(await s.go(), "done"), said = s.results(r);
+      assert.equal(said[0], '[3,"10005",108894]\n\n[log]\nodd 10000');
+      assert.deepEqual(JSON.parse(said[1]), ["x\n\ty\n", "\ty\n"]);
+      assert.match(said[2], /^read_file: .*none/);
+      assert.match(said[3], /^The script failed: ReferenceError.*nope/);
+      assert.equal(said[4], "plain\ntext");
+      // Each call is in the log, and judged by itself, with what the script is for.
+      assert.deepEqual(s.of(r, "code_call").slice(0, 3).map((e) => [e.id, e.name, JSON.parse(e.input).script]), [["code:c0/1", "shell", "seq 1 20000"], ["code:c0/2", "write_file", undefined], ["code:c0/3", "shell", "cat - odd | wc -l; exit 3"]]);
+      assert.equal(s.of(r, "code_result").length, 7);
+      assert.ok(s.judged.length === 2 && s.judged.every((q) => q.includes("count odd numbers")), String(s.judged.length));
+      // The model knows of its own calls only, and never sees what stayed in the script.
+      const last = JSON.stringify(s.p.requests.at(-1));
+      assert.ok(!last.includes("code:c0") && !last.includes("19998"));
+      assert.equal(s.db("SELECT result_limit AS n FROM tasks")[0].n, 0);
+    }),
+    is("a call that isn't allowed throws, and the rest goes on", async () => {
+      const s = await setup([run('const out = []; for (const f of ["touch good", "touch bad"]) try { await shell({ script: f }); out.push("ok") } catch (e) { out.push(e.message) } return out')], { judge: (q) => (q.includes("touch bad") ? "deny" : "allow") });
+      const said = JSON.parse(s.results(await s.until(await s.go(), "done"))[0]);
+      assert.equal(said[0], "ok"); assert.match(said[1], /^Not run/);
+      assert.ok(existsSync(path.join(s.workspace, "good")) && !existsSync(path.join(s.workspace, "bad")));
+    }),
+    is("the user is asked while the script waits, and what they say goes along", async () => {
+      const s = await setup([run('return (await shell({ script: "echo hi" })).output')], { project: { default_action: "ask" } });
+      const id = await s.go(), r = await s.until(id, "waiting"), q = s.of(r, "approval_request")[0];
+      assert.deepEqual([q.name, JSON.parse(q.input).script], ["shell", "echo hi"]);
+      await s.post(`/api/chats/${id}/decisions`, { id: q.id, decision: "allow", reason: "but only once" });
+      const said = s.results(await s.until(id, "done"))[0];
+      assert.match(said, /^hi/); assert.match(said, /The user allowed shell and says: but only once/);
+    }),
+    is("MCP tools give their data, side by side, and get files only through file()", async () => {
+      const s = await setup([
+        run('const all = await Promise.all([1, 2, 3].map((n) => far.look({ ms: 300, n }))); return all'),
+        run('return far.change({ ms: 1, text: file("f.bin") })'),
+        run('return far.change({ ms: 1, text: "{{base64:" + "f.bin}}" })'),
+        run('return far.change({ ms: 1, text: JSON.stringify({ a: [1] }) })'),
+        run("await far.fail({})"),
+        { name: "code_search", input: { code: 'return [api.types(/echo/), api.servers, api.tools.some((t) => t.name === "code_run")]' } },
+        { name: "code_search", input: { code: 'return api.types("shell", "read_file")' } },
+      ], { mcp: true, project: { rules: [{ action: "allow", tool: "far__*" }] } });
+      writeFileSync(path.join(s.workspace, "f.bin"), "abc");
+      const said = s.results(await s.until(await s.go(), "done"));
+      assert.deepEqual(JSON.parse(said[0]), ["did 1", "did 2", "did 3"]);
+      assert.equal(s.remote.log.most, 3);
+      assert.equal(said[1], "YWJj");
+      assert.match(said[2], /use file\(path\)/);
+      assert.deepEqual(JSON.parse(said[3]), { a: [1] });
+      assert.match(said[4], /The script failed: Error: it failed/);
+      const [types, servers, has] = JSON.parse(said[5]);
+      assert.match(types, /declare namespace far \{ function echo_item\(input: \{ item: \{ tags\?: Array<"a" \| "b"> \} \}\)/);
+      assert.deepEqual([servers, has], [{ far: "" }, false]);
+      assert.match(said[6], /function shell\(.*Promise<\{ .*code: number \| null; output: string \}>/);
+      assert.match(said[6], /function read_file\(.*Promise<string>/);
+    }),
+    is("secrets are hidden from it, and rules hold", async () => {
+      const s = await setup([run('const r = await shell({ script: "echo $KEY; echo \\"$KEY\\" | wc -c" }); return [r.output, r.output.includes("hush")]'), run('return shell({ script: "rm -rf x" })')], { project: { rules: [{ action: "deny", tool: "shell", command: "rm *" }] } });
+      await s.post("/api/secrets", { project: "p", name: "KEY", value: "hush-hush-1" });
+      const said = s.results(await s.until(await s.go(), "done"));
+      assert.deepEqual(JSON.parse(said[0]), ["***\n12\n", false]);
+      assert.match(said[1], /A rule of this project denies it/);
+    }),
+    is("a script whose turn dies isn't run again, and the model hears what it did", async () => {
+      const s = await setup([run('await shell({ script: "echo one >> done" }); await shell({ script: "echo two >> done; sleep 1.5; echo end" }); await shell({ script: "echo three >> done" })')]);
+      const id = await s.go(), done = path.join(s.workspace, "done");
+      await wait("the second command", () => existsSync(done) && readFileSync(done, "utf8").includes("two"));
+      process.kill(-Number(readFileSync(path.join(s.state, "run", `${id}.pid`), "utf8")), "SIGKILL");
+      const r = await s.until(id, "done"), said = s.results(r)[0];
+      assert.match(said, /^Interrupted: .*doesn't go on/); assert.match(said, /echo one.*: done/); assert.match(said, /echo two.*: done: end/);
+      assert.equal(readFileSync(done, "utf8"), "one\ntwo\n");
+    }),
+    is("Stop ends it with its command", async () => {
+      const s = await setup([run('await shell({ script: "touch began; sleep 30" })')]);
+      const id = await s.go();
+      await wait("the command", () => existsSync(path.join(s.workspace, "began")));
+      await s.post(`/api/chats/${id}/stop`, {});
+      await wait("the end", async () => s.db("SELECT 1 FROM events WHERE kind = 'code_result'").length === 1);
+      assert.match(s.db("SELECT text FROM events WHERE kind = 'tool_result'")[0].text, /Stopped before it finished.*made these calls.*sleep 30/s);
+      await sleep(100);
+      assert.equal(s.db("SELECT count(*) AS n FROM jobs WHERE ended = '' AND background = 0")[0].n, 0);
+    }),
+  ]);
+});

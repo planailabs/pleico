@@ -8,6 +8,8 @@ pub struct ToolSpec { name: str, description: str, schema: str, server: str = ""
     later: bool = false,
     /// Its server says that it changes nothing. Only good for what `beside.blood` decides.
     reads: bool = false,
+    /// The schema of what it gives, if its server says.
+    output: str = "",
 }
 
 /// A server with more tools than this has them looked for, unless the user chose otherwise.
@@ -142,7 +144,8 @@ pub fn all_tools(project: str) -> Vec<ToolSpec> needs { sql.Db } fails { std.sys
     for t in outreach_tools() { out.push(t.clone()) }
     for t in access_tools() { out.push(t.clone()) }
     for t in catalog_tools(project) { out.push(t.clone()) }
-    for t in rows<ToolSpec>(sql"SELECT t.name, t.description, t.schema, t.server, t.tool, CASE s.auth WHEN 'command' THEN s.command ELSE s.url END AS url, CASE s.offer WHEN 'always' THEN 0 WHEN 'needed' THEN 1 ELSE (SELECT count(*) FROM mcp_tools o WHERE o.server = s.name) > $MANY_TOOLS END AS later, t.reads FROM mcp_tools t JOIN mcp_servers s ON s.name = t.server WHERE s.enabled = 1 AND (s.project IS NULL OR s.project = $project) ORDER BY t.name")? { out.push(t.clone()) }
+    for t in code_tools() { out.push(t.clone()) }
+    for t in rows<ToolSpec>(sql"SELECT t.name, t.description, t.schema, t.server, t.tool, CASE s.auth WHEN 'command' THEN s.command ELSE s.url END AS url, CASE s.offer WHEN 'always' THEN 0 WHEN 'needed' THEN 1 ELSE (SELECT count(*) FROM mcp_tools o WHERE o.server = s.name) > $MANY_TOOLS END AS later, t.reads, t.output FROM mcp_tools t JOIN mcp_servers s ON s.name = t.server WHERE s.enabled = 1 AND (s.project IS NULL OR s.project = $project) ORDER BY t.name")? { out.push(t.clone()) }
     out
 }
 
@@ -569,12 +572,15 @@ pub fn shell_cmd(script: str, dir: str) -> std.sys.Command needs { std.sys.Env, 
     cmd
 }
 
+/// How much a call may bring: a script gets all of it.
+fn room_for(chat: str, usual: u64) -> u64 needs { sql.Db } fails { std.sys.IoError } { if number_of(sql"SELECT result_limit AS value FROM tasks WHERE id = $chat")?.to_u64() == SCRIPT_LIMIT { SCRIPT_LIMIT } else { usual } }
+
 /// Runs an approved call. Returns whether it worked, and the text for the model.
 pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) needs { World } {
     try {
         if runs_there(call.name) && !machine_of_task(chat)?.is_empty() { return run_there(chat, workspace, call)? }
         match call.name {
-            "read_file" => (true, clip(mask_for(chat, read_file(full_path(workspace, arg_str(call.input, "path")?), arg_u64(call.input, "offset", 1)?, arg_u64(call.input, "limit", 1000)?)?)?, MAX_OUTPUT * 3)),
+            "read_file" => (true, clip(mask_for(chat, read_file(full_path(workspace, arg_str(call.input, "path")?), arg_u64(call.input, "offset", 1)?, arg_u64(call.input, "limit", 1000)?)?)?, room_for(chat, MAX_OUTPUT * 3)?)),
             "write_file" => {
                 let path = full_path(workspace, arg_str(call.input, "path")?)
                 let content = arg_str(call.input, "content")?
@@ -600,7 +606,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 names.sort()
                 // Else it would look as if a name were free.
                 if kept > 0 { names.push("[$kept more that this machine keeps closed]") }
-                (true, clip(std.text.join(names, "\n"), MAX_OUTPUT))
+                (true, clip(std.text.join(names, "\n"), room_for(chat, MAX_OUTPUT)?))
             }
             "search" => (true, search_files(chat, workspace, call)?),
             "find_files" => (true, find_files(chat, workspace, call)?),
@@ -722,6 +728,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 if catalog_run(chat, call)? is .Some(r) { return r.clone() }
                 if outreach_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
                 if access_run(chat, workspace, ask, call)? is .Some(r) { return r.clone() }
+                if code_tool(chat, ask, call)? is .Some(r) { return r.clone() }
                 if call.name == "mcp_find" { return (true, mcp_find(ask.tools, arg_str(call.input, "words") ?? "", arg_str(call.input, "server") ?? "")?) }
                 match find_tool(ask.tools, call.name) {
                 .Some(t) => mcp_call(chat, t, with_files(chat, workspace, ask.project.id, call)?)?,

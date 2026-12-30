@@ -661,6 +661,11 @@ ALTER TABLE triggers ADD COLUMN denied TEXT NOT NULL DEFAULT '';
 ALTER TABLE services ADD COLUMN denied TEXT NOT NULL DEFAULT '';
 "#
 
+const CODE: str = r#"
+-- The schema of what a tool gives, if its server says; for the types that code_search shows.
+ALTER TABLE mcp_tools ADD COLUMN output TEXT NOT NULL DEFAULT '';
+"#
+
 fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -696,6 +701,7 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 38, name: "job times", up: JOB_TIMES },
         sql.Migration { version: 39, name: "sharing", up: SHARING },
         sql.Migration { version: 40, name: "reflections", up: REFLECTIONS },
+        sql.Migration { version: 41, name: "code", up: CODE },
     ]
 }
 

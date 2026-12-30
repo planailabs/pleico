@@ -132,6 +132,8 @@ fn Room.event(r: Room, mut out: Vec<Vec<Bit>>, e: Said, open: str, unfold: bool)
                 } else { out.push(one(r.fit("→ ${c.name} ${gist(c.input)}", r.cols), .Tool)) }
             }
         }
+        "code_call" => r.fold(mut out, unfold, "    → ${e.name}", e.input, .Tool),
+        "code_result" => r.fold(mut out, unfold, if e.error { "      ✗ ${e.name}:" } else { "      ✓ ${e.name}:" }, e.text, if e.error { .Bad } else { .Dim }),
         "tool_result" | "action" => r.fold(mut out, unfold, if e.error { "  ✗ ${e.name}:" } else { "  ✓ ${e.name}:" }, e.text, if e.error { .Bad } else { .Dim }),
         "question" => if e.id != open { r.wrap(mut out, "? ", e.text, .Ask) },
         "answer" => r.wrap(mut out, "› ", e.text, .User),

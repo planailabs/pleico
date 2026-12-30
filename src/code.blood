@@ -1,0 +1,282 @@
+/// Code mode: a script that the model writes makes many calls, and only what it returns goes into the
+/// conversation. It runs in the Node service (code.mjs), where it can do nothing but ask for calls. Each
+/// comes back here and is judged, run and logged as if the model had made it, so a script needs no yes
+/// of its own. `code_search` runs one that looks up what tools there are, and can't call any.
+///
+/// A script's calls are events of their own, `code_call` and `code_result`: a provider wants exactly one
+/// result for the call that it knows of. Their ids are `code:SCRIPT/N`, where SCRIPT is that call's.
+namespace pleico
+
+const OF_SCRIPT: str = "code:"
+/// So much a script may get from one call. A task has this as its `result_limit` while one runs.
+const SCRIPT_LIMIT: u64 = 5000000
+/// What the log keeps of what a call brought to a script.
+const KEPT_OF_CALL: u64 = 8000
+/// These make no sense in one: a script in a script, what only wraps a call, and what hands the task on.
+const NOT_IN_SCRIPTS: [str; 5] = ["code_run", "code_search", "mcp_find", "mcp_use", "escalate"]
+
+const SHELL_GIVES: str = r#"{"type":"object","properties":{"code":{"type":["integer","null"],"description":"Null if it was cut off or goes on in the background"},"output":{"type":"string"}},"required":["code","output"]}"#
+
+pub fn code_tools() -> Vec<ToolSpec> {
+    [
+        ToolSpec {
+            name: "code_search",
+            description: "Look up what tools a code_run script can call, with code. JavaScript or TypeScript that returns something, with the global api: api.tools is a list of {name, call, server, description, reads, input, output} (input and output are JSON schemas), api.servers has a description for each MCP server, and api.types(...) gives the TypeScript declarations of the tools that fit names, servers or regular expressions. Return only what you need, e.g. `return api.types(/issue/i)` or `return api.tools.filter(t => t.server === \"github\").map(t => t.call)`.",
+            schema: r#"{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}"#,
+            reads: true,
+        },
+        ToolSpec {
+            name: "code_run",
+            description: "Run a script that calls your tools, to make many calls at once or work with long results without reading them. code is JavaScript or TypeScript: the body of an async function. Every tool of yours is a function that takes one object: `await shell({script: \"git log --oneline\"})`, and one of an MCP server is behind its server's name: `await github.list_issues({repo})`; look them up with code_search. shell gives {code, output}, the other tools of yours text, read_file without line numbers, and MCP tools their data. A call that fails or isn't allowed throws. Use Promise.all for calls that don't depend on each other: they are looked at together. file(path) or file(path, \"image/png\") as an argument sends a file's content to an MCP tool. To hand long data to a command, write it into a file first, because a very long call can't be approved without the user. `return` what you want to see; console.log is shown too. Each call needs approval as usual; why says what they are for. There is no fetch, no import and no timer. At most 200 calls and a minute of computing; waiting for calls doesn't count.",
+            schema: r#"{"type":"object","properties":{"code":{"type":"string"},"why":{"type":"string","description":"What the calls are for, in one sentence, for whoever approves them"}},"required":["code"]}"#,
+        },
+    ]
+}
+
+/// Whether a script made this call.
+pub fn is_coded(id: str) -> bool { id.starts_with(OF_SCRIPT) }
+
+/// The call of the script that made this one; its own id for one that no script made.
+pub fn script_of(id: str) -> str {
+    if !is_coded(id) { return id.clone() }
+    let end = loop (i: u64 = id.len()) {
+        if i <= OF_SCRIPT.len() { break id.len() }
+        if id.byte(i - 1) == '/' { break i - 1 }
+        continue(i - 1)
+    }
+    id[OF_SCRIPT.len()..end].clone()
+}
+
+fn in_scripts(tools: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    let out: Vec<ToolSpec> = []
+    for t in tools { if !one_of(t.name, NOT_IN_SCRIPTS.to_vec()) { out.push(t.clone()) } }
+    out
+}
+
+/// What tools the service tells a searching script of. What pleico's own give isn't in their schema.
+fn specs_told(tools: Vec<ToolSpec>, own_gives: str) -> str {
+    let out: Vec<str> = []
+    for t in tools {
+        let gives = if !t.server.is_empty() { t.output.clone() } else if t.name == "shell" { SHELL_GIVES.clone() } else { own_gives.clone() }
+        out.push("{\"name\":${js(t.name)},\"server\":${js(t.server)},\"description\":${js(t.description)},\"schema\":${js(t.schema)},\"output\":${js(gives)},\"reads\":${t.reads}}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// What a script says at its end, in the form that a model reads.
+@derive(std.Json) struct ScriptEnd { result: Option<str> = .None, error: Option<str> = .None, logs: Vec<str> = [] }
+
+/// A result that is a text comes as such, and not as JSON.
+fn plain_value(value: str) -> str {
+    if !value.starts_with("\"") { return value.clone() }
+    let v = std.json.Value.parse(value) catch { _ => return value.clone() }
+    if v.as_str() is .Some(text) { text.clone() } else { value.clone() }
+}
+
+fn ScriptEnd.told(e: ScriptEnd) -> (bool, str) {
+    let out = if e.error is .Some(why) { "The script failed: $why" } else { plain_value(e.result ?? "null") }
+    if out == "null" && !e.logs.is_empty() { out = "" }
+    if !e.logs.is_empty() { out.push("${if out.is_empty() { "" } else { "\n\n" }}[log]\n${std.text.join(e.logs, "\n")}") }
+    (e.error.is_none(), out)
+}
+
+fn read_end(text: str) -> ScriptEnd fails { Fault } { std.json.decode<ScriptEnd>(text) catch { _ => fail Fault { message: "the Node service sent JSON this app can't read" } } }
+
+/// `servers`: a JSON object with what each is there for.
+fn search_code(tools: str, servers: str, code: str) -> (bool, str) needs { World } fails { Fault, std.sys.IoError } {
+    read_end(service_ask("/code/search", "{\"code\":${js(code)},\"tools\":$tools,\"servers\":$servers}")?)?.told()
+}
+
+fn servers_told(tools: Vec<ToolSpec>) -> str needs { sql.Db } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    let out: Vec<str> = []
+    for t in tools {
+        if t.server.is_empty() || names.contains(t.server) { continue }
+        names.push(t.server.clone())
+        out.push("${js(t.server)}:${js(text_of(sql"SELECT description AS value FROM mcp_servers WHERE name = ${t.server}")? ?? "")}")
+    }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// Runs one of this part's tools; `None` if the call isn't for it.
+pub fn code_tool(chat: str, ask: Ask, call: Call) -> Option<(bool, str)> needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    match call.name {
+        "code_search" => {
+            let tools = in_scripts(ask.tools)
+            let r = search_code(specs_told(tools, "{\"type\":\"string\"}"), servers_told(tools)?, arg_str(call.input, "code")?)?
+            .Some((r.0, keep_result(chat, r.1, MAX_OUTPUT)?))
+        }
+        "code_run" => .Some(run_code(chat, ask, call)?),
+        _ => .None,
+    }
+}
+
+fn run_code(chat: str, ask: Ask, call: Call) -> (bool, str) needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    let code = arg_str(call.input, "code")?
+    let why = one_line(opt_arg(call.input, "why")? ?? "", 500)
+    let names = in_scripts(ask.tools).map({ t => js(t.name) })
+    let at = find_service()?
+    wait_for_service(at)?
+    set_task(chat, sql"result_limit = $SCRIPT_LIMIT")?
+    let s = stream_open(service_request(at, "/code/run", "{\"code\":${js(code)},\"tools\":[${std.text.join(names, ",")}]}")?)?
+    // Closing it ends the script.
+    defer http.HttpStream.close(move s)
+    expect_ok(mut s)?
+    let p = http.SseParser.new()
+    let made: u64 = 0
+    let said: Vec<str> = []
+    let end = try {
+        loop {
+            let ev = next_event(mut s, mut p)? ?? fail Fault { message: "the Node service ended in the middle of the script; the calls that it made until then have been made" }
+            if ev.event == "done" { break read_end(ev.data)? }
+            if ev.event != "calls" { continue }
+            let bytes = std.bytes.of_str(ev.data)
+            let list = std.json.Cursor.new(bytes.view_of()).field("calls")?
+            let theirs: Vec<str> = []
+            let calls: Vec<Call> = []
+            while list.next_elem()? is .Some(one) {
+                let c = sent_call(one)?
+                made += 1
+                theirs.push(c.id.clone())
+                let own = Call { id: "$OF_SCRIPT${call.id}/$made", name: c.name.clone(), input: if why.is_empty() { c.input.clone() } else { patch(c.input, REASON, js(why))? } }
+                let shown = without_value(Call { id: own.id.clone(), name: c.name.clone(), input: c.input.clone() })
+                append_event(chat, Event { kind: "code_call", id: shown.id.clone(), name: shown.name.clone(), input: kept_input(shown.input) })?
+                calls.push(own)
+            }
+            let results = handle_calls(chat, ask, calls)?
+            for i in 0..results.len() {
+                let r = results[i]
+                if !r.comment.is_empty() { said.push("The user allowed ${calls[i].name} and says: ${r.comment}") }
+                give_result(at, if r.ok { "{\"id\":${js(theirs[i])},\"value\":${r.value}}" } else { "{\"id\":${js(theirs[i])},\"error\":true,\"text\":${js(r.text)}}" })?
+            }
+            if must_stop(chat)? { fail Fault { message: "the task was stopped in the middle of the script" } }
+        }
+    } catch {
+        std.json.Bad { .. } => fail Fault { message: "the Node service sent JSON this app can't read" },
+        Fault { message, .. } => fail Fault { message },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        std.Malformed { .. } => fail Fault { message: "the chat log is not valid UTF-8" },
+    }
+    set_task(chat, sql"result_limit = ${ask.profile.result_limit}")?
+    for x in said { end.logs.push(x.clone()) }
+    let r = end.told()
+    (r.0, keep_result(chat, r.1, MAX_OUTPUT)?)
+}
+
+/// What the log keeps of a call's arguments, which a script may have filled with what other calls brought.
+fn kept_input(input: str) -> str { if input.len() <= KEPT_OF_CALL * 4 { input.clone() } else { "{\"arguments\":${js(clip(input, KEPT_OF_CALL * 4))}}" } }
+
+/// Runs a call of a script. What it brings is JSON, and the whole of it.
+fn run_coded(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) needs { World } {
+    if is_mcp(call.name) && find_tool(ask.tools, call.name) is .Some(t) {
+        return try {
+            mcp_data(t, with_files(chat, workspace, ask.project.id, call)?)?
+        } catch {
+            Fault { message, .. } => (false, message),
+            std.sys.IoError { kind, path } => (false, "${kind.message()}: $path"),
+        }
+    }
+    let c = call.clone()
+    let whole = call.name == "read_file" && (opt_number(call.input, "limit") ?? .Some(0)).is_none()
+    if whole { c.input = patch(call.input, "limit", "$MOST_LINES") ?? call.input }
+    let r = run_tool(chat, workspace, ask, c)
+    if call.name == "shell" { return shell_value(r) }
+    if !r.0 { return r }
+    if call.name != "read_file" { return (true, js(r.1)) }
+    let text = without_numbers(r.1) ?? return (true, js(if r.1.starts_with("(the file has ") { "" } else { r.1 }))
+    if whole && r.1.ends_with(" more lines)\n") { return (false, "the file has more than $MOST_LINES lines; read it in parts, with offset and limit") }
+    (true, js(text))
+}
+
+const MOST_LINES: u64 = 100000
+
+/// The lines of a file as `read_file` shows them, without their numbers. None: this is something else.
+fn without_numbers(shown: str) -> Option<str> {
+    let out = ""
+    let first = true
+    for l in shown.split("\n") {
+        let tab = l.find("\t") ?? continue
+        let _ = std.num.parse_u64(l[0..tab]) catch { _ => return .None }
+        if !first { out.push("\n") }
+        first = false
+        out.push(l[tab + 1..l.len()])
+    }
+    if first { .None } else { .Some(out) }
+}
+
+/// What the shell's result says at its end: the exit status. A command that failed is a result like others.
+fn shell_value(r: (bool, str)) -> (bool, str) {
+    let mark = "\n[exit status "
+    let text = r.1
+    if text.ends_with("]") && last_find(text, mark) is .Some(at) {
+        // How long it took may stand behind it.
+        let status = text[at + mark.len()..text.len() - 1]
+        let code: Option<u64> = try std.num.parse_u64(status[0..status.find(",") ?? status.len()])
+        if code is .Some(n) { return (true, "{\"code\":$n,\"output\":${js(text[0..at])}}") }
+    }
+    if r.0 || text.ends_with("]") { (true, "{\"code\":null,\"output\":${js(text)}}") } else { r.clone() }
+}
+
+fn last_find(text: str, what: str) -> Option<u64> {
+    let parts = text.split(what)
+    if parts.len() < 2 { .None } else { .Some(text.len() - parts[parts.len() - 1].len() - what.len()) }
+}
+
+/// Calls of a script that have no result yet, whose own call is still open.
+fn open_coded(events: Vec<Event>) -> Vec<Call> {
+    let open: Vec<Call> = []
+    for e in events {
+        if e.kind == "code_call" { open.push(Call { id: e.id.clone(), name: e.name.clone(), input: e.input.clone() }) }
+        if e.kind == "code_result" { open.retain({ c => c.id != e.id }) }
+        if one_of(e.kind, ["tool_result", "action"]) { open.retain({ c => script_of(c.id) != e.id }) }
+    }
+    open
+}
+
+/// Gives the calls that a script left open their results, and says what it had done. A script doesn't
+/// outlive its turn, and running it again would make its calls again. `wait`: for a command that still runs.
+fn end_script(chat: str, project: str, script: Call, wait: bool) -> str needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let events = read_events(chat)?
+    for c in open_coded(events) {
+        if script_of(c.id) != script.id { continue }
+        let out = Outcome { ok: false, text: "Interrupted: it may have had an effect or not." }
+        if wait && job_of_call(chat, c.id)? is .Some(j) {
+            let r = await_job(chat, j.id, read_project(project)?, std.num.clamp(arg_u64(c.input, "timeout_s", 600) ?? 600, 1, 86400))?
+            out = Outcome { ok: r.0, text: clip(mask(project, r.1)?, KEPT_OF_CALL) }
+        }
+        log_result(chat, c, out, "interrupted")?
+    }
+    let made: Vec<str> = []
+    let mine: Vec<Call> = []
+    for e in read_events(chat)? {
+        // Some providers number their calls anew in each reply.
+        if e.kind == "assistant" { made.clear() }
+        if script_of(e.id) != script.id || !is_coded(e.id) { continue }
+        if e.kind == "code_call" { mine.push(Call { id: e.id.clone(), name: e.name.clone(), input: e.input.clone() }) }
+        if e.kind == "code_result" {
+            let c = mine.find({ c => c.id == e.id }) ?? continue
+            made.push("- ${c.name} ${one_line(c.input, 300)}: ${if e.error { "failed" } else { "done" }}: ${one_line(e.text, 200)}")
+        }
+    }
+    if made.is_empty() { "It had made no calls yet." } else { "It had made these calls:\n${clip(std.text.join(made, "\n"), 20000)}" }
+}
+
+test "a script's calls are known by their ids" {
+    assert script_of("code:toolu_1/12") == "toolu_1" && script_of("code:step:a/b/3") == "step:a/b" && script_of("toolu/1") == "toolu/1"
+    let events: Vec<Event> = [Event { kind: "code_call", id: "code:a/1", name: "shell" }, Event { kind: "code_call", id: "code:a/2", name: "shell" }, Event { kind: "code_result", id: "code:a/1" }]
+    assert open_coded(events).map({ c => c.id.clone() }) == ["code:a/2"].to_vec()
+    events.push(Event { kind: "tool_result", id: "a" })
+    assert open_coded(events).is_empty()
+}
+
+test "what the shell and read_file bring to a script" {
+    assert shell_value((true, "a\n[exit status 1]\n\n[exit status 0, 0.1 s]")).1 == r#"{"code":0,"output":"a\n[exit status 1]\n"}"#
+    assert shell_value((false, "no\n[exit status 2]")) == (true, r#"{"code":2,"output":"no"}"#) && shell_value((false, "x is not a folder")) == (false, "x is not a folder")
+    assert shell_value((true, "It is still running")).1 == r#"{"code":null,"output":"It is still running"}"# && shell_value((false, "\n[killed by signal 9]")).0
+    assert without_numbers("1\ta\tb\n2\t\n3\tc\n") == .Some("a\tb\n\nc") && without_numbers("1\t\n2\tb\n") == .Some("\nb") && without_numbers("(the file has 1 lines)").is_none()
+}
+
+test "how a script's end reads" {
+    assert ScriptEnd { result: .Some("\"a\\nb\"") }.told() == (true, "a\nb") && ScriptEnd { result: .Some("[1]"), logs: ["x"] }.told() == (true, "[1]\n\n[log]\nx")
+    assert ScriptEnd { result: .Some("null"), logs: ["x"] }.told().1 == "[log]\nx" && ScriptEnd { error: .Some("no") }.told() == (false, "The script failed: no")
+}

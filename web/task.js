@@ -149,6 +149,13 @@ function render(e) {
       d.className = "stored";
       return d;
     }
+    // Below the script that made them.
+    case "code_call": case "code_result": {
+      if (e.kind === "code_result") for (const id of [...open.keys()]) settle(id);
+      const d = e.kind === "code_call" ? foldCall(`${e.name} ${firstLine(e.input)}`, pretty(e.input)) : foldCall(`${e.error ? "Failed" : "Result"}: ${e.name}`, e.text ?? "", e.error);
+      d.classList.add("coded");
+      return d;
+    }
     case "action": case "tool_result": {
       // Whoever asked during this call has gone, also if the turn was stopped before an answer.
       for (const id of [...open.keys()]) settle(id);
