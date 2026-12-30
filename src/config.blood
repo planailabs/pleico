@@ -256,7 +256,48 @@ pub fn Kind.allows(k: Kind, tool: str) -> bool {
     // A script only has the tools that the kind has.
     if k.tools.is_empty() || one_of(tool, ["escalate", "code_run", "code_search"]) { return true }
     for p in k.tools { if glob(p, tool) { return true } }
-    false
+    // Whoever may choose a model or a kind of work for others may see what there is.
+    match tool {
+        "kind_list" => k.allows("task_spawn") || k.allows("goal_work"),
+        "profile_list" => k.allows("task_spawn") || k.allows("goal_work") || k.allows("critic_ask"),
+        _ => false,
+    }
+}
+
+// --- What a task can choose from for its subtasks ---
+
+/// The profiles, for `profile_list`. Nothing of how a provider is reached, nor a profile's other settings.
+pub fn profiles_text(c: Config, project: Project, own: str) -> str needs { sql.Db, std.sys.Env } fails { std.sys.IoError, Fault } {
+    let usual = c.profile_for(Meta { title: "", workspace: "", created: 0, kind: c.usual_kind(project, "task", true) }, project)?.name
+    let out = ""
+    for p in c.profiles {
+        let marks: Vec<str> = []
+        if p.name == own { marks.push("yours") }
+        if p.name == usual { marks.push("what a subtask gets without a choice") }
+        if c.critics.contains(p.name) { marks.push("meant for critics") }
+        if key_state(c.provider(p.provider)?)? == "missing" { marks.push("can't be used: its provider has no key") }
+        out.push("- ${p.name}: ${p.model} at ${p.provider}${if p.effort.is_empty() { "" } else { ", effort ${p.effort}" }}, window ${p.context_window} tokens, ")
+        out.push(if p.price_input == 0.0 && p.price_output == 0.0 { "no price set" } else { "$$${p.price_input} in and $$${p.price_output} out per million tokens" })
+        if !p.escalate.is_empty() { out.push(", stronger one: ${p.escalate}") }
+        out.push("${if marks.is_empty() { "" } else { " (${std.text.join(marks, "; ")})" }}\n")
+    }
+    out
+}
+
+/// The kinds of work, for `kind_list`, each with the profile that a subtask of that kind would get in this project.
+pub fn kinds_text(c: Config, project: Project) -> str fails { Fault } {
+    let usual = c.usual_kind(project, "task", true)
+    let names = c.kinds.map({ k => k.name.clone() })
+    if !names.contains(MAP_KIND) { names.push(MAP_KIND.clone()) }
+    let out = ""
+    for n in names {
+        let k = c.kind(n)
+        let about = if k.description.is_empty() { one_line(k.prompt, 200) } else { k.description.clone() }
+        out.push("- $n${if n == usual { " (what a subtask gets without a choice)" } else { "" }}${if about.is_empty() { "" } else { ": $about" }}\n")
+        out.push("  profile: ${c.profile_for(Meta { title: "", workspace: "", created: 0, kind: n.clone() }, project)?.name}; tools: ${if k.tools.is_empty() { "all" } else { std.text.join(k.tools, ", ") }}${if k.state_machine.is_empty() { "" } else { "; goes by the state machine ${k.state_machine}" }}\n")
+    }
+    out.push("- $NO_KIND: none, so no instructions of its own and all tools${if usual.is_empty() { " (what a subtask gets without a choice)" } else { "" }}\n")
+    out
 }
 
 // --- Keys ---
@@ -291,13 +332,15 @@ pub fn find_key(p: Provider) -> str needs { sql.Db, std.sys.Env } fails { std.sy
     if name.is_empty() { "" } else { env_or(name, "") }
 }
 
+/// Where a provider's key comes from.
+fn key_state(p: Provider) -> str needs { sql.Db, std.sys.Env } fails { std.sys.IoError } {
+    if p.kind == "claude" { "subscription" } else if !stored_key(p.name)?.is_empty() { "stored" } else if !key_env(p).is_empty() && !env_or(key_env(p), "").is_empty() { "environment" } else { "missing" }
+}
+
 /// For the page: where each provider's key comes from, never the key.
 pub fn key_states(c: Config) -> str needs { sql.Db, std.sys.Env } fails { std.sys.IoError } {
     let out: Vec<str> = []
-    for p in c.providers {
-        let state = if p.kind == "claude" { "subscription" } else if !stored_key(p.name)?.is_empty() { "stored" } else if !key_env(p).is_empty() && !env_or(key_env(p), "").is_empty() { "environment" } else { "missing" }
-        out.push("${js(p.name)}:${js(state)}")
-    }
+    for p in c.providers { out.push("${js(p.name)}:${js(key_state(p)?)}") }
     "{${std.text.join(out, ",")}}"
 }
 
@@ -364,6 +407,11 @@ test "globs, and what a kind may use" {
     let c = test_config()
     assert c.kind("explore").allows("shell") && !c.kind("explore").allows("write_file") && c.kind("explore").allows("escalate")
     assert c.kind("code").allows("deploy") && c.kind("").allows("deploy") && c.kind("research").allows("docs__find")
+    // The lists go with the tools that take what is in them.
+    assert !c.kind("explore").allows("profile_list") && !c.kind("explore").allows("kind_list") && c.kind("planner").allows("profile_list") && c.kind("planner").allows("kind_list")
+    assert c.kind(MAP_KIND).allows("profile_list") && c.kind("code").allows("kind_list")
+    let asks = Kind { name: "x", tools: ["critic_*"] }
+    assert asks.allows("profile_list") && !asks.allows("kind_list")
 }
 
 test "only one's own network may use plain http" {

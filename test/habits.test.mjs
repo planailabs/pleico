@@ -195,3 +195,35 @@ test("a persistent worktree is shared or not, and lists the tasks that worked in
   assert.deepEqual(await all(), { later: [false, true], usual: [false, true], w: [false, false] });
   assert.match((await act("share", { name: "x" })).error, /no worktree called x/);
 });
+
+test("a task sees the models and kinds of work it can give to a subtask", async () => {
+  const names = [], results = [];
+  const s = await setup((b) => {
+    if (!told(b).includes("PARENT")) return anthropic({ text: "ok" });
+    const n = answers(b);
+    if (!n) names.push(b.tools.map((t) => t.name));
+    return [use("profile_list", {}), use("kind_list", {}), use("task_spawn", { prompt: "KID", kind: "quick", profile: "small" })][n] ?? anthropic({ text: "end" });
+  }, { default_action: "ask" });
+  const saved = await configure(s, (c) => {
+    c.providers.push({ name: "far", kind: "chat", base_url: "https://secret-host.example.com/v1" });
+    c.profiles.push({ ...c.profiles[0], name: "small", model: "claude-haiku-5-5", effort: "low", price_input: 0.1, price_output: 0.5, params: '{"metadata":{"x":"hidden-setting"}}' }, { ...c.profiles[0], name: "far", provider: "far", model: "m" });
+    c.critics = ["small"];
+    c.kinds.push({ name: "quick", description: "Small things", profile: "small", tools: ["read_file"] });
+    c.kinds_from.subtask = "quick";
+  });
+  assert.equal(saved.status, 200, saved.error);
+  const id = await s.task("PARENT", { kind: "-" });
+  await s.ends(id);
+  const { events } = await s.get(`/api/chats/${id}/events/0`);
+  for (const e of events) if (e.kind === "tool_result") results.push(e.text);
+  assert.ok(!events.some((e) => e.kind === "approval_request"), "nobody has to approve looking");
+  assert.match(results[0], /- anthropic: \S+ at anthropic, effort medium, window 1000000 tokens, \$4\S* in and \$20\S* out per million tokens \(yours\)/);
+  assert.match(results[0], /- small: claude-haiku-5-5 at anthropic, effort low, .*\(what a subtask gets without a choice; meant for critics\)/);
+  assert.match(results[0], /- far: m at far.*can't be used: its provider has no key/);
+  assert.doesNotMatch(results[0], /secret-host|hidden-setting/);
+  assert.match(results[1], /- quick \(what a subtask gets without a choice\): Small things\n  profile: small; tools: read_file\n/);
+  assert.match(results[1], /- code: Make a change with its tests\n  profile: anthropic; tools: all\n/);
+  assert.match(results[1], /- map: Draw the map of the system\n/);
+  assert.match(results[2], /Started subtask/);
+  assert.ok(names[0].includes("profile_list") && names[0].includes("kind_list"));
+});

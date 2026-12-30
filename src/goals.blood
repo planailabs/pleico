@@ -608,7 +608,7 @@ pub fn goals_tools(chat: str, kind: Kind) -> Vec<ToolSpec> needs { sql.Db } fail
         ToolSpec {
             name: "goal_work",
             description: "Give a goal to a worker, a subtask that gets everything the plan knows about it. Checks that have to fail before the work are run first. Its report comes to you as a message.",
-            schema: r#"{"type":"object","properties":{"goal":{"type":"string"},"approach":{"type":"string","description":"How to go about it; for another try what is to be different"},"again":{"type":"boolean","description":"The last worker goes on, with all that it knows, instead of a new one"},"kind":{"type":"string","description":"A kind of work [default: code]"},"profile":{"type":"string"}},"required":["goal"]}"#,
+            schema: r#"{"type":"object","properties":{"goal":{"type":"string"},"approach":{"type":"string","description":"How to go about it; for another try what is to be different"},"again":{"type":"boolean","description":"The last worker goes on, with all that it knows, instead of a new one"},"kind":{"type":"string","description":"A kind of work, from kind_list [default: code]"},"profile":{"type":"string","description":"A model profile, from profile_list"}},"required":["goal"]}"#,
         },
         ToolSpec {
             name: "goal_check",

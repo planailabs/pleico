@@ -25,6 +25,7 @@ Not for small, obvious or easily undone things, and not in place of running the 
 - Your change in this folder: `critic_ask {}`. Commit or finish it first.
 - A text: `critic_ask {"text": "…"}` with the whole plan, answer or document. Without your reasons for it: they would only talk the critic into your view.
 - `look` says what matters most: correctness, security, design, tests or wording.
+- `profile_list` shows the profiles there are, and which are meant for critics.
 - Without `profiles`, pleico takes the task's review profile, else the first critic of the settings that is another model than yours.
 
 ## What to do with findings

@@ -18,11 +18,11 @@ Always that object, also for a single item, and a why for each. Usually one task
 - {"type": "trigger", "name": "ci", "mode": "poll" with "every": "5m", or "webhook", "script", "title", "prompt", "description"} starts one from what a script finds. Load the skill pleico-automation before you propose one: it says what the script prints. The user reads the script before it runs, so keep it short and plain.
 - {"type": "skill", "name": "release", "description": "when to use it", "text": "the instructions, in markdown"} goes into the project's .agents/skills.
 
-Items of the types cron and trigger need a project. kind, profile and skills only by names that exist or that you propose here, and empty when the usual ones will do; a budget of 0 is no limit. If the user wants something changed afterwards, answer with a whole new proposal."#
+Items of the types cron and trigger need a project. kind, profile and skills only by names that exist or that you propose here, and empty when the usual ones will do (profile_list and kind_list show what there is); a budget of 0 is no limit. If the user wants something changed afterwards, answer with a whole new proposal."#
 
 /// What a design task may do, and its instructions.
 pub fn design_kind() -> Kind {
-    Kind { name: "design", prompt: DESIGNER, tools: ["read_file", "list_files", "find_files", "search", "graph_read", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_list", "task_title", "template_list", "source_*"] }
+    Kind { name: "design", prompt: DESIGNER, tools: ["read_file", "list_files", "find_files", "search", "graph_read", "load_skill", "memory_read", "memory_search", "ask", "todo", "note_*", "read_result", "search_history", "task_list", "task_title", "template_list", "profile_list", "kind_list", "source_*"] }
 }
 
 pub fn start_design(goal: str, project: str, workspace: str, profile: str, parent: str) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
@@ -304,6 +304,6 @@ test "a proposal is found whatever its text holds, and the last one counts" {
 
 test "a designer only reads and asks" {
     let k = design_kind()
-    for t in ["read_file", "find_files", "ask", "source_read", "template_list"] { assert k.allows(t) }
+    for t in ["read_file", "find_files", "ask", "source_read", "template_list", "profile_list", "kind_list"] { assert k.allows(t) }
     for t in ["shell", "write_file", "memory_write", "task_spawn", "prompt_design", "deploy", "job_start", "srv__tool"] { assert !k.allows(t) }
 }

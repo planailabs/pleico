@@ -22,6 +22,7 @@ A task works in turns. A turn starts with a message and ends when the agent answ
 
 `task_spawn` hands a piece of work to a subtask that runs beside its parent, in the same folder, or in another project if one is named. It sees nothing of the parent's conversation, so its prompt has to say everything (`pleico-prompts`). A prompt template can take the prompt's place: `template` and `values`. `worktree` puts it into one of the project's persistent worktrees; if another task works alone there, it waits.
 
+- `kind_list` shows the kinds of work (`kind`), with the profile and the tools each gets, and `profile_list` the models (`profile`), with effort, window and prices, and which can't be used for lack of a key. Without a choice the subtask gets the usual ones, which both lists mark. A cheap model is enough for looking things up.
 - Its report comes to the parent as a message, or as the result of `task_wait`.
 - `task_message` writes to it, `task_raise_budget` gives it more, `task_cancel` ends it.
 - `task_list`, `task_wait` and `task_message` work for the project's other tasks as well (`all` lists them), and for those of another project once that is approved. A message that would start a task of another project again always asks the user.

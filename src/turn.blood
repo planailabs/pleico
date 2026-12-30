@@ -126,7 +126,7 @@ fn log_result(chat: str, call: Call, out: Outcome, by: str) needs { World } fail
 }
 
 /// Calls that change nothing, so they can be run again if nobody knows how far they came.
-const REPEATABLE: [str; 23] = ["code_search", "plan_show", "plan_agree", "goal_check", "goal_end", "read_file", "list_files", "find_files", "search", "load_skill", "memory_read", "memory_search", "note_get", "read_result", "search_history", "mcp_find", "job_list", "job_output", "job_wait", "sleep", "terminal_screen", "task_wait", "task_list"]
+const REPEATABLE: [str; 25] = ["profile_list", "kind_list", "code_search", "plan_show", "plan_agree", "goal_check", "goal_end", "read_file", "list_files", "find_files", "search", "load_skill", "memory_read", "memory_search", "note_get", "read_result", "search_history", "mcp_find", "job_list", "job_output", "job_wait", "sleep", "terminal_screen", "task_wait", "task_list"]
 
 /// Takes care of the calls that a dead turn left without a result. A command outlives its turn, so it
 /// is waited for as if nothing had happened; what never began runs now; and of what was cut off, the

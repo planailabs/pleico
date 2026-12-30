@@ -149,7 +149,7 @@ pub fn critic_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "critic_ask",
             description: "Have a critic, another model that hasn't seen your thoughts, look for what is wrong with your work, and wait for its findings: your change in this folder, or a text such as a plan. The skill pleico-critics says when it is worth it, and when several are.",
-            schema: r#"{"type":"object","properties":{"text":{"type":"string","description":"What to look at, if it isn't the change: the whole plan, answer or document, without your reasons for it"},"look":{"type":"string","enum":["correctness","security","design","tests","wording"],"description":"What matters most"},"profiles":{"type":"array","items":{"type":"string"},"description":"Model profiles, one critic each; without it the one that is set up for this"}}}"#,
+            schema: r#"{"type":"object","properties":{"text":{"type":"string","description":"What to look at, if it isn't the change: the whole plan, answer or document, without your reasons for it"},"look":{"type":"string","enum":["correctness","security","design","tests","wording"],"description":"What matters most"},"profiles":{"type":"array","items":{"type":"string"},"description":"Model profiles from profile_list, one critic each; without it the one that is set up for this"}}}"#,
         },
         ToolSpec {
             name: "critic_answer",
