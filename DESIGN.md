@@ -113,7 +113,7 @@ A kind of work with `planner` (`goals.blood`) sets goals and has others reach th
 
 `critic.blood`. A critic is a subtask with origin `critic` on another model than its author's (`critics_for`): the profiles that were named, else the task's `review_profile`, which its merge review uses as well, else the first of the settings with another model.
 
-- **It isn't told the author's reasons.** The order is written by pleico from the user's words and the result, and `look` is one of a few words, because a free text would be used to explain oneself. In a change it looks itself, with git.
+- **It isn't told the author's reasons.** The order is written by pleico from the user's words, the component that the task was started on, and the result, and `look` is one of a few words, because a free text would be used to explain oneself. In a change it looks itself, with git.
 - **Every finding is answered** (`critic_answer`). Whoever ends without is told so twice, not for ever, and nothing is blocked: two models can disagree without end. What stays open, and what is rejected although serious, stands in the report (`critics_report`), so the user has the last word.
 - The findings are a JSON block at the end of what it writes; one that has none is shown as it is, and never counts as "found nothing".
 - `critic_ask` waits for them within the call, as a merge does for its review.
@@ -123,7 +123,7 @@ A kind of work with `planner` (`goals.blood`) sets goals and has others reach th
 `ideas.blood`. An idea is what the user said, written down; a component is a piece of work that came out of ideas. "Task" stays the word for an agent's run, and `component_tasks` says which were started on which component.
 
 - **The collector** is a task with origin `ideas`. It has the tools for ideas and components and else only some for reading, so what is said to it can't do more than write things down. No other task has these tools.
-- **Whose words:** what the user said is theirs. What the collector makes of it is an agent's text, so a task that is started on a component gets it with a sender, and only a fixed sentence as the user's word.
+- **Whose words:** what the user said is theirs. What the collector makes of it is an agent's text, so a task that is started on a component gets it with a sender, and only a fixed sentence as the user's word. Critics and merge reviews get the component as well, marked as an agent's (`component_behind`), because that sentence only points at it.
 - **Few questions** is a limit, not only a wish in the prompt: `asked_enough` refuses the fourth.
 - **Only the user says that something is done.** A task that ended well may still have missed the point.
 - An idea's earlier texts are kept by the database (`idea_versions`), whoever changes it. Components can't need each other in a circle (`needs_deep`); a mistake in one of a component's fields changes nothing.

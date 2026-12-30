@@ -68,7 +68,7 @@ fn critics_for(config: Config, meta: Meta, own: Profile, named: Vec<str>) -> Vec
 const LOOKS_AT: [str; 6] = ["", "correctness", "security", "design", "tests", "wording"]
 
 fn critic_order(chat: str, m: Meta, i: CriticInput) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
-    let out = "What the user asked for:\n${clip(std.text.join(user_words(chat)?.map({ w => "- $w" }), "\n"), 20000)}\n\n"
+    let out = "What the user asked for:\n${clip(std.text.join(user_words(chat)?.map({ w => "- $w" }), "\n"), 20000)}${component_behind(chat)?}\n\n"
     if !i.text.trim().is_empty() { out.push("What came out:\n<result>\n${without_tags(clip(i.text, 60000))}\n</result>\n\nYou are in the folder that it is about.\n") } else {
         out.push("What came out is the change in this folder: ${if m.branch.is_empty() { "`git status`, `git diff HEAD`, and the last commits if they belong to it" } else { "`git diff ${m.base}...HEAD`, and what isn't committed yet, `git diff HEAD`" }}. Read the code around it as well.\n")
     }

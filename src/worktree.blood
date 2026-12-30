@@ -333,7 +333,7 @@ fn review_merge(chat: str, m: Meta, message: str, s: TreeSays) -> Decision needs
 fn new_review(chat: str, m: Meta, message: str, before: Option<ReviewRow>, log: str) -> Decision needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     // Another reviewer may be wrong as well, so it is something to check and not a fact.
     let earlier = if before is .Some(b) && b.decision == "deny" { "\n\nAn earlier review, of the commit ${b.head[0..std.num.min(b.head.len(), 10)]}, sent it back. It said: ${js(b.reason)}\nLook whether that is dealt with now, or answered in the merge message with a good reason. Then judge the change as a whole." } else { "" }
-    let wish = std.text.join(user_words(chat)?.map({ w => "- ${clip(w, 4000)}" }), "\n")
+    let wish = "${std.text.join(user_words(chat)?.map({ w => "- ${clip(w, 4000)}" }), "\n")}${component_behind(chat)?}"
     // The user may have removed the kind.
     let config = read_config()?
     let kind = config.kind("review").name

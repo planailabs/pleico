@@ -207,7 +207,7 @@ pub fn start_component(s: ComponentStart) -> str needs { World } fails { Fault, 
     let id = create_task(NewTask { title: c.title.clone(), project, kind: s.kind.clone(), profile: s.profile.clone(), machine: s.machine.clone() }, "", "")?
     let _ = change(sql"INSERT INTO component_tasks (component, task) VALUES (${s.id}, $id)")?
     // An agent wrote it, from what the user said, so it doesn't come as the user's own words.
-    queue_message(id, component_text(c)?, "task:component-${s.id}")?
+    queue_message(id, component_text(c)?, "$FROM_COMPONENT${s.id}")?
     post_message(id, "Do what the component above says, completely.", "")?
     id
 }
