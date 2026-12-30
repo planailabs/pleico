@@ -73,6 +73,8 @@ pub fn handle_calls(chat: str, ask: Ask, calls: Vec<Call>) -> Vec<Outcome> needs
     let machine = !machine_of_task(chat)?.is_empty()
     let old = on_old_machine(chat)?
     let sides = calls.map({ c => side_of(ask.tools, machine, old, c) })
+    let ask = ask.clone()
+    if calls.len() > 1 && is_coded(calls[0].id) { ask.given = judge_together(chat, meta_of(chat)?.workspace, ask, calls)? }
     let out: Vec<Outcome> = []
     let at: u64 = 0
     while at < calls.len() {

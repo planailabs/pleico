@@ -15,7 +15,7 @@ async function setup(calls, { project = {}, judge = () => "allow", mcp = false }
   const judged = [], remote = mcp && (await fakeMcp("none", { slow: true }));
   if (remote) cleanups.push(remote.close);
   const p = await fakeProvider((b) => {
-    if (isReview(b)) { const q = JSON.stringify(b.messages); judged.push(q); return verdict(judge(q)); }
+    if (isReview(b)) { const q = JSON.stringify(b.messages); judged.push(q); const d = judge(q); return typeof d === "string" ? verdict(d) : anthropic({ text: JSON.stringify(d) }); }
     const n = answers(b);
     return n < calls.length ? anthropic({ tool: { id: `c${n}`, ...calls[n] } }) : anthropic({ text: "END" });
   });
@@ -62,6 +62,26 @@ test("scripts of a task", { concurrency: 4 }, async (t) => {
       const said = JSON.parse(s.results(await s.until(await s.go(), "done"))[0]);
       assert.equal(said[0], "ok"); assert.match(said[1], /^Not run/);
       assert.ok(existsSync(path.join(s.workspace, "good")) && !existsSync(path.join(s.workspace, "bad")));
+    }),
+    is("calls made together are judged together, each by itself", async () => {
+      const each = (q) => ({ decisions: [...q.matchAll(/<tool_call n=\\\"(\d+)\\\"[^>]*>\\n(.*?)<\/tool_call>/g)].map(([, n, input]) => ({ n: Number(n), decision: input.includes("bad") ? "deny" : input.includes("odd") ? "ask" : "allow", reason: `because ${n}` })) });
+      const s = await setup([
+        run('const all = await Promise.allSettled(["a", "bad", "b", "odd1", "odd2"].map((n) => shell({ script: "touch " + n }))); return all.map((r) => r.status[0] + (r.reason?.message ?? ""))', { why: "make files" }),
+        run('return (await Promise.allSettled([shell({ script: "echo x > c" }), read_file({ path: "none" })])).map((r) => r.status)'),
+      ], { judge: (q) => (q.includes("n=\\\"2") ? each(q) : "allow") });
+      const id = await s.go(), r = await s.until(id, "waiting"), asked = s.of(r, "approval_request");
+      assert.equal(s.judged.length, 1);
+      assert.deepEqual([asked.length, asked[0].name, Object.entries(JSON.parse(asked[0].input)).map(([k, v]) => [k, v.script])], [1, "several calls", [["1. shell", "touch odd1"], ["2. shell", "touch odd2"]]]);
+      assert.match(asked[0].text, /2 calls at once. because 4 because 5\nThe task says why: make files/);
+      assert.equal(existsSync(path.join(s.workspace, "a")), false);
+      assert.ok((await s.post(`/api/chats/${id}/decisions`, { id: asked[0].id, decision: "always" })).status >= 400);
+      await s.post(`/api/chats/${id}/decisions`, { id: asked[0].id, decision: "allow" });
+      const end = await s.until(id, "done"), [first, second] = s.results(end).map((x) => JSON.parse(x));
+      assert.deepEqual([first[0], first[2], first[3], first[4]], ["f", "f", "f", "f"]); assert.match(first[1], /^rNot run. because 2/);
+      for (const [f, is] of [["a", true], ["bad", false], ["b", true], ["odd1", true], ["odd2", true]]) assert.equal(existsSync(path.join(s.workspace, f)), is, f);
+      assert.deepEqual(s.of(end, "approval").map((e) => e.text).slice(0, 2), ["Auto-approved 2 calls: because 1 because 3", "Auto-denied: because 2"]);
+      // One that needs nobody doesn't make a batch.
+      assert.deepEqual(second, ["fulfilled", "rejected"]); assert.equal(s.judged.length, 2);
     }),
     is("the user is asked while the script waits, and what they say goes along", async () => {
       const s = await setup([run('return (await shell({ script: "echo hi" })).output')], { project: { default_action: "ask" } });

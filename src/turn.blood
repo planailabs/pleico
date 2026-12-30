@@ -33,24 +33,34 @@ struct Judged {
     value: str = "",
 }
 
+/// What comes of a call that doesn't even get as far as a decision.
+fn judged_without(chat: str, ask: Ask, made: Call) -> Option<Judged> needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let call = meant(made)
+    let barred = if is_action(script_of(made.id)) { "" } else { kept_from(ask.frame, call.name) }
+    if !barred.is_empty() { return .Some(Judged { call, by: "refused", text: barred }) }
+    if find_tool(ask.tools, call.name) is .None && !(call.name == "mcp_find" && find_tool(offered(ask.tools), call.name).is_some()) { return .Some(Judged { call, text: "There is no tool called ${call.name} here." }) }
+    let twice = said_twice(made.input)
+    if !twice.is_empty() { return .Some(Judged { call, text: "Not run. The arguments have ${js(twice)} twice, so it isn't clear what is meant. Send it again." }) }
+    if call.input.is_empty() { return .Some(Judged { call, text: "The arguments were not a complete JSON object, so the call did not run. Send it again." }) }
+    if call.name == "escalate" {
+        return .Some(try {
+            let to = wanted_profile(ask, call)?
+            Judged { call: call.clone(), ok: true, text: "Moved to a stronger model.", move_to: to }
+        } catch { Fault { message, .. } => Judged { call: call.clone(), text: message } })
+    }
+    if ask.project.checks != "warn" {
+        let doubt = check_call(chat, ask.project, call)?
+        if !doubt.is_empty() { return .Some(Judged { call, by: "refused", text: "Not run. $doubt" }) }
+    }
+    .None
+}
+
 /// Says whether a call may run, or what comes of it instead. May ask the user, and waits for the answer.
 fn judge_call(chat: str, workspace: str, ask: Ask, made: Call) -> Judged needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     take_title(chat, made)?
+    if judged_without(chat, ask, made)? is .Some(j) { return j.clone() }
     let call = meant(made)
-    let barred = if is_action(script_of(made.id)) { "" } else { kept_from(ask.frame, call.name) }
-    if !barred.is_empty() { return Judged { call, by: "refused", text: barred } }
-    if find_tool(ask.tools, call.name) is .None && !(call.name == "mcp_find" && find_tool(offered(ask.tools), call.name).is_some()) { return Judged { call, text: "There is no tool called ${call.name} here." } }
-    let twice = said_twice(made.input)
-    if !twice.is_empty() { return Judged { call, text: "Not run. The arguments have ${js(twice)} twice, so it isn't clear what is meant. Send it again." } }
-    if call.input.is_empty() { return Judged { call, text: "The arguments were not a complete JSON object, so the call did not run. Send it again." } }
-    if call.name == "escalate" {
-        return try {
-            let to = wanted_profile(ask, call)?
-            Judged { call: call.clone(), ok: true, text: "Moved to a stronger model.", move_to: to }
-        } catch { Fault { message, .. } => Judged { call: call.clone(), text: message } }
-    }
-    let doubt = check_call(chat, ask.project, call)?
-    if !doubt.is_empty() && ask.project.checks != "warn" { return Judged { call, by: "refused", text: "Not run. $doubt" } }
+    let doubt = if ask.project.checks == "warn" { check_call(chat, ask.project, call)? } else { "" }
     let d = decide(chat, workspace, ask, call, reason_of(made))?
     if d.verdict == .Allow { Judged { call, run: true, doubt, comment: d.comment } } else { Judged { call, by: "declined", text: "Not run. ${d.reason}" } }
 }

@@ -41,7 +41,7 @@ return api.servers
 
 ## Approval
 
-The script needs none, because each of its calls is judged like any other: by the rules, the reviewer or the user. Say in `why` what they are for. The script waits meanwhile.
+The script needs none, because each of its calls is judged like any other: by the rules, the reviewer or the user. Say in `why` what they are for. The script waits meanwhile. Calls that you make together (`Promise.all`) are reviewed together, with a verdict for each, and the user gets one question about them, so don't make them one after the other without need.
 
 ## Limits
 

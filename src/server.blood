@@ -155,6 +155,7 @@ fn always_allow(chat: str, request: str) needs { World } fails { Fault, std.sys.
     if project.id.is_empty() { fail Fault { message: "only a project can keep a rule; this chat has none" } }
     let events = read_events(chat)?
     let e = events.find({ e => e.kind == "approval_request" && e.id == request }) ?? fail Fault { message: "there is no such question" }
+    if e.name == SEVERAL { fail Fault { message: "several calls can't be allowed for good at once; allow them this time, or add a rule in the project" } }
     let call = Call { id: "", name: e.name.clone(), input: e.input.clone() }
     let script = command_of(call)
     // The server must not wait for a machine to say where a path leads.

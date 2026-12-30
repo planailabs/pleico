@@ -36,6 +36,8 @@ pub struct Ask {
     live: bool = false,
     /// What the state of a state machine lets the model do, and whether there is one.
     frame: Frame = Frame {}, states: bool = false,
+    /// What was decided already about calls that a script makes together.
+    given: Vec<JudgedBefore> = [],
 }
 
 /// Names the writer of a history: provider, model, and a digest of the system prompt and tools.

@@ -1,0 +1,139 @@
+/// Deciding about calls that a script makes together: one question to the approver, and at most one to the
+/// user, instead of one for each. They are decided about before the first of them runs. Right before each
+/// runs, it is looked over again as always; if by then it is something else, the verdict from here doesn't
+/// count.
+namespace pleico
+
+/// So much goes into one question; more becomes several.
+const MOST_TOGETHER: u64 = 20
+const LONGEST_REVIEW: u64 = 20000
+/// The name of a request that is about several calls.
+pub const SEVERAL: str = "several calls"
+
+const JUDGE_SEVERAL: str = "This time you see several calls, numbered, that a script makes at the same time. Judge each by itself. Reply with one JSON object and nothing else, with a decision for every number: {\"decisions\":[{\"n\":1,\"decision\":\"allow\"|\"ask\"|\"deny\",\"reason\":\"one short sentence\"}]}"
+
+/// What was decided about a call, and the call as it was then.
+pub struct JudgedBefore { call: str, about: str, decision: Decision }
+
+/// All that a verdict depends on. The input alone isn't enough: a link may lead somewhere else by now.
+fn about_of(s: Shown) -> str { "${s.call.name}\n${s.outside}\n${s.cause}\n${s.call.input}" }
+
+/// Decides about the calls that need the approver or the user, if there are at least two.
+fn judge_together(chat: str, workspace: str, ask: Ask, made: Vec<Call>) -> Vec<JudgedBefore> needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let out: Vec<JudgedBefore> = []
+    if made.len() < 2 { return out }
+    let ids: Vec<str> = []
+    let shown: Vec<Shown> = []
+    for m in made {
+        // The others get their answer when it is their turn.
+        if judged_without(chat, ask, m)? is .Some(_) { continue }
+        if look_over(chat, workspace, ask, meant(m), reason_of(m))? is .Open(s) {
+            ids.push(m.id.clone())
+            shown.push(s.clone())
+        }
+    }
+    if ids.len() < 2 { return out }
+    let decided: Vec<Decision> = shown.map({ s => Decision { verdict: .Ask, reason: s.cause.clone() } })
+    let next: Vec<u64> = []
+    let size: u64 = 0
+    for i in 0..shown.len() {
+        if !shown[i].cause.is_empty() { continue }
+        let n = shown[i].call.input.len()
+        if n > LONGEST_REVIEW {
+            decided[i].reason = UNREVIEWED
+            continue
+        }
+        if next.len() == MOST_TOGETHER || size + n > LONGEST_REVIEW {
+            review(chat, workspace, ask, shown, next, mut decided)?
+            next.clear()
+            size = 0
+        }
+        next.push(i)
+        size += n
+    }
+    if !next.is_empty() { review(chat, workspace, ask, shown, next, mut decided)? }
+    let open: Vec<u64> = []
+    for i in 0..decided.len() { if decided[i].verdict == .Ask { open.push(i) } }
+    // A single one is asked about in its own words, when it is its turn.
+    if open.len() > 1 {
+        let d = ask_about(chat, shown, open, decided)?
+        // What the user wrote belongs to all of them, but is said once.
+        for i in open { decided[i] = Decision { comment: if i == open[0] { d.comment.clone() } else { "" }, ..d.clone() } }
+    }
+    for i in 0..shown.len() { out.push(JudgedBefore { call: ids[i].clone(), about: about_of(shown[i]), decision: decided[i].clone() }) }
+    out
+}
+
+/// Asks the approver about some of them.
+fn review(chat: str, workspace: str, ask: Ask, shown: Vec<Shown>, which: Vec<u64>, mut decided: Vec<Decision>) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
+    let calls = which.map({ i => shown[i].clone() })
+    let (answer, cost) = ask_approver(ask, JUDGE_SEVERAL, approval_question(user_words(chat)?, given_task(read_events(chat)?), on_which(chat, workspace), ask.tools, calls))
+    let said = match answer {
+        .Ok(text) => parse_decisions(text, which.len()),
+        .Err(why) => which.map({ _ => Decision { verdict: .Ask, reason: why.clone() } }),
+    }
+    let first = true
+    for v in [Verdict.Allow, .Deny] {
+        let names: Vec<str> = []
+        let whys: Vec<str> = []
+        for k in 0..said.len() {
+            if said[k].verdict != v { continue }
+            names.push(calls[k].call.name.clone())
+            if !whys.contains(said[k].reason) { whys.push(said[k].reason.clone()) }
+        }
+        if names.is_empty() { continue }
+        let word = if v == .Allow { "Auto-approved" } else { "Auto-denied" }
+        append_event(chat, Event { kind: "approval", name: if names.len() == 1 { names[0].clone() } else { SEVERAL }, text: "$word${if names.len() == 1 { "" } else { " ${names.len()} calls" }}: ${std.text.join(whys, " ")}", error: v == .Deny, cost: if first { cost } else { 0.0 } })?
+        first = false
+    }
+    for k in 0..which.len() {
+        decided[which[k]] = said[k].clone()
+        // Else nobody would hear of what it cost.
+        if first && k == 0 { decided[which[k]].cost = cost }
+    }
+}
+
+/// A verdict for each of `n` calls. What isn't clear is for the user.
+fn parse_decisions(text: str, n: u64) -> Vec<Decision> {
+    let out: Vec<Decision> = []
+    let unclear = Decision { verdict: .Ask, reason: "The auto-approver gave no clear answer." }
+    for _ in 0..n { out.push(unclear.clone()) }
+    let from = text.find("{") catch { _ => return out }
+    let end = last_find(text, "}") ?? return out
+    let v = std.json.Value.parse(text[from..end + 1]) catch { _ => return out }
+    let list = v.get("decisions") catch { _ => return out }
+    let seen: Vec<u64> = []
+    for i in 0..list.len() {
+        let one = list.at(i) ?? continue
+        let at = (one.get("n") ?? continue).as_u64() ?? continue
+        if at < 1 || at > n { continue }
+        // Two verdicts about one are none.
+        out[at - 1] = if seen.contains(at) { unclear.clone() } else { parse_decision(one.encode()) }
+        seen.push(at)
+    }
+    out
+}
+
+/// One question to the user about several calls.
+fn ask_about(chat: str, shown: Vec<Shown>, which: Vec<u64>, decided: Vec<Decision>) -> Decision needs { World } fails { std.sys.IoError, Fault } {
+    let parts: Vec<str> = []
+    let causes: Vec<str> = []
+    let cost: f64 = 0.0
+    for k in 0..which.len() {
+        let s = shown[which[k]]
+        parts.push("${js("${k + 1}. ${s.call.name}")}:${s.call.input}")
+        let d = decided[which[k]]
+        cost += d.cost
+        let cause = "${d.reason}${outside_words(s.outside)}"
+        if !causes.contains(cause) { causes.push(cause) }
+    }
+    ask_user_for(chat, SEVERAL, "{${std.text.join(parts, ",")}}", "A script wants to make ${which.len()} calls at once. ${std.text.join(causes, " ")}", shown[which[0]].why, cost)?
+}
+
+test "verdicts about several calls" {
+    let two = parse_decisions("```json\n{\"decisions\":[{\"n\":2,\"decision\":\"deny\",\"reason\":\"b\"},{\"n\":1,\"decision\":\"allow\",\"reason\":\"a\"}]}\n```", 3)
+    assert two.map({ d => d.verdict }) == [Verdict.Allow, .Deny, .Ask].to_vec() && two[1].reason == "b"
+    for bad in ["", "allow", "{\"decision\":\"allow\",\"reason\":\"all\"}", "{\"decisions\":[{\"n\":1,\"decision\":\"allow\",\"reason\":\"\"},{\"n\":1,\"decision\":\"allow\",\"reason\":\"\"}]}", "{\"decisions\":[{\"n\":3,\"decision\":\"allow\"},{\"decision\":\"allow\"},{\"n\":1,\"decision\":\"yes\"}]}"] {
+        for d in parse_decisions(bad, 2) { assert d.verdict == .Ask }
+    }
+}
