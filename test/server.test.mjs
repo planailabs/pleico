@@ -3,17 +3,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { anthropic, bin, cleanups, freePort, pleico } from "./helpers.mjs";
+import { anthropic, bin, cleanups, clear, freePort, pleico } from "./helpers.mjs";
 import { answers, setup, use, wait } from "./services-setup.mjs";
 
 const share = path.resolve(import.meta.dirname, "..");
 
 function folder() {
   const root = mkdtempSync(path.join(tmpdir(), "pleico-server-"));
-  cleanups.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+  cleanups.push(() => clear(root, path.join(root, "state")));
   mkdirSync(path.join(root, "state"));
   return path.join(root, "state");
 }

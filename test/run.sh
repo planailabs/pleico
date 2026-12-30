@@ -10,7 +10,8 @@ cd "$(dirname "$0")/.."
 out=$(mktemp -d)
 trap 'rm -r "$out"' EXIT
 export out PLEICO_BIN=$out/pleico
-if ! timeout 170 blood build pleico.main -o "$PLEICO_BIN" > "$out/build.log" 2>&1; then cut -c1-600 "$out/build.log" | tail -60; exit 1; fi
+# The first build after an update of Blood takes about three minutes, any other one seconds.
+if ! timeout 500 blood build pleico.main -o "$PLEICO_BIN" > "$out/build.log" 2>&1; then cut -c1-600 "$out/build.log" | tail -60; exit 1; fi
 files=("$@"); [ ${#files[@]} -gt 0 ] || files=(test/*.test.mjs)
 
 timeout 100 blood test > "$out/unit.log" 2>&1 & unit=$!

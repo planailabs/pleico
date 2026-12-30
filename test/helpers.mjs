@@ -106,7 +106,7 @@ export function endAll(state) {
 }
 
 /** Removes a test's folder. What was just starting has no .pid yet and still writes, so it is looked for again. */
-function clear(root, state) {
+export function clear(root, state) {
   for (let i = 0; ; i++) {
     endAll(state);
     try { return rmSync(root, { recursive: true, force: true, maxRetries: 2, retryDelay: 50 }); } catch (e) { if (i > 50) throw e; }
