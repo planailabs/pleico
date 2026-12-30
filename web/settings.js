@@ -142,8 +142,22 @@ function rulesField(f, rules) {
 
 const readRules = (form) => [...form.querySelectorAll(".rule")].map((row) => Object.fromEntries([...row.querySelectorAll("[name]")].map((i) => [i.name, i.value.trim()])));
 
+/** Any number of `options`. A value that isn't one of them gets a box as well, so that saving doesn't drop it. */
+function checksField(f, values) {
+  const box = el("fieldset", "full checks");
+  box.append(el("legend", "", f.label));
+  for (const [value, text] of [...f.options, ...values.filter((v) => !f.options.some(([o]) => o === v)).map((v) => [v, v])]) {
+    const label = el("label", "check");
+    label.append(Object.assign(el("input"), { type: "checkbox", name: f.key, value, checked: values.includes(value) }), ` ${text}`);
+    box.append(label);
+  }
+  if (f.hint) box.append(el("span", "hint", f.hint));
+  return box;
+}
+
 function field(f, value) {
   if (f.type === "rules") return rulesField(f, value);
+  if (f.type === "checks") return checksField(f, value);
   const label = el("label", MULTILINE.includes(f.type) ? "full" : "", f.label);
   const input = el(f.type === "select" ? "select" : MULTILINE.includes(f.type) ? "textarea" : "input");
   input.name = f.key;
@@ -165,6 +179,7 @@ function field(f, value) {
 
 function readField(f, input, form) {
   if (f.type === "rules") return readRules(form);
+  if (f.type === "checks") return [...form.querySelectorAll(`[name="${f.key}"]:checked`)].map((i) => i.value);
   if (f.type === "env") return input.value.split("\n").filter((l) => l.trim()).map((l) => { const i = l.indexOf("="); if (i < 1) throw new Error(`Not a NAME=value line: ${l}`); return { name: l.slice(0, i).trim(), value: l.slice(i + 1) }; });
   if (f.type === "number" || f.type === "price") return Number(input.value);
   if (f.type === "lines") return input.value.split("\n").map((l) => l.trim()).filter(Boolean);

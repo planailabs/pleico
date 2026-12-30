@@ -93,11 +93,21 @@ test("the page of the outreach part", { concurrency: true, skip }, async (t) => 
       await page.click("Save");
       await page.see("that is not a URL for apprise");
       await page.type("#edit-dialog [name=target]", "ntfy://my-topic");
-      await page.type("#edit-dialog [name=kinds]", "failed\nwaiting");
+      const tick = (kind) => page.js(`document.querySelector('#edit-dialog [name=kinds][value=${kind}]').click()`);
+      await tick("failed");
+      await tick("waiting");
       await page.click("Save");
       await page.see("ntfy://*** · failed, waiting");
       await page.js(`document.querySelector('[aria-label="Turn off Phone"]').click()`);
       await page.see("failed, waiting · off");
+      // The boxes show what is chosen, and none of them stands for everything.
+      await page.js(`document.querySelector('[aria-label="Edit Phone"]').click()`);
+      assert.deepEqual(await page.js(`[...document.querySelectorAll("#edit-dialog [name=kinds]:checked")].map((i) => i.value)`), ["failed", "waiting"]);
+      await tick("failed");
+      await tick("waiting");
+      await page.click("Save");
+      await page.see("ntfy://*** · all kinds · off");
+      assert.deepEqual((await s.get("/api/notifications")).channels.find((c) => c.name === "Phone").kinds, []);
       page.close();
     }),
 

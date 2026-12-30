@@ -15,7 +15,13 @@ const row = (title, about, ...buttons) => {
 // --- Notifications ---
 
 const canPush = window.isSecureContext && "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
-const KINDS = "Tasks: done, failed, waiting (for you), budget (used up), model (moved to another, or waits for a limit). Around them: cron (didn't start), trigger and service (need your approval, or keep failing), sync (fails or is stuck), merge (of a worktree, didn't happen), secret (a task set or removed one). Empty: all";
+// The first word is how `notify` in src/ calls it.
+const KINDS = [
+  ["done", "Done: a task is finished"], ["failed", "Failed: a task gave up"], ["waiting", "Waiting: a task needs you"], ["budget", "Budget: a task used it up"],
+  ["model", "Model: a task moved to another, or waits for a limit"], ["cron", "Cron: an entry didn't start"],
+  ["trigger", "Trigger: needs your approval, or keeps failing"], ["service", "Service: needs your approval, or keeps failing"],
+  ["sync", "Sync: one fails or is stuck"], ["merge", "Merge: a worktree was not merged"], ["secret", "Secret: a task set or removed one"],
+];
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.addEventListener("message", (e) => { if (e.data?.open) go(`task/${e.data.open}`); });
 
@@ -39,7 +45,7 @@ export const news = panel(async (body) => {
   const edit = (c) => editItem(c ? `Edit channel ${c.name}` : "New channel", [
     { key: "name", label: "Name", required: true },
     ...(c?.type === "push" ? [] : [{ key: "target", label: "URL for apprise", type: "password", required: !c, hint: c ? "Empty: as it is" : "Such as tgram://BOT_TOKEN/CHAT_ID or ntfy://TOPIC. Kept encrypted. Needs the apprise program" }]),
-    { key: "kinds", label: "Kinds of news, one per line", type: "lines", hint: KINDS },
+    { key: "kinds", label: "Kinds of news", type: "checks", options: KINDS, hint: "None ticked: all of them" },
   ], { type: "apprise", target: "", name: "", kinds: [], ...c }, async (out) => { await api("/notifications/channel", { id: c?.id ?? "", type: out.type, name: out.name, target: out.target, kinds: out.kinds, enabled: c?.enabled ?? true }); await news.refresh(); });
 
   const here = !canPush ? el("p", "note", "Web Push needs https, or localhost, and a browser that has it. Open pleico that way to get notifications on this device.")

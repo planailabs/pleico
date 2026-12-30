@@ -133,7 +133,7 @@ pleico never writes audio to the disk or a log. Browsers give the microphone onl
 
 ## Notifications and secrets
 
-The inbox has what is new. A service is there from its first failure on. To hear of it elsewhere, subscribe a browser in the settings (needs https or localhost), or add [Apprise](https://github.com/caronc/apprise) URLs (needs `apprise` on `PATH`). Each channel gets the kinds of news you choose.
+The inbox has what is new. A service is there from its first failure on. To hear of it elsewhere, subscribe a browser in the settings (needs https or localhost), or add [Apprise](https://github.com/caronc/apprise) URLs (needs `apprise` on `PATH`). Each channel gets the kinds of news you tick, or all of them if you tick none.
 
 A report goes through Apprise as markdown, everything else as plain text. In a browser, what comes later about a task takes the place of what was said before.
 

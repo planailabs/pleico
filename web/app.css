@@ -158,7 +158,7 @@ label.check { margin: 0; }
 section > header select { width: auto; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 0 14px; }
 .grid .full { grid-column: 1 / -1; }
-.rules { margin: 0 0 12px; border: 1px solid var(--line); border-radius: 8px; }
+.rules, .checks { margin: 0 0 12px; border: 1px solid var(--line); border-radius: 8px; }
 .rule { display: grid; grid-template-columns: 110px 1fr 2fr 1fr auto; gap: 6px; margin: 6px 0; }
 .rule-acts { display: flex; gap: 4px; }
 .rule-acts button { padding: 6px 9px; }
