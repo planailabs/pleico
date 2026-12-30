@@ -35,14 +35,32 @@ test("the usual kind of work, by where a task comes from", async () => {
 });
 
 test("limits of the project that don't count, and only the user can say so", async () => {
-  let said = "";
-  const s = await setup((b) => { const all = told(b); if (all.includes("PARENT") && !answers(b)) return use("task_spawn", { prompt: "KID", unlimited: ["cost"] }); said = JSON.stringify(b.messages); return anthropic({ text: "ok" }); }, { budget: { tokens: 9000000, cost: 5, minutes: 7 } });
+  let said = "", give = {};
+  const s = await setup((b) => { const all = told(b); if (all.includes("TOP") && !answers(b)) return use("task_spawn", { prompt: "KID", ...give }); if (all.includes("PARENT") && !answers(b)) return use("task_spawn", { prompt: "KID", unlimited: ["cost"] }); said = JSON.stringify(b.messages); return anthropic({ text: "ok" }); }, { budget: { tokens: 9000000, cost: 5, minutes: 7 } });
   const budget = async (id) => (await s.state(id)).budget;
   assert.deepEqual(await budget(await s.task("a", { unlimited: ["cost", "minutes"], budget: { minutes: 3 } })), { tokens: 9000000, cost: 0, minutes: 3 });
   assert.match((await s.post("/api/chats", { project: "p", prompt: "a", unlimited: ["all"] })).error, /unlimited can be/);
   await s.ends(await s.task("PARENT"));
   assert.match(said, /only the user can/);
   assert.equal((await list(s)).filter((c) => c.parent).length, 0);
+  // A subtask has no limit where its parent has none, but those that it is given.
+  const kids = async (more, input) => {
+    give = input;
+    const id = await s.task("TOP", more);
+    if (input.project) {
+      const ask = await wait("the question", async () => (await s.get(`/api/chats/${id}/events/0`)).events.find((e) => e.kind === "approval_request"));
+      await s.post(`/api/chats/${id}/decisions`, { id: ask.id, decision: "allow" });
+    }
+    await s.ends(id);
+    return await budget((await list(s)).find((c) => c.parent === id).id);
+  };
+  assert.deepEqual(await kids({ unlimited: ["cost", "minutes"] }, {}), { tokens: 9000000, cost: 0, minutes: 0 });
+  assert.deepEqual(await kids({ unlimited: ["cost", "minutes"] }, { budget: { minutes: 3 } }), { tokens: 9000000, cost: 0, minutes: 3 });
+  assert.deepEqual(await kids({}, {}), { tokens: 9000000, cost: 5, minutes: 7 });
+  mkdirSync(path.join(s.root, "q"));
+  const q = await s.post("/api/projects", { id: "q", folder: path.join(s.root, "q"), budget: { tokens: 0, cost: 2, minutes: 0 } });
+  assert.equal(q.status, 200, q.error);
+  assert.deepEqual(await kids({ unlimited: ["cost", "minutes"] }, { project: "q" }), { tokens: 0, cost: 2, minutes: 0 });
   const state = path.join(s.root, "state");
   const id = (await pleico(state, ["task", "start", "b", "--project", "p", "--unlimited", "tokens"])).out.trim();
   assert.deepEqual(await budget(id), { tokens: 0, cost: 5, minutes: 7 });

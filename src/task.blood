@@ -90,6 +90,15 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
     if ask.unlimited.contains("tokens") { own.tokens = 0 }
     if ask.unlimited.contains("cost") { own.cost = 0.0 }
     if ask.unlimited.contains("minutes") { own.minutes = 0 }
+    if !parent.is_empty() {
+        let above = meta_of(parent)?
+        // Where its parent has no limit, a subtask gets none either. Another project's limits are its own.
+        if above.project == project.id {
+            if above.budget.tokens == 0 { own.tokens = 0 }
+            if above.budget.cost == 0.0 { own.cost = 0.0 }
+            if above.budget.minutes == 0 { own.minutes = 0 }
+        }
+    }
     let budget = Budget {
         tokens: if ask.budget.tokens > 0 { ask.budget.tokens } else { own.tokens },
         cost: if ask.budget.cost > 0.0 { ask.budget.cost } else { own.cost },
