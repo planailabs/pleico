@@ -17,7 +17,8 @@ async function site(answer = () => anthropic({ text: "ok" })) {
   const label = async (text) => { const b = `document.querySelector('[aria-label="${text}"]')`; await page.until(text, `!!${b} && ${b}.checkVisibility()`); await page.js(`${b}.click()`); };
   const choose = (name, value) => page.js(`{ const e = document.querySelector(${JSON.stringify(name)}); e.value = ${JSON.stringify(value)}; e.dispatchEvent(new Event("change")); }`);
   const drawn = (id, there = true) => page.until(`${id} ${there ? "" : "not "}in the picture`, `!!document.querySelector('.map-canvas g[data-id="${id}"]') === ${there} && !!document.querySelector(".map-canvas svg")`);
-  const pick = async (key) => { const b = `document.querySelector('.map-tree [data-key="${key}"]')`; await page.until(key, `!!${b}`); await page.js(`${b}.click()`); await page.until(`${key} to be shown`, `document.querySelector(".map-entry .note")?.textContent.startsWith(${JSON.stringify(`${key} ·`)})`); };
+  // An entry that is shown already is read and drawn again: what was there before has to be gone.
+  const pick = async (key) => { const b = `document.querySelector('.map-tree [data-key="${key}"]')`; await page.until(key, `!!${b}`); await page.js(`document.querySelector(".map-entry .note")?.setAttribute("data-old", ""); ${b}.click()`); await page.until(`${key} to be shown`, `!document.querySelector(".map-entry .note[data-old]") && document.querySelector(".map-entry .note")?.textContent.startsWith(${JSON.stringify(`${key} ·`)})`); };
   return { ...s, page, graph, label, choose, drawn, pick, asked: p.requests };
 }
 
