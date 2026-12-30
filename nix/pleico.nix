@@ -45,7 +45,8 @@ let
     installPhase = ''
       mkdir -p $out
       # The fakes are for the end-to-end tests, which run against this package.
-      cp -r server.mjs mcp.mjs push.mjs secrets.mjs speech.mjs states.mjs states-child.mjs states-net.mjs fakes.mjs speech-fakes.mjs package.json node_modules $out/
+      rm *.test.mjs
+      cp -r *.mjs package.json node_modules $out/
     '';
   };
 
