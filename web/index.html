@@ -39,15 +39,18 @@
   <div class="controls"><span id="task-actions"></span>
     <button type="button" id="compact" disabled>Compact</button>
     <select id="profile" aria-label="Model profile"></select>
+    <select id="view-as" aria-label="View"><option value="chat">Chat mode<option value="reagent">Reagent (traditional)</select>
   </div>
   <p class="bad" role="alert" id="task-alert"></p>
   <section id="reports" aria-label="Reports" hidden></section>
-  <form id="send">
-    <textarea id="text" aria-label="Message" placeholder="What should be done?" rows="3" disabled></textarea>
-    <span id="dictate"></span>
-    <button id="go" class="main" disabled>Send</button>
-  </form>
-  <div id="dictation"></div>
+  <div id="compose">
+    <form id="send">
+      <textarea id="text" aria-label="Message" placeholder="What should be done?" rows="3" disabled></textarea>
+      <span id="dictate"></span>
+      <button id="go" class="main" disabled>Send</button>
+    </form>
+    <div id="dictation"></div>
+  </div>
   <div id="unread" aria-live="polite"></div>
   <section id="command" class="command" aria-label="The command that the task waits for" hidden></section>
   <details id="judged" hidden></details>

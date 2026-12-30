@@ -90,6 +90,16 @@ th { font-weight: 600; color: var(--dim); font-size: 13.5px; }
 .user { background: var(--panel); border-radius: 8px; padding: 10px 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .user.md { white-space: normal; }
 .message { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* As reagent showed it: over the whole page. */
+#page:has(.as-reagent) { max-width: none; }
+/* As a chat: the message box is always at the bottom. */
+#page:has(.as-chat) { padding-bottom: 0; }
+.as-chat { display: flex; flex-direction: column; min-height: calc(100dvh - var(--nav) - 18px); }
+.as-chat > * { flex: none; max-width: 100%; }
+.as-chat > #compose { position: sticky; bottom: 0; z-index: 1; margin-top: auto; padding: 10px 0; background: var(--bg); border-top: 1px solid var(--line); }
+.as-chat #send { margin: 0; }
+.as-chat #dictation:not(:empty) { margin-top: 8px; }
+.as-chat #task-alert { margin: 0 0 8px; }
 .command { border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; margin: 0 0 14px; }
 .command > pre { max-height: 130px; margin: 6px 0; }
 .command .output { height: auto; max-height: 180px; font-size: 12.5px; }
@@ -196,6 +206,10 @@ dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
   #pinned { top: 0; }
   .jump { flex-direction: row; }
   #thought { right: 12px; bottom: 58px; }
+  #page:has(.as-chat) { padding-bottom: 0; }
+  .as-chat > #other { margin-bottom: 50px; }
+  body:has(.as-chat) .jump { bottom: calc(var(--compose, 0px) + 8px); }
+  body:has(.as-chat) #thought { bottom: calc(var(--compose, 0px) + 52px); }
   .task-row { flex-wrap: wrap; }
   .rule { grid-template-columns: 1fr 1fr; }
   .docs { grid-template-columns: 1fr; }

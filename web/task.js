@@ -8,6 +8,7 @@ import { dictation } from "./dictate.js";
 import { diffView } from "./diff.js";
 import { markdown } from "./markdown.js";
 import { projects } from "./projects.js";
+import { followEnd } from "./scroll.js";
 import { ago, count, glyph, loadTasks, money, nameOf, tasks, treeRows, WORDS } from "./tasks.js";
 
 // The task that is shown, or was shown last: its page is kept, so that a draft and the place in it are
@@ -24,6 +25,33 @@ function fold(title, body, bad) {
   d.append(el("summary", bad ? "bad" : "", title), el("pre", "", body));
   return d;
 }
+
+// How a task is shown, on this device: as a chat, with the message box at the bottom and calls folded, or as
+// reagent did it, as wide as the page, with the message box on top and calls unfolded.
+const VIEW = "task-view";
+let viewAs = "chat";
+try { if (localStorage.getItem(VIEW) === "reagent") viewAs = "reagent"; } catch { /* only a convenience */ }
+
+/** A tool call or what came of it. */
+function foldCall(title, body, bad) {
+  const d = fold(title, body, bad);
+  d.classList.add("call");
+  d.open = viewAs === "reagent";
+  return d;
+}
+
+/** Moves the parts to where the view has them, so that a draft stays. Also in the order that the keyboard takes. */
+function arrange() {
+  const chat = viewAs === "chat", late = ["unread", "command"].map(part);
+  view.className = `as-${viewAs}`;
+  part("view-as").value = viewAs;
+  for (const d of view.querySelectorAll(".call")) d.open = !chat;
+  if (chat) { view.append(...late.reverse(), part("compose")); part("compose").prepend(part("task-alert")); }
+  else { view.querySelector(".controls").after(part("task-alert"), part("compose"), ...late); }
+}
+
+// On a narrow page the arrows are above the message box.
+const composed = new ResizeObserver(([e]) => document.documentElement.style.setProperty("--compose", `${e.target.offsetHeight}px`));
 
 function firstLine(input, without) {
   const line = pretty(input, without).split("\n")[0];
@@ -81,7 +109,7 @@ function drawState(e) {
   }
   const sets = [setup.system != null && `instructions: ${setup.system || "none of its own any more"}`, setup.base != null && `pleico's own instructions: ${setup.base ? "yes" : "no"}`, setup.tools && `tools: ${setup.tools.join(", ") || "none"}`, setup.profile != null && `profile: ${setup.profile || "the usual one"}`].filter(Boolean);
   if (sets.length) box.append(fold("What it sets", sets.join("\n")));
-  for (const c of e.calls ?? []) box.append(fold(`The state machine calls ${c.name} ${firstLine(c.input, "_reason")}`, pretty(c.input, "_reason")));
+  for (const c of e.calls ?? []) box.append(foldCall(`The state machine calls ${c.name} ${firstLine(c.input, "_reason")}`, pretty(c.input, "_reason")));
   return box;
 }
 
@@ -110,7 +138,7 @@ function render(e) {
       const box = el("div");
       if (e.thinking) box.append(thoughts(e.thinking, false));
       if (e.text) box.append(markdown(e.text, "assistant"));
-      for (const c of e.calls ?? []) box.append(fold(`${c.name} ${firstLine(c.input)}`, pretty(c.input)));
+      for (const c of e.calls ?? []) box.append(foldCall(`${c.name} ${firstLine(c.input)}`, pretty(c.input)));
       return box.childNodes.length ? box : null;
     }
     case "machine": return fold(`Goes by the state machine ${e.name}`, e.text ?? "");
@@ -124,7 +152,7 @@ function render(e) {
     case "action": case "tool_result": {
       // Whoever asked during this call has gone, also if the turn was stopped before an answer.
       for (const id of [...open.keys()]) settle(id);
-      return fold(`${e.error ? "Failed" : "Result"}${e.kind === "action" ? " for the state machine" : ""}: ${e.name}`, e.text ?? "", e.error);
+      return foldCall(`${e.error ? "Failed" : "Result"}${e.kind === "action" ? " for the state machine" : ""}: ${e.name}`, e.text ?? "", e.error);
     }
     case "approval_request": {
       const box = el("div", "ask");
@@ -503,7 +531,7 @@ function fresh(wanted) {
     const text = part("text").value;
     if (!text.trim() || part("go").disabled) return;
     part("go").disabled = true;
-    if (await attempt(() => api(`/chats/${id}/messages`, { text }))) { part("text").value = ""; await attempt(loadTasks); }
+    if (await attempt(() => api(`/chats/${id}/messages`, { text }))) { part("text").value = ""; if (viewAs === "chat") followEnd(true); await attempt(loadTasks); }
     part("go").disabled = false;
   };
   part("text").onkeydown = (ev) => { if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); part("send").requestSubmit(); } };
@@ -511,6 +539,13 @@ function fresh(wanted) {
   part("dictate").replaceWith(speak);
   part("dictation").replaceWith(status);
   part("profile").onchange = () => attempt(async () => { await api(`/chats/${id}/profile`, { profile: part("profile").value }); await loadTasks(); });
+  part("view-as").onchange = () => {
+    viewAs = part("view-as").value;
+    try { localStorage.setItem(VIEW, viewAs); } catch { /* only a convenience */ }
+    arrange();
+  };
+  arrange();
+  composed.disconnect(); composed.observe(part("compose"));
   part("compact").onclick = () => attempt(() => api(`/chats/${id}/compact`, {}));
   part("pinned-fold").onclick = (ev) => {
     const fold = !part("asks").hidden;
@@ -529,5 +564,8 @@ addPage("task", async (box, wanted, tab = "transcript") => {
   part("command").dataset.id = "-";
   box.append(view);
   poll(++generation);
-  await drawTab(tabsOf().some(([t]) => t === tab) ? tab : "transcript");
+  const known = tabsOf().some(([t]) => t === tab) ? tab : "transcript";
+  // A chat is read from its end.
+  if (viewAs === "chat" && known === "transcript") followEnd(true);
+  await drawTab(known);
 });

@@ -8,6 +8,7 @@ import { computers, loadMachines } from "./machines.js";
 import { access, offerLogout } from "./access.js";
 import { speech } from "./dictate.js";
 import { lookAtInbox } from "./inbox.js";
+import { followEnd } from "./scroll.js";
 import "./task.js";
 import "./new.js";
 import "./mcp.js";
@@ -23,20 +24,7 @@ addPage("settings", async (box, wanted) => {
   SETTINGS[wanted]?.box.scrollIntoView();
 });
 
-// Up, and down: down goes on following the end of the page until somebody scrolls.
-let following = false;
-const follow = (on) => { following = on; $("to-bottom").setAttribute("aria-pressed", on); if (on) scrollTo({ top: document.documentElement.scrollHeight }); };
-$("to-top").onclick = () => { follow(false); scrollTo({ top: 0 }); };
-$("to-bottom").onclick = () => follow(!following);
-new ResizeObserver(() => { if (following) scrollTo({ top: document.documentElement.scrollHeight }); }).observe($("page"));
-for (const kind of ["wheel", "touchmove"]) addEventListener(kind, () => { if (following) follow(false); }, { passive: true });
-addEventListener("keydown", (ev) => { if (following && ["ArrowUp", "PageUp", "Home"].includes(ev.key) && !ev.target.matches("input, textarea, select, #job-screen")) follow(false); });
-
-// By the scrollbar or any other way: going up is what ends it. What only grows or shrinks keeps one at the end.
-let was = 0;
-addEventListener("scroll", () => { const up = scrollY < was - 1, end = scrollY + innerHeight >= document.documentElement.scrollHeight - 2; was = scrollY; if (following && up && !end) follow(false); }, { passive: true });
-
-addEventListener("hashchange", () => { follow(false); showPage(); });
+addEventListener("hashchange", () => { followEnd(false); showPage(); });
 try {
   await Promise.all([loadConfig(), loadProjects(), loadMachines()]);
   if (!location.hash.slice(1)) go("inbox"); else await showPage();

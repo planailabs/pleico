@@ -203,6 +203,49 @@ test("the page", { concurrency: true, skip }, async (t) => {
       page.close();
     }),
 
+    t.test("a task as a chat and as reagent showed it", async () => {
+      const s = await site((b, all, n) => (n === 0 ? use("shell", { script: "seq 60; echo LAST-LINE" }) : anthropic({ text: Array(80).fill("line").join("\n\n") }))), { page } = s;
+      const id = await s.task("count");
+      await s.reach(id, "done");
+      const open = () => page.js(`[...document.querySelectorAll("#log .call")].map((d) => d.open)`), order = () => page.js(`!!(document.getElementById("compose").compareDocumentPosition(document.getElementById("log")) & Node.DOCUMENT_POSITION_FOLLOWING)`);
+      const box = () => page.js(`(({ top, bottom }) => [top, innerHeight - bottom])(document.getElementById("compose").getBoundingClientRect())`), width = () => page.js(`document.getElementById("log").offsetWidth`);
+      const pressed = () => page.js(`document.getElementById("to-bottom").getAttribute("aria-pressed")`);
+      const choose = (as) => page.js(`{ const v = document.getElementById("view-as"); v.value = "${as}"; v.dispatchEvent(new Event("change")); }`);
+      await page.send("Emulation.setDeviceMetricsOverride", { width: 1600, height: 900, deviceScaleFactor: 1, mobile: false });
+      await page.visit(`task/${id}`);
+      // It opens at its end, with the box there.
+      await page.until("the end", `document.documentElement.scrollHeight > innerHeight + 1000 && scrollY + innerHeight >= document.documentElement.scrollHeight - 2`);
+      assert.deepEqual([await open(), await order(), await pressed()], [[false, false], false, "true"]);
+      assert.ok(Math.abs((await box())[1]) < 1);
+      const narrow = await width();
+      await shot(page, "as-chat");
+      await page.send("Emulation.setDeviceMetricsOverride", { width: 1600, height: 900, deviceScaleFactor: 1, mobile: false });
+      // Also from the top, where one can type while reading.
+      await page.js(`document.getElementById("to-top").click()`);
+      await page.until("the top", `scrollY === 0`);
+      assert.equal(await pressed(), "false");
+      assert.ok(Math.abs((await box())[1]) < 1);
+
+      await page.type("#text", "half a thought");
+      await choose("reagent");
+      assert.deepEqual([await open(), await order(), await page.js(`document.getElementById("text").value`)], [[true, true], true, "half a thought"]);
+      assert.ok(await width() > 1500 && narrow < 1080);
+      await page.see("LAST-LINE");
+      // However long the report is.
+      assert.ok((await page.js(`document.getElementById("compose").offsetTop`)) < 400);
+      await shot(page, "as-reagent");
+      // The browser keeps the choice, and what comes later is unfolded as well.
+      await page.js(`location.reload()`);
+      await page.until("the calls", `document.querySelector(".as-reagent") && document.querySelectorAll("#log .call[open]").length === 2`);
+      assert.equal(await pressed(), "false");
+      await page.js(`document.getElementById("to-bottom").click()`);
+      await page.js(`document.getElementById("to-bottom").click()`);
+      assert.equal(await pressed(), "true");
+      await choose("chat");
+      assert.deepEqual(await open(), [false, false]);
+      page.close();
+    }),
+
     t.test("following the end of the page, until one goes up; and how many tasks there are beside the limit", async () => {
       const s = await site((b, all, n) => (all.includes("LONG") ? anthropic({ text: Array(200).fill("line").join("\n\n") }) : n === 0 ? use("shell", { script: "while ! test -e go; do sleep 0.05; done" }) : anthropic({ text: "ok" }))), { page } = s;
       const id = await s.task("LONG");
