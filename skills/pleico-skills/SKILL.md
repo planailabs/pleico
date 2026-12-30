@@ -61,8 +61,8 @@ Tasks see them with `template_list` and start one with `task_spawn` (`template`,
 
 # Plugins
 
-Git repositories whose skills (`skills/`, `skill/`, `.agents/skills/` and so on, and what `.claude-plugin/plugin.json` names), rules (`rules/`, `.agents/rules/`) and templates (`templates/`, `.agents/templates/`) every task gets, after all others. Only the user adds, updates and removes them, in the settings. Single rules can be switched off, which updates keep.
+Git repositories whose skills (`skills/`, `skill/`, `.agents/skills/` and so on, folders with a `SKILL.md` at the top, and what `.claude-plugin/plugin.json` names), rules (`rules/`, `.agents/rules/`) and templates (`templates/`, `.agents/templates/`) every task gets, after all others. Only the user adds, updates and removes them, in the settings or with `pleico plugin`. Single rules can be switched off, which updates keep (`pleico plugin rules-off ID [RULE…]`).
 
 One may be a marketplace (`.claude-plugin/marketplace.json` or `.agents/plugins/marketplace.json`): the plugins it has in folders of its own are used as its parts. Those that come from elsewhere are listed with the URL to add.
 
-An update fetches the branch or tag again and replaces the folder; changes made in it are lost.
+An update fetches the branch or tag again and replaces the folder; changes made in it are lost. The settings and the command say from which commit to which it went, or that there was nothing new. Hooks, commands, agents and MCP servers of a Claude Code plugin are not used.

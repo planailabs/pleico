@@ -302,12 +302,22 @@ test("without a server", { concurrency: true }, async (t) => {
       const [p] = await c.json("plugin", "list");
       assert.deepEqual([p.id, p.subject, p.parts[0].skills], ["pack", "one", ["tidy"]]);
       git(repo, "commit", "-qm", "two", "--allow-empty");
-      await c.ok(["plugin", "update", "pack"]);
+      assert.match(await c.ok(["plugin", "update", "pack"]), /^pack {2}updated \w+ → \w+$/);
       assert.match(await c.ok(["plugin", "list"]), /pack {2}.* two$/);
       await c.no(["plugin", "add", path.join(c.root, "gone")], /could not fetch it[^]*pleico plugin remove gone/);
       await c.no(["plugin", "update"], /gone: git could not fetch/);
+      put(repo, "rules/tone.md", "Be brief.");
+      put(repo, "beside/SKILL.md", "---\nname: beside\n---\nx");
+      git(repo, "add", "-A");
+      git(repo, "commit", "-qm", "three");
+      await c.ok(["plugin", "update", "pack"]);
+      const rulesOff = async (...names) => { await c.ok(["plugin", "rules-off", "pack", ...names]); return (await c.json("plugin", "list")).find((x) => x.id === "pack"); };
+      const off = await rulesOff("tone");
+      assert.deepEqual([off.rules_off, off.parts[0].skills], [["tone"], ["tidy", "beside"]]);
+      assert.deepEqual((await rulesOff()).rules_off, []);
+      await c.no(["plugin", "rules-off", "pack", "nope"], /no rule called nope/);
       await c.ok(["plugin", "remove", "gone"]);
-      await c.ok(["plugin", "update"]);
+      assert.equal(await c.ok(["plugin", "update"]), "pack  nothing new");
       await Promise.all([
         c.no(["plugin", "add", repo], /already is a plugin called pack/),
         c.no(["plugin", "add", "ext::sh -c x"], /spaces/),

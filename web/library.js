@@ -5,6 +5,7 @@ import { config, editItem, profileOptions } from "./settings.js";
 import { projects } from "./projects.js";
 import { editCron, editTrigger } from "./automation.js";
 
+const when = (ms) => new Date(ms).toLocaleString();
 const named = (b, label) => { b.setAttribute("aria-label", label); return b; };
 
 function row(title, ...about) {
@@ -258,7 +259,8 @@ export const pluginPanel = panel(async (body) => {
       return d;
     });
     const at = p.commit && `${p.commit} ${p.subject} · ${new Date(p.date * 1000).toLocaleDateString()}`;
-    const r = row(p.id, [p.url, p.ref].filter(Boolean).join(" · "), p.busy ? "Fetching…" : at, p.problem && el("div", "bad", p.problem), ...parts);
+    const news = !p.busy && !p.problem && p.updated && (p.before === p.commit ? `Nothing new ${when(p.updated)}` : `Updated ${p.before} → ${p.commit} ${when(p.updated)}`);
+    const r = row(p.id, [p.url, p.ref, p.marketplace && `marketplace ${p.marketplace}`].filter(Boolean).join(" · "), p.busy ? "Fetching…" : at, news, p.problem && el("div", "bad", p.problem), ...parts);
     const act = (label, path) => { const b = named(button(label, () => change(path, { id: p.id })), `${label} plugin ${p.id}`); b.disabled = p.busy; return b; };
     r.append(act("Update", "/plugins/update"), sure(act("Remove", ""), () => change("/plugins/remove", { id: p.id })));
     return r;

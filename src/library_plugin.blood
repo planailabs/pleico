@@ -20,6 +20,9 @@ pub struct Plugin {
     /// Of the commit, in seconds.
     date: u64 = 0,
     rules_off: Vec<str> = [],
+    /// When it was last updated, and the commit it had before that; 0 and empty until then.
+    updated: u64 = 0,
+    before: str = "",
     /// When the running clone was started; 0 when none runs.
     since: u64 = 0,
     problem: str = "",
@@ -91,6 +94,8 @@ fn with_places(root: str, move part: PluginPart, more: Vec<str>) -> PluginPart n
     let named = words(manifest_of(root, part.dir), "skills")
     for m in more { named.push(m.clone()) }
     for n in named { part.skill_places.push(named_folder(root, part.dir, n) catch { _ => continue }) }
+    // Some keep their skills beside the readme, or are a skill themselves.
+    part.skill_places.push(part.dir.clone())
     part
 }
 
@@ -104,11 +109,19 @@ fn part_folder(root: str, base: str, source: std.json.Value) -> str needs { std.
     fail Fault { message: if url.is_empty() { "it comes from elsewhere, and pleico doesn't fetch that" } else { "it comes from elsewhere: add $url as a plugin of its own" } }
 }
 
+/// What a marketplace calls itself; empty if it is none.
+fn market_name(root: str) -> str needs { std.sys.Fs } {
+    for file in MARKETS { let name = word(json_in(root, std.path.join(root, file)), "name"); if !name.is_empty() { return name } }
+    ""
+}
+
+const MARKETS: [str; 2] = [".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"]
+
 /// The marketplace's plugins first and the repository's own content last, so that what is in a part
 /// counts as the part's. The first marketplace file wins on a name.
 fn plugin_parts(root: str) -> Vec<PluginPart> needs { std.sys.Fs } {
     let out: Vec<PluginPart> = []
-    for file in [".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"] {
+    for file in MARKETS {
         let market = json_in(root, std.path.join(root, file))
         let base = root.clone()
         let below = word(market.get("metadata") ?? .Null, "pluginRoot")
@@ -277,6 +290,10 @@ fn fetch_plugin(mut p: Plugin) needs { World } fails { Fault, std.sys.IoError } 
         fail Fault { message: "git could not fetch it: ${clip(r.1, 1500)}" }
     }
     let about = must(fresh, ["log", "-1", "--format=%h%n%ct%n%s"])?.split("\n")
+    if !p.commit.is_empty() {
+        p.before = p.commit.clone()
+        p.updated = now_ms()
+    }
     p.commit = about[0].clone()
     p.date = if about.len() > 1 { std.num.parse_u64(about[1]) ?? 0 } else { 0 }
     p.subject = if about.len() > 2 { about[2].clone() } else { "" }
@@ -333,7 +350,7 @@ pub fn plugins_json() -> str needs { World } {
             } }
             parts.push("{\"name\":${js(part.name)},\"description\":${js(part.description)},\"version\":${js(part.version)},\"problem\":${js(part.problem)},\"skills\":${std.json.encode(own_skills)},\"rules\":${std.json.encode(own_rules)}}")
         }
-        out.push("{\"id\":${js(p.id)},\"url\":${js(p.url)},\"ref\":${js(p.ref)},\"commit\":${js(p.commit)},\"subject\":${js(p.subject)},\"date\":${p.date},\"rules_off\":${std.json.encode(p.rules_off)},\"busy\":$busy,\"problem\":${js(p.problem)},\"parts\":[${std.text.join(parts, ",")}]}")
+        out.push("{\"id\":${js(p.id)},\"url\":${js(p.url)},\"ref\":${js(p.ref)},\"commit\":${js(p.commit)},\"subject\":${js(p.subject)},\"date\":${p.date},\"updated\":${p.updated},\"before\":${js(p.before)},\"marketplace\":${js(market_name(plugin_dir(id)))},\"rules_off\":${std.json.encode(p.rules_off)},\"busy\":$busy,\"problem\":${js(p.problem)},\"parts\":[${std.text.join(parts, ",")}]}")
     }
     "[${std.text.join(out, ",")}]"
 }
@@ -352,7 +369,7 @@ test "ids come from URLs, and odd URLs are refused" {
 test "a marketplace's plugins are its parts, and nothing outside is read" {
     provide { std.sys.MemFs, std.sys.Env.Fixed(in_test_home()?) } {
         let root = "/d/plugins/tob"
-        put("/d/plugins/tob.json", r#"{"id":"tob","url":"/x","rules_off":["tone"]}"#)?
+        put("/d/plugins/tob.json", r#"{"id":"tob","url":"/x","rules_off":["tone"],"of_a_later_version":1}"#)?
         put("$root/.claude-plugin/marketplace.json", r#"{"name":"tob","plugins":[{"name":"static","description":"scans","source":"./plugins/static"},{"name":"remote","source":{"source":"github","repo":"o/r"}},{"name":"escape","source":"../elsewhere"},{"name":"gone","source":"./plugins/gone"}]}"#)?
         put("$root/.agents/plugins/marketplace.json", r#"{"plugins":[{"name":"lint","source":{"source":"local","path":"./plugins/lint"}},{"name":"static","source":{"source":"local","path":"./plugins/lint"}}]}"#)?
         put("$root/plugins/static/.claude-plugin/plugin.json", r#"{"version":"1.5","skills":["./extra","./single/one","../../../../../secret"]}"#)?
@@ -363,13 +380,16 @@ test "a marketplace's plugins are its parts, and nothing outside is read" {
         put("$root/plugins/static/rules/scan.md", "Scan first.")?
         put("$root/plugins/lint/templates/fix.md", "Fix it.")?
         put("$root/skills/own/SKILL.md", "x")?
+        put("$root/beside/SKILL.md", "x")?
+        put("$root/plugins/lint/SKILL.md", "---\nname: linting\n---\nx")?
         put("$root/rules/tone.md", "Be brief.")?
         put("/w/.agents/rules/scan.md", "nearer")?
         let parts = plugin_parts(root)
         assert std.text.join(parts.map({ p => p.name.clone() }), " ") == "static remote escape gone lint "
         assert parts[0].version == "1.5" && parts[0].description == "scans" && parts[1].problem.contains("https://github.com/o/r") && parts[2].problem.contains("outside") && parts[3].problem.contains("isn't there")
         let p = Project { id: "p", folder: "/w" }
-        assert std.text.join(find_skills("/w", p).map({ s => s.name.clone() }), " ") == "semgrep codeql one own"
+        assert std.text.join(find_skills("/w", p).map({ s => s.name.clone() }), " ") == "semgrep codeql one linting own beside"
+        assert market_name(root) == "tob" && market_name("/w").is_empty()
         let rules = find_agent_rules("/w", p)
         assert rules.len() == 1 && rules[0].body == "nearer"
         assert plugin_templates()[0].source == "plugin:tob/lint"

@@ -32,7 +32,7 @@ It is for the user: in a task's shell it refuses to work, so tell them the comma
 - `cron list|add|run|on|off|remove`, `trigger list|show|add|allow|deny|run|on|off|secret|remove`, `service list|show|add|allow|deny|start|stop|restart|logs|remove`
 - `trigger add` and `service add` take options (`--script-file`, `--prompt-file` and so on) or a JSON file
 - `kill JOB` or `kill --all` ends commands and terminals at once; tasks go on
-- `memory list|read|write|remove`, `template list|show`, `plugin list|add|update|remove`
+- `memory list|read|write|remove`, `template list|show`, `plugin list|add|update|rules-off|remove`
 - `secret set|list|get|remove`, `mcp list|add|enable|disable|refresh|sign-in|remove`, `notify list|test`
 - `token add|list|revoke`, `passwd`, `config`, `status`
 

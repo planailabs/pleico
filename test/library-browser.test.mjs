@@ -64,6 +64,8 @@ test("the library", { concurrency: true, skip }, async (t) => {
       await page.see("first");
       await page.js(`document.querySelector("#page .check input").click()`);
       await page.until("the rule to be off", `fetch("/api/plugins").then((r) => r.json()).then((p) => p[0].rules_off[0] === "tone")`);
+      await page.click("Update all");
+      await page.see("Nothing new");
       await page.sure("Remove plugin tools");
       await page.until("it to go", `!document.querySelector('[aria-label="Remove plugin tools"]')`);
       await page.click("Docs");

@@ -320,6 +320,11 @@ enum PluginCli {
     },
     @cli.Command(help: "Fetch what is new, for one plugin or for all")
     Update { @cli.Command(positional: true, help: "Its id") id: Option<str> },
+    @cli.Command(help: "Switch these of a plugin's rules off and all its others on; without any, all are on")
+    RulesOff {
+        @cli.Command(positional: true, help: "Its id") id: str,
+        @cli.Command(positional: true, help: "Names of its rules, as `pleico plugin list --json` has them") rules: Vec<str>,
+    },
     @cli.Command(help: "Remove a plugin")
     Remove { @cli.Command(positional: true, help: "Its id") id: str },
 }
@@ -354,8 +359,16 @@ fn plugin_command(c: PluginCli) needs { World } fails { std.sys.IoError, Fault }
         }
         .Update { id } => {
             update_plugins(id ?? "")?
-            wait_fetched(if id is .Some(one) { [one.clone()] } else { plugin_ids() })?
+            let ids: Vec<str> = if id is .Some(one) { [one.clone()] } else { plugin_ids() }
+            // What went well is said also if another one failed.
+            let all = try wait_fetched(ids)
+            for one in ids {
+                let p = read_plugin(one)?
+                if p.problem.is_empty() && p.since == 0 { put_line("$one  ${if p.before == p.commit { "nothing new" } else { "updated ${p.before} → ${p.commit}" }}")? }
+            }
+            all?
         }
+        .RulesOff { id, rules } => switch_rules(id, rules)?,
         .Remove { id } => remove_plugin(id)?,
     }
 }
