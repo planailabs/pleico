@@ -119,6 +119,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.sure("Take all of them back");
       await wait("them to go", async () => (await s.get(`/api/chats/${id}/events/0`)).task.messages.length === 0);
       await page.click("Transcript");
+      await page.until("the command again", `[...document.querySelectorAll("#command button")].some((b) => b.textContent === "Move to background")`);
       await page.js(`[...document.querySelectorAll("#command button")].find((b) => b.textContent === "Move to background").click()`);
       await page.until("it to go", `document.getElementById("command").hidden`);
       await s.reach(id, "done");
@@ -159,6 +160,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.visit("project/p/new");
       const pick = async (name) => { await page.until(name, `[...document.querySelectorAll("#page [name=template] option")].some((o) => o.textContent.startsWith("${name}"))`); await page.js(`{ const e = document.querySelector("#page [name=template]"); e.value = [...e.options].find((o) => o.textContent.startsWith("${name}")).value; e.onchange(); }`); };
       const now = () => page.js(`((f) => ({ kind: f.kind.value, profile: f.profile.value, locks: f.locks.value, tokens: f.tokens.value, title: f.title.placeholder, skills: [...document.querySelectorAll(".chips button[aria-label]")].map((b) => b.textContent) }))(document.querySelector("#page form").elements)`);
+      await page.until("the form", `!!document.querySelector("#page form")`);
       const before = await now();
       await pick("fix");
       await page.type("[data-field=job]", "<b>ci</b>");
