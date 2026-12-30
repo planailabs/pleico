@@ -671,7 +671,7 @@ test "a screen is what is left after all the escapes" {
 }
 
 test "the end of a job is told once, or is the result" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, http.tls.Live, Lite, Store(":memory:") } {
         migrate()?
         let _ = change(sql"INSERT INTO tasks (id, title, workspace, created) VALUES ('c1', 'T', '/', 1)")?
         let fresh = sql"INSERT INTO jobs (id, task, name, script, cwd, created) VALUES ('j1', 'c1', 'n', 's', '/', 1)"

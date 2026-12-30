@@ -255,7 +255,7 @@ test "a trigger comes back from its files as it was, whatever is in it" {
 }
 
 test "a service, too" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, http.tls.Live, Lite, Store(":memory:") } {
         migrate()?
         provide { std.sys.MemFs } {
             std.sys.Fs.make_dir_all("/s")?

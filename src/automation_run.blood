@@ -63,7 +63,7 @@ fn waits_words(r: AutomationRun) -> str {
 }
 
 test "every move of a run from every phase" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, http.tls.Live, Lite, Store(":memory:") } {
         migrate()?
         let _ = change(sql"INSERT INTO projects (id, name, folder) VALUES ('p', 'P', '/')")?
         let phases: Vec<(str, sql.Query)> = [

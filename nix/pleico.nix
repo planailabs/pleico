@@ -18,7 +18,7 @@ let
     dontInstall = true;
     dontFixup = true;
     outputHashMode = "recursive";
-    outputHash = "sha256-yLIZqrSkW8bxoilzgZ/ACa545zbLbXeNoGcGBaTtoJk=";
+    outputHash = "sha256-EwTfgmTTP+Mo0/Tvu8zelcRdoES2aju3Oo+pTTbmGOI=";
   };
 
   # Without the SDK's own copies of Claude Code (300 MB per platform); see findClaude in server.mjs.

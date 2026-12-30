@@ -232,7 +232,7 @@ priv fn put_in(phase: str) needs { World } {
 }
 
 test "every move from every phase" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, http.tls.Live, Lite, Store(":memory:") } {
         migrate()?
         let _ = change(sql"INSERT INTO tasks (id, title, workspace, created) VALUES ('c1', 'T', '/', 1)")?
         let phases = ["new", "queued", "starting", "running", "waiting", "paused", "done", "failed", "stopped", "cancelled"]

@@ -186,7 +186,7 @@ fn speech_command(c: SpeechCli) needs { World, std.sys.Tty } fails { std.sys.IoE
 }
 
 test "an engine is only taken with what it needs, and its key is never shown" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, http.tls.Live, Lite, Store(":memory:") } {
         migrate()?
         assert speech_missing(read_speech()?, SpeechStatus {}, "")?.contains("No engine")
         for bad in [Speech { engine: "siri" }, Speech { engine: "whisper" }, Speech { engine: "server" }, Speech { engine: "server", url: "http://example.com/" }, Speech { engine: "server", url: "https://me:pw@example.com/" }, Speech { engine: "server", url: "https://example.com/v1/audio/transcriptions" }] {

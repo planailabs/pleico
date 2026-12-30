@@ -780,7 +780,7 @@ test "keys are plain, and titles one line" {
 }
 
 test "a write is checked as a whole, says all that is wrong, and changes nothing then" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, http.tls.Live, Lite, Store(":memory:") } {
         test_project()?
         // In any order: a parent and the ends of an edge may come later.
         assert problem(r#"{"edges":[{"from":"web","type":"calls","to":"api","label":"JSON"}],"nodes":[{"key":"api.auth","type":"module","title":"Auth","parent":"api"},{"key":"api","type":"service","title":"API","fields":{"port":80}},{"key":"web","type":"service","title":"Web"},{"key":"db","type":"data-store","title":"DB"}]}"#) == "Write 1: 5 added."
@@ -834,7 +834,7 @@ test "kinds of work that may search may use the map after an update, and nothing
 }
 
 test "a project's types differ from pleico's only where it says so, and what is there has to fit" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, http.tls.Live, Lite, Store(":memory:") } {
         test_project()?
         let set = r#"{"nodes":{"service":{"fields":{"owner":{"kind":"choice","options":["a","b"]},"port":null}},"topic":{"about":"A queue's topic","shape":"pill"},"person":null},"edges":{"uses":{"to":["topic"]}}}"#
         assert write_graph_types("p", "", value(set))? == 1 && write_graph_types("p", "", value(set))? == 0

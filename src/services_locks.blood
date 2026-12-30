@@ -364,7 +364,7 @@ test "when a lock is busy: what was asked for, the project's rule, the usual" {
 }
 
 test "tasks and runs are in each other's way, and a dead run is not" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, http.tls.Live, Lite, Store(":memory:") } {
         migrate()?
         let _ = change(sql"INSERT INTO tasks (id, title, workspace, created) VALUES ('c1', 'T', '/', 1)")?
         let _ = change(sql"INSERT INTO projects (id, name, folder) VALUES ('p', 'P', '/')")?

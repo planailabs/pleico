@@ -316,7 +316,7 @@ test "a file in the repository can say how, not whether or where to" {
 }
 
 test "what each move makes of a sync and its fixer" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, http.tls.Live, Lite, Store(":memory:") } {
         migrate()?
         let _ = change(sql"INSERT INTO projects (id, name, folder) VALUES ('p', 'P', '/')")?
         let table: Vec<(SyncMove, str, str)> = [

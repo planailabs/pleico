@@ -159,7 +159,7 @@ fn terminal_route(req: http.Request) -> http.Response needs { World, Caller } fa
 }
 
 test "a terminal can do what is on its list, and nothing else" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, AtTerminal, Lite, Store(":memory:") } {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, http.tls.Live, AtTerminal, Lite, Store(":memory:") } {
         migrate()?
         let from = own_request("/terminal", "localhost", "")?
         let left: u64 = 0

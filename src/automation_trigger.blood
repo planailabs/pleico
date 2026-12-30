@@ -222,6 +222,11 @@ fn only_keys(f: Front, known: Vec<str>) fails { Fault } {
 
 fn text_or(f: Front, key: str, fallback: str) -> str { if f.has(key) { f.text(key) } else { fallback.clone() } }
 
+/// YAML's own reading of `5` is a whole number, and never a decimal one.
+fn decimal(doc: yaml.Doc, n: yaml.NodeId) -> Option<f64> {
+    if doc.as_i64(n) is .Some(i) { .Some(i.to_f64()) } else { doc.as_f64(n) }
+}
+
 fn read_repo_trigger(dir: str) -> TriggerDef needs { std.sys.Fs } fails { Fault } {
     let f = read_front(small_text(std.path.join(dir, "TRIGGER.md"))?)
     only_keys(f, TRIGGER_KEYS.to_vec())?
@@ -234,7 +239,7 @@ fn read_repo_trigger(dir: str) -> TriggerDef needs { std.sys.Fs } fails { Fault 
         let root = f.doc.root_id() ?? fail Fault { message: "the front matter is empty" }
         let at = f.doc.get(root, "budget") ?? root
         if f.doc.get(at, "tokens") is .Some(n) { budget.tokens = f.doc.as_u64(n) ?? fail Fault { message: "budget: tokens is a whole number" } }
-        if f.doc.get(at, "cost") is .Some(n) { budget.cost = f.doc.as_f64(n) ?? fail Fault { message: "budget: cost is a number" } }
+        if f.doc.get(at, "cost") is .Some(n) { budget.cost = decimal(f.doc, n) ?? fail Fault { message: "budget: cost is a number" } }
         if f.doc.get(at, "minutes") is .Some(n) { budget.minutes = f.doc.as_u64(n) ?? fail Fault { message: "budget: minutes is a whole number" } }
     }
     if f.has("prompt") && !f.body.is_empty() { fail Fault { message: "the prompt is either the text below the front matter or \"prompt\" in it" } }
@@ -738,6 +743,8 @@ test "a trigger in the repository" {
         std.sys.write_text("/t/TRIGGER.md", "---\nevery: 5m\ntitle: \"CI {{key}}\"\nskills: [a, b]\nbudget: {cost: 1.5}\ndevshell: false\n---\n\nFix it")?
         let d = read_repo_trigger("/t")?
         assert d.every == "5m" && d.title == "CI {{key}}" && d.script == "echo hi" && d.prompt == "Fix it" && d.skills.len() == 2 && d.budget.cost == 1.5 && !d.devshell && d.mode == "poll"
+        std.sys.write_text("/t/TRIGGER.md", "---\ntitle: x\nbudget: {cost: 5}\n---\nx")?
+        assert read_repo_trigger("/t")?.budget.cost == 5.0
         for bad in ["no front", "---\ntitle: x\nsecret: y\n---\nx", "---\ntitle: x\nscript: ../y\n---\nx", "---\ntitle: x\nscript: gone\n---\nx"] {
             std.sys.write_text("/t/TRIGGER.md", bad)?
             let r: Option<TriggerDef> = try read_repo_trigger("/t")

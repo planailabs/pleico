@@ -549,7 +549,7 @@ pub layer Site(watching: std.sync.Shared<std.sync.Atomic<i32>>): http.Exchange n
 }
 
 test "the tools' schemas are valid, and a handshake is answered with the client's version" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, AtTerminal, Store(":memory:") } {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, http.tls.Live, Lite, AtTerminal, Store(":memory:") } {
         migrate()?
         let req = own_request("/mcp", "localhost", "")?
         let ask = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"

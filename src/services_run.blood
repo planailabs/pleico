@@ -533,7 +533,7 @@ test "times" {
 }
 
 test "every move of a service from every state" {
-    provide { std.sys.Host, http.DnsLookup, http.tls.Live, Lite, Store(":memory:") } {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, http.tls.Live, Lite, Store(":memory:") } {
         migrate()?
         let _ = change(sql"INSERT INTO projects (id, name, folder) VALUES ('p', 'P', '/')")?
         let states = ["", "approval", "starting", "up", "stopping", "backoff", "stopped"]
