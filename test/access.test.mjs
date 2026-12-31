@@ -305,7 +305,7 @@ test("an outside agent starts a task, decides what it asks, and reads how it wen
 });
 
 test("a request too long for task_get is allowed only by who has read it to its end", async () => {
-  const script = `echo yes > allowed\n${"# filler\n".repeat(7000)}touch MIDDLE\n${"# filler\n".repeat(3000)}`;
+  const script = `echo yes > allowed\n${"# filler\n".repeat(7000)}touch MIDDLE\n${"# filler\n".repeat(2000)}`;
   const p = await fakeProvider((body) => (isReview(body) ? verdict("ask") : body.messages.at(-1).content.at(-1).type === "tool_result" ? anthropic({ text: "ok" }) : anthropic({ tool: { name: "shell", input: { script } } })));
   const s = await start({ ANTHROPIC_BASE_URL: p.url });
   const { call, state } = await connect(s, "laptop");

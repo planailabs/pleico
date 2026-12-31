@@ -276,7 +276,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "shell",
-            description: "Run a bash script in the workspace and return its output and exit status. After timeout_s (default 600) it goes on as a background job. Prefer the file tools for reading and editing: they need no approval inside the workspace.",
+            description: "Run a bash script in the workspace and return its output and exit status. After timeout_s (default 600) it goes on as a background job. Prefer the file tools for reading and editing: they need no approval inside the workspace. Create files with write_file, not with a heredoc here: this has to be reviewed whole, and is refused if it is too long for that.",
             schema: "{\"type\":\"object\",\"properties\":{\"script\":{\"type\":\"string\"},$place,\"timeout_s\":{\"type\":\"integer\"},\"devshell\":{\"type\":\"boolean\",\"description\":\"false: outside the project's nix dev shell\"}},\"required\":[\"script\"]}",
         },
         ToolSpec {

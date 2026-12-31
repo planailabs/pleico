@@ -36,7 +36,8 @@ test("scripts", { concurrency: 4 }, async (t) => {
       await fails('shell("ls")', /shell takes one object/);
     }),
     is("only file() sends a file, not a text that came from somewhere", async () => {
-      assert.deepEqual((await run('return gh.list_x({ a: file("p"), b: [file("q", "image/png")] })')).value, { a: "{{base64:p}}", b: ["data:image/png;base64,{{base64:q}}"] });
+      assert.deepEqual((await run('return gh.list_x({ a: file("p"), b: [file("q", "image/png")], c: file("r", "text") })')).value, { a: "{{base64:p}}", b: ["data:image/png;base64,{{base64:q}}"], c: "{{text:r}}" });
+      await fails('await gh.list_x({ a: "{{text:p}}" })', /use file\(path\)/);
       await fails('await gh.list_x({ a: { b: "{{base64:p}}" } })', /use file\(path\)/);
       assert.deepEqual((await run('return shell({ script: "echo {{base64:p}}" })')).value, { script: "echo {{base64:p}}" });
     }),

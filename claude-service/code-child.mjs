@@ -19,7 +19,7 @@ const PRELUDE = `(names, spoken, api) => {
     const text = stringify(input, function (k, v) {
       const own = this[k];
       if (own instanceof Sent) return own.text;
-      if (name.includes("__") && typeof v === "string" && v.includes("{{base64:")) throw new Error("a text with {{base64: in it can't go to " + name + "; to send a file, use file(path)");
+      if (name.includes("__") && typeof v === "string" && /\\{\\{(base64|text):/.test(v)) throw new Error("a text with {{base64: or {{text: in it can't go to " + name + "; to send a file, use file(path)");
       return v;
     });
     return text;
@@ -37,7 +37,7 @@ const PRELUDE = `(names, spoken, api) => {
     if (!b) globalThis[a] ??= f; else (globalThis[a] ??= {})[b] ??= f;
   });
   globalThis.tools = Object.freeze(tools);
-  globalThis.file = (path, type) => new Sent((type ? "data:" + type + ";base64," : "") + "{{base64:" + path + "}}");
+  globalThis.file = (path, type) => new Sent(type === "text" ? "{{text:" + path + "}}" : (type ? "data:" + type + ";base64," : "") + "{{base64:" + path + "}}");
   if (api) {
     const { declarations, ...rest } = api;
     // By name, by the way it is called, by a server, or by what fits a pattern; without any, all of them.

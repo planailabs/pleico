@@ -36,7 +36,7 @@ return api.servers
 - `read_file` gives the text without line numbers. pleico's other tools give the text that you would see.
 - MCP tools give their data: an object or a list if the server sends one, else text.
 - **A call that fails or isn't allowed throws**, with the reason as `message` and the tool as `tool`. Without `try`, that ends the script.
-- `file("a.png")` as an argument sends a file's content to an MCP tool in base64, and `file("a.png", "image/png")` as a data URL. The text `{{base64:…}}` isn't taken in scripts, because it could come from somewhere else.
+- `file("a.png")` as an argument sends a file's content to an MCP tool in base64, and `file("a.png", "image/png")` as a data URL, and `file("a.md", "text")` as plain text. The texts `{{base64:…}}` and `{{text:…}}` aren't taken in scripts, because they could come from somewhere else.
 - **Long data for a command** goes into a file with `write_file` first. A call of more than 20 kB can't be reviewed, so the user would be asked.
 
 ## Approval

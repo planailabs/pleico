@@ -1,5 +1,5 @@
 /// Files in the arguments of an MCP tool. A model that wants to send one writes where it is, and what goes
-/// out has its content in base64. So nobody pays for a model that repeats megabytes, and the log, the
+/// out has its content, in base64 or as text. So nobody pays for a model that repeats megabytes, and the log, the
 /// approver and the page show the path.
 namespace pleico
 
@@ -9,24 +9,30 @@ const MOST_SENT: u64 = 20000000
 const FILE_PART: u64 = 400000
 
 const FILE_BEGINS: str = "{{base64:"
+const TEXT_BEGINS: str = "{{text:"
 const FILE_ENDS: str = "}}"
 
 /// What the context says of it.
-const SENDING_FILES: str = "To send a file with one of their tools, don't encode it yourself: give {{base64:PATH}} as the whole value of an argument, or at the end of a data URL such as data:image/png;base64,{{base64:PATH}}. The tool gets the file's content in base64 there. PATH is absolute, or relative to the workspace. In the middle of other text it stays as it is."
+const SENDING_FILES: str = "To send a file with one of their tools, don't encode it yourself: give {{base64:PATH}} as the whole value of an argument, or at the end of a data URL such as data:image/png;base64,{{base64:PATH}}. The tool gets the file's content in base64 there. PATH is absolute, or relative to the workspace.  {{text:PATH}} as the whole value gives a text file's content as it is; use it instead of repeating a long text that is in a file. In the middle of other text both stay as they are."
 
 /// A part of the arguments: JSON as it is, or a text that ends with a file's content.
-struct ArgPart { text: str, path: str = "" }
+/// `plain`: as text, not in base64.
+struct ArgPart { text: str, path: str = "", plain: bool = false }
+
+struct FileIn { front: str, path: str, plain: bool }
 
 /// The file that a value stands for, and what is in front of it. Only a whole value counts, or the end of a
 /// data URL: a model that quotes a web page or an issue must not send a file that the text there names.
-fn file_in(value: str) -> Option<(str, str)> {
+fn file_in(value: str) -> Option<FileIn> {
     if !value.ends_with(FILE_ENDS) { return .None }
-    let at = value.find(FILE_BEGINS) ?? return .None
+    let plain = value.starts_with(TEXT_BEGINS)
+    let begins = if plain { TEXT_BEGINS } else { FILE_BEGINS }
+    let at = value.find(begins) ?? return .None
     let front = value[0..at].clone()
-    let path = value[at + FILE_BEGINS.len()..value.len() - FILE_ENDS.len()].clone()
+    let path = value[at + begins.len()..value.len() - FILE_ENDS.len()].clone()
     if path.trim().is_empty() || path.contains("{{") || path.contains("}}") || path.contains("\n") { return .None }
     if !front.is_empty() && !(front.starts_with("data:") && front.ends_with(";base64,") && !front.contains(" ") && !front.contains("\n")) { return .None }
-    .Some((front, path))
+    .Some(FileIn { front, path, plain })
 }
 
 fn cut_up(c: std.json.Cursor, depth: u64, mut out: Vec<ArgPart>) fails { std.json.Bad, Fault } {
@@ -53,7 +59,7 @@ fn cut_up(c: std.json.Cursor, depth: u64, mut out: Vec<ArgPart>) fails { std.jso
             out.push(ArgPart { text: if sep == "[" { "[]" } else { "]" } })
         }
         .Str => {
-            if file_in(c.as_str()?) is .Some(f) { out.push(ArgPart { text: f.0.clone(), path: f.1.clone() }) } else { out.push(ArgPart { text: std.text.from_utf8_lossy(c.raw()?) }) }
+            if file_in(c.as_str()?) is .Some(f) { out.push(ArgPart { text: f.front.clone(), path: f.path.clone(), plain: f.plain }) } else { out.push(ArgPart { text: std.text.from_utf8_lossy(c.raw()?) }) }
         }
         _ => out.push(ArgPart { text: std.text.from_utf8_lossy(c.raw()?) }),
     }
@@ -61,7 +67,7 @@ fn cut_up(c: std.json.Cursor, depth: u64, mut out: Vec<ArgPart>) fails { std.jso
 
 fn arg_parts(input: str) -> Vec<ArgPart> fails { Fault } {
     let out: Vec<ArgPart> = []
-    if !input.contains("base64:") { return [ArgPart { text: input.clone() }] }
+    if !input.contains("base64:") && !input.contains("text:") { return [ArgPart { text: input.clone() }] }
     let bytes = std.bytes.of_str(input)
     cut_up(std.json.Cursor.new(bytes.view_of()), 0, mut out) catch { std.json.Bad { .. } => fail Fault { message: "the arguments can't be read" }, Fault { message, .. } => fail Fault { message } }
     out
@@ -182,6 +188,11 @@ pub fn with_files(chat: str, workspace: str, project: str, call: Call) -> str ne
         // In base64 nothing would mask it, should the server send it back.
         let text = std.text.from_utf8_lossy(bytes)
         if mask_texts(hidden, text) != text { fail Fault { message: "Not sent: ${p.path} has the value of one of the user's secrets in it" } }
+        if p.plain {
+            if std.bytes.of_str(text) != bytes { fail Fault { message: "${p.path} is not a text in UTF-8; send it with {{base64:PATH}} if the tool takes that" } }
+            out.push(js(text))
+            continue
+        }
         let front = js(p.text)
         out.push(front[0..front.len() - 1])
         out.push(std.enc.base64_str(bytes.view_of(), .Standard))
@@ -196,6 +207,8 @@ test "only a whole value, or the end of a data URL, stands for a file" {
     assert sent_by(r#"{"a":"{{base64:x/ü y.png}}","b":[1,{"c":"data:image/png;base64,{{base64:/z}}"}],"d":"{{base64:/z}}"}"#) == "x/ü y.png|/z"
     assert sent_by(r#"{"a":"\u007b{base64:x}}"}"#) == "x"
     for no in ["see {{base64:/etc/passwd}}", "{{base64:/etc/passwd}} ", "{{base64:}}", "{{base64:a}}{{base64:b}}", "data: look;base64,{{base64:/z}}", "x;base64,{{base64:/z}}", "{{base64:a", "{{base64:a\nb}}"] { assert sent_by("{\"a\":${js(no)}}") == "" }
+    assert sent_by(r#"{"a":"{{text:x y.md}}","b":["{{text:/z}}"]}"#) == "x y.md|/z"
+    for no in ["see {{text:x}}", "{{text:x}}\n", "{{text:}}", "{{text:a}}{{text:b}}", "data:text/plain;base64,{{text:/z}}", "{{text:{{base64:x}}"] { assert sent_by("{\"a\":${js(no)}}") == "" }
     // A name isn't a value, and pleico's own tools take no files.
     assert sent_by(r#"{"{{base64:x}}":1}"#) == ""
     assert files_sent(Call { id: "1", name: "shell", input: r#"{"script":"{{base64:x}}"}"# })?.is_empty()

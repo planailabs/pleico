@@ -491,6 +491,21 @@ test("tasks", { concurrency: true }, async (t) => {
       assert.ok(!existsSync(path.join(s.workspace, ".envrc")) && reviews.length === 1 && JSON.stringify(reviews[0].body).includes(fits));
     }),
 
+    t.test("a command too long to be reviewed goes back to the model, unless nobody has to review it", async () => {
+      const script = `cat > made <<'E'\n${"x".repeat(101000)}\nE`;
+      for (const [rules, runs] of [[[], false], [[{ action: "allow", tool: "shell" }], true]]) {
+        const p = await fakeProvider((body) => (isReview(body) ? verdict("allow") : last(body).type === "tool_result" ? anthropic({ text: "end" }) : anthropic({ tool: { id: "c", name: "shell", input: { script } } })));
+        const s = await start({ ANTHROPIC_BASE_URL: p.url });
+        if (runs) assert.equal((await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", rules })).status, 200);
+        const { id } = await s.post("/api/chats", { ...(runs ? { project: "p" } : { workspace: s.workspace }), prompt: "go" });
+        await reach(s, id, "done");
+        const events = (await s.get(`/api/chats/${id}/events/0`)).events, said = events.find((e) => e.kind === "tool_result").text;
+        assert.equal(existsSync(path.join(s.workspace, "made")), runs);
+        if (!runs) assert.match(said, /^Not run\. The call has 101\d+ bytes.*write_file/);
+        assert.ok(!events.some((e) => e.kind === "approval_request") && !p.requests.some((r) => isReview(r.body)));
+      }
+    }),
+
     t.test("the queue: limits hold, order is kept, and one can jump it", async () => {
       const p = await fakeProvider((body) => (isReview(body) ? verdict("allow") : last(body).type === "tool_result" ? anthropic({ text: "end" }) : slow("sleep 1.2")));
       const s = await start({ ANTHROPIC_BASE_URL: p.url }, (c) => { c.max_tasks = 1; });

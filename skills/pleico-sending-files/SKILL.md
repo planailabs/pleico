@@ -1,6 +1,6 @@
 ---
 name: pleico-sending-files
-description: Sending a file to a tool of an MCP server, such as uploading an image, a PDF or an attachment, without encoding it in base64 yourself - the placeholder, what is checked, limits, and what to do when it fails.
+description: Sending a file to a tool of an MCP server, such as uploading an image, a PDF or an attachment, or a long text, without encoding or repeating it yourself - the placeholder, what is checked, limits, and what to do when it fails.
 ---
 
 # Sending files to MCP tools
@@ -10,12 +10,13 @@ Many MCP servers take a file as a base64 string in an argument. Never encode one
 ```json
 {"name": "logo.png", "content": "{{base64:build/logo.png}}"}
 {"image_url": "data:image/png;base64,{{base64:build/logo.png}}"}
+{"title": "Report", "body": "{{text:docs/report.md}}"}
 ```
 
 - **The path** is absolute, or relative to the workspace. For a task on another machine it is a path there.
 - **The placeholder is the whole value** of an argument, at any depth, or the end of a data URL. In the middle of other text it stays as it is, so quoting a page or an issue never sends a file. No spaces around it.
 - **It works with every tool of an MCP server,** also through `mcp_use`. pleico's own tools don't take it; in a command, write `"$(base64 -w0 FILE)"`, or let `curl` read the file.
-- **Only where base64 is wanted.** Read the tool's input first: some take plain text, a URL or an upload of their own. For text, give the text.
+- **`{{base64:PATH}}` or `{{text:PATH}}`:** read the tool's input first. Some take base64, some plain text, a URL or an upload of their own. `{{text:PATH}}` is always the whole value, and the file has to be UTF-8. For a short text, give the text.
 - **Several files** may go in one call, at most 20 MB together. Many servers take less.
 
 ## What is checked
@@ -38,4 +39,5 @@ The log, the page and the reviewer show the placeholder, not the content.
 | one call can send 20000000 | Make the file smaller, or use an upload by URL if the server has one |
 | has the value of one of the user's secrets | Leave the secret out of the file, or ask the user |
 | changed while it was read | Something still writes to it; wait for that, then call again |
-| the server got the text `{{base64:…}}` | There was something else in the value; make it the whole value |
+| is not a text in UTF-8 | Use `{{base64:PATH}}` if the tool takes that, or convert the file |
+| the server got the text `{{base64:…}}` or `{{text:…}}` | There was something else in the value; make it the whole value |

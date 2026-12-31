@@ -1,4 +1,4 @@
-// Files in the arguments of MCP tools: {{base64:PATH}}.
+// Files in the arguments of MCP tools: {{base64:PATH}} and {{text:PATH}}.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -52,6 +52,20 @@ test("files for MCP tools", { concurrency: true }, async (t) => {
       assert.ok(sent[3].a === "" && sent[3].b === b64);
       for (const seen of [JSON.stringify(r), JSON.stringify(s.p.requests), s.judged.join()]) assert.ok(!seen.includes(b64.slice(300, 400)) && seen.includes("{{base64:img/ä b.png}}"));
       assert.match(r.events.find((e) => e.name === "MCP servers").text, /\{\{base64:PATH\}\}/);
+    }),
+
+    t.test("go out as text where that is wanted, and only if they are text", async () => {
+      const text = `# "Notes" \\ ü\n\t${"line\n".repeat(30000)}\u0001end`, plain = (p) => `{{text:${p}}}`;
+      const s = await setup([{ a: plain("n.md"), deep: [plain("empty")], b: file("empty") }, { a: `see ${plain("n.md")}` }, { a: plain("bin") }, { a: plain("private") }, { a: plain("env") }], { default_action: "allow", rules: [{ action: "deny", tool: "read_file", target: "private" }] });
+      assert.equal((await s.post("/api/secrets", { project: "p", name: "TOKEN", value: "hush-4711-hush" })).status, 200);
+      for (const [f, is] of [["n.md", text], ["empty", ""], ["bin", Buffer.from([65, 255, 66])], ["private", "x"], ["env", "T=hush-4711-hush"]]) writeFileSync(path.join(s.workspace, f), is);
+      const r = await s.until(await s.go(), "done"), said = results(r), sent = s.sent();
+      assert.deepEqual(said.slice(0, 2), ["did 0", "did 1"]);
+      assert.ok(sent[0].a === text && sent[0].deep[0] === "" && sent[0].b === "");
+      assert.equal(sent[1].a, `see ${plain("n.md")}`);
+      assert.match(said[2], /bin is not a text in UTF-8/); assert.match(said[3], /denies reading private/); assert.match(said[4], /secrets/);
+      assert.equal(sent.length, 2);
+      assert.ok(!JSON.stringify(s.p.requests).includes("line\\\\nline"));
     }),
 
     t.test("are judged like reading them, also where a rule allows the tool", async () => {

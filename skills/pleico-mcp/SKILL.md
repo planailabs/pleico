@@ -13,7 +13,7 @@ The user connects servers on the MCP page, for every project or for one: remote 
 - The user can change a server (Edit, or `pleico mcp add --replace`). What pleico only keeps, such as a token, isn't shown and stays; another address or program doesn't get it, nor the sign-in, and it has to be entered again.
 - They act on outside services in the user's name.
 - A script can call them as `server.tool({…})`, many at once (`pleico-scripts`).
-- A tool that wants a file in base64 gets `{{base64:PATH}}` as the value, and pleico puts the content in (`pleico-sending-files`).
+- A tool that wants a file in base64 gets `{{base64:PATH}}` as the value, one that wants a long text `{{text:PATH}}`, and pleico puts the content in (`pleico-sending-files`).
 - Adding, refreshing or removing a server changes the tools of all chats. Their next request then sends the history as text once.
 
 If an OAuth server can't register clients by itself, the user creates a client there with the redirect address `http://localhost:7717/oauth/callback` (the page's own address) and enters its ID.
