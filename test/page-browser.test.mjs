@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { anthropic, fakeProvider, isReview, start, verdict } from "./helpers.mjs";
+import { sleep, anthropic, fakeProvider, isReview, start, verdict } from "./helpers.mjs";
 import { answers, told, use, wait } from "./services-setup.mjs";
 import { open, shot, skip } from "./cdp.mjs";
 
@@ -64,7 +64,11 @@ test("the page", { concurrency: true, skip }, async (t) => {
       await page.visit("settings/secrets");
       const b = `document.querySelector('[aria-label="Remove MY_KEY of Every project"]')`;
       await page.until("the button", `!!${b}`);
-      const { x, y } = await page.js(`{ const e = ${b}; e.scrollIntoView({ block: "center" }); const r = e.getBoundingClientRect(); ({ x: r.x + r.width / 2, y: r.y + r.height / 2 }); }`);
+      const place = () => page.js(`{ const e = ${b}; e.scrollIntoView({ block: "center" }); const r = e.getBoundingClientRect(); ({ x: r.x + r.width / 2, y: r.y + r.height / 2 + scrollY, at: scrollY }); }`);
+      // Panels above it may still be loading and move it away from under the pointer.
+      let now = await place(), still = 0;
+      for (let i = 0; i < 100 && still < 5; i++) { await sleep(60); const next = await place(); still = next.y === now.y && next.at === now.at ? still + 1 : 0; now = next; }
+      const x = now.x, y = now.y - now.at;
       for (const clickCount of [1, 2]) for (const type of ["mousePressed", "mouseReleased"]) await page.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount });
       await page.until("the question", `!!document.querySelector('[aria-label="Remove for good? MY_KEY of Every project"]')`);
       assert.equal((await s.get("/api/secrets")).length, 1);
