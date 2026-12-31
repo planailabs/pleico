@@ -35,19 +35,22 @@ fn events_since(chat: str, after: i64) -> str needs { World } fails { std.sys.Io
     let running = is_running(chat)
     let next = after
     let events: Vec<str> = []
+    // Requests about a tool that can be allowed for the rest of the task.
+    let lasting: Vec<str> = []
     let m = meta_of(chat)?
     // Without a readable key the values can't be known. The page still has to work, for one to enter
     // them again.
     let hidden = hidden_texts(m.project) catch { Fault { .. } => [], _ => ? }
     for e in events_after(chat, after)? {
         next = e.0
+        if running && e.1.kind == "approval_request" && may_last(m.project, e.1.name)? { lasting.push(e.1.id.clone()) }
         events.push(std.json.encode(without_secrets(hidden, e.1)))
     }
     let live = if running { mask_texts(hidden, text_of(sql"SELECT live AS value FROM tasks WHERE id = $chat")? ?? "") } else { "" }
     let thinking = if running { mask_texts(hidden, text_of(sql"SELECT live_thinking AS value FROM tasks WHERE id = $chat")? ?? "") } else { "" }
     // The command that the task waits for. Its output comes by the way of every job's (live.blood).
     let command = if running { waited_for(chat, hidden)? } else { "null" }
-    let task = "{\"command\":$command,\"state\":${js(state_of(m))},\"pause_after\":${m.pause_after},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"branch\":${js(m.branch)},\"base\":${js(m.base)},\"workspace\":${js(m.workspace)},\"machine\":${js(m.machine)},\"away\":${!m.machine.is_empty() && held_up()?.contains(chat)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
+    let task = "{\"command\":$command,\"lasting\":${std.json.encode(lasting)},\"state\":${js(state_of(m))},\"pause_after\":${m.pause_after},\"why\":${js(m.queued)},\"title\":${js(m.title)},\"parent\":${js(m.parent)},\"branch\":${js(m.branch)},\"base\":${js(m.base)},\"workspace\":${js(m.workspace)},\"machine\":${js(m.machine)},\"away\":${!m.machine.is_empty() && held_up()?.contains(chat)},\"started\":${m.started},\"budget\":${std.json.encode(m.budget)},\"messages\":[${std.text.join(waiting, ",")}]}"
     "{\"running\":$running,\"task\":$task,\"next\":$next,\"live\":${js(live)},\"thinking\":${js(thinking)},\"events\":[${std.text.join(events, ",")}]}"
 }
 
@@ -184,9 +187,10 @@ fn still_asked(chat: str) needs { World } fails { Fault } { if !is_running(chat)
 
 fn post_decision(chat: str, req: http.Request) needs { World } fails { Fault, std.sys.IoError, std.Malformed, std.json.Bad } {
     let a = body<PostedDecision>(req)?
-    if !is_id(a.id) || !one_of(a.decision, ["allow", "deny", "always"]) { fail Fault { message: "bad decision" } }
+    if !is_id(a.id) || !one_of(a.decision, ["allow", "deny", "always", "session"]) { fail Fault { message: "bad decision" } }
     still_asked(chat)?
     if a.decision == "always" { always_allow(chat, a.id)? }
+    if a.decision == "session" { allow_for_task(chat, a.id)? }
     decide_for_user(chat, a.id, "${if a.decision == "deny" { "deny" } else { "allow" }}\n${a.reason.trim()}")?
 }
 

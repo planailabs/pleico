@@ -34,7 +34,7 @@ On another machine that is connected (`pleico-machines`):
 
 What is typed for a task that waits is the answer:
 
-- **A call:** `y` this once, `a` from now on, `n` and why. `y: and a comment` tells the task something along with the yes. It can only be allowed once all of it has been on the screen, from its beginning to its end.
+- **A call:** `y` this once, `s` this MCP tool for the rest of the task (offered if it destroys nothing), `a` from now on, `n` and why. `y: and a comment` tells the task something along with the yes. It can only be allowed once all of it has been on the screen, from its beginning to its end.
 - **A question:** the number of an option, once all of the question was on the screen, or words.
 - **A merge:** `y`, once all of the change was on the screen, with a comment after a colon if you like, or `n` and what to change. A change of more than 200 kB can only be merged on the page.
 

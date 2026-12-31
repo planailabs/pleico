@@ -32,7 +32,7 @@ fn mcp_tools() -> Vec<McpTool> {
         McpTool { name: "task_wait", description: "Wait until a task has ended or it or a subtask needs a decision, and return it like task_get. If time runs out first, timed_out is true; just call it again.", reads: true, schema: r#"{"type":"object","properties":{"task":{"type":"string"},"timeout_s":{"type":"integer","minimum":1,"maximum":3600,"description":"Default 50. Many clients give up on a call after 60 seconds."}},"required":["task"]}"# },
         McpTool { name: "task_message", description: "Send a task a message. It reads it at its next step, or starts again if it has ended or is paused.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"text":{"type":"string"}},"required":["task","text"]}"# },
         McpTool { name: "task_answer", description: "Answer a question of a task.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"request":{"type":"string","description":"The id of the question in requests"},"text":{"type":"string"}},"required":["task","request","text"]}"# },
-        McpTool { name: "task_decide", description: "Allow or deny a call or a merge that a task asks for; always adds a rule to the project that allows this call from now on. Look at the request's input first: allowing it runs it with the user's permissions.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"request":{"type":"string","description":"Its id in requests"},"decision":{"type":"string","enum":["allow","deny","always"]},"reason":{"type":"string","description":"Told to the task"},"seen":{"type":"string","description":"For a request with more: from the last piece of task_request"}},"required":["task","request","decision"]}"# },
+        McpTool { name: "task_decide", description: "Allow or deny a call or a merge that a task asks for; always adds a rule to the project that allows this call from now on; session, for a request that has session set, allows its MCP tool with any input for the rest of the task. Look at the request's input first: allowing it runs it with the user's permissions.", schema: r#"{"type":"object","properties":{"task":{"type":"string"},"request":{"type":"string","description":"Its id in requests"},"decision":{"type":"string","enum":["allow","deny","always","session"]},"reason":{"type":"string","description":"Told to the task"},"seen":{"type":"string","description":"For a request with more: from the last piece of task_request"}},"required":["task","request","decision"]}"# },
         McpTool { name: "task_request", description: "Read a request of a task whole, in pieces, if task_get says that there is more of it: from is next of the last piece. The last piece, where next is size, has the seen that task_decide needs to allow it.", reads: true, schema: r#"{"type":"object","properties":{"task":{"type":"string"},"request":{"type":"string","description":"Its id in requests"},"from":{"type":"integer","minimum":0}},"required":["task","request"]}"# },
         McpTool { name: "task_stop", description: "Stop a task at once. A message or task_resume gets it going again.", schema: task.clone() },
         McpTool { name: "task_resume", description: "Go on with a stopped, paused or failed task, or start a queued one now.", schema: task.clone() },
@@ -51,7 +51,7 @@ fn mcp_tools() -> Vec<McpTool> {
 // --- What a task looks like from outside ---
 
 /// `more`: so many bytes of `input` are missing at its end; `task_request` has them.
-@derive(std.Json) struct OpenRequest { id: str, kind: str, name: str, text: str, input: str, more: u64 = 0 }
+@derive(std.Json) struct OpenRequest { id: str, kind: str, name: str, text: str, input: str, more: u64 = 0, session: bool = false }
 @derive(std.Json) struct TaskLine { id: str, title: str, state: str, project: str, parent: str, origin: str, created: u64 }
 @derive(std.Json)
 struct TaskView {
@@ -71,7 +71,9 @@ pub fn open_requests(id: str) -> Vec<OpenRequest> needs { sql.Db } fails { std.s
     let m = meta_of(id)?
     if !m.active || m.waiting.is_empty() { return [] }
     let found = rows<RequestRow>(sql"SELECT ref, kind, name, text, input FROM events q WHERE q.task = $id AND ${undecided()} ORDER BY q.id")?
-    found.map({ r => OpenRequest { id: r.ref.clone(), kind: if r.kind == "question" { "question" } else if r.kind == "merge_request" { "merge" } else { "approval" }, name: r.name.clone(), text: r.text.clone(), input: r.input.clone() } })
+    let out = found.map({ r => OpenRequest { id: r.ref.clone(), kind: if r.kind == "question" { "question" } else if r.kind == "merge_request" { "merge" } else { "approval" }, name: r.name.clone(), text: r.text.clone(), input: r.input.clone() } })
+    for r in mut out { if r.kind == "approval" { r.session = may_last(m.project, r.name)? } }
+    out
 }
 
 /// So much of a request goes along with a task. Longer ones are read with `task_request`.
@@ -237,11 +239,12 @@ fn run_mcp_tool(from: http.Request, token: str, name: str, input: str, may_wait:
         }
         "task_decide" => {
             let a = mcp_args<McpDecideArgs>(input)?
-            if !one_of(a.decision, ["allow", "deny", "always"]) { fail Fault { message: "the decision is allow, deny or always" } }
+            if !one_of(a.decision, ["allow", "deny", "always", "session"]) { fail Fault { message: "the decision is allow, session, always or deny" } }
             let r = check_request(known_task(a.task)?, a.request, false)?
             let why = if a.decision == "deny" { "" } else { unseen(r, a.seen) }
             if !why.is_empty() { fail Fault { message: why } }
             if a.decision == "always" { always_allow(a.task, a.request) catch { std.json.Bad { .. } => fail Fault { message: "the request is damaged" }, _ => ? } }
+            if a.decision == "session" { allow_for_task(a.task, a.request)? }
             decide_for_user(a.task, a.request, "${if a.decision == "deny" { "deny" } else { "allow" }}\n${a.reason.trim()}")?
             "{\"decided\":${js(a.decision)}}"
         }

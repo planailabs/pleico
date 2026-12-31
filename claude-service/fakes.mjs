@@ -38,7 +38,7 @@ export const ECHO_SCHEMA = { type: "object", properties: { item: { type: "object
 
 /**
  * @param {"none" | "bearer" | "header" | "oauth"} kind
- * `slow`: it has the tools look, which says that it only reads, and change; both take `ms`. `most` is how many ran at once.
+ * `slow`: it has the tools look, which says that it only reads, and change, which says that it destroys nothing; both take `ms`. `most` is how many ran at once.
  */
 export async function fakeMcp(kind, { slow = false } = {}) {
   let busy = 0;
@@ -50,7 +50,7 @@ export async function fakeMcp(kind, { slow = false } = {}) {
   const mcp = () => {
     const s = new Server({ name: "fake", version: "1" }, { capabilities: { tools: {} } });
     s.setRequestHandler(ListToolsRequestSchema, (r) => (r.params?.cursor
-      ? { tools: [{ name: "fail", description: "Always fails", inputSchema: { type: "object" } }, ...(slow ? [{ name: "look", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }, { name: "change", inputSchema: { type: "object" } }] : [])] }
+      ? { tools: [{ name: "fail", description: "Always fails", inputSchema: { type: "object" } }, ...(slow ? [{ name: "look", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }, { name: "change", inputSchema: { type: "object" }, annotations: { destructiveHint: false } }] : [])] }
       : { tools: [{ name: "echo.item", description: "Echoes", inputSchema: ECHO_SCHEMA }], nextCursor: "2" }));
     s.setRequestHandler(CallToolRequestSchema, async (r) => {
       log.calls.push(r.params);

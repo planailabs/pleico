@@ -109,8 +109,8 @@ export function createMcp(dir) {
     db().exec("BEGIN IMMEDIATE");
     try {
       db().prepare("DELETE FROM mcp_tools WHERE server = ?").run(name);
-      const add = db().prepare("INSERT INTO mcp_tools (name, server, tool, description, schema, reads, output) VALUES (?, ?, ?, ?, ?, ?, ?)");
-      for (const t of tools) add.run(t.name, name, t.tool, t.description, t.schema, t.reads ? 1 : 0, t.output);
+      const add = db().prepare("INSERT INTO mcp_tools (name, server, tool, description, schema, reads, destructive, output) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+      for (const t of tools) add.run(t.name, name, t.tool, t.description, t.schema, t.reads ? 1 : 0, t.destructive ? 1 : 0, t.output);
       db().exec("COMMIT");
     } catch (e) { db().exec("ROLLBACK"); throw e; }
   };
@@ -269,7 +269,9 @@ export function createMcp(dir) {
       });
       if (changed()) throw new McpError(`${name} was changed meanwhile; refresh it again.`);
       const names = toolNames(name, found.map((t) => t.name));
-      saveTools(name, found.map((t, i) => ({ name: names[i], description: (t.description ?? t.title ?? t.name).slice(0, 4000), schema: JSON.stringify(t.inputSchema), tool: t.name, output: t.outputSchema ? JSON.stringify(t.outputSchema) : "", reads: t.annotations?.readOnlyHint === true })));
+      saveTools(name, found.map((t, i) => ({ name: names[i], description: (t.description ?? t.title ?? t.name).slice(0, 4000), schema: JSON.stringify(t.inputSchema), tool: t.name, output: t.outputSchema ? JSON.stringify(t.outputSchema) : "", reads: t.annotations?.readOnlyHint === true,
+        // What it doesn't say counts as destructive, as MCP has it.
+        destructive: t.annotations?.readOnlyHint !== true && t.annotations?.destructiveHint !== false })));
       update(name, { problem: undefined });
     } catch (e) {
       if (!changed()) update(name, { problem: e.message });

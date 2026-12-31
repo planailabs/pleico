@@ -183,6 +183,7 @@ enum TaskCli {
         @cli.Command(positional: true, help: "Its id") task: str,
         @cli.Command(positional: true, help: "A comment for the task to read") comment: Option<str>,
         @cli.Command(help: "Which one, by the id that `task show` prints") request: Option<str>,
+        @cli.Command(help: "Allow its MCP tool for the rest of the task, whatever it is called with. Not for tools that may destroy something") session: bool,
         @cli.Command(help: "Don't ask") yes: bool,
     },
     @cli.Command(help: "Refuse the call or merge a task asks for")
@@ -396,16 +397,17 @@ fn task_command(c: TaskCli) -> u8 needs { World } fails { std.sys.IoError, std.M
             let text = plan_text(id, true)?
             put_line(if json { plan_json(id)? } else if text.is_empty() { "It has no plan." } else { text.trim().clone() })?
         }
-        .Allow { task, comment, request, yes } => {
+        .Allow { task, comment, request, session, yes } => {
             let r = pick_request(known_task(task)?, request, false)?
             if request.is_none() {
                 show_request(r)?
-                if !confirmed(yes, "Allow this?")? { return NEEDS_YOU }
+                if !confirmed(yes, if session { "Allow this, and any call of ${visible(r.name)} for the rest of the task?" } else { "Allow this?" })? { return NEEDS_YOU }
             }
             // What was printed is whole, but a long merge may have been cut before it was asked for.
             let why = unseen(OpenRequest { input: if is_clipped(r.input) { r.input.clone() } else { "" }, ..r.clone() }, "")
             if !why.is_empty() { fail Fault { message: why } }
             let _ = check_request(task, r.id, false)?
+            if session { allow_for_task(task, r.id)? }
             decide_for_user(task, r.id, "allow\n${(comment ?? "").trim()}")?
         }
         .Deny { task, reason, request } => decide_for_user(task, pick_request(known_task(task)?, request, false)?.id, "deny\n${(reason ?? "").trim()}")?,

@@ -8,11 +8,11 @@ import path from "node:path";
 import { anthropic, sleep } from "./helpers.mjs";
 import { answers, setup, told, use, wait } from "./services-setup.mjs";
 
-const SECRET = 'hush-"quoted"-4711';
+const SECRET = 'hush-"quoted"-tail4711';
 const keep = async (s) => { const r = await s.post("/api/secrets", { project: "p", name: "TOKEN", value: SECRET }); assert.equal(r.status, 200, r.error); };
 const news = async (s, kind) => (await s.get("/api/notifications")).history.filter((n) => n.kind === kind);
 /** Neither as it is nor as JSON has it. */
-const hidden = (value, what) => { const text = typeof value === "string" ? value : JSON.stringify(value); for (const part of ["hush-", "4711"]) assert.ok(!text.includes(part), `${what} shows the secret: ${text}`); };
+const hidden = (value, what) => { const text = typeof value === "string" ? value : JSON.stringify(value); for (const part of ["hush-", "tail4711"]) assert.ok(!text.includes(part), `${what} shows the secret: ${text}`); };
 
 test("the parts together", { concurrency: true }, async (t) => {
   await Promise.all([

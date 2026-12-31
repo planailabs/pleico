@@ -679,6 +679,16 @@ CREATE TABLE elicitations (
 ) STRICT;
 "#
 
+const LASTING: str = r#"
+-- Whether a call may destroy something. It may unless the server says otherwise, as MCP has it.
+ALTER TABLE mcp_tools ADD COLUMN destructive INTEGER NOT NULL DEFAULT 1;
+-- MCP tools that the user allowed for the rest of a task, each with the server's address at that time.
+CREATE TABLE allowed_tools (
+    task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, tool TEXT NOT NULL, address TEXT NOT NULL,
+    PRIMARY KEY (task, tool, address)
+) STRICT;
+"#
+
 fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -716,6 +726,7 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 40, name: "reflections", up: REFLECTIONS },
         sql.Migration { version: 41, name: "code", up: CODE },
         sql.Migration { version: 42, name: "outside", up: OUTSIDE },
+        sql.Migration { version: 43, name: "lasting", up: LASTING },
     ]
 }
 

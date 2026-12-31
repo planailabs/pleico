@@ -389,6 +389,27 @@ fn ask_approver(work: Ask, more: str, question: str) -> (Result<str, str>, f64) 
     }
 }
 
+/// The address of an MCP tool's server, if that says that the tool destroys nothing. Only such a tool can be
+/// allowed for the rest of a task. Read anew each time, because the server may say something else by now.
+fn lasting_address(project: str, tool: str) -> Option<str> needs { sql.Db } fails { std.sys.IoError } {
+    text_of(sql"SELECT CASE s.auth WHEN 'command' THEN s.command || ' ' || s.args ELSE s.url END AS value FROM mcp_tools t JOIN mcp_servers s ON s.name = t.server WHERE t.name = $tool AND t.destructive = 0 AND s.enabled = 1 AND (s.project IS NULL OR s.project = $project)")?
+}
+
+/// Whether "allow for this session" is a choice for calls of this tool.
+pub fn may_last(project: str, tool: str) -> bool needs { sql.Db } fails { std.sys.IoError } { lasting_address(project, tool)?.is_some() }
+
+fn allowed_for_task(chat: str, project: str, tool: str) -> bool needs { sql.Db } fails { std.sys.IoError } {
+    let address = lasting_address(project, tool)? ?? return false
+    number_of(sql"SELECT count(*) AS value FROM allowed_tools WHERE task = $chat AND tool = $tool AND address = $address")? > 0
+}
+
+/// Allows the tool that a request is about for the rest of its task, whatever it is called with.
+pub fn allow_for_task(chat: str, request: str) needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let tool = text_of(sql"SELECT name AS value FROM events WHERE task = $chat AND kind = 'approval_request' AND ref = $request")? ?? fail Fault { message: "there is no such question" }
+    let address = lasting_address(meta_of(chat)?.project, tool)? ?? fail Fault { message: "only a tool of an MCP server that says it destroys nothing can be allowed for the session; allow this once instead" }
+    let _ = change(sql"INSERT INTO allowed_tools (task, tool, address) VALUES ($chat, $tool, $address) ON CONFLICT DO NOTHING")?
+}
+
 /// Blocks until the user has clicked Allow or Deny.
 fn ask_person(chat: str, s: Shown, cause: str, cost: f64) -> Decision needs { World } fails { std.sys.IoError, Fault } { ask_user_for(chat, s.call.name, s.call.input, "$cause${outside_words(s.outside)}", s.why, cost)? }
 
@@ -401,7 +422,8 @@ fn ask_user_for(chat: str, name: str, input: str, reason: str, why: str, cost: f
     let answer = wait_for_user(chat, id, "an approval")?
     let word = one_line(answer, 20)
     let why = answer[word.len()..answer.len()].trim().clone()
-    append_event(chat, Event { kind: "approval", id: id.clone(), text: if why.is_empty() { "You: $word" } else { "You: $word. $why" } })?
+    let lasts = word == "allow" && allowed_for_task(chat, meta_of(chat)?.project, name)?
+    append_event(chat, Event { kind: "approval", id: id.clone(), text: "You: $word${if lasts { " $name for this session" } else { "" }}${if why.is_empty() { "" } else { ". $why" }}" })?
     if word == "allow" { return Decision { verdict: .Allow, reason: "", comment: why } }
     Decision { verdict: .Deny, reason: if why.is_empty() { "The user declined this call." } else { "The user declined this call: $why" } }
 }
@@ -451,7 +473,9 @@ fn look_over(chat: str, workspace: str, work: Ask, call: Call, claimed: str) -> 
     if ruled == "" && free && !kept_back { return .Settled(Decision { verdict: .Allow, reason: "" }) }
     let person = if !files.person.is_empty() { files.person.clone() } else if there is .Some(f) { f.person.clone() } else { only_a_person(workspace, call) }
     if !person.is_empty() { return .Open(Shown { cause: person, ..s }) }
-    match if ruled.is_empty() { work.project.default_action.clone() } else { ruled } {
+    let action = if ruled.is_empty() { work.project.default_action.clone() } else { ruled }
+    if action != "deny" && !files.held && allowed_for_task(chat, work.project.id, call.name)? { return .Settled(Decision { verdict: .Allow, reason: "" }) }
+    match action {
         "allow" => return .Settled(Decision { verdict: .Allow, reason: "" }),
         "deny" => return .Settled(Decision { verdict: .Deny, reason: "This project denies what no rule allows." }),
         "ask" => return .Open(Shown { cause: "This project's rules want you to decide.", ..s }),

@@ -70,7 +70,7 @@ What happened since then is only in the folder `replaced`. Let running tasks end
 
 A project is a folder with its own rules, memory, environment, dev shell and model profile. It can only be removed once none of its tasks goes on or is paused.
 
-- **Rules** allow, ask or deny tool calls by tool, command and target. The first that fits decides, and what none covers goes to the approver, or wherever you set it. "Always allow this" on a question adds a rule for exactly that call.
+- **Rules** allow, ask or deny tool calls by tool, command and target. The first that fits decides, and what none covers goes to the approver, or wherever you set it. "Always allow this" on a question adds a rule for exactly that call. "Allow for this session" lets the task use that MCP tool with any input until its end; only tools whose server says that they destroy nothing have it.
 - **Your instructions** for the approver and for merge reviews can be added to, for every project and for one.
 - **Instructions:** `AGENTS.md` files (in the folder, in subfolders the agent works in, in `~/.agents`) and rules in `.agents/rules` are given to the model when they apply.
 - **Skills** are found in `.agents/skills`, `.claude/skills` and `.codex/skills`, in the project and in your home folder.

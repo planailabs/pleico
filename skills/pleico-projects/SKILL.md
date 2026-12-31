@@ -21,7 +21,7 @@ The first rule that fits decides: `allow`, `auto` (the reviewer model), `ask` (t
 - `command`: compared with each command in a command line.
 - `target`: a file's path (relative inside the workspace), an MCP server's URL, or `project:ID` for what looks into another project: `search_history`, `task_list`, `task_wait`, `task_message` and the map.
 
-A command line is **allowed** only if it is plain (no substitution, grouping, escapes or redirection) and every command in it is allowed: `cargo test && curl x` is not covered by `cargo *`. To **ask** or **deny**, one fragment anywhere is enough. A folder to run in counts as `cd FOLDER` in front, and text for standard input as more lines. "Always allow this" on a question adds a rule for exactly that call.
+A command line is **allowed** only if it is plain (no substitution, grouping, escapes or redirection) and every command in it is allowed: `cargo test && curl x` is not covered by `cargo *`. To **ask** or **deny**, one fragment anywhere is enough. A folder to run in counts as `cd FOLDER` in front, and text for standard input as more lines. "Always allow this" on a question adds a rule for exactly that call; "Allow for this session" is for MCP tools (`pleico-mcp`).
 
 **Files in the workspace** are changed without asking, unless a rule fits, or the project asks about or denies what no rule covers. A few are judged like any other call, because they run by themselves later or tell agents what to do: `.git`, `.agents`, `.agent`, `.claude`, `.codex`, `.pleico`, `.github`, `.husky`, `.vscode`, `.envrc`, every `.nix` file, `flake.lock`, `AGENTS.md`, `CLAUDE.md`, and whatever is a git repository. The same goes for work in the home folder itself.
 

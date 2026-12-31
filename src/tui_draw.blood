@@ -178,7 +178,7 @@ fn Room.asks(r: Room, mut out: Vec<Vec<Bit>>, q: OpenRequest, project: str) {
             if !a.0.is_empty() { r.wrap(mut out, "  ", "${a.0}:", .Strong) }
             r.wrap(mut out, "    ", a.1, .Plain)
         }
-        r.wrap(mut out, "", "y: this once   ${if project.is_empty() { "" } else { "a: from now on   " }}n and why: no", .Dim)
+        r.wrap(mut out, "", "y: this once   ${if q.session { "s: this tool for the session   " } else { "" }}${if project.is_empty() { "" } else { "a: from now on   " }}n and why: no", .Dim)
     }
 }
 

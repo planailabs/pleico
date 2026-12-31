@@ -151,3 +151,32 @@ test("scripts of a task", { concurrency: 4 }, async (t) => {
     }),
   ]);
 });
+
+test("an MCP tool that destroys nothing can be allowed for the session", async () => {
+  const change = (n) => ({ name: "far__change", input: { n } });
+  // The last one sends a file that may not be read freely.
+  const s = await setup([change(1), change(2), run("return await far.change({ n: 3 })"), change("{{text:/etc/hostname}}"), { name: "far__echo_item", input: { item: {} } }, change(4)], { project: { default_action: "ask" }, mcp: true });
+  const id = await s.go();
+  const asked = async (n) => { let q; await wait(`question ${n}`, async () => { const r = await s.get(`/api/chats/${id}/events/0`), all = s.of(r, "approval_request"); q = { ...all.at(-1), lasting: r.task.lasting }; return all.length === n && r.task.state === "waiting"; }); return q; };
+  const decide = (q, decision) => s.post(`/api/chats/${id}/decisions`, { id: q.id, decision });
+  const first = await asked(1);
+  assert.deepEqual([first.name, first.lasting], ["far__change", [first.id]]);
+  assert.equal((await decide(first, "session")).status, 200);
+  // Neither the second call nor the script's is asked about, but the file is.
+  const file = await asked(2);
+  assert.deepEqual([file.name, s.remote.log.calls.map((c) => c.arguments.n)], ["far__change", [1, 2, 3]]);
+  await decide(file, "deny");
+  // Its server doesn't say what this one does, so it may destroy something.
+  const echo = await asked(3);
+  assert.equal(echo.name, "far__echo_item");
+  assert.ok(!echo.lasting.includes(echo.id));
+  assert.match((await decide(echo, "session")).error, /destroys nothing/);
+  // By now the server says that the allowed one destroys something as well.
+  s.db("UPDATE mcp_tools SET destructive = 1 WHERE tool = 'change' RETURNING name");
+  await decide(echo, "allow");
+  const again = await asked(4);
+  assert.deepEqual([again.name, again.lasting], ["far__change", []]);
+  await decide(again, "allow");
+  const r = await s.until(id, "done");
+  assert.deepEqual(s.of(r, "approval").map((e) => e.text), ["You: allow far__change for this session", "You: deny", "You: allow", "You: allow"]);
+});

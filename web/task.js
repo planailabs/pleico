@@ -165,7 +165,7 @@ function render(e) {
       const box = el("div", "ask");
       box.append(el("p", "", `Allow ${e.name}?`), el("p", "note", e.text ?? ""), el("pre", "", pretty(e.input ?? "")));
       // Throwing work away takes an answer each time.
-      box.append(choices(e.id, [["allow", "Allow"], ["deny", "Deny"], ...(task.project && !["worktree_drop", "several calls"].includes(e.name) ? [["always", "Always allow this"]] : [])]));
+      box.append(choices(e.id, [["allow", "Allow"], ["deny", "Deny"], ...(task.lasting?.includes(e.id) ? [["session", "Allow for this session"]] : []), ...(task.project && !["worktree_drop", "several calls"].includes(e.name) ? [["always", "Always allow this"]] : [])]));
       return ask(e.id, box);
     }
     case "merge_request": {

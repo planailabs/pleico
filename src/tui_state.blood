@@ -409,14 +409,15 @@ fn Ui.send(mut u: Ui, typed: str) -> Want {
     let first = std.text.lower(said[0..end])
     let why = said[std.num.min(end + 1, said.len())..said.len()].trim().clone()
     // Words after a yes could mean anything ("yes, but not that one"), so a comment needs its colon.
-    let comment = end < said.len() && said.byte(end) == ':' && one_of(first, ["y", "yes", "a", "always"]) && !why.is_empty()
+    let comment = end < said.len() && said.byte(end) == ':' && one_of(first, ["y", "yes", "a", "always", "s", "session"]) && !why.is_empty()
     let yes = (one_of(first, ["y", "yes"]) && why.is_empty()) || (comment && first.starts_with("y"))
     let always = r.kind == "approval" && ((one_of(first, ["a", "always"]) && why.is_empty()) || (comment && first.starts_with("a")))
-    if !yes && !always && !one_of(first, ["n", "no"]) {
-        u.note = if r.kind == "merge" { "It waits for your word on this merge: y, or n and what to change." } else { "It waits for your word on this call: y (this once), a (from now on), or n and why. y: and a comment tells the task something along with it." }
+    let session = r.session && ((one_of(first, ["s", "session"]) && why.is_empty()) || (comment && first.starts_with("s")))
+    if !yes && !always && !session && !one_of(first, ["n", "no"]) {
+        u.note = if r.kind == "merge" { "It waits for your word on this merge: y, or n and what to change." } else { "It waits for your word on this call: y (this once), ${if r.session { "s (this tool for the session), " } else { "" }}a (from now on), or n and why. y: and a comment tells the task something along with it." }
         return .None
     }
-    if yes || always {
+    if yes || always || session {
         if r.more > 0 {
             u.note = "The rest of it is still on its way."
             return .None
@@ -429,7 +430,7 @@ fn Ui.send(mut u: Ui, typed: str) -> Want {
     }
     u.set_typed(Typed {})
     u.up = 0
-    .Do(Asked { tool: "task_decide", input: "{$head,\"decision\":\"${if yes { "allow" } else if always { "always" } else { "deny" }}\",\"reason\":${js(why)}${if (yes || always) && u.whole.id == r.id { ",\"seen\":${js(u.mark)}" } else { "" }}}", typed: typed.clone(), of })
+    .Do(Asked { tool: "task_decide", input: "{$head,\"decision\":\"${if yes { "allow" } else if always { "always" } else if session { "session" } else { "deny" }}\",\"reason\":${js(why)}${if (yes || always || session) && u.whole.id == r.id { ",\"seen\":${js(u.mark)}" } else { "" }}}", typed: typed.clone(), of })
 }
 
 // --- Pictures and answers ---
@@ -594,6 +595,10 @@ test "a call is only allowed by a plain yes, after it was seen whole" {
     assert told(type_in(mut u, "yes please\n")) == "" && u.note.contains("your word") && u.typed().text == "yes please"
     let _ = u.key('u', terminal.MOD_CTRL)
     assert told(type_in(mut u, "y\n")) == r#"task_decide {"task":"a","request":"r1","decision":"allow","reason":""}"# && told(type_in(mut u, "a\n")).contains(r#""decision":"always""#)
+    assert told(type_in(mut u, "s\n")) == "" && u.typed().text == "s"
+    let _ = u.key('u', terminal.MOD_CTRL)
+    let lasting = at_task(.Some(OpenRequest { name: "srv__add", session: true, ..call.clone() }))
+    assert told(type_in(mut lasting, "s\n")).contains(r#""decision":"session""#) && told(type_in(mut lasting, "s: go on\n")).contains(r#""decision":"session","reason":"go on""#)
     assert told(type_in(mut u, "y: then stop\n")) == r#"task_decide {"task":"a","request":"r1","decision":"allow","reason":"then stop"}"# && told(type_in(mut u, "y, but not that\n")) == ""
     let _ = u.key('u', terminal.MOD_CTRL)
     assert told(type_in(mut u, "No, use make: now\n")) == r#"task_decide {"task":"a","request":"r1","decision":"deny","reason":"use make: now"}"#
