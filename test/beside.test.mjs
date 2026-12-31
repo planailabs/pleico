@@ -37,23 +37,21 @@ const looks = (n, ms) => Array.from({ length: n }, (_, i) => call(`l${i}`, "far_
 
 test("calls of one reply", { concurrency: true }, async (t) => {
   await Promise.all([
-    t.test("several slow ones take about as long as one, and the results are in the order of the calls", async () => {
+    t.test("several slow ones run at once, and the results are in the order of the calls", async () => {
       // The first is the slowest, so that the results come in another order than the calls.
-      const calls = [2000, 1500, 1500, 1500, 1500].map((ms, i) => call(`l${i}`, "far__look", { ms, n: i }));
+      const calls = [600, 100, 100, 100, 100].map((ms, i) => call(`l${i}`, "far__look", { ms, n: i, together: 5 }));
       const s = await setup((b, n) => (n ? END : anthropic({ tools: calls })));
       writeFileSync(path.join(s.workspace, "f"), "x");
       const r = await s.until(await s.go(), "done");
-      const at = (kind) => r.events.filter((e) => e.kind === kind).map((e) => e.at);
-      const took = at("tool_result").at(-1) - at("assistant")[0];
       assert.equal(s.log.most, 5);
-      assert.ok(took < 5000, `8 seconds of work took ${took} ms`);
+      assert.equal(s.log.order.at(-1), "-0");
       assert.deepEqual(results(r), calls.map((c, i) => [c.id, `did ${i}`]));
       assert.deepEqual(given(s.p.requests.at(-1).body).map((x) => x[0]), calls.map((c) => c.id));
       assert.deepEqual([s.db("SELECT * FROM asides"), readdirSync(path.join(s.state, "run")).filter((f) => f.startsWith("s"))], [[], []]);
     }),
 
     t.test("what changes something keeps its place and never overlaps", async () => {
-      const calls = [call("a", "far__look", { ms: 1500, n: "a" }), call("b", "far__look", { ms: 1500, n: "b" }), call("c", "far__change", { ms: 300, n: "c" }), call("d", "far__change", { ms: 100, n: "d" }),
+      const calls = [call("a", "far__look", { ms: 100, n: "a", together: 2 }), call("b", "far__look", { ms: 100, n: "b", together: 2 }), call("c", "far__change", { ms: 300, n: "c" }), call("d", "far__change", { ms: 100, n: "d" }),
         call("w", "write_file", { path: "f", content: "needle" }), call("r", "read_file", { path: "f" }), call("s1", "search", { pattern: "needle" }), call("s2", "search", { pattern: "nothing-like-it" }), call("e", "far__look", { ms: 100, n: "e" })];
       const s = await setup((b, n) => (n ? END : anthropic({ tools: calls })));
       const r = await s.until(await s.go(), "done");
@@ -153,7 +151,7 @@ test("calls of one reply", { concurrency: true }, async (t) => {
         const { tools } = await client.listTools();
         got.push(tools.filter((x) => x.annotations?.readOnlyHint).map((x) => x.name));
         const run = (name, input) => client.callTool({ name, arguments: input }).then((r) => r.content[0].text);
-        got.push(await Promise.all([1, 2, 3].map((n) => run("far__look", { ms: 1000, n }))));
+        got.push(await Promise.all([1, 2, 3].map((n) => run("far__look", { ms: 100, n, together: 3 }))));
         got.push(await run("far__change", { ms: 10, n: 4 }));
         yield { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "END" } } };
         yield { type: "result", subtype: "success", result: "END" };

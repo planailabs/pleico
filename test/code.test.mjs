@@ -101,7 +101,7 @@ test("scripts of a task", { concurrency: 4 }, async (t) => {
     }),
     is("MCP tools give their data, side by side, and get files only through file()", async () => {
       const s = await setup([
-        run('const all = await Promise.all([1, 2, 3].map((n) => far.look({ ms: 300, n }))); return all'),
+        run('const all = await Promise.all([1, 2, 3].map((n) => far.look({ ms: 100, n, together: 3 }))); return all'),
         run('return far.change({ ms: 1, text: file("f.bin") })'),
         run('return far.change({ ms: 1, text: "{{base64:" + "f.bin}}" })'),
         run('return far.change({ ms: 1, text: JSON.stringify({ a: [1] }) })'),

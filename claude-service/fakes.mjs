@@ -39,6 +39,7 @@ export const ECHO_SCHEMA = { type: "object", properties: { item: { type: "object
 /**
  * @param {"none" | "bearer" | "header" | "oauth"} kind
  * `slow`: it has the tools look, which says that it only reads, and change, which says that it destroys nothing; both take `ms`. `most` is how many ran at once.
+ * With `together`, a call ends only once so many have run at once: that shows it on a busy machine too, where one may begin late.
  */
 export async function fakeMcp(kind, { slow = false } = {}) {
   let busy = 0;
@@ -54,10 +55,11 @@ export async function fakeMcp(kind, { slow = false } = {}) {
       : { tools: [{ name: "echo.item", description: "Echoes", inputSchema: ECHO_SCHEMA }], nextCursor: "2" }));
     s.setRequestHandler(CallToolRequestSchema, async (r) => {
       log.calls.push(r.params);
-      const { ms, n, lines, text = lines ? Array.from({ length: lines }, (_, i) => `line ${i}`).join("\n") : `did ${n}` } = r.params.arguments ?? {};
+      const { ms, n, together = 1, lines, text = lines ? Array.from({ length: lines }, (_, i) => `line ${i}`).join("\n") : `did ${n}` } = r.params.arguments ?? {};
       if (ms) {
         log.most = Math.max(log.most, ++busy);
         log.order.push(`+${n}`);
+        for (let i = 0; log.most < together && i < 1500; i++) await new Promise((done) => setTimeout(done, 10));
         await new Promise((done) => setTimeout(done, ms));
         busy--;
         log.order.push(`-${n}`);

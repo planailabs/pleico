@@ -76,7 +76,8 @@ export function anthropic({ thinking, unsigned, text, tool, tools = tool ? [tool
     out.push({ type: "content_block_stop", index: index++ });
   };
   if (thinking) block({ type: "thinking", thinking: "", signature: "" }, { type: "thinking_delta", thinking }, ...(unsigned ? [] : [{ type: "signature_delta", signature: "SIG" }]));
-  if (text) block({ type: "text", text: "" }, ...[...text].map((t) => ({ type: "text_delta", text: t })));
+  // A long one letter by letter would take seconds.
+  if (text) block({ type: "text", text: "" }, ...(text.length > 5000 ? text.match(/[^]{1,50}/gu) : [...text]).map((t) => ({ type: "text_delta", text: t })));
   for (const tool of tools) {
     const json = typeof tool.input === "string" ? tool.input : JSON.stringify(tool.input);
     block({ type: "tool_use", id: tool.id ?? "toolu_1", name: tool.name, input: {} }, { type: "input_json_delta", partial_json: json.slice(0, 5) }, { type: "input_json_delta", partial_json: json.slice(5) });
