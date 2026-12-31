@@ -45,8 +45,9 @@ fn without_harmless(line: str) -> str {
     out
 }
 
+/// A rule about searching conversations is one about reading them as well.
 fn first_fit(rules: Vec<Rule>, tool: str, command: str, target: str) -> Option<Rule> {
-    rules.find({ r => (r.tool.is_empty() || glob(r.tool, tool)) && (r.command.is_empty() || (tool == "shell" && glob(r.command, command))) && (r.target.is_empty() || glob(r.target, target)) })
+    rules.find({ r => (r.tool.is_empty() || glob(r.tool, tool) || tool == "history_read" && glob(r.tool, "search_history")) && (r.command.is_empty() || (tool == "shell" && glob(r.command, command))) && (r.target.is_empty() || glob(r.target, target)) })
 }
 
 /// What the rules say about a call; `None` leaves it to the project's default.

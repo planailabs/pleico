@@ -390,9 +390,9 @@ test("what a task must not do", { concurrency: true }, async (t) => {
       // Those of its own project need nobody.
       assert.equal(reviews(s).length - before, 4);
       const r = await s.results(id);
-      for (const n of [0, 1, 2]) assert.match(r[n], /user: a zebra with \*\*\*/);
+      for (const n of [0, 1, 2]) assert.match(r[n], /#\d+ user: a zebra with \*\*\*/);
       assert.equal(r[3], "Nothing found.");
-      assert.doesNotMatch(r[4], /^ {2}user: a zebra/m);
+      assert.doesNotMatch(r[4], /^ {2}#\d+ user: a zebra/m);
       assert.match(r[5], /no project called nobody/);
       // The secret changes, so nothing hides the old value any more; what secret_get gave stays out.
       await s.post("/api/secrets", { project: "q", name: "TOKEN", value: "another-value" });
@@ -400,6 +400,44 @@ test("what a task must not do", { concurrency: true }, async (t) => {
       await s.ends(last);
       assert.doesNotMatch((await s.results(last))[3], /tool_result/);
       assert.ok(!JSON.stringify(s.db("SELECT text FROM events WHERE task = ?", id)).includes("4711-hush"));
+    }),
+
+    t.test("read another project's messages by their number unasked, against a rule for the search, or with its secrets", async () => {
+      let theirs = "", number = 0, gave = 0;
+      const s = await setup((b) => (told(b).includes("LOOK") ? plan(() => use("history_read", { message: number }), () => use("history_read", { task: theirs }), () => use("history_read", { message: gave }), () => use("history_read", { message: number, around: 9 }))(b) : plan(use("secret_get", { name: "TOKEN" }), anthropic({ text: "the last of hush-4711-hush" }))(b)));
+      mkdirSync(path.join(s.root, "q"));
+      await s.post("/api/projects", { id: "q", folder: path.join(s.root, "q") });
+      await s.post("/api/secrets", { project: "q", name: "TOKEN", value: "hush-4711-hush" });
+      theirs = (await s.post("/api/chats", { project: "q", prompt: "a zebra with hush-4711-hush" })).id;
+      await s.ends(theirs);
+      number = s.db("SELECT id FROM events WHERE task = ? AND kind = 'user'", theirs)[0].id;
+      gave = s.db("SELECT id FROM events WHERE task = ? AND name = 'secret_get' AND kind = 'tool_result'", theirs)[0].id;
+      const before = reviews(s).length, id = await s.task("LOOK");
+      await s.ends(id);
+      // What secret_get gave isn't there for anybody.
+      assert.equal(reviews(s).length - before, 3);
+      const r = await s.results(id);
+      assert.match(r[0], /#\d+ user:\na zebra with \*\*\*$/);
+      assert.match(r[1], /#\d+ assistant:\nthe last of \*\*\*$/);
+      assert.match(r[2], /there is no message/);
+      assert.match(r[3], /a zebra with \*\*\*[^]*the last of \*\*\*$/);
+      assert.ok(!JSON.stringify(r).includes("4711") && !r[3].includes("tool_result"));
+      await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", default_action: "allow", rules: [{ action: "deny", tool: "search_history", target: "project:q" }] });
+      const ruled = await s.task("LOOK again");
+      await s.ends(ruled);
+      for (const i of [0, 1, 3]) assert.match((await s.results(ruled))[i], /A rule of this project denies it/);
+    }),
+
+    t.test("look into pleico's database, unless the user says so after it was told of the tools", async () => {
+      const look = (n) => ({ script: `sqlite3 "$PLEICO_STATE/pleico.db" 'select ${n}'` });
+      const s = await setup(plan(anthropic({ tools: [{ id: "a", name: "shell", input: look(1) }, { id: "b", name: "shell", input: look(2) }] }), use("shell", look(1))), { default_action: "allow" });
+      const id = await s.task("go"), e = await asked(s, id);
+      assert.match(e.text, /state folder/);
+      const r = await s.results(id);
+      assert.equal(r.length, 2);
+      for (const x of r) assert.match(x, /^Not run\. .*search_history.*history_read.*once more/);
+      await deny(s, id, e);
+      await s.ends(id);
     }),
 
     t.test("look at, wait for or write to another project's tasks unasked", async () => {

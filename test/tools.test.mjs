@@ -139,7 +139,7 @@ test("the tools of a task", { concurrency: true }, async (t) => {
       assert.match(r[8], /^error\[E12\]: b\r?\nerror: c\n\[exit status 0, \d+\.\d s\]$/);
       assert.match(r[9], /^warn: a\r?\n\[exit/);
       assert.match(r[10], /the pattern can't be used/);
-      assert.match(r[11], /^ {2}tool_result: error\[E12\]: b/);
+      assert.match(r[11], /^ {2}#\d+ tool_result, line \d+ of \d+: error\[E12\]: b/);
       assert.match(r[12], /the pattern can't be used/);
     }),
 
@@ -238,13 +238,37 @@ test("the tools of a task", { concurrency: true }, async (t) => {
       const id = await s.task("LOOK");
       await s.ends(id);
       const r = await s.results(id);
-      assert.match(r[0], /^c\S+ {2}done {2}row 1 {2}\[p\]\n {2}user: row 1\n[^]*user: row 50\n\[70 lines, page 1 of 2\]$/);
-      assert.match(r[1], /\n {2}user: row 51\n[^]*user: row 70\n\[70 lines, page 2 of 2\]$/);
+      assert.match(r[0], /^c\S+ {2}done {2}row 1 {2}\[p\]\n {2}#\d+ user, line 1 of 70: row 1\n[^]*user, line 50 of 70: row 50\n\[70 lines, page 1 of 2\]$/);
+      assert.match(r[1], /\n {2}#\d+ user, line 51 of 70: row 51\n[^]*user, line 70 of 70: row 70\n\[70 lines, page 2 of 2\]$/);
       assert.match(r[2], /only 2 pages/);
-      assert.match(r[3], new RegExp(`${first}.*\\n {2}user: row 7\\n {2}user: row 70`));
-      assert.match(r[4], /user: row 5\n {2}\(65 more; search with task to see them\)/);
+      assert.match(r[3], new RegExp(`${first}.*\\n {2}#\\d+ user, line 7 of 70: row 7\\n {2}#\\d+ user, line 70 of 70: row 70`));
+      assert.match(r[4], /user, line 5 of 70: row 5\n {2}\(65 more; search with task to see them\)/);
       assert.match(r[5], /no task called c1-ab/);
       assert.equal(r[6], "Nothing found.");
+    }),
+
+    t.test("a message that was found is read whole, with those around it; so are a task's last answer and its kept results", async () => {
+      let first = "", shown = "";
+      const plain = Array.from({ length: 3000 }, (_, i) => `step ${i + 1} of the plan`).join("\n");
+      const number = (b) => Number(/#(\d+) assistant, line 2999 of 3000/.exec(JSON.stringify(b.messages))[1]);
+      const s = await setup((b) => (JSON.stringify(b.messages).includes("LOOK") ? plan(
+        use("search_history", { pattern: "^step 2999 ", all: true }),
+        (b) => use("history_read", { message: number(b) }), (b) => use("history_read", { message: number(b), from: 2999, around: 1 }), use("history_read", { task: first }),
+        () => use("history_read", { result: shown }), use("history_read", {}), use("history_read", { message: 99999999 }), (b) => use("history_read", { message: number(b), task: "c1-ab" }), use("read_result", { id: "r1-ab" }),
+      )(b) : plan(use("shell", { script: "seq 20000" }), anthropic({ text: plain }))(b)));
+      first = await s.task("make a plan");
+      await s.ends(first);
+      shown = /read_result with id (\S+) has/.exec((await s.results(first))[0])[1];
+      const id = await s.task("LOOK");
+      await s.ends(id);
+      const r = await s.results(id);
+      assert.match(r[1], /^c\S+ {2}done {2}make a plan {2}\[p\]\n#\d+ assistant, lines 1 to \d+ of 3000:\nstep 1 of the plan\n[^]*\(more from line \d+\)$/);
+      assert.match(r[2], /\n#\d+ tool_result:\n1\n2\n[^]*\n\n#\d+ assistant, from line 2999:\nstep 2999 of the plan\nstep 3000 of the plan$/);
+      assert.equal(r[3], r[1]);
+      assert.match(r[4], /\nResult r\S+, lines 1 to \d+ of 200\d\d:\n1\n2\n/);
+      assert.match(r[5], /give the number of a message/);
+      assert.match(r[6], /no message #99999999/);
+      assert.match(r[7], /not of the task c1-ab/);
     }),
   ]);
 });

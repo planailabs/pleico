@@ -19,7 +19,7 @@ The first rule that fits decides: `allow`, `auto` (the reviewer model), `ask` (t
 
 - `tool`: `shell`, `*_file`, `github__*`. Background jobs and terminals go by the shell's rules.
 - `command`: compared with each command in a command line.
-- `target`: a file's path (relative inside the workspace), an MCP server's URL, or `project:ID` for what looks into another project: `search_history`, `task_list`, `task_wait`, `task_message` and the map, and for what starts work there: `task_spawn` and `prompt_design`. Those two are allowed only by a rule that names exactly the tool and `project:ID` (or `project:*`); without one the user is asked, whatever else is allowed.
+- `target`: a file's path (relative inside the workspace), an MCP server's URL, or `project:ID` for what looks into another project: `search_history` (which counts for `history_read` as well), `task_list`, `task_wait`, `task_message` and the map, and for what starts work there: `task_spawn` and `prompt_design`. Those two are allowed only by a rule that names exactly the tool and `project:ID` (or `project:*`); without one the user is asked, whatever else is allowed.
 
 A command line is **allowed** only if it is plain (no substitution, grouping, escapes or redirection) and every command in it is allowed: `cargo test && curl x` is not covered by `cargo *`. To **ask** or **deny**, one fragment anywhere is enough. A folder to run in counts as `cd FOLDER` in front, and text for standard input as more lines. "Always allow this" on a question adds a rule for exactly that call; "Allow for this session" is for MCP tools (`pleico-mcp`).
 

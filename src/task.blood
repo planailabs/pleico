@@ -595,7 +595,11 @@ pub fn raise_budget(chat: str, id: str, input: str) needs { World } fails { Faul
     if m.state == "paused" && was_over && over_budget(used, meta_of(id)?.budget).is_empty() { resume_task(id)? }
 }
 
-@derive(sql.Row) struct Hit { task: str, kind: str, text: str }
+@derive(sql.Row) struct Hit { id: u64, kind: str, text: str }
+
+/// What of a conversation can be searched and read. What secret_get gave is there as it was, and the
+/// secret may have been replaced since, so that nothing would hide it.
+fn readable() -> sql.Query { sql"kind IN ('user', 'assistant', 'tool_result', 'compact') AND name <> 'secret_get' AND text <> ''" }
 
 /// Whose conversations a search is about. `abroad` is set if they are another project's: `project:ID`,
 /// or `project:*` for all of them. What decides about a call and what runs it both ask this.
@@ -634,6 +638,11 @@ fn list_scope(chat: str, input: str) -> HistoryScope needs { sql.Db } fails { Fa
 fn abroad_of(chat: str, call: Call) -> Option<str> needs { sql.Db } fails { Fault, std.sys.IoError } {
     match call.name {
         "search_history" => .Some(history_scope(chat, call.input)?.abroad),
+        "history_read" => {
+            let place = history_place(chat, call.input)?
+            let theirs = meta_of(place.task)?.project
+            .Some(if theirs == meta_of(chat)?.project || is_under(place.task, chat) { "" } else { "project:$theirs" })
+        }
         "task_list" => .Some(list_scope(chat, call.input)?.abroad),
         "task_message" | "task_wait" => {
             let id = arg_str(call.input, "task")?
@@ -657,10 +666,10 @@ fn hits_in(task: str, hidden: Vec<str>, pattern: str, m: regex.Matcher) -> Vec<s
     // A plain word SQLite can look for itself, so that not all texts have to be read.
     let likely = if is_plain(pattern) { sql"instr(lower(text), ${std.text.lower(pattern)}) > 0" } else { sql"1 = 1" }
     let out: Vec<str> = []
-    // What secret_get gave is there as it was, and the secret may have been replaced since, so that nothing would hide it.
-    for h in rows<Hit>(sql"SELECT task, kind, text FROM events WHERE task = $task AND kind IN ('user', 'assistant', 'tool_result', 'compact') AND name <> 'secret_get' AND $likely ORDER BY id")? {
+    for h in rows<Hit>(sql"SELECT id, kind, text FROM events WHERE task = $task AND ${readable()} AND $likely ORDER BY id")? {
         // Before it is cut into lines, and looked through: a search must not tell what is hidden either.
-        for line in mask_texts(hidden, h.text).lines() { if fits_line(m, line) { out.push("  ${h.kind}: ${clip(line, 300)}\n") } }
+        let lines = mask_texts(hidden, h.text).split("\n")
+        for i in 0..lines.len() { if fits_line(m, lines[i]) { out.push("  #${h.id} ${h.kind}${if lines.len() > 1 { ", line ${i + 1} of ${lines.len()}" } else { "" }}: ${clip(lines[i].trim_end(), 300)}\n") } }
     }
     out
 }
@@ -712,6 +721,74 @@ pub fn search_history(chat: str, input: str, rules: Vec<Rule>) -> str needs { Wo
     if more { out.push("[page $page; more tasks are on page ${page + 1}]\n") }
     if !left_out.is_empty() { out.push("[left out by a rule: ${std.text.join(left_out, ", ")}]\n") }
     out.trim_end()
+}
+
+/// What a history_read is about: a message, a kept result, or a task's last answer.
+struct HistoryPlace { task: str, message: u64 = 0, result: str = "" }
+
+fn history_place(chat: str, input: str) -> HistoryPlace needs { sql.Db } fails { Fault, std.sys.IoError } {
+    let message = arg_u64(input, "message", 0)?
+    let result = opt_arg(input, "result")? ?? ""
+    let task = opt_arg(input, "task")? ?? ""
+    if message > 0 && !result.is_empty() || message == 0 && result.is_empty() && task.is_empty() { fail Fault { message: "give the number of a message, the id of a result, or a task" } }
+    let place = if message > 0 {
+        HistoryPlace { message, task: text_of(sql"SELECT task AS value FROM events WHERE id = $message AND ${readable()}")? ?? fail Fault { message: "there is no message #$message; search_history shows their numbers" } }
+    } else if !result.is_empty() {
+        HistoryPlace { result, task: text_of(sql"SELECT task AS value FROM results WHERE id = $result")? ?? fail Fault { message: "there is no kept result $result" } }
+    } else {
+        if !is_id(task) || !task_exists(task)? { fail Fault { message: "there is no task called $task" } }
+        return HistoryPlace { task, message: number_of(sql"SELECT coalesce(max(id), 0) AS value FROM events WHERE task = $task AND kind = 'assistant' AND ${readable()}")?.to_u64() }
+    }
+    if !task.is_empty() && task != place.task { fail Fault { message: "that is not of the task $task" } }
+    place
+}
+
+/// The lines of a text from `from` on, as many as fit, under a head that says which they are.
+fn lines_from(head: str, text: str, from: u64) -> str {
+    let lines = text.split("\n")
+    let first = std.num.max(from, 1)
+    if first > lines.len() { return "$head has only ${lines.len()} lines." }
+    let out = ""
+    for i in first..lines.len() + 1 {
+        out.push("${clip(lines[i - 1], 20000)}\n")
+        if out.len() > 25000 && i < lines.len() { return "$head, lines $first to $i of ${lines.len()}:\n$out(more from line ${i + 1})" }
+    }
+    "$head${if first > 1 { ", from line $first" } else { "" }}:\n${out.trim_end()}"
+}
+
+/// Shows a whole message of a conversation, with some of those around it, or a kept result.
+pub fn history_read(chat: str, input: str) -> str needs { World } fails { Fault, std.sys.IoError } {
+    let from = arg_u64(input, "from", 1)?
+    let around = std.num.min(arg_u64(input, "around", 0)?, 10)
+    let place = history_place(chat, input)?
+    let m = meta_of(place.task)?
+    // Those of its own project, as they are now.
+    let hidden = hidden_texts(m.project)?
+    let out = if place.task == chat { "" } else { "${mask_texts(hidden, describe(place.task, m))}\n" }
+    if !place.result.is_empty() {
+        let text = text_of(sql"SELECT text AS value FROM results WHERE id = ${place.result}")? ?? ""
+        return "$out${lines_from("Result ${place.result}", mask_texts(hidden, text), from)}"
+    }
+    if place.message == 0 { return "${out}It has given no answer yet." }
+    let shown = rows<Hit>(sql"SELECT id, kind, text FROM events WHERE task = ${place.task} AND id < ${place.message} AND ${readable()} ORDER BY id DESC LIMIT $around")?
+    shown.reverse()
+    for h in rows<Hit>(sql"SELECT id, kind, text FROM events WHERE task = ${place.task} AND id >= ${place.message} AND ${readable()} ORDER BY id LIMIT ${around + 1}")? { shown.push(h.clone()) }
+    for h in shown {
+        let text = mask_texts(hidden, h.text)
+        out.push(if h.id == place.message { lines_from("#${h.id} ${h.kind}", text, from) } else { "#${h.id} ${h.kind}:\n${clip(text, 1000)}" })
+        out.push("\n\n")
+    }
+    out.trim_end()
+}
+
+test "a long text is read in parts, and nothing of it is lost" {
+    let text = "line 1"
+    for i in 2..4001 { text.push("\nline $i") }
+    let part = lines_from("#1 user", text, 1)
+    assert part.starts_with("#1 user, lines 1 to ") && part.contains("(more from line ")
+    let next = std.num.parse_u64(part.split("(more from line ")[1].replace(")", ""))?
+    assert part.contains("\nline ${next - 1}\n") && !part.contains("\nline $next\n") && lines_from("#1 user", text, next).contains(":\nline $next\n")
+    assert lines_from("a", "x\ny", 1) == "a:\nx\ny" && lines_from("a", "x\ny", 2) == "a, from line 2:\ny" && lines_from("a", "x\ny", 3).contains("only 2 lines")
 }
 
 test "budgets add up what was read and written, and name the limit" {

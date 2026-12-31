@@ -370,11 +370,12 @@ test("a task's own worktree", { concurrency: true }, async (t) => {
     }),
 
     t.test("calls that name the task's own worktree are ordinary; the state folder still isn't", async () => {
-      const w = await setup({ go: [["worktree_start"], (all) => ["shell", { script: `cd '${/You work in (.*) now/.exec(all)[1]}' && ls` }], ["shell", { script: "ls ../../../run # ../../../pleico.db" }], "ok"] });
+      const w = await setup({ go: [["worktree_start"], (all) => ["shell", { script: `cd '${/You work in (.*) now/.exec(all)[1]}' && ls` }], ["shell", { script: "ls ../../../run # ../../../pleico.db" }], ["shell", { script: "ls ../../../run # ../../../pleico.db" }], "ok"] });
       const id = await w.add("go");
       const e = await w.asked(id, "approval_request");
       assert.match(e.input, /pleico\.db/);
       assert.match((await w.look(id)).results[1].text, /a\.txt/);
+      assert.match((await w.look(id)).results[2].text, /^Not run\. .*history_read/);
       await w.decide(id, e, "deny");
       await w.ended(id);
     }),

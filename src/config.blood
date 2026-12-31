@@ -259,6 +259,8 @@ pub fn Kind.allows(k: Kind, tool: str) -> bool {
     // Whoever may choose a model or a kind of work for others may see what there is.
     match tool {
         "project_list" => k.allows("task_spawn") || k.allows("task_list") || k.allows("search_history"),
+        // It shows what a search finds.
+        "history_read" => k.allows("search_history"),
         "kind_list" => k.allows("task_spawn") || k.allows("goal_work"),
         "profile_list" => k.allows("task_spawn") || k.allows("goal_work") || k.allows("critic_ask"),
         _ => false,
@@ -422,7 +424,7 @@ test "globs, and what a kind may use" {
     // The lists go with the tools that take what is in them.
     assert !c.kind("explore").allows("profile_list") && !c.kind("explore").allows("kind_list") && c.kind("planner").allows("profile_list") && c.kind("planner").allows("kind_list")
     assert c.kind(MAP_KIND).allows("profile_list") && c.kind("code").allows("kind_list")
-    assert c.kind("planner").allows("project_list") && Kind { name: "y", tools: ["search_history"] }.allows("project_list")
+    assert c.kind("planner").allows("project_list") && Kind { name: "y", tools: ["search_history"] }.allows("project_list") && c.kind("planner").allows("history_read")
     let asks = Kind { name: "x", tools: ["critic_*"] }
     assert !asks.allows("project_list")
     assert asks.allows("profile_list") && !asks.allows("kind_list")

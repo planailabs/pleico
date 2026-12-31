@@ -260,6 +260,11 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
             schema: "{\"type\":\"object\",\"properties\":{$path,\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}",
         },
         ToolSpec {
+            name: "history_read",
+            description: "Read a whole message of this or another conversation, by the number that search_history shows (#12); or with only task, that task's last answer; or with result, a long result that another task was shown cut. Another project's are read only with approval.",
+            schema: r#"{"type":"object","properties":{"message":{"type":"integer","description":"Its number"},"task":{"type":"string","description":"A task's id"},"result":{"type":"string","description":"A result's id"},"from":{"type":"integer","description":"The line to begin at"},"around":{"type":"integer","description":"How many messages before and after it to show the beginning of, at most 10"}}}"#,
+        },
+        ToolSpec {
             name: "read_result",
             description: "Read a long result that you were shown cut: all of it from a line on, or the lines that fit a pattern (a regular expression in any case), with context lines around each.",
             schema: r#"{"type":"object","properties":{"id":{"type":"string"},"pattern":{"type":"string"},"from":{"type":"integer"},"context":{"type":"integer","description":"At most 20"}},"required":["id"]}"#,
@@ -271,7 +276,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "search_history",
-            description: "Find lines that fit a regular expression (in any case) in this whole conversation, also from before a compaction. With all: in every task of this project, a few lines each; with task: in that one; with project: in every task of another project, or of all of them. Another project's conversations are read only with approval.",
+            description: "Find lines that fit a regular expression (in any case) in this whole conversation, also from before a compaction. With all: in every task of this project, a few lines each; with task: in that one; with project: in every task of another project, or of all of them. history_read then shows a whole message by its number. Another project's conversations are read only with approval.",
             schema: r#"{"type":"object","properties":{"pattern":{"type":"string"},"all":{"type":"boolean"},"task":{"type":"string","description":"A task's id"},"project":{"type":"string","description":"A project's id, or all"},"page":{"type":"integer"}},"required":["pattern"]}"#,
         },
         ToolSpec {
@@ -684,6 +689,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 (true, read_result(chat, id, arg_str(call.input, "pattern") ?? "", arg_u64(call.input, "from", 1)?, arg_u64(call.input, "context", 0)?)?)
             }
             "search_history" => (true, search_history(chat, call.input, ask.project.rules)?),
+            "history_read" => (true, history_read(chat, call.input)?),
             "project_list" => (true, projects_text(ask.project)?),
             "profile_list" => (true, profiles_text(ask.config, ask.project, ask.profile.name)?),
             "kind_list" => (true, kinds_text(ask.config, ask.project)?),
