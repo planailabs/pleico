@@ -5,7 +5,7 @@ import http from "node:http";
 import path from "node:path";
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { follow } from "./follow.mjs";
-import { sleep, start, pleico } from "./helpers.mjs";
+import { anthropic, fakeProvider, isReview, sleep, start, pleico, verdict } from "./helpers.mjs";
 
 const terminal = async (s) => (await s.post(`/api/chats/${s.id}/terminal`)).id;
 const type = (s, id, text) => s.post(`/api/jobs/${id}/input`, { text });
@@ -91,7 +91,7 @@ test("live output", { concurrency: true }, async (t) => {
       assert.equal(await status({ host: "evil.example" }), 403);
       const none = follow(s.base, "nope");
       await none.closed;
-      assert.equal(none.status, 400);
+      assert.deepEqual([none.status, none.lines], [200, [{ gone: true, ended: true }]], "removed or never there: nobody can tell any more");
 
       assert.equal((await pleico(s.state, ["passwd"], { input: "correct horse\n" })).code, 0);
       assert.equal(await status({}), 401);
@@ -162,6 +162,20 @@ test("live output", { concurrency: true }, async (t) => {
       db.close();
       await f.closed;
       assert.ok(f.ended && f.state.state === "exit status 0");
+    }),
+
+    t.test("a command that is removed as soon as it ends just ends for whoever watches", async () => {
+      const p = await fakeProvider((body) => (isReview(body) ? verdict("allow") : body.messages.at(-1).content.at(-1).type === "tool_result" ? anthropic({ text: "ok" }) : anthropic({ tool: { name: "shell", input: { script: "echo begun; sleep 2" } } })));
+      const s = await start({ ANTHROPIC_BASE_URL: p.url }), { id } = await s.post("/api/chats", { workspace: s.workspace, prompt: "go" });
+      let job;
+      for (let i = 0; i < 400 && !(job = (await s.get(`/api/chats/${id}/events/0`)).task.command?.id); i++) await sleep(20);
+      const all = Array.from({ length: 5 }, () => follow(s.base, job));
+      for (const f of all) { await f.until("the output", () => f.text.includes("begun")); await sleep(70); }
+      await Promise.all(all.map((f) => f.closed));
+      const late = follow(s.base, job);
+      await late.closed;
+      assert.deepEqual([...all, late].map((f) => [f.ended, f.lines.filter((l) => l.error)]), Array(6).fill([true, []]));
+      assert.deepEqual(late.lines, [{ gone: true, ended: true }]);
     }),
 
     t.test("a restart of the server: the terminal goes on, and so does whoever watches", async () => {

@@ -11,6 +11,7 @@
 /// - `live`: what was there when the connection began has been sent; the rest is happening now.
 /// - `skipped`: the reader was too slow for a flood, and some output of a terminal is left out.
 /// - `ended`: that was all. `error`: so was that.
+/// - `gone`: with `ended`; the job isn't kept any more, because the result of its call is in the task.
 /// - an empty line: the connection still works.
 namespace pleico
 
@@ -203,6 +204,8 @@ fn is_foreign(req: http.Request) -> bool needs { std.sys.Env } {
 pub fn live_route(req: http.Request) -> http.Response needs { World } fails { Fault, std.sys.IoError } {
     let id = req.param(0) ?? ""
     let at = req.param(1) ?? ""
+    // The page may hear of a command only when it has ended.
+    if req.route_id() == LIVE && !is_foreign(req) && is_gone(id)? { return json_response(200, GONE.clone()) }
     let j = read_job(id)?
     if req.route_id() == EARLIER {
         if j.terminal { fail Fault { message: "a terminal's output is not made of lines" } }
@@ -303,7 +306,12 @@ fn live_step(mut v: Viewer, mut out: std.bytes.Bytes) -> http.PullStep needs { W
 
 fn project_of_job(job: str) -> str needs { sql.Db } fails { std.sys.IoError } { text_of(sql"SELECT project AS value FROM jobs WHERE id = $job")? ?? text_of(sql"SELECT t.project AS value FROM machine_jobs j JOIN tasks t ON t.id = j.task WHERE j.id = $job")? ?? "" }
 
-/// The same, with whatever goes wrong told to the page.
+const GONE: str = "{\"gone\":true,\"ended\":true}\n"
+
+fn is_gone(job: str) -> bool needs { sql.Db } fails { std.sys.IoError } { row<Job>(sql"SELECT * FROM jobs WHERE id = $job")?.is_none() && far_job(job)?.is_none() }
+
+/// The same, with whatever goes wrong told to the page. That a short command and its log are removed
+/// between two looks is nothing wrong.
 fn live_pull(mut v: Viewer, mut out: std.bytes.Bytes) -> http.PullStep needs { World } {
     let problem = try { return live_step(mut v, mut out)? } catch {
         Fault { message, .. } => message,
@@ -311,7 +319,7 @@ fn live_pull(mut v: Viewer, mut out: std.bytes.Bytes) -> http.PullStep needs { W
         std.Malformed { .. } => "a file is not valid UTF-8",
     }
     out.clear()
-    out.push_str("{\"error\":${js(problem)}}\n")
+    out.push_str(if is_gone(v.job) ?? false { GONE } else { "{\"error\":${js(problem)}}\n" })
     .Done
 }
 

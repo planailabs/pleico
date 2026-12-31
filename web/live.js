@@ -290,7 +290,7 @@ export function showLog(box, id, { attempt, title, ended }) {
         // Not faster than it can be drawn: the server then skips what nobody could read.
         await new Promise((r) => { requestAnimationFrame(r); setTimeout(r, 100); });
       }
-      if (m.ended) { none.textContent = "No output."; ended(); }
+      if (m.ended) { none.textContent = m.gone ? "It has ended. Its output is in the task." : "No output."; ended(); }
     },
     lost: () => title(heading(job, "the connection is lost, trying again")),
     failed: (why) => attempt(() => { throw new Error(why); }),
