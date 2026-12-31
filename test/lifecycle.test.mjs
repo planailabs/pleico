@@ -26,6 +26,7 @@ test("what something is doing is written only by its state machine", () => {
     ["tasks", "set_task", "lifecycle.blood", "advance", "active|waiting|wake|start_now|queued|holds|crashes|pause_after|state|outcome"],
     ["machine_calls", "", "machines.blood", "advance_call", "state|answer"],
     ["goals", "", "goals.blood", "advance_goal", "state|reason|tries|checked|checked_at"],
+    ["aims", "", "aim.blood", "advance_aim", "state|reason|rounds|stuck|told|revision|text|verified|most"],
     ["jobs", "set_job", "job.blood", "advance_job", "background|seen|ended"],
     ["automation_runs", "", "automation_run.blood", "advance_run", "started|ended|waits|waits_since|error"],
     ["triggers", "set_trigger", "automation_trigger.blood", "advance_trigger", "enabled|waits|approved|failures|ends"],

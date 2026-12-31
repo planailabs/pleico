@@ -11,7 +11,7 @@ pleico runs coding agents for one user, on their own machine, through a web page
 
 | Part | What it is | Skill |
 |---|---|---|
-| Tasks | Chats, subtasks, the queue, budgets, questions | `pleico-tasks` |
+| Tasks | Chats, goals, forks, subtasks, the queue, budgets, questions | `pleico-tasks` |
 | Projects | A folder with rules for tool calls, an environment, a model | `pleico-projects` |
 | Worktrees | A task's own copy of a git repository, merged after a review | `pleico-worktrees` |
 | Memory | Markdown notes that later chats see | `pleico-memory` |

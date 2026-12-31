@@ -1,6 +1,6 @@
 ---
 name: pleico-tasks
-description: How a pleico task lives - states, messages, subtasks, the queue, budgets, pausing, questions, todo lists, notes, compaction and reports.
+description: How a pleico task lives - states, messages, goals (/goal), forks, subtasks, the queue, budgets, pausing, questions, todo lists, notes, compaction and reports.
 ---
 
 # Tasks
@@ -13,10 +13,24 @@ A task works in turns. A turn starts with a message and ends when the agent answ
 
 - **Messages** sent during a turn are read before the next step, and can be taken back until then. Until then the user can also change theirs.
 - **Pause** lets running calls finish. **Stop** kills them. **Cancel** ends the task and its subtasks, with their jobs. **Resume** starts a turn without a message. **Clone** makes a new task with the same first message and settings. "Pause after this turn" lets the task come to its own end first; then only the user gets it going again.
+- **Fork here**, on any entry of the conversation, makes a new task that knows everything up to there and waits for a message. Its files are, as the user chooses, as they were at that point (only in a git repository, and not what git ignores), as they are now, or it works in the same folder. The first two give it a worktree of its own. Working memory and goal are those of that point, the goal paused; subtasks, jobs and a plan stay with the original.
 - **Queue:** the settings and each project may limit how many tasks run at once. The rest wait, oldest first; Start now skips the queue. Subtasks don't count and never wait for a place. A task also waits here while its provider's limit is reached, and says until when. A task that repairs a trigger or a service waits until nothing else goes on in its project; Start now starts it anyway.
 - **Side by side:** calls of one reply that only look or wait run at the same time, such as searches or `task_wait` for several subtasks. So make them in one reply. Commands and all that changes something run one after the other, in order.
 - **Interruptions:** if a turn dies, another one takes over by itself, up to three times an hour. A call that never began is made then, a question still stands, and a call that was cut off returns "Command interrupted".
 - **Budgets:** tokens, dollars, or minutes since the start. A task over one is paused; raising it lets it go on. A project may also have a price per day. The user can start a task without a limit of its project (`unlimited`), and its subtasks then don't have that limit either, unless `task_spawn` gives them one in `budget`. Leave `budget` out if the user didn't ask for a limit. A subtask in another project has that project's limits.
+
+## Goals
+
+A task with a goal is kept at it: whenever its turn would end, another round begins, until the goal is reached, blocked or paused.
+
+- The user writes `/goal` and what is to be reached, or `/goal:verified` for one that another agent has to confirm, as a message or as the prompt of a new task. `/goal edit ...`, `/goal pause`, `/goal resume` and `/goal clear` are about the one there is. The page has buttons for the same, and the number of rounds (25 at first, 0 for any number). Agents outside have `task_keep_at`.
+- The model sets one with `goal_set` for a request that clearly takes many steps; it can't change one of the user's. `goal_update` says how it stands:
+  - `reached`: all of it is, and that was seen. For a verified goal a verifier looks for itself. If it says no, the result says what is missing.
+  - `blocked`: something only others can change. It counts when the same is still in the way a round later. A question for the user goes through `ask`.
+  - `resume`: only after the user has written that it should go on. `drop`: only one's own.
+- While subtasks are at work, no round begins; their reports start the task again. Wait for a job with `job_wait`.
+- Rounds that are used up block the goal. Resume, by the user, gives as many again.
+- Planners set goals of another sort (`pleico-planner`), and state machines decide themselves how a task goes on, so neither has this one.
 
 ## Subtasks
 

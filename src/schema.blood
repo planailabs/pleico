@@ -689,6 +689,30 @@ CREATE TABLE allowed_tools (
 ) STRICT;
 "#
 
+const AIMS: str = r#"
+-- What a task is kept at until it is reached; the page calls it the goal. (`goals` are those of a planner.)
+-- most: rounds at most, 0 for any number. revision: goes up with every change of the wording, so that a check
+-- of the old one doesn't count. stuck: the round in which the model first said that it is blocked, from 1.
+-- told: the report has said how it ended.
+CREATE TABLE aims (
+    task TEXT PRIMARY KEY REFERENCES tasks (id) ON DELETE CASCADE, text TEXT NOT NULL, verified INTEGER NOT NULL, by_user INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('active', 'paused', 'blocked', 'reached')), reason TEXT NOT NULL DEFAULT '',
+    rounds INTEGER NOT NULL DEFAULT 0, most INTEGER NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
+    stuck INTEGER NOT NULL DEFAULT 0, told INTEGER NOT NULL DEFAULT 0, at INTEGER NOT NULL
+) STRICT;
+"#
+
+const FORKS: str = r#"
+-- The files as they were after an event: a commit that nothing but refs/pleico/TASK leads to. Empty: it takes too
+-- long there, so none are made any more.
+CREATE TABLE snapshots (
+    task TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE, event INTEGER NOT NULL, commit_id TEXT NOT NULL, PRIMARY KEY (task, event)
+) STRICT;
+-- The task that a conversation was forked from, and the last event that was copied from it.
+ALTER TABLE tasks ADD COLUMN forked_from TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN forked_events INTEGER NOT NULL DEFAULT 0;
+"#
+
 fn migrations() -> Vec<sql.Migration> {
     [
         sql.Migration { version: 1, name: "initial", up: INITIAL },
@@ -727,6 +751,8 @@ fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 41, name: "code", up: CODE },
         sql.Migration { version: 42, name: "outside", up: OUTSIDE },
         sql.Migration { version: 43, name: "lasting", up: LASTING },
+        sql.Migration { version: 44, name: "aims", up: AIMS },
+        sql.Migration { version: 45, name: "forks", up: FORKS },
     ]
 }
 

@@ -22,6 +22,10 @@ description: Git worktrees in pleico - a task's own worktree and branch, how it 
 
 Use one for any change of size in a git repository; small fixes the user watches can go into the folder directly.
 
+## Snapshots
+
+In a git repository pleico keeps the files of a task after each call that may have changed them, for forks (`pleico-tasks`). They are commits that only `refs/pleico/TASK` leads to: no branch, index or ordinary push has them, but `git log --all` shows them, and files that git neither knows nor ignores are in them. They go after 30 days. To remove those of a task at once: `git update-ref -d refs/pleico/TASK`.
+
 ## Persistent ones
 
 The user can give a project worktrees that stay, for longer lines of work, with a name, a branch and the branch they go back to. One that exists already can be taken on by its path. Tasks can be started in one, by the user, a template, or for a subtask by a task of the same project (`worktree` in `task_spawn`). A branch that begins in one goes back into it. An exclusive one takes one task at a time; others wait in the queue. Unless one says so itself, the project's settings say whether they are. Merging one (on the page or with `pleico worktree merge`) can have a message of its own.

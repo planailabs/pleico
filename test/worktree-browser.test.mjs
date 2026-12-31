@@ -56,7 +56,7 @@ test("worktrees on the page", { concurrency: true, skip }, async (t) => {
       await page.click("Deny");
       await page.see("You: deny. I like it as it is");
       await page.see("All right.");
-      assert.equal(await page.js(`document.querySelectorAll(".ask button, .ask input").length`), 0);
+      assert.equal(await page.js(`document.querySelectorAll(".ask button:not(.fork), .ask input").length`), 0);
       assert.equal(git(s.workspace, "show", "main:a.txt"), "newer line");
       page.close();
     }),
@@ -70,7 +70,7 @@ test("worktrees on the page", { concurrency: true, skip }, async (t) => {
       await page.see("Stopped.");
       await page.goto(`${s.base}/?again#${id}`);
       await page.see("Stopped.");
-      assert.equal(await page.js(`document.querySelectorAll(".ask button").length`), 0);
+      assert.equal(await page.js(`document.querySelectorAll(".ask button:not(.fork)").length`), 0);
       await page.click("Changes");
       await page.click("Discard…");
       await page.see("Work that isn't in main is lost.");

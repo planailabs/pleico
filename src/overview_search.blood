@@ -66,7 +66,9 @@ pub fn search_all(w: Wanted, key: str) -> str needs { World } fails { Fault, std
             hidden = hidden_texts(project) catch { Fault { .. } => [], _ => ? }
             of = .Some(project)
         }
-        for r in rows<SpokenRow>(sql"SELECT id, kind, text FROM events WHERE task = $id AND kind IN ('user', 'assistant', 'tool_result', 'compact') AND text <> '' AND $likely ORDER BY id")? { b.add(id, r, mask_texts(hidden, r.text)) }
+        // What a fork has from its original is found there.
+        let copied = if w.task.is_empty() { number_of(sql"SELECT forked_events AS value FROM tasks WHERE id = $id")? } else { 0 }
+        for r in rows<SpokenRow>(sql"SELECT id, kind, text FROM events WHERE task = $id AND id > $copied AND kind IN ('user', 'assistant', 'tool_result', 'compact') AND text <> '' AND $likely ORDER BY id")? { b.add(id, r, mask_texts(hidden, r.text)) }
         if b.text.len() < BATCH && i + 1 < ids.len() { continue }
         let lines = b.text.split("\n")
         let hits = fitting_lines(b.text, lines, if w.regex { .Some(w.text.clone()) } else { .None }, plain, key)?

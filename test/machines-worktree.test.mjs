@@ -56,6 +56,23 @@ async function repoThere(steps, options = {}) {
 
 describe("worktrees and planners on another machine", { concurrency: true }, () => {
 
+test("a fork there, with the files as they were", async () => {
+  const s = await repoThere({ go: [["write_file", { path: "a.txt", content: "two\n" }], (b) => (told(b).includes("forked this") ? "Forked." : ["write_file", { path: "a.txt", content: "three\n" }]), "Done."] });
+  const id = await s.task("go");
+  await s.ends(id);
+  const r = await s.look(id), at = r.numbers[r.events.findIndex((e) => e.kind === "tool_result")];
+  const { id: fork } = await s.post(`/api/chats/${id}/fork`, { at, files: "then" });
+  // It waits for its files, also with a message.
+  await s.post(`/api/chats/${fork}/messages`, { text: "on" });
+  await s.ends(fork);
+  const { task } = await s.look(fork);
+  assert.match(task.branch, /^pleico\//);
+  assert.ok(task.workspace.startsWith(realpathSync(path.join(s.far, "worktrees/p"))), task.workspace);
+  assert.equal(readFileSync(path.join(task.workspace, "a.txt"), "utf8"), "two\n");
+  assert.equal(readFileSync(path.join(s.folder, "a.txt"), "utf8"), "three\n");
+  assert.match(told(s.p.requests.at(-1).body), /as they were at this point[^]*on/);
+});
+
 test("a task's own worktree there: work, review, merge", async () => {
   const s = await repoThere({ go: [["worktree_start"], ["shell", { script: "pwd" }], work(), ["worktree_status"], ["worktree_diff"], merge(), "Merged."] }, { project: { merge: "review" }, review: (n) => (n ? FINE : ["shell", { script: "pwd > ../reviewed" }]) });
   const id = await s.task("go"), r = await s.ends(id), said = await s.resultsOf(id);

@@ -16,7 +16,7 @@ test("a script's calls on the page", { skip }, async () => {
   await page.visit(`task/${id}`);
   await page.see("Allow several calls?");
   await page.see("A script wants to make 2 calls at once.");
-  assert.equal(await page.js(`[...document.querySelectorAll(".ask button")].map((b) => b.textContent).join()`), "Allow,Deny");
+  assert.equal(await page.js(`[...document.querySelectorAll(".ask button:not(.fork)")].map((b) => b.textContent).join()`), "Allow,Deny");
   assert.match(await page.js(`document.querySelector(".ask pre").textContent`), /1\. shell: .*<b>a<\/b>.*\n2\. shell: /);
   await shot(page, "code-ask");
   await page.click("Allow");
@@ -38,7 +38,7 @@ test("a button allows an MCP tool for the session, if it destroys nothing", { sk
   const { id } = await s.post("/api/chats", { project: "p", prompt: "Do it" });
   const page = await open(s.base);
   await page.visit(`task/${id}`);
-  const buttons = () => page.js(`[...document.querySelectorAll(".ask button")].map((b) => b.textContent).join()`);
+  const buttons = () => page.js(`[...document.querySelectorAll(".ask button:not(.fork)")].map((b) => b.textContent).join()`);
   await page.see("Allow far__change?");
   assert.equal(await buttons(), "Allow,Deny,Allow for this session,Always allow this");
   await shot(page, "session");

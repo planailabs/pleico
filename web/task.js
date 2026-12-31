@@ -4,6 +4,7 @@ import { config, editItem, profileOptions } from "./settings.js";
 import { drawGoals, isPlanner } from "./goals.js";
 import { showJobs } from "./jobs.js";
 import { showLog } from "./live.js";
+import { suggest } from "./commands.js";
 import { dictation } from "./dictate.js";
 import { diffView } from "./diff.js";
 import { markdown } from "./markdown.js";
@@ -81,6 +82,7 @@ function settle(request) {
   o.box.querySelector(".row-inline")?.remove();
   o.box.dataset.context = o.slot.dataset.context;
   o.box.classList.toggle("elsewhere", o.slot.classList.contains("elsewhere"));
+  forkable(o.box, o.number);
   o.slot.replaceWith(o.box);
   open.delete(request);
 }
@@ -184,6 +186,7 @@ function render(e) {
     }
     case "context": return fold(e.text ? `Read: ${e.name}` : `No longer applies: ${e.name}`, e.text ?? "");
     case "profile": case "notice": return el("div", "note", e.name === "log" ? `Log of the state machine: ${e.text}` : e.text);
+    case "goal": return el("div", "note", e.text);
     case "error": {
       const box = el("div", "bad", e.text + " ");
       const b = el("button", "", "Try again");
@@ -193,6 +196,65 @@ function render(e) {
     }
   }
   return null;
+}
+
+// --- Forks ---
+
+/** A button that is there while one points at something, or has come to it by keyboard. */
+function forkButton(n) {
+  // Its words come from the style sheet, so that they aren't a part of what is said here.
+  const b = el("button", "fork");
+  b.type = "button"; b.title = "A new task with the conversation up to here";
+  b.setAttribute("aria-label", "Fork here");
+  b.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); fork(n); };
+  return b;
+}
+
+/** Adds it to an entry of the conversation, and to each call in it. */
+function forkable(node, n) {
+  if (node.matches("details")) { node.querySelector("summary").append(forkButton(n)); return; }
+  for (const d of node.querySelectorAll(":scope > .call")) d.querySelector("summary").append(forkButton(n));
+  if (!node.firstElementChild?.matches(".call")) node.append(forkButton(n));
+}
+
+function fork(n) {
+  const { from = 0, until = 0 } = task.files ?? {}, known = from && n >= from && (!until || n < until);
+  editItem("Fork here", [{
+    key: "files", label: "The files that the fork works with", type: "select",
+    options: [...(known ? [["then", "As they were then, in a worktree of its own"]] : []), ["now", "As they are now, in a worktree of its own"], ["same", "The same folder as this task"]],
+    hint: known ? "The fork has the conversation up to this point and waits for your message." : "The fork has the conversation up to this point and waits for your message. How the files were then wasn't kept: that needs a git repository, and a point after pleico began to keep them.",
+  }], { files: known ? "then" : "now" }, async (out) => { const r = await api(`/chats/${id}/fork`, { at: n, files: out.files }); await loadTasks(); go(`task/${r.id}`); }, { save: "Fork" });
+}
+
+// --- The goal ---
+
+const GOAL_WORDS = { active: "worked on", paused: "paused", blocked: "blocked", reached: "reached" };
+
+function editGoal() {
+  const g = task.goal?.state === "reached" ? null : task.goal;
+  editItem(g ? "The goal" : "Set a goal", [
+    { key: "text", label: "What is to be reached", type: "textarea", rows: 5, required: true, hint: "The task is kept at it, round after round, until it is reached. Best is something one can check." },
+    { key: "verified", label: "Who says that it is reached", type: "select", options: [["", "The model itself"], ["yes", "Another agent has to confirm it"]] },
+    { key: "rounds", label: "Rounds at most", type: "number", hint: "0: any number. The task's budget counts as well" },
+  ], g ? { text: g.text, verified: g.verified ? "yes" : "", rounds: g.most } : { text: "", verified: "", rounds: 25 }, async (out) => { await api(`/chats/${id}/goal`, { action: g ? "edit" : "set", ...out, verified: !!out.verified }); await loadTasks(); });
+}
+
+function drawGoal() {
+  const g = task.goal, box = part("goal"), now = JSON.stringify([g, task.state]);
+  box.hidden = !g;
+  if (box.dataset.now === now) return;
+  box.dataset.now = now;
+  if (!g) return box.replaceChildren();
+  const act = (label, action) => button(label, () => attempt(() => api(`/chats/${id}/goal`, { action }))), over = task.state === "cancelled";
+  const text = el("details"), row = el("div", "row-inline");
+  text.append(el("summary", "", `Goal: ${g.text.split("\n")[0]}`), el("div", "message", g.text));
+  if (g.reason) text.append(el("p", "note", g.reason));
+  row.append(el("span", "note", [GOAL_WORDS[g.state], g.verified && "has to be confirmed", g.rounds && `round ${g.rounds}${g.most ? ` of ${g.most}` : ""}`].filter(Boolean).join(" · ")));
+  if (!over && g.state === "active") row.append(act("Pause goal", "pause"));
+  if (!over && ["paused", "blocked"].includes(g.state)) row.append(act("Resume goal", "resume"));
+  if (!over && g.state !== "reached") row.append(button("Edit goal", editGoal));
+  row.append(g.state === "reached" ? act("Hide", "clear") : sure(act("Drop goal", "clear"), () => attempt(() => api(`/chats/${id}/goal`, { action: "clear" }))));
+  redraw(box, text, row);
 }
 
 const part = (name) => view.querySelector(`#${name}`);
@@ -253,8 +315,11 @@ async function poll(mine) {
       if (mine !== generation) return;
       live?.remove(); live = null;
       task = { ...r.task, project: current()?.project };
-      for (const e of r.events) {
+      for (const [i, e] of r.events.entries()) {
         const node = render(e), name = follow(e);
+        // One that is asked on top gets it once it is in the conversation.
+        const asked = open.get(e.id);
+        if (asked?.slot === node && node) asked.number = r.numbers[i]; else if (node) forkable(node, r.numbers[i]);
         if (e.kind === "todo") todo = JSON.parse(e.input);
         if (e.kind === "assistant") used += e.tokens ?? 0;
         // The last words of a turn are its report.
@@ -313,11 +378,13 @@ function draw() {
   Object.assign(part("project"), { textContent: t.project ? nameOf(t.project) : "", href: `#/project/${t.project}`, hidden: !t.project });
   part("facts").textContent = [WORDS[task.state] + (task.why ? `: ${task.why}` : "") + (waits ? ", because its budget is used up" : "") + (task.away ? `: waits for ${task.machine}, which is away` : "") + (task.pause_after ? ", and pauses after this turn" : ""), t.kind, used && `${count(used)} tokens used`, money(cost), state && `in the state ${state}, context ${at}`, seen, `${ago(t.created)} old`, t.origin && `from ${t.origin}`].filter(Boolean).join(" · ");
   part("where").replaceChildren(`In ${task.workspace}${task.machine ? ` on ${task.machine}` : ""}${task.branch ? `, on ${task.branch}, for ${task.base}` : ""}`);
+  if (task.forked) part("where").append(" · forked from ", link(tasks.find((x) => x.id === task.forked)?.title ?? task.forked, `task/${task.forked}`));
   if (task.parent) part("where").append(" · subtask of ", link(tasks.find((x) => x.id === task.parent)?.title ?? task.parent, `task/${task.parent}`));
 
   const busy = ["running", "waiting"].includes(task.state), actions = [];
   if (busy) actions.push(act("Stop", "stop"), act("Pause", "pause"), task.pause_after ? act("Don't pause after this turn", "pause-after", { off: true }) : act("Pause after this turn", "pause-after"));
   if (task.state === "queued") actions.push(act("Start now", "retry"));
+  if (task.state === "new" && task.forked) actions.push(act("Go on without a message", "retry"));
   if (["paused", "stopped", "failed"].includes(task.state)) actions.push(act("Resume", "retry"));
   if (task.state !== "cancelled" && task.state !== "new") actions.push(sure(button("Cancel"), doing("cancel")));
   if (["done", "failed", "cancelled", "paused", "stopped"].includes(task.state)) actions.push(act("Clone", "clone"));
@@ -329,6 +396,7 @@ function draw() {
   }
   if (designed && design?.found) actions.push(button("Proposal", () => go(`proposal/${id}`), "main"));
   if (t.origin === "sweeper") actions.push(button("What it closed and proposes", () => go("settings/sweeper"), "main"));
+  if ((!task.goal || task.goal.state === "reached") && task.state !== "cancelled" && !isPlanner(t.kind) && !config.kinds.find((k) => k.name === t.kind)?.state_machine) actions.push(button("Set a goal", editGoal));
   actions.push(button("Budget", editBudget), button("Rename", rename));
   redraw(part("task-actions"), ...actions);
   if (document.activeElement !== part("profile")) {
@@ -336,6 +404,7 @@ function draw() {
     fill(part("profile"), profileOptions(), t.profile || kind || projects.find((p) => p.id === t.project)?.profile || config.default_profile);
   }
 
+  drawGoal();
   // The form stays the same one, so that what is typed there stays, too; but another budget is used up anew.
   const raise = part("asks").querySelector(".raise"), things = open.size + (waits ? 1 : 0);
   if (raise && (!waits || raise.dataset.of !== JSON.stringify(task.budget))) raise.remove();
@@ -542,6 +611,7 @@ function fresh(wanted) {
     part("go").disabled = false;
   };
   part("text").onkeydown = (ev) => { if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); part("send").requestSubmit(); } };
+  part("send").append(suggest(part("text"), () => !!task.goal && task.goal.state !== "reached"));
   const { button: speak, status } = dictation(part("text"));
   part("dictate").replaceWith(speak);
   part("dictation").replaceWith(status);

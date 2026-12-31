@@ -107,6 +107,7 @@ pub fn create_task(asked: NewTask, origin: str, parent: str) -> str needs { Worl
     if !parent.is_empty() && ask.goals_ok { fail Fault { message: "only the user can agree to goals in advance" } }
     if !ask.review_profile.is_empty() { let _ = config.profile(ask.review_profile)? }
     let json = initial_json(ask.state_json)?
+    if parent.is_empty() { check_goal_word(ask.prompt, config.kind(ask.kind))? }
     let id = new_id("c")?
     insert_task(id, Meta {
         title: if !ask.title.trim().is_empty() { one_line(ask.title, 120) } else if !ask.prompt.trim().is_empty() { one_line(ask.prompt, 60) } else { "New task" }, workspace: dir.clone(), created: now_ms(),
@@ -179,6 +180,11 @@ pub fn queue_message(chat: str, text: str, from: str) needs { World } fails { Fa
 pub fn post_message(chat: str, text: str, from: str) needs { World } fails { Fault, std.sys.IoError } {
     if text.trim().is_empty() { fail Fault { message: "the message is empty" } }
     if meta_of(chat)?.phase == "cancelled" { fail Fault { message: "this task was cancelled; clone it to go on" } }
+    if !from.is_empty() || heed_goal(chat, text)? { put_message(chat, text, from)? }
+}
+
+/// The same, whatever it says about a goal.
+fn put_message(chat: str, text: str, from: str) needs { World } fails { Fault, std.sys.IoError } {
     let id = new_id("m")?
     let _ = change(sql"INSERT INTO messages (id, task, text, sender, at) VALUES ($id, $chat, $text, $from, ${now_ms()})")?
     let title = one_line(text, 60)
@@ -318,7 +324,7 @@ pub fn end_task(chat: str, outcome: str, report: str) needs { World } fails { Fa
 /// Makes the move that ends a task, and tells the user and the parent. False if there was nothing to end.
 fn end_with_news(chat: str, how: Move, outcome: str, report: str) -> bool needs { World } fails { Fault, std.sys.IoError } {
     // A planner whose workers are at work goes on when they report, so it is no news that its turn is over.
-    let quiet = outcome == "done" && plan_goes_on(chat)?
+    let quiet = outcome == "done" && (plan_goes_on(chat)? || aim_goes_on(chat)?)
     let m = meta_of(chat)?
     let said = match outcome {
         "done" => "is done. Its report:",

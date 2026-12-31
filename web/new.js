@@ -1,4 +1,5 @@
 // Starting a task: the quick prompt, and the New task tab of a project.
+import { suggest } from "./commands.js";
 import { addPage, api, button, el, fill, go, readObject } from "./core.js";
 import { config, profileOptions } from "./settings.js";
 import { projects } from "./projects.js";
@@ -158,7 +159,7 @@ export async function newTask(box, { fixed, project: first, template }) {
   const more = el("div", "grid"), row = el("div", "row-inline");
   more.append(labeled("Kind of work", kind), labeled("Model profile", profile), labeled("Another model for its critics and its merge review", review), labeled("Locks it needs before it starts", locks), rows.busy);
   row.append(el("button", "main", "Start"), button("Design a prompt", () => designForm({ project: project.value, workspace: folder.value })));
-  form.append(grid, fields, rows.prompt, more, jsonLabel, okLabel, known, budget.box, skills.box, alert, row);
+  form.append(grid, fields, rows.prompt, suggest(prompt), more, jsonLabel, okLabel, known, budget.box, skills.box, alert, row);
   form.onsubmit = async (ev) => {
     ev.preventDefault();
     alert.textContent = "";

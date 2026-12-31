@@ -1,0 +1,139 @@
+/// Forks: a new task that begins with the conversation of another up to some point, and with the files as they
+/// were then, as they are now, or in the same folder.
+///
+/// For the files, `keep_files` takes a snapshot (`take_snapshot`) whenever a call may have changed them, and
+/// notes after which event that was.
+namespace pleico
+
+@derive(std.Json, std.JsonSchema) struct ForkAsk {
+    /// The number of the last event that comes along.
+    at: i64,
+    /// then, now or same
+    files: str = "now",
+}
+
+@derive(sql.Row) struct SnapshotRow { event: i64, commit_id: str }
+
+/// The newest snapshot of a task's files up to an event.
+fn snapshot_at(chat: str, at: i64) -> Option<SnapshotRow> needs { sql.Db } fails { std.sys.IoError } { row<SnapshotRow>(sql"SELECT event, commit_id FROM snapshots WHERE task = $chat AND event <= $at ORDER BY event DESC LIMIT 1")? }
+
+/// For the page: from which event on the files are known, and from which on no more. 0: never.
+fn files_known(chat: str) -> str needs { sql.Db } fails { std.sys.IoError } {
+    let first = number_of(sql"SELECT coalesce(min(event), 0) AS value FROM snapshots WHERE task = $chat AND commit_id <> ''")?
+    let end = number_of(sql"SELECT coalesce(min(event), 0) AS value FROM snapshots WHERE task = $chat AND commit_id = ''")?
+    "{\"from\":$first,\"until\":$end}"
+}
+
+/// Whether the files may be others after a call. What only looks, and pleico's own bookkeeping, leaves them alone.
+fn may_change_files(tools: Vec<ToolSpec>, c: Call) -> bool {
+    if WAITS.to_vec().contains(c.name) || c.name == "code_run" { return true }
+    side_of(tools, false, false, c) == .Apart && !one_of(c.name, ALWAYS_FREE.to_vec())
+}
+
+/// Takes a snapshot, if the files are others than at the last one. It never keeps a task from its work: where
+/// it doesn't work or takes too long, there are no more of them for this task.
+/// ponytail: git looks through the whole checkout after each such call, about 90 ms for one of 200 files; one snapshot for each reply if that is too slow.
+fn keep_files(chat: str) needs { World } fails { std.sys.IoError } {
+    let last = snapshot_at(chat, 9223372036854775807)?
+    if last is .Some(l) && l.commit_id.is_empty() { return }
+    let problem = try {
+        let m = meta_of(chat)?
+        let r = tree_do(chat, m.machine, project_or_none(m.project)?, "tree_snap", TreeAsk { tree: Tree { path: m.workspace.clone() }, name: chat.clone() }, "")?
+        if r.commit.is_empty() || (last is .Some(l) && l.commit_id == r.commit) { return }
+        // What the user changed after the end of a turn doesn't belong to that end.
+        let _ = change(sql"INSERT INTO snapshots (task, event, commit_id) SELECT $chat, max(id), ${r.commit} FROM events WHERE task = $chat HAVING max(id) IS NOT NULL ON CONFLICT DO NOTHING")?
+        ""
+    } catch {
+        Fault { message, .. } => message,
+        std.sys.IoError { kind, path } => "${kind.message()}: $path",
+    }
+    if problem.is_empty() { return }
+    append_event(chat, Event { kind: "notice", name: "snapshots", text: "From here on the files aren't kept for forks: ${clip(problem, 500)}" })?
+    let _ = change(sql"INSERT INTO snapshots (task, event, commit_id) SELECT $chat, max(id), '' FROM events WHERE task = $chat ON CONFLICT DO NOTHING")?
+}
+
+/// Makes a task that goes on from an event of another. It waits for a message.
+fn fork_task(chat: str, a: ForkAsk) -> str needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    if !one_of(a.files, ["then", "now", "same"]) { fail Fault { message: "files is then, now or same" } }
+    let m = meta_of(chat)?
+    let at = a.at
+    if number_of(sql"SELECT count(*) AS value FROM events WHERE task = $chat AND id = $at")? == 0 { fail Fault { message: "this task has no event $at" } }
+    let commit = ""
+    if a.files == "then" {
+        if snapshot_at(chat, at)? is .Some(s) { commit = s.commit_id.clone() }
+        if commit.is_empty() { fail Fault { message: "the files as they were then weren't kept; fork with the files as they are" } }
+    }
+    let project = read_project(m.project)?
+    let id = new_id("c")?
+    let profile = text_of(sql"SELECT name AS value FROM events WHERE task = $chat AND id <= $at AND kind = 'profile' AND author <> $STAND_IN ORDER BY id DESC LIMIT 1")? ?? m.profile
+    insert_task(id, Meta { title: "${one_line(m.title, 110)} (fork)", workspace: m.workspace.clone(), created: now_ms(), profile, kind: m.kind.clone(), project: m.project.clone(), origin: if m.origin == "design" { "design" } else { "" }, budget: m.budget, worktree: m.worktree.clone(), machine: m.machine.clone() })?
+    try {
+        bring_along(chat, id, at)?
+        if a.files == "same" { note_fork(id, "same")? } else {
+            let own = !m.branch.is_empty()
+            let t = Tree { path: m.workspace.clone(), home: if own { m.home.clone() } else { m.workspace.clone() }, base: m.base.clone() }
+            let _ = tree_soon(id, m.machine, project, "tree_fork", TreeAsk { tree: t, title: m.title.clone(), commit })?
+        }
+        keep_or_forget(id, m.project)?
+    } catch {
+        Fault { message, .. } => {
+            let _ = change(sql"DELETE FROM tasks WHERE id = $id")?
+            fail Fault { message }
+        }
+        _ => ?,
+    }
+    id
+}
+
+/// Copies what a conversation is made of.
+fn bring_along(chat: str, id: str, at: i64) needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    // What was paid was paid there. Of the tokens each context keeps its last count, which says how full it is.
+    // A session of Claude Code can't go on in two tasks, so the fork gets it all as text.
+    let _ = change(sql"INSERT INTO events (task, kind, text, thinking, raw, author, calls, ref, name, input, error, tokens, cost, at, context) SELECT $id, kind, text, thinking, raw, author, calls, ref, name, input, error, CASE WHEN id IN (SELECT max(id) FROM events WHERE task = $chat AND id <= $at AND kind = 'assistant' AND tokens > 0 GROUP BY context) THEN tokens ELSE 0 END, 0.0, at, context FROM events WHERE task = $chat AND id <= $at AND kind <> 'session' ORDER BY id")?
+    let _ = change(sql"UPDATE tasks SET forked_from = $chat, forked_events = (SELECT coalesce(max(id), 0) FROM events WHERE task = $id), (state_json, goals_ok, review_profile) = (SELECT state_json, goals_ok, review_profile FROM tasks WHERE id = $chat) WHERE id = $id")?
+    want_locks(id, parse_locks(meta_of(id)?.project, wanted_locks(chat)?)?)?
+    let events = read_events(id)?
+    for n in notes_in(events) { set_note(id, n.name, n.value)? }
+    // Providers want a result for each call. Nothing is run again: it has happened, only not in this conversation.
+    let open = dangling_calls(events)
+    for c in open_actions(id)? { open.push(c.clone()) }
+    for c in open { log_result(id, c, Outcome { ok: false, text: "Not known here: this conversation was forked before the call had a result. It may have had its effect. Look before you repeat it." }, "interrupted")? }
+    if aim_in(events) is .Some(a) { let _ = advance_aim(id, .Copy { from: a })? }
+}
+
+/// The working memory as it was after these events: `notes` only has it as it is now.
+fn notes_in(events: Vec<Event>) -> Vec<Note> {
+    let done: Map<str, bool> = Map.new()
+    for e in events { if one_of(e.kind, ["tool_result", "code_result", "action"]) && !e.error { done.insert(e.id.clone(), true) } }
+    let out: Vec<Note> = []
+    for e in events {
+        let calls = e.calls.clone()
+        if e.kind == "code_call" { calls.push(Call { id: e.id.clone(), name: e.name.clone(), input: e.input.clone() }) }
+        for c in calls {
+            if c.name != "note_set" || !done.contains(c.id) { continue }
+            let name = arg_str(c.input, "key") ?? continue
+            out.retain({ n => n.name != name })
+            out.push(Note { name, value: arg_str(c.input, "value") ?? "" })
+        }
+    }
+    out
+}
+
+/// Tells the model of a fork where it is now.
+fn note_fork(id: str, files: str) needs { World } fails { Fault, std.sys.IoError } {
+    let m = meta_of(id)?
+    let place = match files {
+        "then" => "You have a worktree of your own, ${m.workspace}, on the new branch ${m.branch}, which goes back into ${m.base}. The files in it are as they were at this point, also what wasn't committed; what git ignores, such as builds and installed packages, is missing.",
+        "now" => "You have a worktree of your own, ${m.workspace}, on the new branch ${m.branch}, which goes back into ${m.base}. The files in it are as they are now, so they may be further than this conversation: read them again before you change them. What git ignores, such as builds and installed packages, is missing.",
+        _ => "You work in the same folder as before, ${m.workspace}, and the original may still work there as well. The files are as they are now, so they may be further than this conversation: read them again before you change them.",
+    }
+    append_event(id, Event { kind: "user", by: "pleico", name: "forked", text: "The user has forked this conversation from another one at this point, to go on from here in a different way. $place Subtasks, jobs and a plan of the original stay with it, and their reports go there. What was done outside of the files wasn't undone." })?
+}
+
+priv fn sets(id: str, key: str, value: str) -> Event { Event { kind: "assistant", calls: [Call { id: id.clone(), name: "note_set", input: "{\"key\":${js(key)},\"value\":${js(value)}}" }] } }
+
+test "a fork has the notes of its point" {
+    let events: Vec<Event> = [sets("1", "a", "x"), Event { kind: "tool_result", id: "1" }, sets("2", "a", "y"), Event { kind: "tool_result", id: "2" }, sets("3", "b", "z"), Event { kind: "tool_result", id: "3", error: true }, sets("4", "c", "never ran")]
+    let n = notes_in(events)
+    assert n.len() == 1 && n[0].name == "a" && n[0].value == "y"
+}

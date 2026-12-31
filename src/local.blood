@@ -135,7 +135,7 @@ fn beyond_tree_limits(c: LocalConfig, chat: str, project: Project, op: str, a: T
     let all: Vec<str> = [project.folder.clone(), a.tree.path.clone(), a.tree.home.clone()]
     for o in a.others { all.push(o.path.clone()) }
     for p in all { if !p.is_empty() && !may_work_in(c, project, p) { return "$p isn't a folder that this machine lets the project work in" } }
-    if project.worktrees == "repo" && (one_of(op, ["tree_start", "tree_check"]) || (op == "tree_add" && !a.adopted)) {
+    if project.worktrees == "repo" && (one_of(op, ["tree_start", "tree_check", "tree_fork"]) || (op == "tree_add" && !a.adopted)) {
         let place = std.path.join(top_of(project.folder)?, ".worktrees")
         if !may_work_in(c, project, place) { return "the project's worktrees go into $place, which is outside the folders that this machine lets it work in" }
     }

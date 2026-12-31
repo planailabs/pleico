@@ -40,6 +40,8 @@ fn page_tools() -> Vec<PageTool> {
         PageTool { route: 57, name: "task_critic", about: "Have a task ask a critic about its work, on these model profiles or the usual one.", of: "task", input: input_of<CriticWish>() },
         PageTool { route: 54, name: "task_plan", about: "A planner's plan: its goals, criteria, what the checks said, and findings.", of: "task", reads: true },
         PageTool { route: 55, name: "task_goal", about: "Drop a goal of a planner, or have it worked on again (open), with why.", of: "task", input: input_of<GoalAction>() },
+        PageTool { route: 58, name: "task_keep_at", about: "The goal that a task is kept at, round after round: set (text; verified: another agent has to confirm it; rounds at most, 0 for any number), edit, pause, resume or clear. Not for planners.", of: "task", input: input_of<AimAction>() },
+        PageTool { route: 59, name: "task_fork", about: "Make a new task with the conversation of another up to one of its events (at, by the numbers in task_transcript). files: then (as they were; only if they were kept), now, or same, for the same folder. It waits for a message.", of: "task", input: input_of<ForkAsk>() },
         PageTool { route: 50, name: "task_diff", about: "The change in a task's own worktree, compared with its base.", of: "task", reads: true },
         PageTool { route: 51, name: "task_discard", about: "Throw away a task's branch and worktree. Work that isn't merged is lost.", of: "task" },
         PageTool { route: 49, name: "terminal_open", about: "Open a terminal in a task's folder, with the user's rights. job_input types into it, job_output shows it.", of: "task" },

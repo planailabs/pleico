@@ -74,6 +74,19 @@ Every chat is a task (`task.blood`). Its log, `events`, is append-only, and ever
 - **Why there is no daemon for commands:** each has a runner of its own (`pleico job`), which survives everything that a daemon would, and takes only its own command along when it dies.
 - **Subtasks** report to their parent with a message. The move that ends one and that message are one transaction, so a parent that waits for it never gets the report twice. They never wait for a free place, or a parent waiting for them would block it. Only for a persistent worktree in which somebody else works alone: those above and below a task don't count as somebody else (`worktree_taken`). What a task may choose for one it sees with `project_list`, `profile_list` and `kind_list` (`config.blood`). The first says which projects there are, and whether the user is asked before work starts there; ids, names and folders are no secret from a task, but nothing else of another project is shown. The other two name what a subtask would really get in this project, and nothing of how a provider is reached. A kind that is limited to certain tools has the lists if it has a tool that takes such a name (`Kind.allows`), so the settings needn't name them. Where a parent has no limit, its subtasks in the same project have none either, unless one is given (`create_task`): the user lifted it for the whole of the work. A subtask in another project has the limits of that one.
 
+## Forks
+
+`fork.blood`. A fork is a new task with a copy of another's log up to one event. Every event can be the last one.
+
+- **It is a copy**, not a link, because everything about a task is computed from its own log, and the original goes on. Costs stay with the original; of the tokens each context keeps the last count, which says how full it is. The search over all tasks leaves the copied part out (`forked_events`).
+- **The conversation stays the same to the byte,** so the model's cache and signed thinking still fit. Only a session of Claude Code can't go on in two tasks: there the fork gets everything as text.
+- **Calls without a result get one that says so,** and are never run again: they have happened, only not in this conversation. Notes are worked out from the log, because `notes` only has them as they are now. The goal comes along, paused. Subtasks, jobs, a plan and what was allowed for the session stay with the original.
+- **It waits for the user.** A message from pleico tells the model where it works now and what state the files are in.
+- **Files:** as they were then, as they are now, both in a worktree of its own on a new branch, or the same folder. The branch goes back to where the original's does.
+- **Snapshots** (`keep_files`, `take_snapshot`) are what makes "then" possible: after each call that may have changed files, and at the beginning of a turn, for what the user changed. Each is a commit made with an index of pleico's own (`pleico-index`, beside git's), so neither the user's index nor a branch is touched. HEAD of that moment is its first parent, the snapshot before its second, so one ref for each task, `refs/pleico/TASK`, keeps them from git's clean-up. They stay in the repository, and an ordinary push doesn't take them along; refs without a new snapshot for 30 days go.
+- What git ignores isn't in them, nor are new files over 20 MB. Where git needs more than 10 seconds, or there are more than 20,000 new files, that task gets no more snapshots and says so once: a task's work never waits for them, and never fails because of them.
+- On another machine the snapshots and the worktree are made there (`tree_snap`, `tree_fork`). The server doesn't wait for it: the fork can't start until it is done (`tree_goes`), and is paused if it fails.
+
 ## State machines
 
 What has a life of its own has one list of states, and one function that moves it, in a single statement that names what it is allowed from. The caller learns whether it happened, so of two processes only one goes on. Nothing else writes these columns; `test/lifecycle.test.mjs` looks for that, and each has a test with every move from every state.
@@ -87,12 +100,26 @@ What has a life of its own has one list of states, and one function that moves i
 | Service | `status`: approval, starting, up, stopping, backoff, stopped | `advance_service`, `services_run.blood` |
 | Call for another machine | `state`: waiting, taken, done, dropped | `advance_call`, `machines.blood` |
 | Goal of a planner | `state`: draft, open, working, checking, proven, disproven, blocked, dropped | `advance_goal`, `goals.blood` |
+| Goal of a task | `state`: active, paused, blocked, reached | `advance_aim`, `aim.blood` |
 | Job | running or how it ended, and who hears of that | `advance_job`, `job.blood` |
 | MCP server | busy, off, problem, signing-in, signed-out, ready | `phaseOf`, `mcp.mjs`; overtaken work has no say |
 
 A `phase` is a generated column, so releases before it can go on writing what it is made from. What only decides, without keeping anything, is a function without side effects: `after_step` and `after_fault` for a turn, `Supervision.after` for `up`, `follow` for what the Agent SDK says of a turn.
 
 Not everything with a flag is one. A cron entry is on or off and may have one run queued; a delivery is waiting, sent or failed and has a single writer; a proposal of the sweeper is decided once, and an item of a design is created once. More would only be more to read. A merge is not kept either: up to the merge itself nothing has an effect, so after an interruption it is simply asked for again. On another machine, how far it has come is noted with its call.
+
+## The goal of a task
+
+`aim.blood`. A task can be kept at a goal: when its turn would end, another round begins in the same conversation. In the code it is an `aim`, because `goals` are the planner's, which hands its goals to workers.
+
+- **The user sets it with a message**, `/goal` or `/goal:verified` (`heed_goal`), wherever messages come from: the page, a new task's prompt, a terminal, a cron entry of theirs. The message stays in the conversation as their own word, so the approver judges by it. `/goal pause` and the like are no messages; nobody else's words are looked at for this.
+- **The model may set one, too**, regular or verified. It can't replace, change or drop an open one of the user's, nor get rid of the check of one of its own.
+- **Who says that it is reached:** of a regular one the model itself. Of a verified one another agent (`have_verified`, the planner's verifier), which gets the goal, the user's words, and from the author only where to look. A "no" or "don't know" keeps the goal open and counts as a round, so claims come to an end as well. `revision` keeps a check of the old wording from counting for a new one.
+- **Rounds** (`next_round`, from `turn_is_over`): before everything else that may keep a turn from ending, but after waiting messages. None begins while subtasks are at work, because their reports start the task again. They are capped (25, or as set), and the task's budget counts as always. With the cap reached the goal is `blocked`; the user's Resume gives as many rounds again.
+- **Blocked** takes the same claim in two rounds. Resuming takes the user: the model may only do it once they have written something since.
+- What the model is told about it is a `context` event without the number of rounds, which stands in the message that begins one, so requests only grow. The end is told once in the report (`told`).
+- Every change is an event (`goal`, and the message of a round) with the goal as it was then. A fork takes its goal from there.
+- A planner has no such goal, and neither has a task with a state machine: they have something else that says how they go on.
 
 ## The planner
 
@@ -371,6 +398,8 @@ The command line (`access_cli*.blood`) works on the database and calls what the 
 - **Pages that refresh themselves** (`following`) draw only what is new, and not while somebody types, marks text, is asked something or has a dialog open. `redraw` gives the focus back to what had it, by its name, so everything one can press needs a name of its own.
 - **What can't be undone takes two presses** (`sure` in `core.js`): the button itself asks, and nothing is drawn anew around it meanwhile (`isAsking`, which `keep` looks at). A held key or a double click doesn't count as the second. Where more has to be said first, such as what a removal takes along, there is a warning with buttons of its own instead.
 - A task's page (`task.js`) asks for new events since the last; what waits for the user is pinned on top and moves into the conversation once it is settled. A task that is paused because its budget is used up waits for the user as well (`over`), in the inbox and its count, though its phase is only `paused`. The command it waits for is shown with its last lines, which come by the stream of any job. Going to another page and back keeps the page with its draft.
+- **"Fork here"** (`forkable` in `task.js`) is a button in every entry of the conversation and every call, seen when one points at it or comes to it by keyboard, and always on a touch screen. Its words come from the style sheet, so they are no part of the text. The numbers of the events come beside them (`numbers`).
+- **Commands in a message** (`commands.js`): while a message box holds the beginning of one, it suggests them, those about a goal that is there only if there is one. What they do is the server's matter.
 - **Two views of a task** (`arrange` in `task.js`), chosen for each browser in its `localStorage`: the same parts, moved to another place in the document rather than only by CSS, so that a draft stays and the keyboard goes through them in the order one sees. What is a tool call has the class `call`; choosing a view folds or unfolds all of them, and the ones that come later start that way.
 - **Following the end of a page** (`scroll.js`) is one switch for all pages: ↓, or opening or writing to a task in chat mode, turns it on, and scrolling or another page turns it off.
 - **Contexts on a task's page:** everything in the conversation knows its context, and choosing one only hides the rest, so what comes later or moves (a settled question) finds its place whatever is shown. What is in view, the state and its profile are kept for each context while the events come in (`follow` in `task.js`), by the same rules as `frame_until`; the facts on top are those of the context the task is in.

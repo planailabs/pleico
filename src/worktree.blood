@@ -9,6 +9,11 @@ fn Ran.said(r: Ran) -> str { "${r.out}\n${r.err}".trim().clone() }
 
 /// Runs git without a terminal or a pager.
 pub fn git(dir: str, move args: Vec<str>) -> Ran needs { World } fails { std.sys.IoError } {
+    let r = std.sys.Process.run_status(git_cmd(dir, args))?
+    Ran { ok: r.status is .Code(c) && c == 0, out: r.stdout.trim_end().clone(), err: r.stderr.trim_end().clone() }
+}
+
+fn git_cmd(dir: str, args: Vec<str>) -> std.sys.Command needs { World } {
     // A monitor is a program that a repository's settings name, and would run with every call.
     let all: Vec<str> = ["-c", "core.quotepath=off", "-c", "color.ui=never", "-c", "core.fsmonitor=false"]
     for a in args { all.push(a.clone()) }
@@ -17,8 +22,7 @@ pub fn git(dir: str, move args: Vec<str>) -> Ran needs { World } fails { std.sys
     let env = tool_env()
     for quiet in ["GIT_PAGER=cat", "GIT_EDITOR=true", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"] { env.push(quiet.clone()) }
     cmd.env = .Some(env)
-    let r = std.sys.Process.run_status(cmd)?
-    Ran { ok: r.status is .Code(c) && c == 0, out: r.stdout.trim_end().clone(), err: r.stderr.trim_end().clone() }
+    cmd
 }
 
 /// Runs git and fails with its words.
@@ -421,8 +425,8 @@ pub fn discard_worktree(chat: str) -> Soon needs { World } fails { std.sys.IoErr
 /// Why a task has to wait: what it works in is about to be taken away on its machine.
 pub fn tree_goes(chat: str, m: Meta) -> str needs { sql.Db } fails { std.sys.IoError } {
     if m.machine.is_empty() { return "" }
-    let n = number_of(sql"SELECT count(*) AS value FROM machine_calls WHERE machine = ${m.machine} AND state IN ('waiting', 'taken') AND ((op = 'tree_discard' AND task = $chat) OR (op = 'tree_remove' AND project = ${m.project} AND input ->> '$$.name' = ${m.worktree} AND ${m.worktree} <> ''))")?
-    if n > 0 { "its worktree is being removed on ${m.machine}" } else { "" }
+    let n = number_of(sql"SELECT count(*) AS value FROM machine_calls WHERE machine = ${m.machine} AND state IN ('waiting', 'taken') AND ((op IN ('tree_discard', 'tree_fork') AND task = $chat) OR (op = 'tree_remove' AND project = ${m.project} AND input ->> '$$.name' = ${m.worktree} AND ${m.worktree} <> ''))")?
+    if n > 0 { "its worktree is being ${if m.branch.is_empty() { "made" } else { "removed" }} on ${m.machine}" } else { "" }
 }
 
 /// After a task was cancelled: its worktree goes if nothing is lost by that. Else it stays, and the

@@ -103,6 +103,7 @@ pub fn handle_call(chat: str, workspace: str, ask: Ask, made: Call) -> Outcome n
 fn settle_call(chat: str, ask: Ask, j: Judged) -> Outcome needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     let out = Outcome { ok: j.ok, text: j.text.clone(), moved: !j.move_to.is_empty(), value: j.value.clone(), comment: j.comment.clone() }
     log_result(chat, j.call, out, j.by)?
+    if j.run && may_change_files(ask.tools, j.call) { keep_files(chat)? }
     if is_coded(j.call.id) { return out }
     let p = ask.profile
     let stuck = p.escalate_after > 0 && !p.escalate.is_empty() && failures_in_a_row(seen_events(chat)?) >= p.escalate_after
@@ -126,7 +127,7 @@ fn log_result(chat: str, call: Call, out: Outcome, by: str) needs { World } fail
 }
 
 /// Calls that change nothing, so they can be run again if nobody knows how far they came.
-const REPEATABLE: [str; 26] = ["project_list", "profile_list", "kind_list", "code_search", "plan_show", "plan_agree", "goal_check", "goal_end", "read_file", "list_files", "find_files", "search", "load_skill", "memory_read", "memory_search", "note_get", "read_result", "search_history", "mcp_find", "job_list", "job_output", "job_wait", "sleep", "terminal_screen", "task_wait", "task_list"]
+const REPEATABLE: [str; 28] = ["goal_set", "goal_update", "project_list", "profile_list", "kind_list", "code_search", "plan_show", "plan_agree", "goal_check", "goal_end", "read_file", "list_files", "find_files", "search", "load_skill", "memory_read", "memory_search", "note_get", "read_result", "search_history", "mcp_find", "job_list", "job_output", "job_wait", "sleep", "terminal_screen", "task_wait", "task_list"]
 
 /// Takes care of the calls that a dead turn left without a result. A command outlives its turn, so it
 /// is waited for as if nothing had happened; what never began runs now; and of what was cut off, the
@@ -231,6 +232,7 @@ fn ask_for(chat: str, stand_in: str, every_tool: bool) -> Ask needs { World } fa
     let tools = sweep_tools(meta, tools_for(project, kind, profile)?)
     // A planner without them, or a worker without its one, would be none.
     for t in goals_tools(chat, kind)? { tools.push(t.clone()) }
+    for t in aim_tools(kind) { tools.push(t.clone()) }
     if IDEA_WORK.to_vec().contains(meta.origin) { for t in ideas_tools(meta.origin) { tools.push(t.clone()) } }
     if frame.offered is .Some(only) { if !every_tool { tools.retain({ t => fits_any(only, t.name) }) } }
     // For whoever cuts a long result, also on another machine.
@@ -325,6 +327,7 @@ fn work(chat: str, compact_only: bool) -> bool needs { World } fails { std.sys.I
     if compact_only { close_calls(chat)? }
     let tries = Tries {}
     let squeeze = false
+    let kept = false
     while true {
         // Providers want the results right after the calls, so messages have to wait for them.
         let left_open = dangling_calls(seen_events(chat)?)
@@ -357,6 +360,9 @@ fn work(chat: str, compact_only: bool) -> bool needs { World } fails { std.sys.I
             if compact_only || squeeze || (left_open.is_empty() && (needs_compaction(seen, profile.context_window) || wants_summary(seen))) { compact(chat, workspace, ask, squeeze)? }
             squeeze = false
             if compact_only { return true }
+            // The user may have changed something since the last turn.
+            if !kept && left_open.is_empty() { keep_files(chat)? }
+            kept = true
             let went: Step = if left_open.is_empty() { one_step(chat, workspace, ask)? } else if recover_calls(chat, ask, left_open)? { .Moved } else { .More }
             if went is .Broken { why } && tries.breaks == MOST_BREAKS {
                 tries.breaks = 0
@@ -402,6 +408,8 @@ fn work(chat: str, compact_only: bool) -> bool needs { World } fails { std.sys.I
 fn turn_is_over(chat: str) -> bool needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     // Only the user's own words are worth another step before a pause.
     if meta_of(chat)?.pause_after && !user_wrote(chat)? { return true }
+    // Somebody may have written while the last reply was being made. That comes before everything else.
+    if !read_inbox(chat)?.is_empty() || next_round(chat)? { return false }
     let left = goals_left(chat)?
     let findings = if left.is_empty() { unanswered(chat)? } else { "" }
     if left.is_empty() { left = if findings.is_empty() { unfinished_work(chat)? } else { findings.clone() } }
@@ -409,7 +417,6 @@ fn turn_is_over(chat: str) -> bool needs { World } fails { std.sys.IoError, std.
         append_event(chat, Event { kind: "user", text: left, by: "pleico", name: if findings.is_empty() { "" } else { REMINDER.clone() } })?
         return false
     }
-    // Somebody may have written while the last reply was being made.
     read_inbox(chat)?.is_empty()
 }
 
@@ -421,6 +428,7 @@ fn one_step(chat: str, start_in: str, ask: Ask) -> Step needs { World } fails { 
     for p in automation_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
     for p in services_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
     for p in goals_context(chat)? { parts.push(p.clone()) }
+    for p in aim_context(chat)? { parts.push(p.clone()) }
     for p in library_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
     for p in catalog_context(ask.project.id)? { parts.push(p.clone()) }
     for p in outreach_context(chat, workspace, ask.project)? { parts.push(p.clone()) }
@@ -477,7 +485,7 @@ fn finish(chat: str, problem: str) needs { World } fails { std.sys.IoError, std.
         let last = events[events.len() - 1]
         return end_task(chat, "paused", if last.kind == "notice" { last.text.clone() } else { "The user paused it." })?
     }
-    end_task(chat, "done", critics_report(chat, goals_report(chat, report_of(events))?)?)?
+    end_task(chat, "done", critics_report(chat, goals_report(chat, aim_report(chat, report_of(events))?)?)?)?
 }
 
 /// `pleico turn CHAT [--compact]`

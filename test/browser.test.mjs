@@ -35,7 +35,7 @@ test("the page", { concurrency: true, skip }, async (t) => {
         await page.until("the end of the turn", `document.getElementById("facts").textContent.startsWith("done")`);
         assert.equal(existsSync(file), exists);
         assert.match(JSON.stringify(p.requests.at(-1).body.messages.at(-1)), exists ? /The user allowed this and says: about Allow/ : /declined this call: about Deny/);
-        assert.equal(await page.js(`document.querySelectorAll(".ask button").length`), 0);
+        assert.equal(await page.js(`document.querySelectorAll(".ask button:not(.fork)").length`), 0);
         assert.equal(await page.js(`document.querySelectorAll("#log .ask").length`), exists ? 2 : 1);
       }
       // Model text is text, never markup.

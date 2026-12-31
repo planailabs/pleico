@@ -20,7 +20,7 @@ struct TreeAsk {
     force: bool = false, exclusive: bool = false, follows: bool = false, adopted: bool = false,
     /// It is a planner's, with a checkout for checks that goes along.
     planner: bool = false,
-    /// For a check: the commit, and what to run there, if anything.
+    /// For a check: the commit, and what to run there, if anything. For a fork: the snapshot; empty: one of now.
     commit: str = "", script: str = "",
     /// Worktrees to look at, and folders that nobody may adopt.
     others: Vec<Tree> = [], taken: Vec<str> = [],
@@ -43,7 +43,7 @@ struct TreeSays {
 
 /// Operations that only look, or prepare what nobody else uses. All others take effect, so they are done
 /// in their order, are never broken off, and their answers count even if nobody waits for them any more.
-fn is_look(op: str) -> bool { !op.starts_with("tree_") || one_of(op, ["tree_look", "tree_list", "tree_check"]) }
+fn is_look(op: str) -> bool { !op.starts_with("tree_") || one_of(op, ["tree_look", "tree_list", "tree_check", "tree_snap"]) }
 
 /// How far a call has come that takes effect. Without a call there is nobody who would go on with it.
 fn note_call(call: str, how: str) needs { sql.Db } fails { std.sys.IoError } { if !call.is_empty() { let _ = change(sql"UPDATE machine_calls SET begun = $how WHERE id = $call")? } }
@@ -101,6 +101,8 @@ fn tree_op(project: Project, chat: str, op: str, a: TreeAsk, call: str) -> TreeS
             r.tree = made
             r.dirty = up_to_a_line(must(t.path, ["status", "--porcelain"])?, 200000)
         }
+        "tree_snap" => r.commit = take_snapshot(a.name, t.path)?,
+        "tree_fork" => r.tree = fork_tree(project, chat, a)?,
         "tree_merge" => {
             let begun = note_of(call)?
             r.commit = if begun.starts_with("merged ") { begun["merged ".len()..begun.len()].clone() } else { merge_branch(t.home, t.path, t.branch, t.base, a.head, a.strategy, a.message, call)? }
@@ -192,6 +194,106 @@ fn start_tree(project: Project, chat: str, a: TreeAsk) -> Tree needs { World } f
     let inside = must(from_dir, ["rev-parse", "--show-prefix"])?
     if inside.ends_with("/") && exists(std.path.join(path, inside)) { path = std.path.join(path, inside[0..inside.len() - 1].clone()) }
     Tree { path, home: from_dir.clone(), branch: name, base: from }
+}
+
+// --- The files at a moment ---
+
+const SNAPSHOT_SECONDS: u64 = 10
+/// Bigger new files aren't kept, nor any if there are more than so many.
+const BIGGEST_KEPT: u64 = 20000000
+const MOST_NEW: u64 = 20000
+const SNAPSHOT_DAYS: u64 = 30
+
+/// Runs git with pleico's own index, for so long at most.
+fn git_beside(dir: str, index: str, args: Vec<str>) -> Ran needs { World } fails { std.sys.IoError, Fault } {
+    let cmd = git_cmd(dir, args)
+    let env = cmd.env.clone() ?? []
+    env.push("GIT_INDEX_FILE=$index")
+    cmd.env = .Some(env)
+    let out = run_file(new_id("s")?, "out")
+    defer forget(out) ?? ()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: out.clone() }, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    if (child.wait_within(SNAPSHOT_SECONDS * 1000000000) catch { _ => .None }) is .None {
+        kill_group(child.pid().to_u64(), "KILL")
+        child.abort()
+        fail Fault { message: "git takes longer than $SNAPSHOT_SECONDS seconds in $dir" }
+    }
+    let ok = child.close_exit()? is .Code(c) && c == 0
+    Ran { ok, out: std.text.from_utf8_lossy(std.sys.Fs.read(out)?), err: "" }
+}
+
+/// Keeps the files of a checkout as they are now, with what isn't committed, in a commit that only
+/// refs/pleico/NAME leads to: neither the user's index nor a branch changes. Its first parent is HEAD, its
+/// second the snapshot before, so one ref keeps them all. What git ignores isn't in it. Gives the commit; the
+/// same one if nothing has changed; and nothing outside of a repository with a commit.
+fn take_snapshot(name: str, dir: str) -> str needs { World } fails { std.sys.IoError, Fault } {
+    if !exists(dir) { return "" }
+    let where = git(dir, ["rev-parse", "--show-toplevel", "--git-path", "index", "HEAD"])?
+    let lines = where.out.lines()
+    if !where.ok || lines.len() != 3 { return "" }
+    let (top, real, head) = (lines[0].clone(), full_path(dir, lines[1]), lines[2].clone())
+    // One for each checkout, and it goes with it. Knowing the files' times, it makes the next snapshot quick.
+    let index = std.path.join(std.path.parent(real) ?? top, "pleico-index")
+    let lock = std.sys.Fs.open(run_file("snap-${std.text.to_hex(std.crypto.sha256(std.bytes.of_str(index).view_of())[0..6].to_vec())}", "lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .Exclusive)?
+    // Left by one that was killed.
+    forget("$index.lock")?
+    if !exists(index) && exists(real) { let _ = std.sys.Fs.copy_file(real, index)? }
+    let new = git_beside(top, index, ["ls-files", "--others", "--exclude-standard", "-z"])?.out.split("\0")
+    if new.len() > MOST_NEW { fail Fault { message: "there are more than $MOST_NEW files in $top that git doesn't know" } }
+    let args: Vec<str> = ["add", "--all", "--ignore-errors", "--", "."]
+    for f in new {
+        if f.is_empty() { continue }
+        // A repository inside this one, or something big.
+        let size = (std.sys.Fs.lstat(std.path.join(top, f)) catch { _ => continue }).len
+        if f.ends_with("/") || size > BIGGEST_KEPT { args.push(":(exclude,top,literal)$f") }
+    }
+    // What can't be read is left out.
+    let _ = git_beside(top, index, args)?
+    let tree = git_beside(top, index, ["write-tree"])?
+    if !tree.ok { fail Fault { message: "git can't write down the files of $top" } }
+    let ref = "refs/pleico/$name"
+    let last = git(top, ["log", "-1", "--format=%H %T %P", ref.clone(), "--"])?
+    let was = last.out.split(" ")
+    if last.ok && was.len() >= 3 && was[1] == tree.out.trim() && was[2] == head { return was[0].clone() }
+    let make: Vec<str> = ["-c", "user.name=pleico", "-c", "user.email=pleico@localhost", "commit-tree", tree.out.trim().clone(), "-p", head, "-m", "pleico: the files of $name"]
+    if last.ok { for a in ["-p", was[0].clone()] { make.push(a.clone()) } } else { drop_old_snapshots(top)? }
+    let commit = must(top, make)?
+    let _ = must(top, ["update-ref", ref, commit.clone()])?
+    commit
+}
+
+fn drop_old_snapshots(repo: str) needs { World } fails { std.sys.IoError, Fault } {
+    let old = now_ms() / 1000 - SNAPSHOT_DAYS * 86400
+    for l in must(repo, ["for-each-ref", "--format=%(committerdate:unix) %(refname)", "refs/pleico"])?.lines() {
+        let at = first_word(l)
+        if (std.num.parse_u64(at) ?? old) < old { let _ = git(repo, ["update-ref", "-d", l[at.len() + 1..l.len()].clone()])? }
+    }
+}
+
+/// Makes a worktree with the files of a snapshot, on a new branch from the commit that was checked out then.
+/// What wasn't committed isn't there either.
+fn fork_tree(project: Project, chat: str, a: TreeAsk) -> Tree needs { World } fails { std.sys.IoError, Fault } {
+    let home = a.tree.home
+    let repo = top_of(home)?
+    let base = if a.tree.base.is_empty() { branch_of(home)? } else { a.tree.base.clone() }
+    let commit = if a.commit.is_empty() { take_snapshot(chat, a.tree.path)? } else { a.commit.clone() }
+    if commit.is_empty() { fail Fault { message: "${a.tree.path} isn't in a git repository with a commit, so a fork can only work in the same folder" } }
+    if !git(repo, ["cat-file", "-e", "$commit^{commit}"])?.ok { fail Fault { message: "the files as they were then are gone by now; fork with the files as they are" } }
+    let name = "pleico/${slug(a.title)}-${chat[chat.len() - 6..chat.len()]}"
+    let path = worktree_place(project, chat)?
+    // Begun already by a machine that went down; nobody has used it.
+    if exists(path) { drop_checkout(repo, path) }
+    if is_branch(repo, name)? { let _ = must(repo, ["branch", "-D", name.clone()])? }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let _ = must(repo, ["worktree", "add", "-b", name.clone(), path.clone(), "$commit^1"])?
+    let _ = must(path, ["read-tree", "-m", "-u", "HEAD", commit])?
+    let _ = must(path, ["reset", "--quiet"])?
+    path = std.sys.Fs.resolve(path)?
+    let inside = must(home, ["rev-parse", "--show-prefix"])?
+    if inside.ends_with("/") && exists(std.path.join(path, inside)) { path = std.path.join(path, inside[0..inside.len() - 1].clone()) }
+    Tree { path, home: home.clone(), branch: name, base }
 }
 
 /// Removes a task's worktree and branch. Whether anything is lost by that was settled before.
@@ -394,12 +496,15 @@ fn asked_answer(id: str) -> http.Response needs { World } fails { std.sys.IoErro
 /// anybody still waits for it or not, and maybe a second time.
 fn tree_apply(chat: str, machine: str, project: str, op: str, a: TreeAsk, r: TreeSays) needs { World } fails { std.sys.IoError, Fault } {
     // What the machine says about the worktree only matters for a new one.
-    let t = if one_of(op, ["tree_start", "tree_add"]) { r.tree } else { a.tree }
+    let t = if one_of(op, ["tree_start", "tree_add", "tree_fork"]) { r.tree } else { a.tree }
     match op {
-        "tree_start" => {
+        "tree_start" | "tree_fork" => {
+            // Heard before.
+            if op == "tree_fork" && !meta_of(chat)?.branch.is_empty() { return }
             set_task(chat, sql"home = ${t.home}, workspace = ${t.path}, branch = ${t.branch}, base = ${t.base}, reminded = ''")?
             // Cancelled while it was made.
             if !machine.is_empty() && meta_of(chat)?.phase == "cancelled" { release_worktree(chat)? }
+            if op == "tree_fork" { note_fork(chat, if a.commit.is_empty() { "now" } else { "then" })? }
         }
         "tree_merge" | "tree_leave" | "tree_discard" | "tree_release" => {
             // Heard before.
@@ -443,6 +548,11 @@ fn tree_answered(c: WaitingCall, machine: str, ok: bool, text: str) -> (bool, st
         } else {
             let why = mask(c.project, text)?
             if c.op == "tree_release" { stays(c.task, a.tree, why)? }
+            if c.op == "tree_fork" {
+                // It would work in the original's folder now, which isn't what the user has chosen.
+                let _ = advance(c.task, .Pause)?
+                append_event(c.task, Event { kind: "error", text: "The fork has no files of its own: $why Fork again, or go on in ${meta_of(c.task)?.workspace}.", error: true })?
+            }
             if c.op == "tree_discard" { append_event(c.task, Event { kind: "notice", text: "The branch ${a.tree.branch} was not discarded: $why" })? }
         }
         (ok, text.clone())

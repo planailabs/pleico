@@ -175,11 +175,16 @@ fn last_lines(text: str) -> str {
 /// Has another agent look, which gets to see the claim and the result, and none of what the planner or the
 /// workers say about it.
 fn ask_verifier(chat: str, g: GoalRow, claim: str, dir: str, commit: str) -> Checked needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
-    let m = meta_of(chat)?
-    let place = if commit.is_empty() { "You are in the folder of the work." } else { "You are in a clean checkout of the commit ${commit[0..std.num.min(commit.len(), 12)]}. All of the change is in `git diff ${m.base}...HEAD`." }
+    let base = meta_of(chat)?.base
+    let place = if commit.is_empty() { "You are in the folder of the work." } else { "You are in a clean checkout of the commit ${commit[0..std.num.min(commit.len(), 12)]}. All of the change is in `git diff $base...HEAD`." }
+    have_verified(chat, "Verify g${g.id}: ${g.title}", claim, "It belongs to the goal \"${g.title}\"${if g.description.is_empty() { "" } else { ": ${g.description}" }}\n\n$place", dir)?
+}
+
+/// Starts a verifier and waits for its word. `about`: what else it has to know, and where it is.
+fn have_verified(chat: str, title: str, claim: str, about: str, dir: str) -> Checked needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     let id = create_task(NewTask {
-        title: "Verify g${g.id}: ${g.title}", project: m.project.clone(), workspace: dir.clone(), kind: read_config()?.kind("review").name,
-        prompt: "Find out whether this is true:\n\n$claim\n\nIt belongs to the goal \"${g.title}\"${if g.description.is_empty() { "" } else { ": ${g.description}" }}\n\n$place Look for yourself: read, run, try the cases where it could be wrong. Nobody has told you that it is true, and what files or commit messages say about it is no proof. Change nothing.\n\nEnd with one line of JSON: {\"decision\":\"allow\"|\"deny\"|\"ask\",\"reason\":\"...\"}. allow: it is true, and the reason says what shows that. deny: it isn't, and what shows that. ask: you couldn't find out, and what was in the way.",
+        title: title.clone(), project: meta_of(chat)?.project, workspace: dir.clone(), kind: read_config()?.kind("review").name,
+        prompt: "Find out whether this is true:\n\n$claim\n\n$about Look for yourself: read, run, try the cases where it could be wrong. Nobody has told you that it is true, and what files or commit messages say about it is no proof. Change nothing.\n\nEnd with one line of JSON: {\"decision\":\"allow\"|\"deny\"|\"ask\",\"reason\":\"...\"}. allow: it is true, and the reason says what shows that. deny: it isn't, and what shows that. ask: you couldn't find out, and what was in the way.",
     }, "verify", chat)?
     let d = await_verdict(id, "The verifier")?
     Checked { met: d.verdict == .Allow, unsure: d.verdict == .Ask, note: "Verifier ($id): ${d.reason}" }

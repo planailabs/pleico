@@ -1,0 +1,388 @@
+/// The goal of a task: it is kept at it, round after round in the same conversation, until the goal is
+/// reached, blocked or paused, or a limit is used up. The user sets it with /goal, or with /goal:verified,
+/// where another agent has to confirm that it is reached; or the model sets one itself.
+///
+/// In the code it is an aim, because `goals.blood` has the goals of planners, which hand them to workers.
+/// `advance_aim` is the one function that changes it, and logs each change, so that a fork finds the goal
+/// as it was at any point.
+namespace pleico
+
+@derive(sql.Row, std.Json)
+pub struct Aim {
+    task: str, text: str, verified: bool, by_user: bool,
+    /// active, paused, blocked or reached
+    state: str, reason: str,
+    rounds: u64, most: u64, revision: u64, stuck: u64, told: bool, at: u64,
+}
+
+/// Rounds of a goal, if nobody says otherwise.
+const USUAL_ROUNDS: u64 = 25
+const LONGEST_AIM: u64 = 20000
+/// The name of the message that begins a round. Its `input` has the goal as it was then.
+const AIM_ROUND: str = "goal-round"
+
+enum AimMove {
+    /// A new one, in place of any other. A model's never replaces an open one of the user's.
+    Set { text: str, verified: bool, most: u64, by_user: bool },
+    /// Another wording or limit.
+    Edit { text: str, verified: bool, most: u64 },
+    /// The next round begins.
+    Round,
+    /// A verifier doesn't confirm it. That counts as a round, or a claim could be repeated without an end.
+    Refuse { why: str },
+    /// The model says for the first time that it is blocked.
+    Stuck,
+    Reach { revision: u64, why: str },
+    Block { why: str },
+    Pause,
+    /// If its rounds are used up, it gets as many again.
+    Resume,
+    /// The report has said how it ended.
+    Tell,
+    /// As it was in the conversation that this one was forked from.
+    Copy { from: Aim },
+}
+
+pub fn aim_of(chat: str) -> Option<Aim> needs { sql.Db } fails { std.sys.IoError } { row<Aim>(sql"SELECT * FROM aims WHERE task = $chat")? }
+
+/// The one function that changes a goal. False: it is in another state than that needs.
+fn advance_aim(chat: str, m: AimMove) -> bool needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
+    let now = now_ms()
+    let (q, said) = match m {
+        .Set { text, verified, most, by_user } => (sql"INSERT INTO aims (task, text, verified, by_user, state, most, at) VALUES ($chat, $text, $verified, $by_user, 'active', $most, $now) ON CONFLICT (task) DO UPDATE SET text = excluded.text, verified = excluded.verified, by_user = excluded.by_user, state = 'active', reason = '', rounds = 0, most = excluded.most, revision = revision + 1, stuck = 0, told = 0, at = excluded.at WHERE excluded.by_user = 1 OR by_user = 0 OR state = 'reached'", "New goal"),
+        .Edit { text, verified, most } => (sql"UPDATE aims SET text = $text, verified = $verified, most = $most, revision = revision + 1, stuck = 0, at = $now WHERE task = $chat AND state <> 'reached'", "The goal was changed"),
+        .Round => (sql"UPDATE aims SET rounds = rounds + 1, at = $now WHERE task = $chat AND state = 'active' AND (most = 0 OR rounds < most)", ""),
+        .Refuse { why } => (sql"UPDATE aims SET rounds = rounds + 1, at = $now WHERE task = $chat AND state = 'active'", "Not reached yet. $why"),
+        .Stuck => (sql"UPDATE aims SET stuck = rounds + 1, at = $now WHERE task = $chat AND state = 'active' AND stuck = 0", ""),
+        .Reach { revision, why } => (sql"UPDATE aims SET state = 'reached', reason = $why, told = 0, at = $now WHERE task = $chat AND state = 'active' AND revision = $revision", "The goal is reached. $why"),
+        .Block { why } => (sql"UPDATE aims SET state = 'blocked', reason = $why, told = 0, at = $now WHERE task = $chat AND state = 'active'", "The goal is blocked. $why"),
+        .Pause => (sql"UPDATE aims SET state = 'paused', at = $now WHERE task = $chat AND state = 'active'", "The goal is paused"),
+        .Resume => (sql"UPDATE aims SET state = 'active', reason = '', stuck = 0, rounds = CASE WHEN most > 0 AND rounds >= most THEN 0 ELSE rounds END, at = $now WHERE task = $chat AND state IN ('paused', 'blocked')", "The goal is worked on again"),
+        .Tell => (sql"UPDATE aims SET told = 1 WHERE task = $chat AND told = 0 AND state IN ('blocked', 'reached')", ""),
+        .Copy { from } => (sql"INSERT INTO aims (task, text, verified, by_user, state, reason, rounds, most, at) VALUES ($chat, ${from.text}, ${from.verified}, ${from.by_user}, 'paused', ${from.reason}, ${from.rounds}, ${from.most}, $now) ON CONFLICT (task) DO NOTHING", "The goal came along from the conversation before the fork, and is paused"),
+    }
+    if change(q)? == 0 { return false }
+    if !said.is_empty() { if aim_of(chat)? is .Some(a) { append_event(chat, Event { kind: "goal", name: a.state.clone(), text: "${said.trim()}${if one_of(a.state, ["active", "paused"]) && !(m is .Refuse { .. }) { ": ${a.text}" } else { "" }}", input: std.json.encode(a) })? } }
+    true
+}
+
+/// Drops it for good.
+fn clear_aim(chat: str) -> bool needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
+    if change(sql"DELETE FROM aims WHERE task = $chat")? == 0 { return false }
+    append_event(chat, Event { kind: "goal", name: "cleared", text: "The goal was dropped" })?
+    true
+}
+
+/// The goal as it stood after these events, if it was still open.
+fn aim_in(events: Vec<Event>) -> Option<Aim> {
+    for i in 0..events.len() {
+        let e = events[events.len() - 1 - i]
+        if e.kind != "goal" && e.name != AIM_ROUND { continue }
+        let a = std.json.decode<Aim>(e.input) catch { _ => return .None }
+        return if a.state == "reached" { .None } else { .Some(a) }
+    }
+    .None
+}
+
+// --- The user's words ---
+
+/// What a message that begins with /goal wants.
+enum GoalWord {
+    /// Also a message to the model.
+    Set { text: str, verified: bool },
+    Edit { text: str },
+    Pause,
+    Resume,
+    Clear,
+    Wrong,
+}
+
+fn goal_word(message: str) -> Option<GoalWord> {
+    let t = message.trim()
+    if !t.starts_with("/goal") { return .None }
+    let end: u64 = 0
+    while end < t.len() && t.byte(end) > ' ' { end += 1 }
+    let word = t[0..end].clone()
+    let rest = t[end..t.len()].trim().clone()
+    if word != "/goal" && word != "/goal:verified" { return if word.starts_with("/goal:") { .Some(.Wrong) } else { .None } }
+    if rest.is_empty() { return .Some(.Wrong) }
+    if word == "/goal:verified" { return .Some(.Set { text: rest, verified: true }) }
+    // Only as the whole of it, so that a goal can begin with such a word.
+    .Some(match rest {
+        "pause" => .Pause,
+        "resume" => .Resume,
+        "clear" => .Clear,
+        "edit" => .Wrong,
+        _ => if rest.starts_with("edit ") { .Edit { text: rest[5..rest.len()].trim().clone() } } else { .Set { text: rest, verified: false } },
+    })
+}
+
+const GOAL_USAGE: str = "write /goal and what is to be reached, or /goal:verified for one that another agent has to confirm; for the goal there is, /goal edit and the new words, /goal pause, /goal resume or /goal clear"
+
+/// Why a kind of task can't have a goal; empty if it can.
+fn no_aim_for(kind: Kind) -> str {
+    if kind.planner { "a planner sets goals of its own; say in a message what you want" } else if !kind.state_machine.is_empty() { "the state machine of this task says how it goes on" } else { "" }
+}
+
+/// Fails if this would be a goal that a new task of this kind can't have, before there is a task.
+fn check_goal_word(message: str, kind: Kind) fails { Fault } {
+    match goal_word(message) {
+        .Some(.Set { text, .. }) => {
+            let no = no_aim_for(kind)
+            if !no.is_empty() { fail Fault { message: no } }
+            check_aim(text)?
+        }
+        .Some(_) => fail Fault { message: GOAL_USAGE },
+        .None => {}
+    }
+}
+
+fn check_aim(text: str) fails { Fault } {
+    if text.trim().is_empty() { fail Fault { message: "say what is to be reached" } }
+    if text.len() > LONGEST_AIM { fail Fault { message: "a goal can have $LONGEST_AIM bytes at most; put the details into a file and name that" } }
+}
+
+/// Does what a message of the user's says about the goal. False: it isn't meant for the model as well.
+fn heed_goal(chat: str, message: str) -> bool needs { World } fails { std.sys.IoError, Fault } {
+    let w = goal_word(message) ?? return true
+    match w {
+        .Set { text, verified } => {
+            set_aim(chat, text, verified, USUAL_ROUNDS)?
+            true
+        }
+        .Edit { text } => {
+            let a = aim_of(chat)? ?? fail Fault { message: "this task has no goal" }
+            act_on_aim(chat, AimAction { action: "edit", text, verified: a.verified, rounds: a.most })?
+            false
+        }
+        .Pause => {
+            act_on_aim(chat, AimAction { action: "pause" })?
+            false
+        }
+        .Resume => {
+            act_on_aim(chat, AimAction { action: "resume" })?
+            false
+        }
+        .Clear => {
+            act_on_aim(chat, AimAction { action: "clear" })?
+            false
+        }
+        .Wrong => fail Fault { message: GOAL_USAGE },
+    }
+}
+
+fn set_aim(chat: str, text: str, verified: bool, most: u64) needs { World } fails { std.sys.IoError, Fault } {
+    let no = no_aim_for(kind_of(read_config()?, meta_of(chat)?))
+    if !no.is_empty() { fail Fault { message: no } }
+    check_aim(text)?
+    let _ = advance_aim(chat, .Set { text: text.trim().clone(), verified, most, by_user: true })?
+}
+
+@derive(std.Json, std.JsonSchema) struct AimAction {
+    /// set, edit, pause, resume or clear
+    action: str,
+    text: str = "",
+    /// Another agent has to confirm that it is reached.
+    verified: bool = false,
+    /// So many rounds at most; 0: any number.
+    rounds: u64 = USUAL_ROUNDS,
+}
+
+/// What the user does with a task's goal.
+fn act_on_aim(chat: str, a: AimAction) needs { World } fails { std.sys.IoError, Fault } {
+    match a.action {
+        "set" => {
+            set_aim(chat, a.text, a.verified, a.rounds)?
+            // As a message, because what the user wants reached is their own word, also for the approver.
+            put_message(chat, "/goal${if a.verified { ":verified" } else { "" }} ${a.text.trim()}", "")?
+        }
+        "edit" => {
+            check_aim(a.text)?
+            if !advance_aim(chat, .Edit { text: a.text.trim().clone(), verified: a.verified, most: a.rounds })? { fail Fault { message: "this task has no open goal" } }
+        }
+        "pause" => if !advance_aim(chat, .Pause)? { fail Fault { message: "there is no goal that is being worked on" } },
+        "resume" => {
+            if !advance_aim(chat, .Resume)? { fail Fault { message: "there is no goal that is paused or blocked" } }
+            resume_task(chat)?
+        }
+        "clear" => if !clear_aim(chat)? { fail Fault { message: "this task has no goal" } },
+        _ => fail Fault { message: "unknown action ${a.action}" },
+    }
+}
+
+// --- Rounds ---
+
+/// Whether subtasks are at work whose reports will start the task again.
+fn waits_for_kids(chat: str) -> bool needs { sql.Db } fails { std.sys.IoError } { number_of(sql"SELECT count(*) AS value FROM tasks WHERE parent = $chat AND origin NOT IN ('review', 'verify', $CRITIC) AND ${at_work()}")? > 0 }
+
+/// Whether a turn's end is only a pause in the work on the goal.
+pub fn aim_goes_on(chat: str) -> bool needs { sql.Db } fails { std.sys.IoError } { if aim_of(chat)? is .Some(a) { a.state == "active" && waits_for_kids(chat)? } else { false } }
+
+/// Begins the next round of a goal that is still open. Used up, it asks for a last word instead. False: there is
+/// nothing to go on with.
+fn next_round(chat: str) -> bool needs { World } fails { std.sys.IoError, Fault } {
+    let a = aim_of(chat)? ?? return false
+    if a.state != "active" || waits_for_kids(chat)? { return false }
+    if advance_aim(chat, .Round)? {
+        let now = aim_of(chat)? ?? return false
+        append_event(chat, Event { kind: "user", by: "pleico", name: AIM_ROUND, text: round_text(now), input: std.json.encode(now) })?
+        return true
+    }
+    if !advance_aim(chat, .Block { why: "Its ${a.most} rounds are used up." })? { return false }
+    append_event(chat, Event { kind: "user", by: "pleico", text: "The goal has used up its rounds, so this is the end of the work on it for now. ${last_word("what is done and how you know, what is missing, and how you would go on")}" })?
+    true
+}
+
+fn round_text(a: Aim) -> str {
+    "Round ${a.rounds}${if a.most > 0 { " of ${a.most}" } else { "" }} towards the goal: ${a.text}\n\nGo on with it. Go by the files and by what tools say now, not by what was said earlier. Make real progress and check it. If all of it is reached, gather what shows that and call goal_update with reached. If work is left, just do it: another round follows by itself."
+}
+
+fn last_word(what: str) -> str { "Write the closing message to the user now: $what. Say only what this conversation really shows. Call no more tools for this goal." }
+
+/// How the goal ended, in front of a task's report, once.
+fn aim_report(chat: str, said: str) -> str needs { sql.Db, std.sys.Clock } fails { std.sys.IoError } {
+    let a = aim_of(chat)? ?? return said.clone()
+    if !advance_aim(chat, .Tell)? { return said.clone() }
+    if a.state == "blocked" { "Goal not reached: ${a.reason}\n\n$said" } else { "Goal reached${if a.verified { ", confirmed by a verifier" } else { "" }}.\n\n$said" }
+}
+
+/// What the model is told about it, and again whenever that changes. Rounds aren't in it, or it would change with each.
+fn aim_context(chat: str) -> Vec<Part> needs { sql.Db } fails { std.sys.IoError } {
+    let a = aim_of(chat)? ?? return []
+    let who = if a.by_user { "The user has set this goal" } else { "You have set yourself this goal" }
+    let how = match a.state {
+        "active" => "You are kept at it: whenever you end, another round begins, until it is reached, blocked or paused. Call goal_update with reached only when all of it is, and you have seen that it is${if a.verified { "; another agent then looks for itself, and only its yes counts" } else { "" }}. blocked is for something that only others can change, not for what is hard or unclear; if a decision is the user's, ask. For a command that you wait for use job_wait, or the round is over.",
+        "paused" => "It is paused, so don't work towards it unless the user wants that. If they say to go on, call goal_update with resume.",
+        "blocked" => "It is blocked: ${a.reason} If the user says to go on, call goal_update with resume.",
+        _ => return [],
+    }
+    [Part { name: "The goal of this task", text: "${a.text}\n\n$who. $how" }]
+}
+
+// --- Tools ---
+
+fn aim_tools(kind: Kind) -> Vec<ToolSpec> {
+    if !no_aim_for(kind).is_empty() { return [] }
+    let all = [
+        ToolSpec {
+            name: "goal_set",
+            description: "Set a goal that you are kept at in this conversation, round after round, until it is reached. For a request that will clearly take many steps over a long time, also if the user didn't say \"goal\"; not for what one turn can do. It can't replace an open goal of the user's.",
+            schema: "{\"type\":\"object\",\"properties\":{\"goal\":{\"type\":\"string\",\"description\":\"What is true in the end, so that one can check it, in the user's sense and without what they didn't ask for\"},\"verified\":{\"type\":\"boolean\",\"description\":\"Another agent has to confirm that it is reached. For what is easily believed too early\"},\"rounds\":{\"type\":\"integer\",\"description\":\"So many rounds at most [default: $USUAL_ROUNDS]\"}},\"required\":[\"goal\"]}",
+        },
+        ToolSpec {
+            name: "goal_update",
+            description: "Say how the goal of this task stands. reached: all of it is, and you have seen that. blocked: the same thing that only others can change keeps you from it, round after round. resume: the user wants a paused or blocked one to go on. drop: one that you set yourself isn't wanted any more.",
+            schema: r#"{"type":"object","properties":{"action":{"type":"string","enum":["reached","blocked","resume","drop"]},"why":{"type":"string","description":"For reached: what there is now, where it is, and what shows it. For blocked: what exactly is in the way, what you tried, and what has to happen"}},"required":["action","why"]}"#,
+        },
+    ]
+    all.retain({ t => kind.allows(t.name) })
+    all
+}
+
+/// Whether the user has written since the goal came to rest.
+fn user_spoke_since(chat: str) -> bool needs { sql.Db } fails { std.sys.IoError } { number_of(sql"SELECT count(*) AS value FROM events WHERE task = $chat AND kind = 'user' AND author = '' AND id > (SELECT coalesce(max(id), 0) FROM events WHERE task = $chat AND kind = 'goal')")? > 0 }
+
+@derive(std.Json) struct AimInput { goal: str, verified: bool = false, rounds: u64 = USUAL_ROUNDS }
+
+/// Runs one of them; `None` if the call isn't for this part.
+fn aim_run(chat: str, call: Call) -> Option<(bool, str)> needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    if call.name == "goal_set" {
+        let i = std.json.decode<AimInput>(call.input) catch { b => fail Fault { message: b.format() } }
+        check_aim(i.goal)?
+        let had = aim_of(chat)?
+        // It could make it easy for itself.
+        let verified = i.verified || (if had is .Some(a) { a.verified && a.state != "reached" } else { false })
+        if !advance_aim(chat, .Set { text: i.goal.trim().clone(), verified, most: if i.rounds == 0 { USUAL_ROUNDS } else { i.rounds }, by_user: false })? { fail Fault { message: "the user has set a goal that is still open; only they can change it" } }
+        return .Some((true, "Set. You are kept at it from now on; begin."))
+    }
+    if call.name != "goal_update" { return .None }
+    let a = aim_of(chat)? ?? fail Fault { message: "this task has no goal" }
+    let why = arg_str(call.input, "why")?.trim().clone()
+    if why.is_empty() { fail Fault { message: "say why" } }
+    match arg_str(call.input, "action")? {
+        "reached" => .Some(claim_reached(chat, a, why)?),
+        "blocked" => {
+            if a.state != "active" { fail Fault { message: "the goal is ${a.state}" } }
+            // Once more with a fresh eye: most of what looks blocked isn't.
+            if a.stuck == 0 || a.stuck > a.rounds {
+                let _ = advance_aim(chat, .Stuck)?
+                return .Some((true, "Noted. Try another way first, and do what can be done without it. If the same thing is still in the way in the next round, say so again."))
+            }
+            if !advance_aim(chat, .Block { why: why.clone() })? { fail Fault { message: "the goal has changed meanwhile; look at it again" } }
+            .Some((true, "The goal is blocked now. ${last_word("what is done so far, what is in the way and what you tried, and what exactly you need from them")}"))
+        }
+        "resume" => {
+            if !user_spoke_since(chat)? { fail Fault { message: "only when the user says so" } }
+            if a.most > 0 && a.rounds >= a.most { fail Fault { message: "its rounds are used up; the user can give it more on the task's page, or with /goal resume" } }
+            if !advance_aim(chat, .Resume)? { fail Fault { message: "the goal is ${a.state}" } }
+            .Some((true, "It is worked on again."))
+        }
+        "drop" => {
+            if a.by_user { fail Fault { message: "the user has set it; only they can drop it" } }
+            let _ = clear_aim(chat)?
+            .Some((true, "Dropped."))
+        }
+        x => fail Fault { message: "unknown action $x" },
+    }
+}
+
+fn claim_reached(chat: str, a: Aim, why: str) -> (bool, str) needs { World } fails { Fault, std.sys.IoError, std.Malformed } {
+    if a.state != "active" { fail Fault { message: "the goal is ${a.state}" } }
+    let closing = last_word("what came out of it, what was done and how it was checked, and where the results are")
+    let note = why.clone()
+    if a.verified {
+        let m = meta_of(chat)?
+        let place = "You are in the folder of the work.${if m.branch.is_empty() { "" } else { " All of the change is in `git diff ${m.base}...HEAD`, and in what `git status` shows." }}"
+        let words = std.text.join(user_words(chat)?.map({ w => "- ${clip(w, 2000)}" }), "\n")
+        // Where to look is all that it gets from the author; it is told what that is worth.
+        let r = have_verified(chat, "Verify the goal: ${one_line(a.text, 80)}", "This goal is reached, all of it:\n${a.text}", "What the user wrote in this task, to understand the goal by:\n${clip(words, 12000)}\n\nWhere to find the result, as its author says, which proves nothing:\n${clip(why, 4000)}\n\n$place", m.workspace)?
+        if !r.met {
+            if !advance_aim(chat, .Refuse { why: r.note.clone() })? { fail Fault { message: "the goal has changed meanwhile; look at it again" } }
+            return (false, if r.unsure { "It could not be confirmed, so the goal stays open. ${r.note}\n\nMake it possible to check, and say again that it is reached." } else { "The goal isn't reached yet. ${r.note}\n\nGo on with it. If the verifier is wrong, show it with something that can be checked." })
+        }
+        note = r.note
+    }
+    if !advance_aim(chat, .Reach { revision: a.revision, why: note.clone() })? { fail Fault { message: "the goal has changed meanwhile; look at it again" } }
+    (true, "The goal is reached.${if a.verified { " $note" } else { "" }} $closing")
+}
+
+test "what a message says about the goal" {
+    assert goal_word("make /goal work").is_none() && goal_word("/goals are nice").is_none()
+    assert goal_word(" /goal  Ship it\nwell ") is .Some(.Set { text, verified }) && text == "Ship it\nwell" && !verified
+    assert goal_word("/goal:verified größer") is .Some(.Set { text: t, verified: v }) && t == "größer" && v
+    assert goal_word("/goal pause") is .Some(.Pause) && goal_word("/goal pause after each test") is .Some(.Set { .. })
+    assert goal_word("/goal edit Ship") is .Some(.Edit { text: e }) && e == "Ship"
+    assert goal_word("/goal") is .Some(.Wrong) && goal_word("/goal:sure x") is .Some(.Wrong) && goal_word("/goal edit") is .Some(.Wrong) && goal_word("/goal:verified") is .Some(.Wrong)
+}
+
+test "every move of a goal from every state" {
+    provide { std.sys.Host, http.DnsLookup, tls.Disabled, http.tls.Live, Lite, Store(":memory:") } {
+        migrate()?
+        let _ = change(sql"INSERT INTO tasks (id, title, workspace, created) VALUES ('c1', 'T', '/', 1)")?
+        let states = ["active", "paused", "blocked", "reached"]
+        // The state after the move, in the order above. "-": not allowed.
+        let table: Vec<(AimMove, str)> = [
+            (.Set { text: "n", verified: false, most: 9, by_user: true }, "active active active active"),
+            (.Set { text: "n", verified: false, most: 9, by_user: false }, "- - - active"),
+            (.Edit { text: "n", verified: false, most: 9 }, "active paused blocked -"),
+            (.Round, "active - - -"), (.Refuse { why: "x" }, "active - - -"), (.Stuck, "active - - -"),
+            (.Reach { revision: 1, why: "x" }, "reached - - -"), (.Reach { revision: 2, why: "x" }, "- - - -"),
+            (.Block { why: "x" }, "blocked - - -"), (.Pause, "paused - - -"), (.Resume, "- active active -"), (.Tell, "- - blocked reached"),
+        ]
+        for (m, row) in table {
+            let want = row.split(" ")
+            for i in 0..states.len() {
+                let _ = change(sql"DELETE FROM aims")?
+                let _ = change(sql"INSERT INTO aims (task, text, verified, by_user, state, most, at) VALUES ('c1', 'a', 1, 1, ${states[i]}, 3, 1)")?
+                let moved = advance_aim("c1", m)?
+                let now = aim_of("c1")? ?? fail Fault { message: "gone" }
+                assert moved == (want[i] != "-") && now.state == (if moved { want[i].clone() } else { states[i].clone() })
+            }
+        }
+        // Rounds end, and the user can give it as many again.
+        assert clear_aim("c1")? && aim_in(read_events("c1")?).is_none()
+        assert advance_aim("c1", .Set { text: "g", verified: false, most: 2, by_user: false })? && advance_aim("c1", .Round)? && advance_aim("c1", .Round)? && !advance_aim("c1", .Round)?
+        assert advance_aim("c1", .Block { why: "x" })? && advance_aim("c1", .Resume)? && advance_aim("c1", .Round)?
+        assert aim_in(read_events("c1")?) is .Some(a) && a.text == "g" && a.state == "active" && a.rounds == 0
+    }
+}

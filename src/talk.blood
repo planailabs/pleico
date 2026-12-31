@@ -95,7 +95,7 @@ pub fn keep_result(chat: str, whole: str, usual: u64) -> str needs { World } fai
 }
 
 pub fn read_result(chat: str, id: str, pattern: str, from: u64, context: u64) -> str needs { World } fails { Fault, std.sys.IoError } {
-    let kept = text_of(sql"SELECT text AS value FROM results WHERE id = $id AND task = $chat")? ?? fail Fault { message: "there is no kept result $id" }
+    let kept = text_of(sql"SELECT text AS value FROM results WHERE id = $id AND task IN (WITH RECURSIVE up (id) AS (SELECT $chat UNION SELECT t.forked_from FROM tasks t JOIN up ON t.id = up.id WHERE t.forked_from <> '') SELECT id FROM up)")? ?? fail Fault { message: "there is no kept result $id" }
     let lines = kept.split("\n")
     let last = lines.len()
     let out = numbered(lines, pattern, from, mut last, std.num.min(context, 20), 25000)?

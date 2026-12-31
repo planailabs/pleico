@@ -63,6 +63,8 @@ What happened since then is only in the folder `replaced`. Let running tasks end
 - **Projects:** each has its tasks, templates, worktrees, git sync, cron entries, triggers, services, locks, policy, memory, skills, MCP servers, secrets and settings in tabs.
 - **A task** shows what it waits for on top, then how it stands, its reports, todo list and subtasks, and in tabs the transcript, jobs, terminals, changes and working memory. Terminals are real ones, with colours, full-screen programs and the size of the window; a job's output shows as it comes, the last 1000 lines first. ↓ goes to the end of the page and follows it until you scroll, ↑ goes to the top.
   - Beside the model you choose how this browser shows tasks: **Chat mode** has the message box at the bottom, tool calls folded, and opens at the end; **Reagent (traditional)** has the message box on top, all tool calls unfolded, and uses the whole width.
+  - **Fork here** shows when you point at a message, a tool call or anything else in the conversation. It makes a new task that knows everything up to that point and waits for your message, with the files as they were then (in a git repository), as they are now, or in the same folder.
+  - **/goal** and what is to be reached, as a message or a new task's prompt, keeps the task at it, round after round, until the model says that it is reached. With **/goal:verified** another agent has to confirm it. The goal stands above the message box, where you can pause, change or drop it; it stops after 25 rounds unless you say otherwise. Typing `/` suggests the commands.
 - **State machines** has the functions that decide how the tasks of a kind of work go on.
 - **Settings** has what counts for every project.
 

@@ -143,7 +143,10 @@ export async function start(env, change, behindLogin = false) {
   const get = async (p) => {
     const r = await (await request(p)).json();
     // Where a task works and where to read about pleico is told to every one of them; few tests are about that.
-    if (r.task && r.events) r.events = r.events.filter((e) => e.name !== "Where you work" && e.name !== "About pleico");
+    if (r.task && r.events) {
+      const seen = r.events.map((e) => e.name !== "Where you work" && e.name !== "About pleico");
+      r.events = r.events.filter((_, i) => seen[i]); r.numbers = r.numbers?.filter((_, i) => seen[i]);
+    }
     // A message waits in the inbox for a moment; a turn that is about to start counts as running.
     if (r.task) r.running ||= r.task.messages.length > 0 && r.task.state !== "paused";
     return r;

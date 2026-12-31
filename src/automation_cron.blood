@@ -106,7 +106,10 @@ fn start_from(move ask: NewTask, origin: str, messages: Vec<Message>) -> str nee
     let all: Vec<Message> = []
     if m.machine.is_empty() { for s in ask.skills { all.push(Message { text: load_skill(m.workspace, read_project(m.project)?, s)?, from: "pleico" }) } } else if !ask.skills.is_empty() { all.push(Message { text: skills_there(ask.skills), from: "pleico" }) }
     for x in messages { all.push(Message { text: x.text.clone(), from: x.from.clone() }) }
-    for x in all { queue_message(id, x.text, x.from)? }
+    for x in all {
+        queue_message(id, x.text, x.from)?
+        if x.from.is_empty() { let _ = heed_goal(id, x.text) catch { Fault { .. } => true, _ => ? } }
+    }
     if refused.is_empty() { let _ = advance(id, .Message { by_user: false })? } else { refuse_task(id, refused)? }
     keep_or_forget(id, ask.project)?
     id
