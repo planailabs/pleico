@@ -97,5 +97,15 @@ test("forks, goals and commands on the page", { skip }, async () => {
   assert.deepEqual(await page.js(options), ["/goal:verified"]);
   await key("Tab", 9);
   assert.equal(await page.js(`document.querySelector("#page [name=prompt]").value`), "/goal:verified ");
+
+  // Enter alone is a new line there; with Ctrl it starts the task, and only one.
+  const before = (await s.get("/api/chats")).length;
+  await page.type("#page [name=prompt]", "started by keys");
+  await page.enter();
+  assert.match(await page.js(`document.querySelector("#page [name=prompt]").value`), /^started by keys\n$/);
+  for (let i = 0; i < 2; i++) await page.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, modifiers: 2 });
+  await page.until("the task", `location.hash.startsWith("#/task/")`);
+  await page.see("started by keys");
+  assert.equal((await s.get("/api/chats")).length, before + 1);
   page.close();
 });

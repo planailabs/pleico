@@ -59,7 +59,7 @@ What happened since then is only in the folder `replaced`. Let running tasks end
 ## The page
 
 - **Inbox:** what waits for you (approvals, questions, merges, scripts and state machines to allow, failed tasks), what goes on, and what is new.
-- **Quick prompt** starts a task for any project. A template fills in the form, shows its prompt as it will be, and leaves everything to change. **Search** looks through every task's conversation, for words or a regular expression.
+- **Quick prompt** starts a task for any project; Ctrl and Enter sends it off. A template fills in the form, shows its prompt as it will be, and leaves everything to change. **Search** looks through every task's conversation, for words or a regular expression.
 - **Projects:** each has its tasks, templates, worktrees, git sync, cron entries, triggers, services, locks, policy, memory, skills, MCP servers, secrets and settings in tabs.
 - **A task** shows what it waits for on top, then how it stands, its reports, todo list and subtasks, and in tabs the transcript, jobs, terminals, changes and working memory. Terminals are real ones, with colours, full-screen programs and the size of the window; a job's output shows as it comes, the last 1000 lines first. ↓ goes to the end of the page and follows it until you scroll, ↑ goes to the top.
   - Beside the model you choose how this browser shows tasks: **Chat mode** has the message box at the bottom, tool calls folded, and opens at the end; **Reagent (traditional)** has the message box on top, all tool calls unfolded, and uses the whole width.

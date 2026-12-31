@@ -158,10 +158,18 @@ export async function newTask(box, { fixed, project: first, template }) {
   grid.append(...(fixed ? [] : [rows.project]), rows.folder, rows.computer, rows.worktree, labeled("Start from a template", from), labeled("Title", title));
   const more = el("div", "grid"), row = el("div", "row-inline");
   more.append(labeled("Kind of work", kind), labeled("Model profile", profile), labeled("Another model for its critics and its merge review", review), labeled("Locks it needs before it starts", locks), rows.busy);
-  row.append(el("button", "main", "Start"), button("Design a prompt", () => designForm({ project: project.value, workspace: folder.value })));
+  const start = el("button", "main", "Start");
+  start.title = "Ctrl and Enter";
+  row.append(start, button("Design a prompt", () => designForm({ project: project.value, workspace: folder.value })));
   form.append(grid, fields, rows.prompt, suggest(prompt), more, jsonLabel, okLabel, known, budget.box, skills.box, alert, row);
+  // Also from the fields of a template.
+  form.onkeydown = (ev) => { if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey) && !ev.isComposing && !ev.defaultPrevented) { ev.preventDefault(); if (!ev.repeat) form.requestSubmit(); } };
+  let starting = false;
   form.onsubmit = async (ev) => {
     ev.preventDefault();
+    // Pressed twice, it would be two tasks.
+    if (starting) return;
+    starting = true;
     alert.textContent = "";
     try {
       const state_json = jsonLabel.hidden ? null : readObject(json.value, "state.json");
@@ -171,7 +179,7 @@ export async function newTask(box, { fixed, project: first, template }) {
       });
       if (!fixed) try { localStorage.setItem(KEPT, JSON.stringify({ project: project.value, budget: budget.out })); } catch { /* only a convenience */ }
       go(`task/${id}`);
-    } catch (e) { alert.textContent = e.message; }
+    } catch (e) { alert.textContent = e.message; } finally { starting = false; }
   };
   await loadMachines().catch((e) => { alert.textContent = e.message; });
   box.append(form);
