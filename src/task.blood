@@ -303,7 +303,7 @@ pub fn resume_task(chat: str) needs { World } fails { Fault, std.sys.IoError } {
 /// Starts `pleico turn` in a session of its own, so that it outlives this server. A short-lived
 /// bash in between notes the process group for Stop, and leaves no zombie behind here.
 pub fn start_turn(chat: str, compact_only: bool) needs { World } fails { std.sys.IoError } {
-    let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; \"$$@\" &", "bash", run_file(chat, "pid"), std.sys.Process.self_path()?, "turn", chat.clone()]
+    let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; \"$$@\" &", "bash", run_file(chat, "pid"), own_program()?, "turn", chat.clone()]
     if compact_only { args.push("--compact") }
     let log: std.sys.Stream = .File { path: run_file(chat, "log"), append: true }
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true }

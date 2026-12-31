@@ -2,19 +2,19 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { sdkClient } from "../claude-service/fakes.mjs";
-import { anthropic, fakeProvider, pleico, isReview, sleep, start, startService, verdict } from "./helpers.mjs";
+import { anthropic, bin, cleanups, fakeProvider, pleico, isReview, sleep, start, startService, verdict } from "./helpers.mjs";
 
 const use = (name, input, id = "call-1") => anthropic({ tool: { id, name, input } });
 const answers = (body) => body.messages.filter((m) => m.role === "assistant").length;
 
-async function setup(script, review = () => verdict("allow"), service = {}, change) {
+async function setup(script, review = () => verdict("allow"), service = {}, change, program) {
   const p = await fakeProvider((body, n) => (isReview(body) ? review(body) : script(body, n)));
   const env = { ANTHROPIC_BASE_URL: p.url, ...service };
-  let s = await start(env, change);
+  let s = await start(env, change, false, program);
   const root = s.root, state = s.state, workspace = s.workspace;
   const file = (name) => path.join(workspace, name);
   const read = (name) => { try { return readFileSync(file(name), "utf8"); } catch { return ""; } };
@@ -41,6 +41,23 @@ const results = (r) => r.events.filter((e) => e.kind === "tool_result");
 
 test("a task goes on where its turn died", { concurrency: true }, async (t) => {
   await Promise.all([
+    // As with `blood run`, which deletes the program it has made when it ends. Only Linux still knows what was in it.
+    t.test("commands start although the program's file is gone since a restart", { skip: !existsSync("/proc/self/exe") }, async () => {
+      const program = `${bin}-gone-${process.pid}`;
+      copyFileSync(bin, program); cleanups.push(() => rmSync(program, { force: true }));
+      const steps = [use("shell", { script: "touch begun; while ! test -e go; do sleep 0.05; done" }), use("shell", { script: "echo STILL-HERE" }, "call-2"), use("job_start", { name: "alive", script: "echo hi > alive" }, "call-3"), use("search", { pattern: "hi" }, "call-4")];
+      const s = await setup((b) => steps[answers(b)] ?? anthropic({ text: "end" }), undefined, {}, undefined, program);
+      const id = await s.go();
+      await s.wait("the first command", () => existsSync(s.file("begun")));
+      // The turn goes on, a new server comes, and the old program is no more.
+      await s.down(); rmSync(program); await s.up();
+      writeFileSync(s.file("go"), "");
+      await s.wait("the job", () => s.read("alive") === "hi\n");
+      const r = await s.until(id, "done");
+      assert.match(results(r)[1].text, /^STILL-HERE/);
+      assert.doesNotMatch(JSON.stringify(r.events), /interrupted/i);
+    }),
+
     t.test("the command it waited for isn't touched, and its result arrives", async () => {
       const s = await setup((b) => (answers(b) ? anthropic({ text: "end" }) : use("shell", { script: "echo begun >> runs; while ! test -e go; do sleep 0.05; done; echo THE-RESULT" })));
       const id = await s.go();

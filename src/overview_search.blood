@@ -194,7 +194,7 @@ pub fn search_soon(w: Wanted) -> Option<str> needs { World } fails { Fault, std.
     if busy >= SEARCHES_AT_ONCE { fail Fault { message: "$busy searches are at work already; wait for them" } }
     std.sys.write_text(ask, std.json.encode(w))?
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
-    let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "seek", key]), options)?
+    let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", own_program()?, "seek", key]), options)?
     let _ = bash.wait()?
     .None
 }

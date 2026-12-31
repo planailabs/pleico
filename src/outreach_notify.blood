@@ -173,7 +173,7 @@ pub fn notify_tick() needs { World } fails { std.sys.IoError } {
     if number_of(sql"SELECT count(*) AS value FROM deliveries WHERE state = 'waiting' AND due <= ${now_ms()}")? == 0 || is_locked(run_file("notify", "lock")) { return }
     let log: std.sys.Stream = .File { path: run_file("notify", "log"), append: false }
     let options = std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true }
-    let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", std.sys.Process.self_path()?, "send"]), options)?
+    let bash = std.sys.spawn_io(command("bash", ["-c", "\"$$@\" &", "bash", own_program()?, "send"]), options)?
     let _ = bash.wait()?
 }
 

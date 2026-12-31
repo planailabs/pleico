@@ -221,7 +221,7 @@ fn start_call(id: str) needs { World } fails { std.sys.IoError } { start_noted(i
 
 /// Starts `pleico local VERB ID` in a session of its own, and notes its process group in `pid`.
 fn start_local(verb: str, id: str, pid: str) needs { World } fails { std.sys.IoError } {
-    let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; \"$$@\" &", "bash", pid.clone(), std.sys.Process.self_path()?, "local", verb.clone(), id.clone()]
+    let args: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; shift; \"$$@\" &", "bash", pid.clone(), own_program()?, "local", verb.clone(), id.clone()]
     let log: std.sys.Stream = .File { path: run_file("local", "log"), append: true }
     let bash = std.sys.spawn_io(command("bash", args), std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true })?
     let _ = bash.wait()?

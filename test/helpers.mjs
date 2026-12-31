@@ -114,12 +114,12 @@ export function clear(root, state) {
 }
 
 /** Starts `pleico serve` with its own state and workspace. `change` edits its configuration first. */
-export async function start(env, change, behindLogin = false) {
+export async function start(env, change, behindLogin = false, program = bin) {
   const root = mkdtempSync(path.join(tmpdir(), "pleico-e2e-"));
   const workspace = path.join(root, "work");
   mkdirSync(workspace);
   const port = await freePort(), state = env.PLEICO_DATA ?? path.join(root, "state");
-  const child = spawn(bin, ["serve"], {
+  const child = spawn(program, ["serve"], {
     env: { PATH: process.env.PATH, HOME: root, PLEICO_DATA: path.join(root, "state"), PLEICO_SHARE: share, PLEICO_PORT: String(port), ANTHROPIC_API_KEY: "secret-a", OPENAI_API_KEY: "secret-o", ...env },
     stdio: ["ignore", "ignore", "pipe"],
   });

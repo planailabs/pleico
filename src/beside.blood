@@ -136,7 +136,7 @@ fn start_aside(chat: str, workspace: str, call: Call) needs { World } fails { st
 /// Starts pleico with these arguments in a session of its own, for one call. Its process group is noted
 /// in `run/ID.pid`, and its files are named after the call and not the task (`files_of`).
 fn start_noted(id: str, args: Vec<str>, log_file: str) needs { World } fails { std.sys.IoError } {
-    let all: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; export $CALL_FILES=\"$$2\"; shift 2; \"$$@\" &", "bash", run_file(id, "pid"), id.clone(), std.sys.Process.self_path()?]
+    let all: Vec<str> = ["-c", "echo $$$$ > \"$$1\"; export $CALL_FILES=\"$$2\"; shift 2; \"$$@\" &", "bash", run_file(id, "pid"), id.clone(), own_program()?]
     for a in args { all.push(a.clone()) }
     let log: std.sys.Stream = .File { path: log_file.clone(), append: true }
     let bash = std.sys.spawn_io(command("bash", all), std.sys.SpawnOptions { stdin: .Null, stdout: log.clone(), stderr: log, own_group: false, reset_sigpipe: true, detached: true })?
