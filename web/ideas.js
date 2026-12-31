@@ -22,10 +22,11 @@ function runRow(run, about) {
   return row;
 }
 
-addPage("ideas", async (box) => {
+// With "all", as from "Go to", also the components that are done.
+addPage("ideas", async (box, which) => {
   const alert = el("p", "bad"), now = el("div"), list = el("div"), all = el("div");
   alert.setAttribute("role", "alert");
-  let data = { ideas: [], components: [], collecting: [], links: [], runs: [] }, drawn = "", show = "open", words = "";
+  let data = { ideas: [], components: [], collecting: [], links: [], runs: [] }, drawn = "", show = which === "all" ? "all" : "open", words = "";
   const open = new Set();
   const attempt = async (f) => { alert.textContent = ""; try { return await f(); } catch (e) { alert.textContent = e.message; alert.scrollIntoView({ block: "center" }); } };
   const change = (path, body) => attempt(async () => { const r = await api(path, body); await load(); return r; });

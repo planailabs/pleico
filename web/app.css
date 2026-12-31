@@ -208,6 +208,13 @@ form > div > details { margin-bottom: 12px; }
 .chips button { border-radius: 14px; padding: 2px 11px; }
 dialog { background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 10px; width: min(480px, 92vw); }
 dialog.wide { width: min(760px, 94vw); }
+#palette { width: min(640px, 94vw); margin-top: 10vh; padding: 10px; }
+#palette input { width: 100%; }
+#palette ul { max-height: 60vh; overflow-y: auto; margin: 8px 0 0; }
+#palette li { display: flex; gap: 10px; justify-content: space-between; align-items: baseline; }
+#palette li .note { display: inline; text-align: right; flex-shrink: 0; max-width: 50%; }
+#palette li > span { min-width: 0; }
+#palette p { margin: 8px 4px 0; }
 dialog h2 { margin: 0 0 10px; }
 dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
 .server { border-bottom: 1px solid var(--line); padding: 8px 0; overflow-wrap: anywhere; }

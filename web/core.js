@@ -116,7 +116,13 @@ export function go(path) { if (location.hash === `#/${path}`) showPage(); else l
 /** Where a page belongs in the navigation. */
 const UNDER = { project: "projects", task: "projects", proposal: "projects" };
 
+let arrived = null;
+/** Goes there, and calls `then` once that page is drawn. */
+export function goThen(path, then) { arrived = then; go(path); }
+
 export async function showPage() {
+  const then = arrived;
+  arrived = null;
   const hash = location.hash.slice(1);
   // What links looked like before there were pages.
   if (/^c\d/.test(hash)) return location.replace(`#/task/${hash}`);
@@ -132,6 +138,7 @@ export async function showPage() {
   try {
     if (pages[name]) await pages[name](box, ...args); else box.append(el("p", "note", "There is no such page."), link("To the inbox", "inbox"));
   } catch (e) { box.append(el("p", "bad", e.message)); }
+  if (box.isConnected) then?.(box);
 }
 
 /** Calls `f` again and again while `box` is on the page, but not while it asks for a second thought. The server restarts during a deploy, so failures don't count. */

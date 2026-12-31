@@ -235,6 +235,8 @@ pub fn all_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(.Get, "/api/inbox", 27)?
     b.add(.Post, "/api/notifications/seen", 28)?
     b.add(.Post, "/api/search", 29)?
+    b.add(.Get, "/api/places", 30)?
+    b.add(.Get, "/api/places/{project}", 31)?
     b.add(.Post, "/api/chats/{id}/pause", 40)?
     b.add(.Post, "/api/chats/{id}/cancel", 41)?
     b.add(.Post, "/api/chats/{id}/clone", 42)?
@@ -420,6 +422,11 @@ fn route(req: http.Request) -> http.Response needs { World, Caller } fails { Fau
         21 => {
             remove_project(body<ProjectName>(req)?.id)?
             json_response(200, "{}")
+        }
+        30 => json_response(200, places_json()?),
+        31 => {
+            let of = req.param(0) ?? ""
+            json_response(200, file_places_json(read_project(if of == "-" { "" } else { of })?))
         }
         22 => json_response(200, knowledge(read_project(body<ProjectName>(req)?.id)?)),
         23 => {

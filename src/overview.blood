@@ -42,6 +42,41 @@ pub fn inbox_json() -> str needs { World } fails { Fault, std.sys.IoError } {
     "{\"count\":$count,\"sweep\":$sweep,\"triggers\":[${std.text.join(triggers, ",")}],\"services\":[${std.text.join(services, ",")}],\"state_machines\":${machines_json(true)?},\"news\":${std.json.encode(news)}}"
 }
 
+/// Something that has a name and a place on the page. tab: which part of the project shows it, or of the page if
+/// there is no project. key: what its address has beside the tab.
+@derive(sql.Row, std.Json) struct NamedPlace { tab: str, project: str, name: str, about: str, key: str }
+
+/// All that "Go to" on the page finds by name, but for tasks and what is in files. Only names, so it is quick.
+pub fn places_json() -> str needs { sql.Db } fails { std.sys.IoError } {
+    let all = rows<NamedPlace>(sql"""
+        SELECT 'services' AS tab, project, name, description AS about, '' AS key FROM services
+        UNION ALL SELECT 'triggers', project, name, coalesce(json_extract(def, '$$.description'), ''), '' FROM triggers
+        UNION ALL SELECT 'cron', project, coalesce(json_extract(def, '$$.title'), id), coalesce(json_extract(def, '$$.expr'), ''), '' FROM crons
+        UNION ALL SELECT 'sync', project, place, every, '' FROM syncs WHERE place <> ''
+        UNION ALL SELECT 'worktrees', project, name, branch, '' FROM worktrees
+        UNION ALL SELECT 'templates', project, name, '', '' FROM templates
+        UNION ALL SELECT 'secrets', coalesce(project, ''), name, '', '' FROM secrets
+        UNION ALL SELECT 'mcp', coalesce(project, ''), name, description, '' FROM mcp_servers
+        UNION ALL SELECT 'machines', '', name, system, '' FROM machines
+        UNION ALL SELECT 'state-machines', '', name, description, '' FROM state_machines
+        UNION ALL SELECT 'graph', project, title, type, key FROM graph_nodes
+        UNION ALL SELECT 'ideas', '', title, '', '' FROM ideas WHERE merged_into = 0
+        UNION ALL SELECT 'components', '', title, CASE done WHEN 1 THEN 'done' ELSE '' END, '' FROM components
+    """)?
+    std.json.encode(all)
+}
+
+/// The same for what a project has in files, or every project if its id is empty: memory, skills and rules. The
+/// key is where a skill or rule is, by which the page knows one that several projects have.
+pub fn file_places_json(project: Project) -> str needs { World } {
+    let out = memory_files(project).map({ f => NamedPlace { tab: "memory", project: project.id.clone(), name: f.clone(), about: "", key: "" } })
+    if !project.id.is_empty() {
+        for s in find_skills(project.folder, project) { if !s.own { out.push(NamedPlace { tab: "skills", project: project.id.clone(), name: s.name.clone(), about: one_line(s.description, 200), key: s.dir.clone() }) } }
+        for r in find_agent_rules(project.folder, project) { out.push(NamedPlace { tab: "rules", project: project.id.clone(), name: r.name.clone(), about: one_line(r.description, 200), key: r.path.clone() }) }
+    }
+    std.json.encode(out)
+}
+
 @derive(std.Json, std.JsonSchema) struct Seen { id: i64, all: bool = false }
 
 /// Marks one notification as seen, or it and all before it.

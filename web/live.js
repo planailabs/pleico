@@ -120,6 +120,8 @@ export function showTerminal(box, id, { attempt, title, ended }) {
     term.onData((text) => { if (live && running()) { typed += text; send(); } });
     term.attachCustomKeyEventHandler((ev) => {
       if (ev.key === "Tab" && ev.shiftKey) return false;
+      // "Go to", which Ctrl and K opens elsewhere. A shell has a use for it of its own, but none for Cmd and K.
+      if (ev.key === "k" && !ev.altKey && !ev.shiftKey && (ev.metaKey || (ev.ctrlKey && !(live && running())))) return false;
       return !(ev.key === "c" && ev.ctrlKey && !ev.shiftKey && !ev.altKey && term.hasSelection());
     });
     place.addEventListener("copy", () => setTimeout(() => term.clearSelection()));

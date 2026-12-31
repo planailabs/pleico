@@ -84,7 +84,7 @@ function about(what, name, project, tab) {
 
 const SAID = { user: "You", assistant: "Agent", tool_result: "Result", compact: "Summary" };
 
-addPage("search", (box) => {
+addPage("search", (box, first = "") => {
   const form = el("form"), row = el("div", "row-inline"), text = el("input"), label = el("label", "check"), regex = Object.assign(el("input"), { type: "checkbox", name: "regex" }), alert = el("p", "bad"), said = el("p", "note"), body = el("div");
   Object.assign(text, { name: "text", type: "search", required: true, placeholder: "A word or a phrase" });
   text.setAttribute("aria-label", "What to look for");
@@ -120,4 +120,5 @@ addPage("search", (box) => {
   form.onsubmit = (ev) => { ev.preventDefault(); look({ text: text.value, regex: regex.checked, task: "", page: 1 }); };
   box.append(el("h1", "", "Search every task's conversation"), form, el("p", "note", "The number says which message of the conversation it is. Of what is summarised, the task's model only has the summary now."), alert, said, body);
   text.focus();
+  if (first) { text.value = first; form.requestSubmit(); }
 });

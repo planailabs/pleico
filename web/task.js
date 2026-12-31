@@ -531,7 +531,8 @@ function rename() {
 
 const TABS = [["transcript", "Transcript"], ["jobs", "Jobs"], ["terminals", "Terminals"], ["changes", "Changes"], ["critics", "Critics"], ["memory", "Working memory"]];
 // A planner's plan comes first of the parts under its conversation.
-const tabsOf = () => (isPlanner(current()?.kind) ? [TABS[0], ["goals", "Goals"], ...TABS.slice(1)] : TABS);
+/** The tabs of the task that is shown. */
+export const tabsOf = () => (isPlanner(current()?.kind) ? [TABS[0], ["goals", "Goals"], ...TABS.slice(1)] : TABS);
 
 async function drawTab(tab) {
   const other = part("other"), box = el("div");

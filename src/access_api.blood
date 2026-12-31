@@ -15,13 +15,13 @@ struct PageTool {
 fn input_of<T: std.JsonSchema>() -> std.json.Value { T.json_schema() }
 
 /// Routes without a tool here, and why.
-const NOT_TOOLS: [(u32, str); 41] = [
+const NOT_TOOLS: [(u32, str); 42] = [
     (TERMINAL, "for the terminal interface, with a token of its own"),
     (MACHINE_NEXT, "for the user's other machines, with a token of their own"), (MACHINE_ANSWER, "the same"), (MACHINE_OUTPUT, "the same"), (DOWNLOAD, "a program, not text"),
     (290, "graph_read"), (291, "graph_read"), (292, "graph_read"), (293, "graph_write"), (294, "graph_types"),
     (0, "the page"), (1, "health"), (18, "the page's files"), (190, "the page's service worker"), (195, "for a browser that subscribes"),
     (15, "where a sign-in comes back to"), (HOOK_ROUTE, "for webhooks, with a secret of its own"), (LOGIN, "a token is the login"), (221, "a token has no session"), (PRESS, "for the buttons of notifications, with tokens of their own"), (MCP, "this API"), (MCP_CODE, "the same"),
-    (108, "automation_list has it"), (134, "inbox has it"), (PIECE_IN, "audio from the page's microphone"), (PIECE_OUT, "its text"),
+    (108, "automation_list has it"), (134, "inbox has it"), (31, "knowledge_list has it"), (PIECE_IN, "audio from the page's microphone"), (PIECE_OUT, "its text"),
     (2, "task_list"), (3, "task_start"), (4, "task_transcript"), (5, "task_message"), (7, "task_stop"), (8, "task_decide"), (11, "task_resume"), (17, "task_profile"),
     (41, "task_cancel"), (43, "task_budget"), (44, "task_answer"), (48, "job_list"), (60, "job_output"), (LIVE, "a stream for the page; job_output has it"), (EARLIER, "job_output"),
 ]
@@ -52,6 +52,7 @@ fn page_tools() -> Vec<PageTool> {
         PageTool { route: 27, name: "inbox", about: "What waits for the user, besides tasks: scripts to allow, proposals of the sweeper, and new notifications.", reads: true },
         PageTool { route: 28, name: "notification_seen", about: "Mark a notification as seen; with all, those before it too.", input: input_of<Seen>() },
         PageTool { route: 29, name: "search", about: "Search what was said in all tasks, a few lines of each, or in one, all of them; plain text or a regular expression, a page at a time.", input: input_of<Wanted>(), reads: true },
+        PageTool { route: 30, name: "place_list", about: "The names of everything there is in the projects and beside them: services, triggers, cron entries, worktrees, templates, secrets (never their values), MCP servers, machines, entries of maps, ideas and components.", reads: true },
         PageTool { route: 19, name: "project_list", about: "The projects with all their settings.", reads: true },
         PageTool { route: 20, name: "project_save", about: "Add a project, or replace all settings of the one with this id. Start from what project_list has.", input: input_of<Project>() },
         PageTool { route: 21, name: "project_remove", about: "Forget a project and its secrets, services, triggers and cron entries. Its folder, tasks and memory stay.", input: input_of<ProjectName>() },

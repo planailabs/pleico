@@ -36,7 +36,7 @@ pleico runs coding agents for one user, on their own machine, through a web page
 | Deploy | pleico building and replacing itself | `pleico-deploy` |
 | Prompts | What makes a prompt clear, and the designer | `pleico-prompts` |
 
-Other parts have skills of their own if this version has them; the list in the context is complete. The page shows all of them under Docs.
+Other parts have skills of their own if this version has them; the list in the context is complete. The page shows all of them under Docs. On the page, Ctrl and K goes to anything by its name.
 
 ## How a call is decided
 

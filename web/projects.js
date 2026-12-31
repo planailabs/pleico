@@ -89,7 +89,7 @@ const taskList = following(async (p) => (await loadTasks()).filter((t) => t.proj
   return box;
 }, 3000, 60000);
 
-const TABS = {
+export const TABS = {
   tasks: ["Tasks", (box, p) => taskList.show(box, p)],
   new: ["New task", (box, p) => newTask(box, { fixed: p.id })],
   graph: ["Map", (box, p, key) => systemMap(box, p, key)],
