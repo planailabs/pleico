@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { anthropic } from "./helpers.mjs";
-import { setup, use, answers, wait } from "./services-setup.mjs";
+import { setup, use, answers } from "./services-setup.mjs";
 import { open, shot, skip } from "./cdp.mjs";
 
 const K = { key: "k", code: "KeyK", windowsVirtualKeyCode: 75 }, CTRL = 2, META = 4;
@@ -57,6 +57,14 @@ test("Ctrl and K goes to projects, their tabs, what is in them, tasks and comman
   await goes("prices", "prices.md", "#/project/p/memory"); await pointed("prices.md");
   await goes("baking", "baking", "#/project/p/skills"); await pointed("baking");
   await goes("the till", "The till", "#/project/p/graph/till.one");
+  // A map that is left while it still loads an entry doesn't write its address over that of the next page.
+  await page.js(`window.realFetch = fetch; window.fetch = async (url, o) => { const r = await realFetch(url, o); if (String(url).includes("/graph/entry")) await new Promise((r) => { window.letGo = r; }); return r; }`);
+  await page.visit("inbox");
+  await goes("the till", "The till", "#/project/p/graph/till.one");
+  await page.until("an entry that loads", "!!window.letGo");
+  await page.visit("inbox");
+  await page.js(`letGo(); window.fetch = realFetch; new Promise((r) => setTimeout(r, 300))`);
+  assert.equal(await page.js("location.hash"), "#/inbox");
   await goes("umbrella stand", "Umbrella stand", "#/ideas/all"); await pointed("Umbrella stand");
   await goes("provider", "Settings › Models", "#/settings/models");
   await goes("recorder", "Recorder", "#/recorder");
@@ -104,16 +112,17 @@ test("Ctrl and K goes to projects, their tabs, what is in them, tasks and comman
   assert.equal(await page.js(isOpen), false);
   await page.click("Cancel");
 
-  // A shell gets Ctrl and K: it cuts the line from the cursor. Cmd and K opens the palette there as well.
+  // What runs in a terminal gets Ctrl and K, which is echoed as ^K. Cmd and K opens the palette there as well.
   await page.visit(`task/${id}/terminals`);
   await page.click("New terminal");
   const lines = `(() => { const b = document.querySelector("#job-screen > div")?.terminal?.buffer.active; return Array.from({ length: b?.length ?? 0 }, (_, i) => b.getLine(i).translateToString(true)).join("\\n"); })()`;
   await page.until("a prompt", `${lines}.includes("$") && !!document.activeElement.closest(".terminal")`);
-  await page.send("Input.insertText", { text: "echo one two" });
-  await page.until("what was typed", `${lines}.includes("echo one two")`);
-  for (let i = 0; i < 4; i++) await press(0, { key: "ArrowLeft", code: "ArrowLeft", windowsVirtualKeyCode: 37 });
+  // Not every bash can edit its line, so this doesn't ask one to.
+  await page.send("Input.insertText", { text: "echo rea''dy; cat" });
+  await page.enter();
+  await page.until("cat", `${lines}.includes("ready")`);
   await press(CTRL);
-  await wait("the shell to cut it", () => page.js(`/echo one\\s*$/.test(${lines}.trimEnd()) && !${lines}.includes("two")`));
+  await page.until("the key in the terminal", `${lines}.includes("^K")`);
   assert.equal(await page.js(isOpen), false);
   await press(META);
   await page.until("the palette over a terminal", isOpen);

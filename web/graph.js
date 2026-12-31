@@ -180,7 +180,8 @@ export async function systemMap(box, project, first) {
 
   // --- One entry ---
 
-  const place = (key) => { history.replaceState(null, "", `#/project/${id}/graph${key ? `/${key}` : ""}`); };
+  // Not once somebody has gone to another page, whose address it is then.
+  const place = (key) => { if (box.isConnected) history.replaceState(null, "", `#/project/${id}/graph${key ? `/${key}` : ""}`); };
   const choose = async (key) => {
     const n = await ask("entry", { key });
     chosen = key; place(key);
