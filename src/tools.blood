@@ -305,6 +305,11 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
             schema: "{\"type\":\"object\",\"properties\":{$task,\"tokens\":{\"type\":\"integer\"},\"cost\":{\"type\":\"number\"},\"minutes\":{\"type\":\"integer\"}},\"required\":[\"task\"]}",
         },
         ToolSpec {
+            name: "project_list",
+            description: "The user's projects: each one's id, name and folder, and whether you may start subtasks there or the user is asked first.",
+            schema: r#"{"type":"object","properties":{}}"#,
+        },
+        ToolSpec {
             name: "profile_list",
             description: "The model profiles that you can choose from for a subtask, a goal's worker or a critic: model, provider, effort, context window and prices, and which one is yours.",
             schema: r#"{"type":"object","properties":{}}"#,
@@ -317,7 +322,7 @@ pub fn builtin_tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "task_spawn",
             description: "Hand a self-contained piece of work to a subtask that runs beside you. It sees nothing of this conversation, so the prompt has to say everything: the goal, what is known, where to look, what to report. Its report comes to you as a message. kind is one of the kinds of work (kind_list), profile a model (profile_list); without them it gets the usual ones. Instead of a prompt you can name a template (see template_list), with values for its fields.",
-            schema: r#"{"type":"object","properties":{"title":{"type":"string"},"prompt":{"type":"string"},"kind":{"type":"string"},"profile":{"type":"string"},"review_profile":{"type":"string","description":"The model for its critics and its merge review"},"template":{"type":"string"},"values":{"type":"object"},"state_json":{"type":"object","description":"For a kind of work with a state machine: what its state.json begins with"},"project":{"type":"string","description":"Another project than this one"},"machine":{"type":"string","description":"Another of the user's machines than yours; the user is asked"},"worktree":{"type":"string","description":"A persistent worktree of this project to work in, by its name, instead of where you work. If another task works alone there, the subtask waits for it"},"skills":{"type":"array","items":{"type":"string"}},"locks":{"type":"array","items":{"type":"string"},"description":"Named locks it has to hold before it starts, as for lock_acquire: deploy, db:shared, global:staging"},"on_busy":{"type":"string","enum":["wait","skip","fail"],"description":"When one of them is busy: wait for it (the usual), don't start the subtask, or have it fail"},"budget":{"type":"object","description":"Limits, only if the user wants some. What is left out is as the project says, or without a limit where you have none","properties":{"tokens":{"type":"integer"},"cost":{"type":"number"},"minutes":{"type":"integer"}}}}}"#,
+            schema: r#"{"type":"object","properties":{"title":{"type":"string"},"prompt":{"type":"string"},"kind":{"type":"string"},"profile":{"type":"string"},"review_profile":{"type":"string","description":"The model for its critics and its merge review"},"template":{"type":"string"},"values":{"type":"object"},"state_json":{"type":"object","description":"For a kind of work with a state machine: what its state.json begins with"},"project":{"type":"string","description":"Another project than this one, by its id (project_list): the subtask works in its folder, by its rules. The user is asked, unless they allowed it for good"},"machine":{"type":"string","description":"Another of the user's machines than yours; the user is asked"},"worktree":{"type":"string","description":"A persistent worktree of this project to work in, by its name, instead of where you work. If another task works alone there, the subtask waits for it"},"skills":{"type":"array","items":{"type":"string"}},"locks":{"type":"array","items":{"type":"string"},"description":"Named locks it has to hold before it starts, as for lock_acquire: deploy, db:shared, global:staging"},"on_busy":{"type":"string","enum":["wait","skip","fail"],"description":"When one of them is busy: wait for it (the usual), don't start the subtask, or have it fail"},"budget":{"type":"object","description":"Limits, only if the user wants some. What is left out is as the project says, or without a limit where you have none","properties":{"tokens":{"type":"integer"},"cost":{"type":"number"},"minutes":{"type":"integer"}}}}}"#,
         },
         ToolSpec {
             name: "task_title",
@@ -679,6 +684,7 @@ pub fn run_tool(chat: str, workspace: str, ask: Ask, call: Call) -> (bool, str) 
                 (true, read_result(chat, id, arg_str(call.input, "pattern") ?? "", arg_u64(call.input, "from", 1)?, arg_u64(call.input, "context", 0)?)?)
             }
             "search_history" => (true, search_history(chat, call.input, ask.project.rules)?),
+            "project_list" => (true, projects_text(ask.project)?),
             "profile_list" => (true, profiles_text(ask.config, ask.project, ask.profile.name)?),
             "kind_list" => (true, kinds_text(ask.config, ask.project)?),
             "task_spawn" => (true, task_spawn(chat, call.input)?),

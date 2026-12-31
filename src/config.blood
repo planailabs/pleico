@@ -258,6 +258,7 @@ pub fn Kind.allows(k: Kind, tool: str) -> bool {
     for p in k.tools { if glob(p, tool) { return true } }
     // Whoever may choose a model or a kind of work for others may see what there is.
     match tool {
+        "project_list" => k.allows("task_spawn") || k.allows("task_list") || k.allows("search_history"),
         "kind_list" => k.allows("task_spawn") || k.allows("goal_work"),
         "profile_list" => k.allows("task_spawn") || k.allows("goal_work") || k.allows("critic_ask"),
         _ => false,
@@ -265,6 +266,17 @@ pub fn Kind.allows(k: Kind, tool: str) -> bool {
 }
 
 // --- What a task can choose from for its subtasks ---
+
+/// The projects, for `project_list`. Nothing of what is set in the others.
+pub fn projects_text(own: Project) -> str needs { sql.Db } fails { std.sys.IoError, Fault } {
+    let out = ""
+    for p in read_projects()? {
+        let ruled = judge(own.rules, "task_spawn", "", "project:${p.id}") ?? ""
+        let may = if p.id == own.id { "yours" } else if ruled == "deny" { "a rule denies starting subtasks there" } else if may_begin_in(own.rules, "task_spawn", p.id) { "you may start subtasks there" } else { "the user is asked before a subtask starts there" }
+        out.push("- ${p.id}${if p.name.is_empty() || p.name == p.id { "" } else { " \"${p.name}\"" }}: ${p.folder} ($may)\n")
+    }
+    if out.is_empty() { "There are no projects." } else { out }
+}
 
 /// The profiles, for `profile_list`. Nothing of how a provider is reached, nor a profile's other settings.
 pub fn profiles_text(c: Config, project: Project, own: str) -> str needs { sql.Db, std.sys.Env } fails { std.sys.IoError, Fault } {
@@ -410,7 +422,9 @@ test "globs, and what a kind may use" {
     // The lists go with the tools that take what is in them.
     assert !c.kind("explore").allows("profile_list") && !c.kind("explore").allows("kind_list") && c.kind("planner").allows("profile_list") && c.kind("planner").allows("kind_list")
     assert c.kind(MAP_KIND).allows("profile_list") && c.kind("code").allows("kind_list")
+    assert c.kind("planner").allows("project_list") && Kind { name: "y", tools: ["search_history"] }.allows("project_list")
     let asks = Kind { name: "x", tools: ["critic_*"] }
+    assert !asks.allows("project_list")
     assert asks.allows("profile_list") && !asks.allows("kind_list")
 }
 

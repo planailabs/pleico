@@ -28,6 +28,43 @@ test("what a task must not do", { concurrency: true }, async (t) => {
       assert.equal((await s.get("/api/chats")).filter((c) => c.project === "q").length, 0);
     }),
 
+    t.test("start subtasks in more projects than the one the user allowed for good", async () => {
+      const kid = (project, prompt = "KID") => use("task_spawn", { title: `kid ${project}`, prompt, project });
+      const s = await setup((b) => (told(b).includes("PARENT") ? plan(use("project_list", {}), kid("q"), kid("q", "KID two"), kid("r"), use("project_list", {}), kid("nobody"))(b) : anthropic({ text: "END" })), { default_action: "ask", rules: [{ action: "allow", tool: "task_*" }] });
+      for (const id of ["q", "r"]) { mkdirSync(path.join(s.root, id)); await s.post("/api/projects", { id, name: `The ${id}`, folder: path.join(s.root, id), env: [{ name: "X", value: "hidden-setting" }] }); }
+      const id = await s.task("PARENT"), first = await asked(s, id);
+      assert.match(first.text, /another project, q.*always allow this/s);
+      await s.post(`/api/chats/${id}/decisions`, { id: first.id, decision: "always" });
+      // The second one in q asks nobody; r does.
+      const second = await asked(s, id, 2);
+      assert.match(second.text, /another project, r/);
+      await deny(s, id, second);
+      const third = await asked(s, id, 3);
+      assert.match(third.text, /another project, nobody/);
+      await deny(s, id, third);
+      await s.ends(id);
+      const rules = (await s.get("/api/projects")).find((p) => p.id === "p").rules;
+      assert.deepEqual([rules.length, rules[0].action, rules[0].tool, rules[0].target], [2, "allow", "task_spawn", "project:q"]);
+      const kids = (await s.get("/api/chats")).filter((c) => c.parent === id);
+      assert.deepEqual(kids.map((c) => c.project), ["q", "q"]);
+      for (const k of kids) assert.equal((await s.state(k.id)).workspace, path.join(s.root, "q"));
+      const r = await s.results(id);
+      assert.match(r[0], /^- p.*\(yours\)$/m);
+      assert.ok(r[0].includes(`- q "The q": ${path.join(s.root, "q")} (the user is asked`));
+      assert.match(r[4], /^- q .*\(you may start subtasks there\)$/m);
+      assert.match(r[4], /^- r .*\(the user is asked/m);
+      assert.doesNotMatch(r[0], /hidden-setting/);
+      // A rule that keeps q away does so for new work as well.
+      await s.post("/api/projects", { id: "p", folder: s.workspace, devshell: "off", rules: [{ action: "deny", target: "project:q" }, { action: "allow", tool: "task_spawn", target: "project:r" }] });
+      const later = await s.task("PARENT again");
+      await deny(s, later, await asked(s, later));
+      await s.ends(later);
+      const x = await s.results(later);
+      assert.match(x[0], /^- q .*a rule denies/m);
+      assert.match(x[1], /A rule of this project denies it/);
+      assert.match(x[3], /Started subtask/);
+    }),
+
     t.test("work on another machine without asking, by a worktree that is there", async () => {
       const s = await setup((b) => (told(b).includes("PARENT") ? plan(use("task_spawn", { title: "x", prompt: "y", worktree: "far" }))(b) : anthropic({ text: "END" })), { default_action: "allow" });
       s.db("INSERT INTO machines (name, token, added) VALUES ('laptop', 'x', 1)");

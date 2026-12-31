@@ -20,8 +20,8 @@ enum Side {
     Wait,
 }
 
-const QUICK: [str; 23] = [
-    "code_search", "profile_list", "kind_list",
+const QUICK: [str; 24] = [
+    "code_search", "project_list", "profile_list", "kind_list",
     "read_file", "list_files", "load_skill", "memory_read", "note_get", "read_result", "mcp_find", "job_list", "job_output", "task_list",
     "graph_read", "graph_types", "plan_show", "lock_list", "cron_list", "trigger_list", "service_list", "template_list", "docs_list", "docs_read",
 ]

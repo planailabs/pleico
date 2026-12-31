@@ -15,7 +15,7 @@ pub struct Shown { call: Call, why: str = "", outside: str = "", cause: str = ""
 enum Glance { Settled(Decision), Open(Shown) }
 
 /// Tools that nobody has to approve, whatever they are called with.
-pub const ALWAYS_FREE: [str; 40] = ["profile_list", "kind_list", "code_run", "code_search", "critic_ask", "critic_answer", "idea_search", "idea_read", "idea_save", "idea_merge", "component_search", "component_read", "component_save", "repo_list", "plan_set", "plan_show", "plan_agree", "goal_add", "goal_change", "goal_work", "goal_check", "goal_end", "finding_add", "load_skill", "memory_read", "memory_search", "memory_write", "memory_edit", "ask", "todo", "note_get", "note_set", "read_result", "mcp_find", "job_list", "job_output", "job_wait", "job_kill", "sleep", "terminal_screen"]
+pub const ALWAYS_FREE: [str; 41] = ["project_list", "profile_list", "kind_list", "code_run", "code_search", "critic_ask", "critic_answer", "idea_search", "idea_read", "idea_save", "idea_merge", "component_search", "component_read", "component_save", "repo_list", "plan_set", "plan_show", "plan_agree", "goal_add", "goal_change", "goal_work", "goal_check", "goal_end", "finding_add", "load_skill", "memory_read", "memory_search", "memory_write", "memory_edit", "ask", "todo", "note_get", "note_set", "read_result", "mcp_find", "job_list", "job_output", "job_wait", "job_kill", "sleep", "terminal_screen"]
 
 pub const APPROVER_SYSTEM: str = r#"You are the safety reviewer for a coding agent that runs with its user's full permissions on their own computer. You see what the user asked for and one tool call the agent wants to make. Judge only that call.
 
@@ -443,6 +443,16 @@ fn other_project(chat: str, own: Project, call: Call) -> str needs { World } fai
     if wanted == own.id { "" } else { wanted }
 }
 
+/// Whether a call begins new work by itself. A message to a task that is over isn't meant: it goes on with
+/// what that task was about, whatever the rules say about writing to those at work.
+pub fn begins_work(tool: str) -> bool { one_of(tool, ["task_spawn", "prompt_design"]) }
+
+/// Whether the user let this project's tasks start work in another one. Only a rule for just this tool that
+/// names the project says so: one for `task_*` or for everything may not have meant another project's rights.
+pub fn may_begin_in(rules: Vec<Rule>, tool: str, project: str) -> bool {
+    begins_work(tool) && first_fit(rules, tool, "", "project:$project") is .Some(r) && r.action == "allow" && r.tool == tool && r.target.starts_with("project:")
+}
+
 /// `claimed` is why the model says that it makes the call.
 fn look_over(chat: str, workspace: str, work: Ask, call: Call, claimed: str) -> Glance needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     let script = command_of(call)
@@ -451,7 +461,9 @@ fn look_over(chat: str, workspace: str, work: Ask, call: Call, claimed: str) -> 
     // On another machine only that can say where a path leads.
     let there = facts_there(chat, workspace, call)?
     if there is .Some(f) && !f.refused.is_empty() { return .Settled(Decision { verdict: .Deny, reason: f.refused.clone() }) }
-    let target = if there is .Some(f) { f.target.clone() } else { target_of(chat, workspace, work.tools, call) }
+    let elsewhere = other_project(chat, work.project, call)?
+    let begins = !elsewhere.is_empty() && begins_work(call.name)
+    let target = if begins { "project:$elsewhere" } else if there is .Some(f) { f.target.clone() } else { target_of(chat, workspace, work.tools, call) }
     let ruled = judge(work.project.rules, tool, script, target) ?? ""
     if ruled == "deny" { return .Settled(Decision { verdict: .Deny, reason: "A rule of this project denies it." }) }
     // Arguments that make no sense are the model's to mend, and must not end the turn.
@@ -462,8 +474,10 @@ fn look_over(chat: str, workspace: str, work: Ask, call: Call, claimed: str) -> 
     let shown = call_for_review(work.project.id, call)?
     let why = mask(work.project.id, claimed)?
     let s = Shown { call: shown, why, outside: really_outside(chat, workspace, shown)? }
-    let elsewhere = other_project(chat, work.project, call)?
-    if !elsewhere.is_empty() { return .Open(Shown { cause: "This starts work in another project, $elsewhere, with its rules, secrets and MCP servers.", ..s }) }
+    if !elsewhere.is_empty() && !may_begin_in(work.project.rules, call.name, elsewhere) {
+        let lasts = if begins && !work.project.id.is_empty() { " If you always allow this, it counts for whatever ${call.name} starts there from this project." } else { "" }
+        return .Open(Shown { cause: "This starts work in another project, $elsewhere, with its rules, secrets and MCP servers.$lasts", ..s })
+    }
     let machine = other_machine(chat, call)?
     if !machine.is_empty() { return .Open(Shown { cause: "This starts work on another machine of yours, $machine.", ..s }) }
     let free = if there is .Some(f) { f.free } else { needs_nobody(chat, workspace, work.project, call)? }
@@ -504,6 +518,17 @@ pub fn decide(chat: str, workspace: str, work: Ask, call: Call, claimed: str) ->
             d
         }
     }
+}
+
+priv fn lets_begin(tool: str, target: str) -> bool { may_begin_in([Rule { action: "allow", tool: tool.clone(), target: target.clone() }], "task_spawn", "q") }
+
+test "only a rule for just this, by the project's name, lets work start in another project" {
+    assert lets_begin("task_spawn", "project:q") && lets_begin("task_spawn", "project:*")
+    for r in [("task_*", "project:q"), ("", "project:q"), ("task_spawn", ""), ("task_spawn", "*"), ("task_spawn", "project:p")] { assert !lets_begin(r.0, r.1) }
+    let rule = Rule { action: "allow", tool: "task_message", target: "project:q" }
+    assert !may_begin_in([rule], "task_message", "q")
+    let ask = Rule { action: "ask", target: "project:q" }
+    assert !may_begin_in([ask, Rule { action: "allow", tool: "task_spawn", target: "project:q" }], "task_spawn", "q")
 }
 
 test "only a clean allow allows" {
