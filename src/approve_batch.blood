@@ -6,7 +6,9 @@ namespace pleico
 
 /// So much goes into one question; more becomes several.
 const MOST_TOGETHER: u64 = 20
-const LONGEST_REVIEW: u64 = 20000
+const LONGEST_TOGETHER: u64 = 20000
+/// The longest call that the approver judges, in bytes. One above `LONGEST_TOGETHER` gets a question of its own.
+const LONGEST_REVIEW: u64 = 100000
 /// The name of a request that is about several calls.
 pub const SEVERAL: str = "several calls"
 
@@ -43,7 +45,7 @@ fn judge_together(chat: str, workspace: str, ask: Ask, made: Vec<Call>) -> Vec<J
             decided[i].reason = UNREVIEWED
             continue
         }
-        if next.len() == MOST_TOGETHER || size + n > LONGEST_REVIEW {
+        if !next.is_empty() && (next.len() == MOST_TOGETHER || size + n > LONGEST_TOGETHER) {
             review(chat, workspace, ask, shown, next, mut decided)?
             next.clear()
             size = 0
@@ -67,9 +69,9 @@ fn judge_together(chat: str, workspace: str, ask: Ask, made: Vec<Call>) -> Vec<J
 /// Asks the approver about some of them.
 fn review(chat: str, workspace: str, ask: Ask, shown: Vec<Shown>, which: Vec<u64>, mut decided: Vec<Decision>) needs { World } fails { std.sys.IoError, std.Malformed, Fault } {
     let calls = which.map({ i => shown[i].clone() })
-    let (answer, cost) = ask_approver(ask, JUDGE_SEVERAL, approval_question(user_words(chat)?, given_task(read_events(chat)?), on_which(chat, workspace), ask.tools, calls))
+    let (answer, cost) = ask_approver(ask, if calls.len() == 1 { "" } else { JUDGE_SEVERAL }, approval_question(user_words(chat)?, given_task(read_events(chat)?), on_which(chat, workspace), ask.tools, calls))
     let said = match answer {
-        .Ok(text) => parse_decisions(text, which.len()),
+        .Ok(text) => if which.len() == 1 { [parse_decision(text)].to_vec() } else { parse_decisions(text, which.len()) },
         .Err(why) => which.map({ _ => Decision { verdict: .Ask, reason: why.clone() } }),
     }
     let first = true

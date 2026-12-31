@@ -83,6 +83,14 @@ test("scripts of a task", { concurrency: 4 }, async (t) => {
       // One that needs nobody doesn't make a batch.
       assert.deepEqual(second, ["fulfilled", "rejected"]); assert.equal(s.judged.length, 2);
     }),
+    is("a long call among several is judged alone and whole", async () => {
+      const s = await setup([
+        run('const long = "#" + "x".repeat(30000) + "MIDDLE" + "x".repeat(30000); return (await Promise.all([long + "\\ntouch a", "touch b", "touch c"].map((script) => shell({ script })))).map((r) => r.code)'),
+      ], { judge: (q) => (q.includes("n=\\\"2") ? { decisions: [1, 2].map((n) => ({ n, decision: "allow", reason: "fine" })) } : "allow") });
+      const r = await s.until(await s.go(), "done");
+      assert.deepEqual(JSON.parse(s.results(r)[0]), [0, 0, 0]);
+      assert.deepEqual(s.judged.map((q) => [q.includes(`${"x".repeat(30000)}MIDDLE${"x".repeat(30000)}`), q.includes("touch b") && q.includes("touch c")]), [[true, false], [false, true]]);
+    }),
     is("the user is asked while the script waits, and what they say goes along", async () => {
       const s = await setup([run('return (await shell({ script: "echo hi" })).output')], { project: { default_action: "ask" } });
       const id = await s.go(), r = await s.until(id, "waiting"), q = s.of(r, "approval_request")[0];

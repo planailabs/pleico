@@ -308,7 +308,7 @@ pub fn approval_question(asks: Vec<str>, task: str, workspace: str, tools: Vec<T
             described.push(t.name.clone())
             out.push("<mcp_tool server=${js(t.url)} tool=${js(t.tool)}>\n${js(without_tags(clip(t.description, 2000)))}\n</mcp_tool>\n")
         }
-        out.push("<tool_call$number name=${js(s.call.name)}>\n${without_tags(clip(s.call.input, 20000))}\n</tool_call>")
+        out.push("<tool_call$number name=${js(s.call.name)}>\n${without_tags(clip(s.call.input, LONGEST_REVIEW))}\n</tool_call>")
         if i + 1 < calls.len() { out.push("\n") }
     }
     // A script says for all of its calls why it makes them.
