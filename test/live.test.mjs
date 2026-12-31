@@ -172,6 +172,7 @@ test("live output", { concurrency: true }, async (t) => {
       const all = Array.from({ length: 5 }, () => follow(s.base, job));
       for (const f of all) { await f.until("the output", () => f.text.includes("begun")); await sleep(70); }
       await Promise.all(all.map((f) => f.closed));
+      for (let i = 0; i < 400 && (await s.get(`/api/chats/${id}/events/0`)).task.state !== "done"; i++) await sleep(20);
       const late = follow(s.base, job);
       await late.closed;
       assert.deepEqual([...all, late].map((f) => [f.ended, f.lines.filter((l) => l.error)]), Array(6).fill([true, []]));

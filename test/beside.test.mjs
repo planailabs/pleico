@@ -53,7 +53,7 @@ test("calls of one reply", { concurrency: true }, async (t) => {
     }),
 
     t.test("what changes something keeps its place and never overlaps", async () => {
-      const calls = [call("a", "far__look", { ms: 300, n: "a" }), call("b", "far__look", { ms: 300, n: "b" }), call("c", "far__change", { ms: 300, n: "c" }), call("d", "far__change", { ms: 100, n: "d" }),
+      const calls = [call("a", "far__look", { ms: 1500, n: "a" }), call("b", "far__look", { ms: 1500, n: "b" }), call("c", "far__change", { ms: 300, n: "c" }), call("d", "far__change", { ms: 100, n: "d" }),
         call("w", "write_file", { path: "f", content: "needle" }), call("r", "read_file", { path: "f" }), call("s1", "search", { pattern: "needle" }), call("s2", "search", { pattern: "nothing-like-it" }), call("e", "far__look", { ms: 100, n: "e" })];
       const s = await setup((b, n) => (n ? END : anthropic({ tools: calls })));
       const r = await s.until(await s.go(), "done");
